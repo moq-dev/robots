@@ -24,7 +24,7 @@
 - **Browser SDK, instant cockpit, and ecosystem (`js/`):**
   - `@moq/ros`: TypeScript + WASM SDK decoding live wire CDR streams, publishing prioritized commands, and invoking Services/Actions (`AbortSignal` → Action cancel).
   - `<moq-ros>` (`@moq/ros-cockpit`): zero-install embeddable cockpit (WebCodecs camera grid, topic tree/inspector/plotter, auto-generated Service/Action forms, gamepad teleop with dead-man E-stop, live↔DVR scrubber) compatible with `moq.dev` and `moq-dev/demos` embed contracts.
-  - `@moq/foxglove`: native MoQ data-source extension for Foxglove Studio / Lichtblick.
+  - `moq-ros foxglove`: zero-config local Foxglove WebSocket (`foxglove.sdk.v1`) bridge for stock Foxglove Studio and Lichtblick with lazy per-panel MoQ subscriptions and hardware `CompressedVideo`.
 - **Future pull-driven adapters (non-ROS robotics):**
   - Once ROS 2 ships end-to-end, thin adapters for **MAVLink** drones and **LeRobot** arms plug into the same MoQ broadcast, video, archive, and cockpit fabric only when pulled by a real workload.
 

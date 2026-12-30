@@ -13,7 +13,7 @@ Non-goals: cloud video transcoding/compositing (like LiveKit Egress), custom pro
   - Add `moq-ros dump <url> --from -60s --to now --out incident.mcap` to pull that exact pre-incident window over cellular on demand via `moq-lite-07` `Start::Time` ranged subscriptions.
 - **Cloud rosbag recording (`moq-ros record` & `moq-ros replay`):**
   - Wrap `moq-archive::Producer` to record `<prefix>/ros` (catalog + all CDR topics) and sibling `<prefix>/cam/*.hang` broadcasts into any `object_store` backend (local filesystem, S3, R2, GCS, Azure) with zero transcoding and optional `--retention <dur>` DVR pruning.
-  - Wrap `moq-archive::Consumer` in `moq-ros replay <store-url>` so any recorded session serves back as a live time-seekable MoQ broadcast playable in `<moq-ros>`, `moq-ros join` (RViz), or `@moq/foxglove`.
+  - Wrap `moq-archive::Consumer` in `moq-ros replay <store-url>` so any recorded session serves back as a live time-seekable MoQ broadcast playable in `<moq-ros>`, `moq-ros join` (RViz), or `moq-ros foxglove`.
 - **Lossless MCAP exporter (`rs/moq-ros-mcap`, `moq-ros export mcap`):**
   - Map `moq-archive` (or a live `Start::Time` range) 1:1 into MCAP:
     - `ros/catalog` schemas → MCAP `Schema` records (`ros2msg` / `ros2idl` + `cdr` message encoding).
@@ -31,4 +31,4 @@ Non-goals: cloud video transcoding/compositing (like LiveKit Egress), custom pro
 ## Related
 
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - rewinds into `--ring` and `moq-archive` streams via the DVR scrubber
-- [Foxglove and Lichtblick MoQ extension (@moq/foxglove)](/quest/m3/foxglove-extension.md) - consumes both live streams and `.mcap` / `moq-archive` replays
+- [Foxglove and Lichtblick local WebSocket bridge (moq-ros foxglove)](/quest/m3/foxglove-bridge.md) - connects stock Foxglove Studio and Lichtblick to live streams and `moq-ros replay` timelines

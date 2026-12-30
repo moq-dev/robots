@@ -4,7 +4,7 @@
 
 Ship `js/ros` (`@moq/ros`): a TypeScript + WebAssembly SDK built on `@moq/net` and the proven `snek js` WASM builds of `rattle/ros_schema`, `rattle/ros_cdr`, and `rattle/ros_bridge`, enabling browsers, Node, Bun, and Deno clients to discover ROS 2 robots, decode live wire CDR tracks into typed JS objects with zero robot JSON CPU overhead, publish prioritized teleop commands with lease heartbeats, and call ROS 2 Services and Actions with `AbortSignal` cancellation.
 
-Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-cockpit.md`), Foxglove Studio extension glue (owned by `/quest/m3/foxglove-extension.md`), or hand-written TypeScript CDR/schema parsers (all schema/CDR logic comes strictly from `rattle/`).
+Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-cockpit.md`), Foxglove WebSocket bridging (owned by `/quest/m3/foxglove-bridge.md`), or hand-written TypeScript CDR/schema parsers (all schema/CDR logic comes strictly from `rattle/`).
 
 ## Plan
 
@@ -14,7 +14,7 @@ Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-coc
 - **High-level API (`js/ros/src/`):**
   - `Robot.connect({ url, connection?, token? })`: borrows an existing `Moq.Connection` (never mutating caller lifecycle) or manages its own; follows `<prefix>/ros` `catalog` live snapshot updates and discovers sibling `.hang` camera broadcasts.
   - `robot.subscribe(topic, { maxDelay?, rawBytes?, fromTime? })`: async iterable / reactive signal yielding `{ stamp, value, raw? }` decoded directly from compact CDR (plus zero-copy `Uint8Array` views for binary fields like `PointCloud2.data` / `OccupancyGrid.data`), supporting `Start::Time` rewind into robot RAM `max_age` buffers or `moq-archive` URLs.
-  - `robot.teleop({ operatorId, rank? })`: publishes prioritized `/cmd_vel` / command messages (JSON → CDR via WASM) on `<prefix>/.ros/cmd/<operatorId>` with deterministic `@moq/clock` heartbeats and clean dead-man release on `.close()`.
+  - `robot.teleop({ commandPath, maxRank? })`: publishes lease claims, heartbeats, and latched E-stop/clear transitions onto the reliable top-priority `lease` stream track under the caller's authorized command broadcast path (e.g. `<prefix>/.ros/cmd/rank-<n>/<operator>`), and streams `cmd_vel` commands (JSON → CDR via WASM, tagged with `lease_epoch`) on datagrams with deterministic `@moq/clock` heartbeats and clean dead-man release on `.close()`. Optional `maxRank` can only lower the client's effective rank below its token's verified path rank, never escalate it.
   - `robot.callService(name, request, { signal?, timeoutMs? })` and `robot.sendAction(name, goal, { onFeedback, signal? })`: browser `moq-socket` client over `@moq/net` tracks, mapping `AbortSignal` directly to stream reset / Action cancellation.
   - `discoverFleet(connection, prefix)`: announcement-driven live roster of online/offline robots under a prefix (`ANNOUNCE`/`SYNCED`).
 - **Verification:**
@@ -32,4 +32,3 @@ Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-coc
 ## Related
 
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - builds the UI layer on top of `@moq/ros`
-- [Foxglove and Lichtblick MoQ extension (@moq/foxglove)](/quest/m3/foxglove-extension.md) - wraps `@moq/ros` as a Foxglove data source

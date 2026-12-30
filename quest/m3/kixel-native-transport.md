@@ -15,7 +15,7 @@ Decided 2026-12-30 with the maintainer (`/quest-plan`):
 Implementation guidance:
 
 - Implement the `RpcTransport` backend over `kixel_net::stream` (`DIAL` / `ACCEPT` on `<prefix>/.ros/srv/...` and `<prefix>/.ros/act/...`) reusing the exact same Service/Action CDR framing and cancellation semantics from `m1/services-and-actions.md` (0 extra setup RTT, no per-client `.client/<id>` announce churn).
-- Route prioritized teleop commands over `kixel_net::datagram` flows when both ends advertise `Service::Datagram`, falling back to operator broadcasts on plain `moq-lite-07`.
+- Route prioritized `cmd_vel` velocity setpoints over `kixel_net::datagram` flows when both ends advertise `Service::Datagram`, while keeping lease/E-stop transitions on a reliable `Service::Stream` / stream track and binding operator identity + rank ceiling to relay-verified metadata / auth grants (falling back to operator broadcasts on plain `moq-lite-07`).
 - Add opt-in `--push-status` via `Service::MoqPush` for N:1 fleet heartbeat/alert collection without announce gossip storms.
 - Verify seamless protocol negotiation: `moq-ros` automatically uses `kixel-00` when the local `kixel` daemon/relay offers it and falls back cleanly to `moq-lite-07` + `moq-socket` against standard relays.
 
