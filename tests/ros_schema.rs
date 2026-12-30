@@ -1,6 +1,7 @@
 use ros_schema::{
-    canonical_json_msg, catalog_round_trip_text, hash_canonical_text, hash_msg_text,
-    parse_action_text, parse_srv_text,
+    canonical_json_msg, catalog_round_trip_multi_text, catalog_round_trip_text,
+    hash_canonical_text, hash_msg_text, hash_msg_with_references_text, parse_action_text,
+    parse_idl_text, parse_srv_text,
 };
 
 fn golden() -> [(&'static str, &'static str, &'static str); 3] {
@@ -36,6 +37,14 @@ fn official_hashes_and_comment_whitespace_normalization() {
         )),
         pose.2
     );
+    let refs = format!(
+        "geometry_msgs/msg/Point\n{}\n===\ngeometry_msgs/msg/Quaternion\n{}",
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Point.msg"),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Quaternion.msg"
+        ),
+    );
+    assert_eq!(hash_msg_with_references_text(pose.0, pose.1, &refs), pose.2);
 }
 
 #[test]
@@ -72,6 +81,26 @@ fn canonical_json_is_stable_and_excludes_defaults() {
     assert!(json.contains("\"type_name\": \"std_msgs/msg/String\""));
     assert!(json.contains("\"name\": \"data\""));
     assert!(!json.contains("default_value"));
+}
+
+#[test]
+fn parser_matches_char_empty_defaults_and_bounded_strings() {
+    assert_eq!(
+        hash_msg_text("std_msgs/msg/Char", "char data\n"),
+        "RIHS01_3ad2d04dd29ba19d04b16659afa3ccaedd691914b02a64e82e252f2fa6a586a9"
+    );
+    assert_eq!(
+        hash_msg_text("std_msgs/msg/Empty", ""),
+        "RIHS01_20b625256f32d5dbc0d04fee44f43c41e51c70d3502f84b4a08e7a9c26a96312"
+    );
+    assert_eq!(
+        hash_msg_text(
+            "geometry_msgs/msg/Quaternion",
+            "float64 x 0.0\nfloat64 y 0.0\nfloat64 z 0.0\nfloat64 w 1.0\n"
+        ),
+        "RIHS01_8a765f66778c8ff7c8ab94afcc590a2ed5325a1d9a076ffff38fbce36f458684"
+    );
+    assert!(!hash_msg_text("example/msg/Bounded", "string<=10[<=5] names\n").is_empty());
 }
 
 #[test]
@@ -147,6 +176,13 @@ fn catalog_round_trip_is_canonical() {
         "string[<=] data\n",
         1
     ));
+    assert!(catalog_round_trip_multi_text(
+        "std_msgs/msg/String",
+        "string data\n",
+        "std_msgs/msg/Bool",
+        "bool data\n",
+        2,
+    ));
 }
 
 #[test]
@@ -166,5 +202,9 @@ fn service_and_action_dividers_are_structural() {
     assert!(!parse_action_text(
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n"
+    ));
+    assert!(parse_idl_text(
+        "example/msg/Point",
+        "module example { struct Point { double x; double y; }; };"
     ));
 }

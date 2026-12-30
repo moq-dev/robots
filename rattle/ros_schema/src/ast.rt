@@ -24,7 +24,7 @@ pub struct FieldType {
 pub struct Field { pub name: String, pub ty: FieldType, pub default_value: String }
 
 #[derive(PartialEq, Eq, Drop)]
-pub struct Message { pub type_name: String, pub fields: Vec<Field> }
+pub struct Message { pub type_name: String, pub fields: Vec<Field>, pub constants: Vec<Field> }
 
 fn copy_string(value: &str) -> Option<String> {
     let mut bytes = Vec::new();
@@ -61,7 +61,7 @@ fn primitive_id(name: &str) -> Option<u16> {
     Some(match name {
         "int8" => 2, "uint8" => 3, "int16" => 4, "uint16" => 5,
         "int32" => 6, "uint32" => 7, "int64" => 8, "uint64" => 9,
-        "float32" => 10, "float64" => 11, "char" => 13, "wchar" => 14,
+        "float32" => 10, "float64" => 11, "char" => 3, "wchar" => 14,
         "bool" => 15, "byte" => 16, "string" => 17, "wstring" => 18,
         _ => return None,
     })
@@ -80,11 +80,7 @@ pub fn normalize_nested(value: &str) -> Option<String> {
         let third = parts.next()?;
         if !valid_identifier(third) { return None; }
         if !push_bytes(&mut bytes, b"/") || !push_bytes(&mut bytes, second.as_bytes()) || !push_bytes(&mut bytes, b"/") || !push_bytes(&mut bytes, third.as_bytes()) { return None; }
-        if let Some(suffix) = parts.next() {
-            if second != "srv" && second != "action" { return None; }
-            if !matches!(suffix, "Request" | "Response" | "Goal" | "Result" | "Feedback" | "FeedbackMessage" | "SendGoal" | "GetResult") || parts.next().is_some() { return None; }
-            if !push_bytes(&mut bytes, b"/") || !push_bytes(&mut bytes, suffix.as_bytes()) { return None; }
-        }
+        if parts.next().is_some() { return None; }
     } else {
         if !valid_identifier(second) || parts.next().is_some() { return None; }
         if !push_bytes(&mut bytes, b"/msg/") || !push_bytes(&mut bytes, second.as_bytes()) { return None; }
@@ -95,19 +91,19 @@ pub fn normalize_nested(value: &str) -> Option<String> {
 /// Parse one ROS field type, including array and sequence bounds.
 pub fn parse_type(value: &str) -> Result<FieldType, ParseError> {
     if value.len() > MAX_TEXT_BYTES { return Err(ParseError::TextTooLong); }
-    let (base, shape, bound_text, bounded_string) = if let Some((base, rest)) = value.split_once('[') {
+    let (base_with_bound, shape, bound_text) = if let Some((base, rest)) = value.split_once('[') {
         let inner = rest.strip_suffix(']').ok_or(ParseError::InvalidType)?;
         let shape = if inner.is_empty() { Shape::Sequence }
         else if let Some(bound) = inner.strip_prefix("<=") { Shape::BoundedSequence(parse_usize(bound).ok_or(ParseError::InvalidBound)?) }
         else { Shape::Array(parse_usize(inner).ok_or(ParseError::InvalidBound)?) };
-        (base, shape, inner.strip_prefix("<=").unwrap_or(if inner.is_empty() { "0" } else { inner }), 0usize)
-    } else if let Some((base, bound)) = value.split_once("<=") {
+        (base, shape, inner.strip_prefix("<=").unwrap_or(if inner.is_empty() { "0" } else { inner }))
+    } else { (value, Shape::Scalar, "0") };
+    let (base, bounded_string) = if let Some((base, bound)) = base_with_bound.split_once("<=") {
         if base != "string" && base != "wstring" { return Err(ParseError::InvalidType); }
-        (base, Shape::Scalar, bound, parse_usize(bound).ok_or(ParseError::InvalidBound)?)
-    } else { (value, Shape::Scalar, "0", 0usize) };
+        (base, parse_usize(bound).ok_or(ParseError::InvalidBound)?)
+    } else { (base_with_bound, 0usize) };
     let primitive = primitive_id(base);
-    let (name, type_id, nested) = if let Some(mut id) = primitive {
-        if bounded_string != 0 { id = id.checked_add(4).ok_or(ParseError::InvalidBound)?; }
+    let (name, type_id, nested) = if let Some(id) = primitive {
         (copy_string(base).ok_or(ParseError::OutOfMemory)?, id, String::new())
     } else {
         let nested = normalize_nested(base).ok_or(ParseError::InvalidType)?;
@@ -137,20 +133,44 @@ pub fn parse_msg(type_name: &str, input: &str) -> Result<Message, ParseError> {
     if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
     let type_name = normalize_nested(type_name).ok_or(ParseError::InvalidType)?;
     let mut fields = Vec::new();
+    let mut constants = Vec::new();
     for raw in input.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') { continue; }
         let line = match line.split('#').next() { Some(value) => value.trim(), None => continue };
         if line.is_empty() { continue; }
-        // A constant has at least a type and name before `=`. The `<=`
-        // sequence bound belongs to a field type and must still be parsed.
-        if let Some(equal) = line.find('=') {
-            if line[..equal].split_whitespace().count() >= 2 { continue; }
-        }
         let mut words = line.split_whitespace();
         let ty = words.next().ok_or(ParseError::MissingType)?;
-        let name = words.next().ok_or(ParseError::MissingName)?;
-        if words.next().is_some() || !valid_identifier(name) { return Err(ParseError::InvalidIdentifier); }
+        let name_token = words.next().ok_or(ParseError::MissingName)?;
+        let after_type = line.strip_prefix(ty).ok_or(ParseError::MissingType)?.trim_start();
+        let after_name = after_type.strip_prefix(name_token).ok_or(ParseError::MissingName)?.trim();
+        let (name, inline_constant) = if let Some((name, value)) = name_token.split_once('=') {
+            (name, Some(value))
+        } else { (name_token, None) };
+        if !valid_identifier(name) { return Err(ParseError::InvalidIdentifier); }
+        let (is_constant, default_value) = if inline_constant.is_some() {
+            (true, inline_constant.unwrap_or(""))
+        } else if after_name.starts_with('=') {
+            (true, after_name.strip_prefix('=').unwrap_or("").trim())
+        } else {
+            (false, after_name)
+        };
+        if is_constant {
+            let parsed_type = match parse_type(ty) {
+                Ok(field_type) => field_type,
+                Err(ParseError::InvalidType) if !ty.contains('/') => {
+                    let qualified = qualify_relative(&type_name, ty).ok_or(ParseError::OutOfMemory)?;
+                    parse_type(&qualified)?
+                }
+                Err(error) => return Err(error),
+            };
+            constants.try_push(Field {
+                name: copy_string(name).ok_or(ParseError::OutOfMemory)?,
+                ty: parsed_type,
+                default_value: copy_string(default_value).ok_or(ParseError::OutOfMemory)?,
+            }).map_err(|_| ParseError::OutOfMemory)?;
+            continue;
+        }
         if fields.len() >= MAX_FIELDS { return Err(ParseError::TooManyFields); }
         let parsed_type = match parse_type(ty) {
             Ok(field_type) => field_type,
@@ -162,11 +182,19 @@ pub fn parse_msg(type_name: &str, input: &str) -> Result<Message, ParseError> {
         };
         let field = Field {
             name: copy_string(name).ok_or(ParseError::OutOfMemory)?,
-            ty: parsed_type, default_value: copy_string("").ok_or(ParseError::OutOfMemory)?,
+            ty: parsed_type, default_value: copy_string(default_value).ok_or(ParseError::OutOfMemory)?,
         };
         fields.try_push(field).map_err(|_| ParseError::OutOfMemory)?;
     }
-    Ok(Message { type_name, fields })
+    if fields.is_empty() {
+        let ty = parse_type("uint8")?;
+        fields.try_push(Field {
+            name: copy_string("structure_needs_at_least_one_member").ok_or(ParseError::OutOfMemory)?,
+            ty,
+            default_value: copy_string("").ok_or(ParseError::OutOfMemory)?,
+        }).map_err(|_| ParseError::OutOfMemory)?;
+    }
+    Ok(Message { type_name, fields, constants })
 }
 
 fn append_suffix(type_name: &str, suffix: &[u8]) -> Option<String> {
@@ -194,8 +222,8 @@ pub fn parse_srv(type_name: &str, input: &str) -> Result<(Message, Message), Par
     if !divider { return Err(ParseError::InvalidSeparator); }
     let request = String::from_utf8(request).map_err(|_| ParseError::InvalidType)?;
     let response = String::from_utf8(response).map_err(|_| ParseError::InvalidType)?;
-    let request_name = append_suffix(type_name, b"/Request").ok_or(ParseError::OutOfMemory)?;
-    let response_name = append_suffix(type_name, b"/Response").ok_or(ParseError::OutOfMemory)?;
+    let request_name = append_suffix(type_name, b"_Request").ok_or(ParseError::OutOfMemory)?;
+    let response_name = append_suffix(type_name, b"_Response").ok_or(ParseError::OutOfMemory)?;
     Ok((parse_msg(&request_name, &request)?, parse_msg(&response_name, &response)?))
 }
 
@@ -215,9 +243,9 @@ pub fn parse_action(type_name: &str, input: &str) -> Result<(Message, Message, M
     }
     if sections.len() != 2 { return Err(ParseError::InvalidSeparator); }
     sections.try_push(current).map_err(|_| ParseError::OutOfMemory)?;
-    let goal_name = append_suffix(type_name, b"/Goal").ok_or(ParseError::OutOfMemory)?;
-    let result_name = append_suffix(type_name, b"/Result").ok_or(ParseError::OutOfMemory)?;
-    let feedback_name = append_suffix(type_name, b"/Feedback").ok_or(ParseError::OutOfMemory)?;
+    let goal_name = append_suffix(type_name, b"_Goal").ok_or(ParseError::OutOfMemory)?;
+    let result_name = append_suffix(type_name, b"_Result").ok_or(ParseError::OutOfMemory)?;
+    let feedback_name = append_suffix(type_name, b"_Feedback").ok_or(ParseError::OutOfMemory)?;
     let goal = String::from_utf8(sections.remove(0)).map_err(|_| ParseError::InvalidType)?;
     let result = String::from_utf8(sections.remove(0)).map_err(|_| ParseError::InvalidType)?;
     let feedback = String::from_utf8(sections.remove(0)).map_err(|_| ParseError::InvalidType)?;
@@ -227,5 +255,29 @@ pub fn parse_action(type_name: &str, input: &str) -> Result<(Message, Message, M
 pub fn parse_srv_text(type_name: &str, input: &str) -> bool { parse_srv(type_name, input).is_ok() }
 
 pub fn parse_action_text(type_name: &str, input: &str) -> bool { parse_action(type_name, input).is_ok() }
+
+/// Parse the bounded ROS IDL struct subset used by generated interfaces.
+/// Comments, module wrappers, and annotations are ignored at this boundary.
+pub fn parse_idl_text(type_name: &str, input: &str) -> bool {
+    if input.len() > MAX_INPUT_BYTES { return false; }
+    let body = match input.rsplit_once('{') { Some((_, rest)) => match rest.split_once('}') { Some((value, _)) => value, None => return false }, None => return false };
+    let mut msg = Vec::new();
+    for raw in body.split(';') {
+        let line = match raw.split("//").next() { Some(value) => value.trim(), None => continue };
+        if line.is_empty() { continue; }
+        let mut words = line.split_whitespace();
+        let idl_type = match words.next() { Some(value) => value, None => continue };
+        let name = match words.next() { Some(value) => value, None => return false };
+        if words.next().is_some() { return false; }
+        let ros_type = match idl_type {
+            "boolean" => "bool", "octet" => "uint8", "short" => "int16", "unsigned short" => "uint16",
+            "long" => "int32", "unsigned long" => "uint32", "long long" => "int64", "unsigned long long" => "uint64",
+            "float" => "float32", "double" => "float64", "string" => "string", _ => idl_type,
+        };
+        if !push_bytes(&mut msg, ros_type.as_bytes()) || !push_bytes(&mut msg, b" ") || !push_bytes(&mut msg, name.as_bytes()) || !push_bytes(&mut msg, b"\n") { return false; }
+    }
+    let msg = match String::from_utf8(msg) { Ok(value) => value, Err(_) => return false };
+    parse_msg(type_name, &msg).is_ok()
+}
 
 fn main() {}

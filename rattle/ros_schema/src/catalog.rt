@@ -1,13 +1,33 @@
 //! Small, versioned ros/catalog model shared by Rust and browser bindings.
 
-use crate::ast::Message;
+use crate::ast::{Message, Shape};
 use crate::rihs01::{canonical_json, hash, json_escape};
 
 #[derive(PartialEq, Eq, Drop)]
 pub struct CatalogType { pub type_name: String, pub type_hash: String, pub definition: String }
 
 #[derive(PartialEq, Eq, Drop)]
-pub struct Catalog { pub version: u16, pub types: Vec<CatalogType> }
+pub struct CatalogTopic { pub name: String, pub type_name: String, pub type_hash: String, pub qos_profile: String }
+
+#[derive(PartialEq, Eq, Drop)]
+pub struct CatalogService { pub name: String, pub request_type: String, pub response_type: String, pub request_hash: String, pub response_hash: String }
+
+#[derive(PartialEq, Eq, Drop)]
+pub struct CatalogAction { pub name: String, pub goal_type: String, pub result_type: String, pub feedback_type: String, pub goal_hash: String, pub result_hash: String, pub feedback_hash: String }
+
+#[derive(PartialEq, Eq, Drop)]
+pub struct CatalogCamera { pub name: String, pub track: String, pub codec: String, pub width: u32, pub height: u32 }
+
+#[derive(PartialEq, Eq, Drop)]
+pub struct Catalog {
+    pub version: u16,
+    pub types: Vec<CatalogType>,
+    pub topics: Vec<CatalogTopic>,
+    pub services: Vec<CatalogService>,
+    pub actions: Vec<CatalogAction>,
+    pub cameras: Vec<CatalogCamera>,
+    pub qos_profiles: Vec<String>,
+}
 
 fn copy(value: &str) -> String {
     let mut out = String::new();
@@ -21,11 +41,37 @@ pub fn type_entry(message: &Message) -> CatalogType {
 
 pub fn catalog(version: u16, message: &Message) -> Catalog {
     let mut types = Vec::new();
-    if types.try_push(type_entry(message)).is_err() { return Catalog { version, types }; }
-    Catalog { version, types }
+    if types.try_push(type_entry(message)).is_err() { return Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }; }
+    Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }
 }
 
 fn append(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
+
+fn json_type(ty: &crate::ast::FieldType) -> &'static str {
+    match ty.name.as_str() {
+        "bool" => "boolean",
+        "float32" | "float64" => "number",
+        "int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "int64" | "uint64" | "byte" | "char" => "integer",
+        "string" | "wstring" => "string",
+        _ => "object",
+    }
+}
+
+/// Generate a bounded Draft 2020-12 object schema from the canonical AST.
+pub fn json_schema(message: &Message) -> String {
+    let mut out = String::new();
+    if !append(&mut out, "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":") || !json_escape(&message.type_name, &mut out) || !append(&mut out, ",\"type\":\"object\",\"properties\":{") { return String::new(); }
+    for (index, field) in message.fields.iter().enumerate() {
+        if index != 0 && !append(&mut out, ",") { return String::new(); }
+        if !json_escape(&field.name, &mut out) || !append(&mut out, ":{\"type\":\"") || !append(&mut out, json_type(&field.ty)) || !append(&mut out, "\"") { return String::new(); }
+        if matches!(field.ty.shape, Shape::Array(_) | Shape::BoundedSequence(_) | Shape::Sequence) {
+            if !append(&mut out, ",\"items\":{\"type\":\"") || !append(&mut out, json_type(&field.ty)) || !append(&mut out, "\"}") { return String::new(); }
+        }
+        if !append(&mut out, "}") { return String::new(); }
+    }
+    if !append(&mut out, "},\"additionalProperties\":false}") { return String::new(); }
+    out
+}
 
 fn parse_usize(value: &str) -> Option<usize> {
     if value.is_empty() { return None; }
@@ -45,6 +91,31 @@ pub fn encode(value: &Catalog) -> String {
         if index != 0 && !append(&mut out, ",") { return String::new(); }
         if !append(&mut out, "{\"type_name\":") || !json_escape(&item.type_name, &mut out) || !append(&mut out, ",\"type_hash\":") || !json_escape(&item.type_hash, &mut out) || !append(&mut out, ",\"definition\":") || !append(&mut out, &item.definition) || !append(&mut out, "}") { return String::new(); }
     }
+    if !append(&mut out, "],\"topics\":[") { return String::new(); }
+    for (index, item) in value.topics.iter().enumerate() {
+        if index != 0 && !append(&mut out, ",") { return String::new(); }
+        if !append(&mut out, "{\"name\":") || !json_escape(&item.name, &mut out) || !append(&mut out, ",\"type_name\":") || !json_escape(&item.type_name, &mut out) || !append(&mut out, ",\"type_hash\":") || !json_escape(&item.type_hash, &mut out) || !append(&mut out, ",\"qos_profile\":") || !json_escape(&item.qos_profile, &mut out) || !append(&mut out, "}") { return String::new(); }
+    }
+    if !append(&mut out, "],\"services\":[") { return String::new(); }
+    for (index, item) in value.services.iter().enumerate() {
+        if index != 0 && !append(&mut out, ",") { return String::new(); }
+        if !append(&mut out, "{\"name\":") || !json_escape(&item.name, &mut out) || !append(&mut out, ",\"request_type\":") || !json_escape(&item.request_type, &mut out) || !append(&mut out, ",\"response_type\":") || !json_escape(&item.response_type, &mut out) || !append(&mut out, ",\"request_hash\":") || !json_escape(&item.request_hash, &mut out) || !append(&mut out, ",\"response_hash\":") || !json_escape(&item.response_hash, &mut out) || !append(&mut out, "}") { return String::new(); }
+    }
+    if !append(&mut out, "],\"actions\":[") { return String::new(); }
+    for (index, item) in value.actions.iter().enumerate() {
+        if index != 0 && !append(&mut out, ",") { return String::new(); }
+        if !append(&mut out, "{\"name\":") || !json_escape(&item.name, &mut out) || !append(&mut out, ",\"goal_type\":") || !json_escape(&item.goal_type, &mut out) || !append(&mut out, ",\"result_type\":") || !json_escape(&item.result_type, &mut out) || !append(&mut out, ",\"feedback_type\":") || !json_escape(&item.feedback_type, &mut out) || !append(&mut out, ",\"goal_hash\":") || !json_escape(&item.goal_hash, &mut out) || !append(&mut out, ",\"result_hash\":") || !json_escape(&item.result_hash, &mut out) || !append(&mut out, ",\"feedback_hash\":") || !json_escape(&item.feedback_hash, &mut out) || !append(&mut out, "}") { return String::new(); }
+    }
+    if !append(&mut out, "],\"cameras\":[") { return String::new(); }
+    for (index, item) in value.cameras.iter().enumerate() {
+        if index != 0 && !append(&mut out, ",") { return String::new(); }
+        if !append(&mut out, "{\"name\":") || !json_escape(&item.name, &mut out) || !append(&mut out, ",\"track\":") || !json_escape(&item.track, &mut out) || !append(&mut out, ",\"codec\":") || !json_escape(&item.codec, &mut out) || !append(&mut out, ",\"width\":") || !append(&mut out, &item.width.to_string()) || !append(&mut out, ",\"height\":") || !append(&mut out, &item.height.to_string()) || !append(&mut out, "}") { return String::new(); }
+    }
+    if !append(&mut out, "],\"qos_profiles\":[") { return String::new(); }
+    for (index, item) in value.qos_profiles.iter().enumerate() {
+        if index != 0 && !append(&mut out, ",") { return String::new(); }
+        if !json_escape(item, &mut out) { return String::new(); }
+    }
     if !append(&mut out, "]}") { return String::new(); }
     out
 }
@@ -56,16 +127,20 @@ pub fn decode(value: &str) -> Option<Catalog> {
     let (version_text, body) = body.split_once(",\"types\":[")?;
     let version = parse_usize(version_text)?;
     if version > 65535 { return None; }
-    let body = body.strip_suffix("]}")?;
-    if body.is_empty() { return Some(Catalog { version: version as u16, types: Vec::new() }); }
-    let item = body.strip_suffix('}')?;
-    let item = item.strip_prefix("{\"type_name\":\"")?;
-    let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
-    let (type_hash, definition) = item.split_once("\",\"definition\":")?;
-    if type_name.is_empty() || type_hash.is_empty() || definition.is_empty() { return None; }
+    let (type_body, tail) = body.split_once("],\"topics\":[")?;
     let mut types = Vec::new();
-    types.try_push(CatalogType { type_name: copy(type_name), type_hash: copy(type_hash), definition: copy(definition) }).ok()?;
-    Some(Catalog { version: version as u16, types })
+    if !type_body.trim().is_empty() {
+        for item in type_body.split("},{") {
+            let item = item.strip_prefix("{\"type_name\":\"").or_else(|| item.strip_prefix("\"type_name\":\""))?;
+            let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
+            let (type_hash, definition) = item.split_once("\",\"definition\":")?;
+            let definition = if definition.ends_with("}}") { definition.strip_suffix('}')? } else { definition };
+            if type_name.is_empty() || type_hash.is_empty() || definition.is_empty() { return None; }
+            types.try_push(CatalogType { type_name: copy(type_name), type_hash: copy(type_hash), definition: copy(definition) }).ok()?;
+        }
+    }
+    if !tail.ends_with("]}") { return None; }
+    Some(Catalog { version: version as u16, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() })
 }
 
 /// Exercise the canonical catalog encode/decode invariant at the generated
@@ -74,6 +149,20 @@ pub fn catalog_round_trip_text(type_name: &str, input: &str, version: u16) -> bo
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
     let encoded = encode(&catalog(version, &message));
     match decode(&encoded) { Some(value) => encode(&value) == encoded, None => false }
+}
+
+pub fn catalog_round_trip_multi_text(type_name: &str, input: &str, second_type_name: &str, second_input: &str, version: u16) -> bool {
+    let first = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
+    let second = match crate::ast::parse_msg(second_type_name, second_input) { Ok(value) => value, Err(_) => return false };
+    let mut types = Vec::new();
+    if types.try_push(type_entry(&first)).is_err() || types.try_push(type_entry(&second)).is_err() { return false; }
+    let value = Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() };
+    let encoded = encode(&value);
+    match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
+}
+
+pub fn json_schema_text(type_name: &str, input: &str) -> String {
+    match crate::ast::parse_msg(type_name, input) { Ok(value) => json_schema(&value), Err(_) => String::new() }
 }
 
 fn main() {}
