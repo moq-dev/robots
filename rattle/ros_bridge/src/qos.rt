@@ -48,7 +48,7 @@ pub fn prefix_matches(topic: &[u8], prefix: &[u8]) -> bool {
 }
 
 pub fn topic_allowed(topic: &[u8], allow_prefix: &[u8], deny_prefix: &[u8]) -> bool {
-    !prefix_matches(topic, deny_prefix) && (allow_prefix.len() == 0 || prefix_matches(topic, allow_prefix))
+    (deny_prefix.len() == 0 || !prefix_matches(topic, deny_prefix)) && (allow_prefix.len() == 0 || prefix_matches(topic, allow_prefix))
 }
 
 pub fn policy_for_topic(base: TrackPolicy, topic: &[u8], allow_prefix: &[u8], deny_prefix: &[u8], override_policy: PolicyOverride) -> TrackPolicy {

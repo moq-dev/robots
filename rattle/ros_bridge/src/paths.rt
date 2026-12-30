@@ -140,9 +140,9 @@ fn decimal_digits(value: u64) -> u64 {
     if value < 10 { 1 } else if value < 100 { 2 } else if value < 1000 { 3 } else if value < 10000 { 4 } else if value < 100000 { 5 } else if value < 1000000 { 6 } else if value < 10000000 { 7 } else if value < 100000000 { 8 } else if value < 1000000000 { 9 } else if value < 10000000000 { 10 } else if value < 100000000000 { 11 } else if value < 1000000000000 { 12 } else if value < 10000000000000 { 13 } else if value < 100000000000000 { 14 } else if value < 1000000000000000 { 15 } else if value < 10000000000000000 { 16 } else if value < 100000000000000000 { 17 } else if value < 1000000000000000000 { 18 } else { 19 }
 }
 
-pub fn command_path(prefix: &[u8], rank: u64, operator: &[u8]) -> PathCheck {
+pub fn command_path(prefix: &[u8], rank: u8, operator: &[u8]) -> PathCheck {
     let escaped = escape_topic(operator);
-    if !escaped.valid { escaped } else { append(prefix, 16u64.saturating_add(decimal_digits(rank)).saturating_add(escaped.bytes), 4) }
+    if !escaped.valid { escaped } else { append(prefix, 16u64.saturating_add(decimal_digits(rank as u64)).saturating_add(escaped.bytes), 4) }
 }
 
 fn rank_prefix(bytes: &[u8], step: u64) -> bool {
@@ -179,10 +179,12 @@ fn parse_rank(bytes: &[u8], rank: u64, digits: u64, fuel: u64) -> CommandPath {
 /// Parse the `.ros/cmd` suffix after relay prefix authorization.
 pub fn parse_command_path(bytes: &[u8]) -> CommandPath {
     if bytes.len() == 0 { return CommandPath { valid: false, rank: 0, ranked: false, operator_bytes: 0, error: PathError::Empty }; }
-    if rank_prefix(bytes, 0) {
+    let checked = check_path(bytes);
+    if !checked.valid { CommandPath { valid: false, rank: 0, ranked: rank_prefix(bytes, 0), operator_bytes: 0, error: checked.error } }
+    else if rank_prefix(bytes, 0) && checked.segments == 2 {
         let tail = skip(bytes, 5);
         parse_rank(tail, 0, 0, bytes.len() as u64)
-    } else if check_path(bytes).valid && check_path(bytes).segments == 1 {
+    } else if !rank_prefix(bytes, 0) && checked.segments == 1 {
         CommandPath { valid: true, rank: 0, ranked: false, operator_bytes: bytes.len() as u64, error: PathError::Empty }
-    } else { CommandPath { valid: false, rank: 0, ranked: false, operator_bytes: 0, error: PathError::InvalidEscape } }
+    } else { CommandPath { valid: false, rank: 0, ranked: rank_prefix(bytes, 0), operator_bytes: 0, error: PathError::EmptySegment } }
 }

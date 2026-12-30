@@ -17,6 +17,9 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(broadcast_path(b"fleet/bot-42").valid);
     assert!(track_path(b"fleet/bot-42", b"/scan").valid);
     assert!(command_path(b"fleet/bot-42", 7, b"operator").valid);
+    assert!(!parse_command_path(b"rank-7/a/b").valid);
+    assert!(!parse_command_path(b"rank-7/../x").valid);
+    assert!(!parse_command_path(b"rank-7/%zz").valid);
     assert!(!check_segments(4097, 1).valid);
     assert!(!check_segments(2, 33).valid);
     let huge = [0u8; 4097];
@@ -178,6 +181,8 @@ fn qos_preserves_control_priority_and_latching() {
     assert!(prefix_matches(b"/scan/raw", b"/scan"));
     assert!(!prefix_matches(b"/scanner", b"/scan"));
     assert!(!topic_allowed(b"/scan/raw", b"/scan", b"/scan/raw"));
+    assert!(topic_allowed(b"/scan/raw", b"", b""));
+    assert!(topic_allowed(b"/scan/raw", b"/scan", b""));
     assert!(!policy_for_topic(lease, b"/cmd_vel", b"/scan", b"", override_policy).allowed);
     let oversize = snapshot_add(
         SnapshotBounds {
