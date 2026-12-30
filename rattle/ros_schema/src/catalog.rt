@@ -1,29 +1,79 @@
 //! Small, versioned ros/catalog model shared by Rust and browser bindings.
 
 use crate::ast::Message;
-use crate::rihs01::{canonical_json, hash};
+use crate::rihs01::{canonical_json, hash, json_escape};
 
-#[derive(Clone, Debug, PartialEq, Eq, Drop)]
-pub struct CatalogType {
-    pub type_name: String,
-    pub type_hash: String,
-    pub definition: String,
-}
+#[derive(PartialEq, Eq, Drop)]
+pub struct CatalogType { pub type_name: String, pub type_hash: String, pub definition: String }
 
-#[derive(Clone, Debug, PartialEq, Eq, Drop)]
-pub struct Catalog {
-    pub version: u16,
-    pub types: Vec<CatalogType>,
+#[derive(PartialEq, Eq, Drop)]
+pub struct Catalog { pub version: u16, pub types: Vec<CatalogType> }
+
+fn copy(value: &str) -> String {
+    let mut out = String::new();
+    if out.try_push_str(value).is_err() { return String::new(); }
+    out
 }
 
 pub fn type_entry(message: &Message) -> CatalogType {
-    CatalogType { type_name: message.type_name.clone(), type_hash: hash(message), definition: canonical_json(message) }
+    CatalogType { type_name: copy(&message.type_name), type_hash: hash(message), definition: canonical_json(message) }
 }
 
 pub fn catalog(version: u16, message: &Message) -> Catalog {
     let mut types = Vec::new();
-    types.push(type_entry(message));
+    if types.try_push(type_entry(message)).is_err() { return Catalog { version, types }; }
     Catalog { version, types }
+}
+
+fn append(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
+
+fn parse_usize(value: &str) -> Option<usize> {
+    if value.is_empty() { return None; }
+    let mut result = 0usize;
+    for byte in value.as_bytes() {
+        if *byte < b'0' || *byte > b'9' { return None; }
+        result = result.checked_mul(10)?.checked_add((*byte - b'0') as usize)?;
+    }
+    Some(result)
+}
+
+/// Encode the versioned one-type catalog in its canonical JSON form.
+pub fn encode(value: &Catalog) -> String {
+    let mut out = String::new();
+    if !append(&mut out, "{\"version\":") || !append(&mut out, &value.version.to_string()) || !append(&mut out, ",\"types\":[") { return String::new(); }
+    for (index, item) in value.types.iter().enumerate() {
+        if index != 0 && !append(&mut out, ",") { return String::new(); }
+        if !append(&mut out, "{\"type_name\":") || !json_escape(&item.type_name, &mut out) || !append(&mut out, ",\"type_hash\":") || !json_escape(&item.type_hash, &mut out) || !append(&mut out, ",\"definition\":") || !append(&mut out, &item.definition) || !append(&mut out, "}") { return String::new(); }
+    }
+    if !append(&mut out, "]}") { return String::new(); }
+    out
+}
+
+/// Decode the canonical catalog emitted by [`encode`]. Unknown fields and
+/// multiple type entries are rejected so callers cannot observe partial data.
+pub fn decode(value: &str) -> Option<Catalog> {
+    let body = value.strip_prefix("{\"version\":")?;
+    let (version_text, body) = body.split_once(",\"types\":[")?;
+    let version = parse_usize(version_text)?;
+    if version > 65535 { return None; }
+    let body = body.strip_suffix("]}")?;
+    if body.is_empty() { return Some(Catalog { version: version as u16, types: Vec::new() }); }
+    let item = body.strip_suffix('}')?;
+    let item = item.strip_prefix("{\"type_name\":\"")?;
+    let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
+    let (type_hash, definition) = item.split_once("\",\"definition\":")?;
+    if type_name.is_empty() || type_hash.is_empty() || definition.is_empty() { return None; }
+    let mut types = Vec::new();
+    types.try_push(CatalogType { type_name: copy(type_name), type_hash: copy(type_hash), definition: copy(definition) }).ok()?;
+    Some(Catalog { version: version as u16, types })
+}
+
+/// Exercise the canonical catalog encode/decode invariant at the generated
+/// Rust and WASM boundary.
+pub fn catalog_round_trip_text(type_name: &str, input: &str, version: u16) -> bool {
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
+    let encoded = encode(&catalog(version, &message));
+    match decode(&encoded) { Some(value) => encode(&value) == encoded, None => false }
 }
 
 fn main() {}

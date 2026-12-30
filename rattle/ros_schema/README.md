@@ -9,6 +9,6 @@ The parser refuses oversized input, malformed identifiers and types, duplicate s
 | --- | --- |
 | Inputs are bounded before allocation. | **Tested** by `MAX_INPUT_BYTES`, `MAX_FIELDS`, and fallible parser errors. |
 | Comments and defaults do not affect the canonical message hash. | **Tested** by parser normalization and canonical JSON construction. |
-| RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation and Rust/WASM parity suite. Official Jazzy/Kilted golden fixtures remain required before release. |
+| RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
 | Rust and browser bindings share one implementation. | **Tested** through `snek.toml` exports for both generated targets. |
 <!-- /proven -->
