@@ -1,2 +1,5 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
+use Rattle.ros_bridge.crate.given as given
+abbrev pub paths-scan-size {𝓁} : given.paths-scan-size-type {𝓁}
+paths-scan-size bytes segments length segment_len dots other escaped fuel = fuel

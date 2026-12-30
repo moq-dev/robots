@@ -1,6 +1,5 @@
 [rs]
 exports = [
-  "ros_bridge::conservation",
   "ros_bridge::paths::check_path",
   "ros_bridge::paths::check_segments",
   "ros_bridge::paths::check_path_contract",
@@ -8,9 +7,12 @@ exports = [
   "ros_bridge::demand::demand_actions",
   "ros_bridge::demand::loop_allowed",
   "ros_bridge::qos::policy",
+  "ros_bridge::qos::policy_with_override",
   "ros_bridge::qos::snapshot_within_bounds",
   "ros_bridge::qos::snapshot_add",
   "ros_bridge::qos::snapshot_remove",
+  "ros_bridge::qos::snapshot_replace",
+  "ros_bridge::qos::snapshot_upsert",
   "ros_bridge::lease::empty_lease",
   "ros_bridge::lease::claim",
   "ros_bridge::lease::heartbeat",
@@ -19,7 +21,6 @@ exports = [
   "ros_bridge::lease::release",
   "ros_bridge::lease::timeout",
   "ros_bridge::lease::disconnect",
-  "ros_bridge::lease::admit_cmd",
   "ros_bridge::lease::admit_cmd_at",
 ]
 no-interp-reason = "All exports are pure bounded transition functions. Rust and Node parity tests exercise the generated boundary and randomized host reducer sequences cover event combinations."

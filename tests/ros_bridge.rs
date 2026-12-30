@@ -4,6 +4,9 @@ use ros_bridge::*;
 fn paths_are_bounded_and_fail_closed() {
     assert!(!check_path(&[]).valid);
     assert!(check_path(&[b'a']).valid);
+    assert!(check_path(b"a\\/b").valid);
+    assert!(!check_path(b"fleet/../other//ros").valid);
+    assert!(!check_path(b"a\\q").valid);
     assert!(!check_segments(4097, 1).valid);
     assert!(!check_segments(2, 33).valid);
     let huge = [0u8; 4097];
@@ -22,16 +25,18 @@ fn demand_edges_conserve_subscriptions() {
         remote_attached: false,
         latched: false,
         ring: false,
+        origin: DemandOrigin::Local,
+        local_pub_advertised: false,
     };
-    let (next, event) = demand_step(state, 1, 1);
-    assert_eq!(event, DemandEvent::AttachLocalSub);
-    let actions = demand_actions(state, 1, 1);
-    assert!(actions.attach_local && actions.subscribe_remote);
-    assert!(conservation(
-        next.local_readers,
-        next.remote_subscribers,
-        next.local_attached || next.remote_attached
-    ));
+    let (next, actions) = demand_step(state, 1, 1);
+    assert!(actions.attach_local && !actions.subscribe_remote);
+    let mirrored = Demand {
+        origin: DemandOrigin::Remote,
+        ..state
+    };
+    let (remote, remote_actions) = demand_step(mirrored, 1, 1);
+    assert!(!remote_actions.attach_local && remote_actions.subscribe_remote);
+    assert!(next.local_attached && remote.remote_attached);
     let (gone, _) = demand_step(next, 0, 0);
     assert!(!gone.local_attached && !gone.remote_attached);
 }
@@ -46,6 +51,8 @@ fn latched_and_ring_topics_keep_local_subscription() {
             remote_attached: false,
             latched: true,
             ring: false,
+            origin: DemandOrigin::Local,
+            local_pub_advertised: false,
         },
         Demand {
             remote_subscribers: 0,
@@ -54,6 +61,8 @@ fn latched_and_ring_topics_keep_local_subscription() {
             remote_attached: false,
             latched: false,
             ring: true,
+            origin: DemandOrigin::Local,
+            local_pub_advertised: false,
         },
     ] {
         let (next, _) = demand_step(state, 0, 0);
@@ -86,6 +95,14 @@ fn qos_preserves_control_priority_and_latching() {
         1,
     );
     assert_eq!(tf.kind, TrackKind::Ascending);
+    let static_tf = policy(
+        Reliability::Reliable,
+        Durability::TransientLocal,
+        TopicClass::Transform,
+        1,
+    );
+    assert_eq!(static_tf.kind, TrackKind::LatchedSnapshot);
+    assert!(static_tf.latched);
     assert!(snapshot_within_bounds(
         SnapshotBounds {
             writers: 2,
@@ -121,6 +138,19 @@ fn qos_preserves_control_priority_and_latching() {
     assert!(kept.accepted);
     let rejected = snapshot_add(kept.snapshot, 2, 20, 2, 4, 100);
     assert!(!rejected.accepted && rejected.snapshot == kept.snapshot);
+    let override_policy = PolicyOverride {
+        allowed: true,
+        max_age_ms: 10,
+        priority: 42,
+        force_datagram: true,
+        force_reliable: false,
+    };
+    assert_eq!(
+        policy_with_override(lease, override_policy).kind,
+        TrackKind::Datagram
+    );
+    let replaced = snapshot_replace(kept.snapshot, 2, 20, 3, 30, 4, 100);
+    assert!(replaced.accepted && replaced.snapshot.frames == 4 && replaced.snapshot.bytes == 40);
     assert_eq!(
         snapshot_remove(kept.snapshot, 2, 20),
         SnapshotBounds {
@@ -143,17 +173,32 @@ fn lease_fences_rank_epoch_and_dead_man() {
     assert!(!claim(first.state, 8, 9, 9, first.state.lease_epoch + 1, 11).accepted);
     let beat = heartbeat(first.state, 7, 20);
     assert_eq!(beat.state.lease_epoch, 1);
+    let supervisor = estop(beat.state, 99, 10, 21);
+    assert!(supervisor.accepted && supervisor.emit_zero_twist);
+    assert!(!admit_cmd_at(
+        supervisor.state,
+        7,
+        supervisor.state.lease_epoch,
+        21
+    ));
     let stopped = timeout(beat.state, 121);
     assert!(stopped.accepted && stopped.state.estop && stopped.emit_zero_twist);
     assert_eq!(stopped.state.estop_rank, 5);
     assert!(!clear_estop(stopped.state, 9, 4, stopped.state.lease_epoch, 122).accepted);
     let clear = clear_estop(stopped.state, 9, 5, stopped.state.lease_epoch, 123);
     assert!(clear.accepted && !clear.state.estop);
+    assert_eq!(clear.state.owner, 0);
+    assert_eq!(clear.state.estop_rank, 0);
     let held = claim(clear.state, 9, 3, 1, clear.state.lease_epoch, 124);
     assert!(held.accepted);
     let released = release(held.state, 9, 125);
     assert!(released.accepted && released.emit_zero_twist);
-    assert!(!admit_cmd(released.state, 9, released.state.lease_epoch));
+    assert!(!admit_cmd_at(
+        released.state,
+        9,
+        released.state.lease_epoch,
+        125
+    ));
     assert!(!claim(released.state, 0, 9, 9, released.state.lease_epoch, 126).accepted);
 }
 
@@ -175,15 +220,27 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let operator = (seed % 4) + 1;
         let rank = (seed >> 8) as u8;
-        let result = match seed % 5 {
+        let result = match seed % 6 {
             0 => claim(state, operator, rank, rank, state.lease_epoch, now),
             1 => heartbeat(state, operator, now),
             2 => estop(state, operator, rank, now),
             3 => timeout(state, now),
+            4 => {
+                if state.estop {
+                    clear_estop(state, operator, state.estop_rank, state.lease_epoch, now)
+                } else {
+                    release(state, operator, now)
+                }
+            }
             _ => disconnect(state, operator, now),
         };
         if result.accepted {
-            assert!(result.state.lease_epoch > state.lease_epoch);
+            match result.event {
+                LeaseEvent::Heartbeat | LeaseEvent::Noop => {
+                    assert_eq!(result.state.lease_epoch, state.lease_epoch)
+                }
+                _ => assert!(result.state.lease_epoch > state.lease_epoch),
+            }
             state = result.state;
         }
         assert!(

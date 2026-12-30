@@ -11,5 +11,5 @@ All transitions are deterministic and accept caller-provided clocks. The bridge 
 | Demand attach and detach decisions are derived from subscriber/reader edge counts. | **Tested** by generated Rust and WASM boundary tests. |
 | QoS classes preserve control priorities and latched reliability. | **Tested** by generated Rust and WASM policy tests. |
 | Lease epoch, rank ceiling, E-stop clear gate, timeout fencing, and zero-twist ownership-loss signals are deterministic. | **Tested** by generated Rust and WASM transition tests. |
-| Path, snapshot, loop-prevention, and lease invariants remain bounded. | **Proven** by MIR contracts and **tested** with randomized host-side event sequences. |
+| Path parsing recursion and all public state transitions remain bounded and panic-free. | **Proven** by MIR termination and panic-freedom checks, with safety behavior **tested** using Rust/WASM parity and randomized host-side sequences. |
 <!-- /proven -->

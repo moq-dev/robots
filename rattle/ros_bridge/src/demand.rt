@@ -1,5 +1,8 @@
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DemandOrigin { Local, Remote }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Demand {
     pub remote_subscribers: u64,
     pub local_readers: u64,
@@ -7,6 +10,8 @@ pub struct Demand {
     pub remote_attached: bool,
     pub latched: bool,
     pub ring: bool,
+    pub origin: DemandOrigin,
+    pub local_pub_advertised: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,34 +20,30 @@ pub struct DemandActions {
     pub detach_local: bool,
     pub subscribe_remote: bool,
     pub unsubscribe_remote: bool,
+    pub advertise_local_pub: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum DemandEvent { AttachLocalSub, DetachLocalSub, SubscribeRemoteMoq, UnsubscribeRemoteMoq, Noop }
-
+/// Compute every edge action without losing simultaneous local and remote transitions. A local topic only attaches DDS,
+/// while a mirrored topic only subscribes upstream. This origin fence is the loop-prevention boundary.
 pub fn demand_actions(state: Demand, remote_subscribers: u64, local_readers: u64) -> DemandActions {
     let keep_local = state.latched || state.ring;
-    let next_local = keep_local || remote_subscribers > 0;
-    let next_remote = local_readers > 0;
+    let next_local = state.origin == DemandOrigin::Local && (keep_local || remote_subscribers > 0);
+    let next_remote = state.origin == DemandOrigin::Remote && local_readers > 0;
     DemandActions {
         attach_local: !state.local_attached && next_local,
         detach_local: state.local_attached && !next_local,
         subscribe_remote: !state.remote_attached && next_remote,
         unsubscribe_remote: state.remote_attached && !next_remote,
+        advertise_local_pub: state.origin == DemandOrigin::Remote && !state.local_pub_advertised,
     }
 }
 
-pub fn demand_step(state: Demand, remote_subscribers: u64, local_readers: u64) -> (Demand, DemandEvent) {
+pub fn demand_step(state: Demand, remote_subscribers: u64, local_readers: u64) -> (Demand, DemandActions) {
     let keep_local = state.latched || state.ring;
-    let next_local = keep_local || remote_subscribers > 0;
-    let next_remote = local_readers > 0;
     let actions = demand_actions(state, remote_subscribers, local_readers);
-    let event = if actions.attach_local { DemandEvent::AttachLocalSub }
-        else if actions.detach_local { DemandEvent::DetachLocalSub }
-        else if actions.subscribe_remote { DemandEvent::SubscribeRemoteMoq }
-        else if actions.unsubscribe_remote { DemandEvent::UnsubscribeRemoteMoq }
-        else { DemandEvent::Noop };
-    (Demand { remote_subscribers, local_readers, local_attached: next_local, remote_attached: next_remote, latched: state.latched, ring: state.ring }, event)
+    let next_local = state.origin == DemandOrigin::Local && (keep_local || remote_subscribers > 0);
+    let next_remote = state.origin == DemandOrigin::Remote && local_readers > 0;
+    (Demand { remote_subscribers, local_readers, local_attached: next_local, remote_attached: next_remote, latched: state.latched, ring: state.ring, origin: state.origin, local_pub_advertised: state.local_pub_advertised || actions.advertise_local_pub }, actions)
 }
 
 pub fn loop_allowed(origin: u64, bridge: u64) -> bool { origin != bridge }

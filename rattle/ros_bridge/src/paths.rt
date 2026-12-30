@@ -1,4 +1,3 @@
-
 pub const MAX_PATH_BYTES: u64 = 4096;
 pub const MAX_PATH_SEGMENTS: u64 = 32;
 pub const ROS_BROADCAST: &str = "ros";
@@ -12,34 +11,62 @@ pub const PUBLISH_PREFIX: &str = ".ros/pub";
 pub const COMMAND_PREFIX: &str = ".ros/cmd";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PathError { Empty, EmptySegment, Navigation, TooLong, TooDeep, InvalidEscape }
+pub enum PathError { Empty, EmptySegment, Navigation, TooLong, TooDeep, InvalidEscape, ControlChar }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PathCheck { pub valid: bool, pub segments: u64, pub bytes: u64, pub error: PathError }
 
-/// Validate the bounded envelope of an already escaped path. Segment-aware parsing is performed by the IO shell before this
-/// sans-IO contract is called. Keeping this boundary scalar makes its memory and proof budget explicit.
+fn result(valid: bool, segments: u64, bytes: u64, error: PathError) -> PathCheck {
+    PathCheck { valid, segments, bytes, error }
+}
+
+fn finish(segments: u64, length: u64, segment_len: u64, dots: u64, other: bool, escaped: bool) -> PathCheck {
+    if escaped { result(false, segments, length, PathError::InvalidEscape) }
+    else if segment_len == 0 { result(false, segments, length, PathError::EmptySegment) }
+    else if !other && (segment_len == 1 || segment_len == 2) && dots == segment_len { result(false, segments, length, PathError::Navigation) }
+    else { result(true, segments, length, PathError::Empty) }
+}
+
+fn scan(bytes: &[u8], segments: u64, length: u64, segment_len: u64, dots: u64, other: bool, escaped: bool, fuel: u64) -> PathCheck {
+    if fuel == 0 { return result(false, segments, length, PathError::TooLong); }
+    match bytes.split_first() {
+        None => finish(segments, length, segment_len, dots, other, escaped),
+        Some((byte, rest)) => {
+            let byte = *byte;
+            if byte < 0x20 { result(false, segments, length, PathError::ControlChar) }
+            else if escaped {
+                if byte != b'/' && byte != b'\\' { result(false, segments, length, PathError::InvalidEscape) }
+                else { scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(1), dots, other, false, fuel.saturating_sub(1)) }
+            } else if byte == b'\\' { scan(rest, segments, length.saturating_add(1), segment_len, dots, other, true, fuel.saturating_sub(1)) }
+            else if byte == b'/' {
+                if segment_len == 0 { result(false, segments, length, PathError::EmptySegment) }
+                else if !other && (segment_len == 1 || segment_len == 2) && dots == segment_len { result(false, segments, length, PathError::Navigation) }
+                else if segments >= MAX_PATH_SEGMENTS { result(false, segments.saturating_add(1), length, PathError::TooDeep) }
+                else { scan(rest, segments.saturating_add(1), length.saturating_add(1), 0, 0, false, false, fuel.saturating_sub(1)) }
+            } else {
+                scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(1), if byte == b'.' { dots.saturating_add(1) } else { dots }, other || byte != b'.', false, fuel.saturating_sub(1))
+            }
+        }
+    }
+}
+
 pub fn check_path(bytes: &[u8]) -> PathCheck {
     let length = bytes.len() as u64;
-    if length > MAX_PATH_BYTES { PathCheck { valid: false, segments: 0, bytes: length, error: PathError::TooLong } }
-    else if length == 0 { PathCheck { valid: false, segments: 0, bytes: 0, error: PathError::Empty } }
-    else { PathCheck { valid: true, segments: 1, bytes: length, error: PathError::Empty } }
+    if length > MAX_PATH_BYTES { result(false, 0, length, PathError::TooLong) }
+    else if length == 0 { result(false, 0, 0, PathError::Empty) }
+    else { scan(bytes, 1, 0, 0, 0, false, false, length.saturating_add(1)) }
 }
 
-pub fn check_segments(bytes: u64, segments: u64) -> PathCheck {
-    check_path_contract(bytes, segments, false, false, false)
-}
+pub fn check_segments(bytes: u64, segments: u64) -> PathCheck { check_path_contract(bytes, segments, false, false, false) }
 
-/// Apply the segment parser's fail-closed findings at the bridge boundary. The parser supplies these booleans after
-/// checking escaping, empty segments, and literal navigation segments, so malformed input cannot be normalized into a new name.
 pub fn check_path_contract(bytes: u64, segments: u64, empty_segment: bool, navigation: bool, invalid_escape: bool) -> PathCheck {
-    if bytes > MAX_PATH_BYTES { PathCheck { valid: false, segments, bytes, error: PathError::TooLong } }
-    else if bytes == 0 { PathCheck { valid: false, segments, bytes, error: PathError::Empty } }
-    else if invalid_escape { PathCheck { valid: false, segments, bytes, error: PathError::InvalidEscape } }
-    else if navigation { PathCheck { valid: false, segments, bytes, error: PathError::Navigation } }
-    else if empty_segment || segments == 0 { PathCheck { valid: false, segments, bytes, error: PathError::EmptySegment } }
-    else if segments > MAX_PATH_SEGMENTS { PathCheck { valid: false, segments, bytes, error: PathError::TooDeep } }
-    else { PathCheck { valid: true, segments, bytes, error: PathError::Empty } }
+    if bytes > MAX_PATH_BYTES { result(false, segments, bytes, PathError::TooLong) }
+    else if bytes == 0 { result(false, segments, bytes, PathError::Empty) }
+    else if invalid_escape { result(false, segments, bytes, PathError::InvalidEscape) }
+    else if navigation { result(false, segments, bytes, PathError::Navigation) }
+    else if empty_segment || segments == 0 { result(false, segments, bytes, PathError::EmptySegment) }
+    else if segments > MAX_PATH_SEGMENTS { result(false, segments, bytes, PathError::TooDeep) }
+    else { result(true, segments, bytes, PathError::Empty) }
 }
 
 pub fn escape_topic(bytes: &[u8]) -> PathCheck { check_path(bytes) }
