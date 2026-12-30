@@ -1,0 +1,35 @@
+# [M] TypeScript and WASM SDK (@moq/ros)
+
+## Goal
+
+Ship `js/ros` (`@moq/ros`): a TypeScript + WebAssembly SDK built on `@moq/net` and the proven `snek js` WASM builds of `rattle/ros_schema`, `rattle/ros_cdr`, and `rattle/ros_bridge`, enabling browsers, Node, Bun, and Deno clients to discover ROS 2 robots, decode live wire CDR tracks into typed JS objects with zero robot JSON CPU overhead, publish prioritized teleop commands with lease heartbeats, and call ROS 2 Services and Actions with `AbortSignal` cancellation.
+
+Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-cockpit.md`), Foxglove Studio extension glue (owned by `/quest/m3/foxglove-extension.md`), or hand-written TypeScript CDR/schema parsers (all schema/CDR logic comes strictly from `rattle/`).
+
+## Plan
+
+- **WASM core integration:**
+  - Bundle `snek js` outputs for `ros_schema`, `ros_cdr`, and `ros_bridge` behind clean, ergonomic TypeScript handles with explicit `.close()` cleanup and reactive signals (`@moq/signals`).
+  - Zero duplicate codec logic in TypeScript: all RIHS01 validation, JSON Schema lookup, CDR ↔ JSON transcoding, and path escaping delegate to the proven WASM core.
+- **High-level API (`js/ros/src/`):**
+  - `Robot.connect({ url, connection?, token? })`: borrows an existing `Moq.Connection` (never mutating caller lifecycle) or manages its own; follows `<prefix>/ros` `catalog` live snapshot updates and discovers sibling `.hang` camera broadcasts.
+  - `robot.subscribe(topic, { maxDelay?, rawBytes?, fromTime? })`: async iterable / reactive signal yielding `{ stamp, value, raw? }` decoded directly from compact CDR (plus zero-copy `Uint8Array` views for binary fields like `PointCloud2.data` / `OccupancyGrid.data`), supporting `Start::Time` rewind into robot RAM `max_age` buffers or `moq-archive` URLs.
+  - `robot.teleop({ operatorId, rank? })`: publishes prioritized `/cmd_vel` / command messages (JSON → CDR via WASM) on `<prefix>/.ros/cmd/<operatorId>` with deterministic `@moq/clock` heartbeats and clean dead-man release on `.close()`.
+  - `robot.callService(name, request, { signal?, timeoutMs? })` and `robot.sendAction(name, goal, { onFeedback, signal? })`: browser `moq-socket` client over `@moq/net` tracks, mapping `AbortSignal` directly to stream reset / Action cancellation.
+  - `discoverFleet(connection, prefix)`: announcement-driven live roster of online/offline robots under a prefix (`ANNOUNCE`/`SYNCED`).
+- **Verification:**
+  - Cross-language parity gate asserting identical CDR ↔ JSON results between Rust `mir2rs` and browser WASM `snek js` across golden ROS 2 fixtures and random byte-mutation fuzz cases.
+  - Live integration test (`bun test` + real `moq-relay` + `moq-ros up`) covering catalog discovery, CDR subscribe, teleop command delivery, Service call, and Action feedback + `AbortSignal` cancellation.
+  - Deterministic `@moq/clock` unit tests for teleop lease heartbeats and disconnect cleanup (no raw wall-clock timers).
+
+## Required
+
+- [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - compiled to WASM via `snek js` for browser CDR decoding/encoding
+- [Proven sans-IO ROS-over-MoQ bridge core (ros_bridge)](/quest/m0/ros-bridge-core.md) - compiled to WASM via `snek js` for path/QoS/lease logic
+- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - live peer for integration testing `ros/catalog` and topic tracks
+- [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - finalizes the Service/Action wire framing consumed by the browser client
+
+## Related
+
+- [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - builds the UI layer on top of `@moq/ros`
+- [Foxglove and Lichtblick MoQ extension (@moq/foxglove)](/quest/m3/foxglove-extension.md) - wraps `@moq/ros` as a Foxglove data source
