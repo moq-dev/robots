@@ -10,7 +10,7 @@ Non-goals: RTPS/UDP sockets or `moq-tokio` session drivers (owned by `/quest/m1/
 
 - **Canonical broadcast & track layout (`rattle/ros_bridge/src/paths.rt`):**
   - Robot broadcast root `<prefix>` (e.g. `fleet/bot-42`):
-    - `<prefix>/ros` — broadcast containing `catalog` (latched `moq-json` Snapshot of topics, services, actions, cameras, QoS, and RIHS01 schemas) and per-topic tracks `t/<escaped-topic>` (CDR payloads, timed at nanosecond/microsecond ROS stamp or monotonic bridge clock).
+    - `<prefix>/ros` — broadcast containing `catalog` (latched `moq-json` Snapshot of topics, services, actions, cameras, QoS, and RIHS01 schemas), `lease` (latched `moq-json` Snapshot echoing `{ lease_epoch, owner, rank, estop, ttl_ms }` for cockpits and agents), and per-topic tracks `t/<escaped-topic>` (CDR payloads, timed at nanosecond/microsecond ROS stamp or monotonic bridge clock).
     - `<prefix>/cam/<name>.hang` — sibling media broadcasts per camera/video topic (`hang` catalog), keeping high-bitrate video independent of ROS metadata discovery.
     - `<prefix>/.ros/srv/<escaped-service>` and `<prefix>/.ros/act/<escaped-action>` — hidden `.`-prefixed paths for Services and Actions (excluded from casual broadcast listings).
     - `<prefix>/.ros/cmd/rank-<n>/<operator-id>` (or unranked `<prefix>/.ros/cmd/<operator-id>`, effective rank `0`) — operator command broadcasts whose rank ceiling is enforced by relay `moq-auth` publish-prefix grants (or robot-side allowlist config), carrying a reliable `lease` stream track (claims, heartbeats, latched E-stop) and high-priority `cmd_vel` / command tracks.
@@ -30,10 +30,11 @@ Non-goals: RTPS/UDP sockets or `moq-tokio` session drivers (owned by `/quest/m1/
   - Support optional per-topic user policy overrides (allow/deny prefixes, optional `max_rate_hz`, custom `max_age`, forced reliable/datagram).
 - **Exclusive teleop lease & dead-man E-stop (`rattle/ros_bridge/src/lease.rt`):**
   - Deterministic caller-clock state machine arbitrating operator control leases (`claim`, `heartbeat`, `estop`, `clear_estop`, `release`, `takeover` by verified rank, `timeout -> Estop`).
+  - Increment `lease_epoch` strictly monotonically on every ownership or E-stop state transition (`claim`, `takeover`, `release`, `timeout`, `estop`, `clear_estop`)—never on no-op heartbeats—so paired with MoQ's per-restart Broadcast `Identity`, `lease_epoch` serves as an ABA-proof causal fencing token across human↔agent handovers.
   - **Authenticated rank & identity ceiling:** `operator_id` and maximum rank come strictly from the verified publish path prefix granted by `moq-auth` (`rank-<n>/<operator-id>`, defaulting to `0` when unranked) or robot-side allowlist config (and relay-verified metadata once `kixel-00` lands). Any client-supplied rank inside a payload may only *lower* its effective rank, never exceed the verified ceiling.
   - Guarantees at most one active operator holds control at any instant, latches E-stop reliably on the top-priority stream track (ignoring all `cmd_vel` datagrams while latched), and transitions deterministically to stopped whenever the lease heartbeat expires or the operator disconnects.
 - **Proofs & verification:**
-  - Prove `#![never_panics]`, `#![total]`, demand refcount conservation (no orphaned local or remote subscriptions), multi-writer latched snapshot preservation/eviction bounds, loop-prevention invariants, rank-ceiling enforcement (no client payload can escalate above its granted ceiling), and dead-man / latched E-stop safety (no motion admitted while E-stop is asserted or lease is expired) in Rattle.
+  - Prove `#![never_panics]`, `#![total]`, demand refcount conservation (no orphaned local or remote subscriptions), multi-writer latched snapshot preservation/eviction bounds, loop-prevention invariants, rank-ceiling enforcement (no client payload can escalate above its granted ceiling), monotonic `lease_epoch` progression across all ownership/E-stop transitions, and dead-man / latched E-stop safety (no motion admitted while E-stop is asserted or lease is expired) in Rattle.
   - Verify Rust (`mir2rs`) and WASM (`snek js`) parity under randomized event sequences and OOM-injection tests.
 
 ## Required
