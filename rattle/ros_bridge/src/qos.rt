@@ -75,3 +75,8 @@ pub fn snapshot_upsert(snapshot: SnapshotBounds, existing_gid: u64, gid: u64, ol
     if existing_gid == gid { snapshot_replace(snapshot, old_frames, old_bytes, frames, bytes, max_frames, max_bytes) }
     else { snapshot_add(snapshot, frames, bytes, max_writers, max_frames, max_bytes) }
 }
+
+pub fn writer_update(snapshot: SnapshotBounds, slot: WriterSlot, gid: u64, frames: u64, bytes: u64, max_writers: u64, max_frames: u64, max_bytes: u64) -> SnapshotResult {
+    if slot.live && slot.gid == gid { snapshot_replace(snapshot, slot.frames, slot.bytes, frames, bytes, max_frames, max_bytes) }
+    else { snapshot_add(snapshot, frames, bytes, max_writers, max_frames, max_bytes) }
+}

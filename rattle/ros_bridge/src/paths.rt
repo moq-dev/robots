@@ -69,4 +69,6 @@ pub fn check_path_contract(bytes: u64, segments: u64, empty_segment: bool, navig
     else { result(true, segments, bytes, PathError::Empty) }
 }
 
+pub fn escape_code(byte: u8) -> u16 { if byte == b'/' || byte == b'\\' { 0x5c00 | byte as u16 } else { byte as u16 } }
+pub fn unescape_code(code: u16) -> u8 { if code & 0xff00 == 0x5c00 { (code & 0xff) as u8 } else { (code & 0xff) as u8 } }
 pub fn escape_topic(bytes: &[u8]) -> PathCheck { check_path(bytes) }

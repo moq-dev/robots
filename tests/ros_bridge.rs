@@ -7,6 +7,8 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(check_path(b"a\\/b").valid);
     assert!(!check_path(b"fleet/../other//ros").valid);
     assert!(!check_path(b"a\\q").valid);
+    assert_eq!(unescape_code(escape_code(b'/')), b'/');
+    assert_eq!(unescape_code(escape_code(b'x')), b'x');
     assert!(!check_segments(4097, 1).valid);
     assert!(!check_segments(2, 33).valid);
     let huge = [0u8; 4097];
@@ -151,6 +153,14 @@ fn qos_preserves_control_priority_and_latching() {
     );
     let replaced = snapshot_replace(kept.snapshot, 2, 20, 3, 30, 4, 100);
     assert!(replaced.accepted && replaced.snapshot.frames == 4 && replaced.snapshot.bytes == 40);
+    let slot = WriterSlot {
+        gid: 7,
+        frames: 4,
+        bytes: 40,
+        live: true,
+    };
+    let updated = writer_update(replaced.snapshot, slot, 7, 1, 10, 2, 4, 100);
+    assert!(updated.accepted && updated.snapshot.frames == 1 && updated.snapshot.bytes == 10);
     assert_eq!(
         snapshot_remove(kept.snapshot, 2, 20),
         SnapshotBounds {

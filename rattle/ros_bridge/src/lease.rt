@@ -44,6 +44,7 @@ pub fn heartbeat(state: Lease, operator: u64, now: u64) -> LeaseResult {
 
 pub fn estop(state: Lease, operator: u64, verified_rank: u8, now: u64) -> LeaseResult {
     if operator == 0 { return LeaseResult { state, event: LeaseEvent::Rejected, emit_zero_twist: false, accepted: false }; }
+    if state.estop && verified_rank <= state.estop_rank { return LeaseResult { state, event: LeaseEvent::Noop, emit_zero_twist: false, accepted: true }; }
     let rank = max_rank(state.estop_rank, max_rank(verified_rank, state.owner_rank));
     transition(state, 0, 0, true, rank, max_rank(state.expired_owner_rank, state.owner_rank), now, LeaseEvent::Estop, true)
 }
