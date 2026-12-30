@@ -1,0 +1,8 @@
+from RattleGenerated.Prelude use ThisTarget
+from Rattle.ros_schema.crate.needs use ast-parse_type-index-inner-requires-goal, rihs01-hash-sha256-digest-effects-goal
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub ast-parse_type-index-inner-requires {𝓁} : ast-parse_type-index-inner-requires-goal {𝓁}
+ast-parse_type-index-inner-requires known = grind_qf
+pub rihs01-hash-sha256-digest-effects {𝓁} : rihs01-hash-sha256-digest-effects-goal {𝓁}
+rihs01-hash-sha256-digest-effects known = grind_qf

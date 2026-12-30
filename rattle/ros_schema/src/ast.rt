@@ -1,0 +1,190 @@
+//! Bounded ROS 2 interface syntax and the canonical type model used by RIHS01.
+
+pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+pub const MAX_FIELDS: usize = 512;
+pub const MAX_TEXT_BYTES: usize = 4096;
+pub const MAX_REFERENCES: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum ParseError {
+    InputTooLarge,
+    TooManyFields,
+    TextTooLong,
+    MissingType,
+    MissingName,
+    InvalidIdentifier,
+    InvalidType,
+    InvalidBound,
+    InvalidSeparator,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Shape {
+    Scalar,
+    Array(usize),
+    BoundedSequence(usize),
+    Sequence,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct FieldType {
+    pub name: String,
+    pub type_id: u16,
+    pub nested_type_name: String,
+    pub capacity: usize,
+    pub string_capacity: usize,
+    pub shape: Shape,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Field {
+    pub name: String,
+    pub ty: FieldType,
+    pub default_value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Message {
+    pub type_name: String,
+    pub fields: Vec<Field>,
+}
+
+fn valid_identifier(value: &str) -> bool {
+    if value.is_empty() { return false; }
+    let mut first = true;
+    for byte in value.as_bytes() {
+        let alpha = (*byte >= b'a' && *byte <= b'z') || (*byte >= b'A' && *byte <= b'Z') || *byte == b'_';
+        let digit = *byte >= b'0' && *byte <= b'9';
+        if first && !alpha { return false; }
+        if !first && !alpha && !digit { return false; }
+        first = false;
+    }
+    true
+}
+
+fn parse_usize(value: &str) -> Option<usize> {
+    if value.is_empty() { return None; }
+    let mut result = 0usize;
+    for byte in value.as_bytes() {
+        if *byte < b'0' || *byte > b'9' { return None; }
+        result = result.checked_mul(10)?.checked_add((*byte - b'0') as usize)?;
+    }
+    Some(result)
+}
+
+fn primitive_id(name: &str) -> Option<u16> {
+    Some(match name {
+        "int8" => 2, "uint8" => 3, "int16" => 4, "uint16" => 5,
+        "int32" => 6, "uint32" => 7, "int64" => 8, "uint64" => 9,
+        "float32" => 10, "float64" => 11, "char" => 13, "wchar" => 14,
+        "bool" => 15, "byte" => 16, "string" => 17, "wstring" => 18,
+        _ => return None,
+    })
+}
+
+fn normalize_nested(value: &str) -> Option<String> {
+    let mut result = String::new();
+    let mut parts = value.split('/');
+    let first = parts.next()?;
+    if !valid_identifier(first) { return None; }
+    result.push_str(first);
+    let second = parts.next()?;
+    if second == "msg" || second == "srv" || second == "action" {
+        result.push('/');
+        result.push_str(second);
+        let third = parts.next()?;
+        if !valid_identifier(third) || parts.next().is_some() { return None; }
+        result.push('/');
+        result.push_str(third);
+    } else {
+        if !valid_identifier(second) || parts.next().is_some() { return None; }
+        result.push_str("/msg/");
+        result.push_str(second);
+    }
+    Some(result)
+}
+
+fn parse_type(value: &str) -> Result<FieldType, ParseError> {
+    if value.len() > MAX_TEXT_BYTES { return Err(ParseError::TextTooLong); }
+    let (base, shape) = if let Some(open) = value.find('[') {
+        if !value.ends_with(']') || open == 0 { return Err(ParseError::InvalidType); }
+        let end = value.len().checked_sub(1).ok_or(ParseError::InvalidType)?;
+        let start = open.checked_add(1).ok_or(ParseError::InvalidType)?;
+        if start > end { return Err(ParseError::InvalidType); }
+        let inner = &value[start..end];
+        let shape = if inner.is_empty() {
+            Shape::Sequence
+        } else if let Some(bound) = inner.strip_prefix("<=") {
+            Shape::BoundedSequence(parse_usize(bound).ok_or(ParseError::InvalidBound)?)
+        } else {
+            Shape::Array(parse_usize(inner).ok_or(ParseError::InvalidBound)?)
+        };
+        (&value[..open], shape)
+    } else {
+        (value, Shape::Scalar)
+    };
+    let primitive = primitive_id(base);
+    let (name, type_id, nested) = if let Some(id) = primitive {
+        (base.to_string(), id, String::new())
+    } else {
+        let nested = normalize_nested(base).ok_or(ParseError::InvalidType)?;
+        ("nested_type".to_string(), 1, nested)
+    };
+    let (type_id, capacity) = match shape {
+        Shape::Scalar => (type_id, 0),
+        Shape::Array(size) => (type_id.checked_add(48).ok_or(ParseError::InvalidBound)?, size),
+        Shape::BoundedSequence(size) => (type_id.checked_add(96).ok_or(ParseError::InvalidBound)?, size),
+        Shape::Sequence => (type_id.checked_add(144).ok_or(ParseError::InvalidBound)?, 0),
+    };
+    let string_capacity = match base {
+        "string" | "wstring" => 0,
+        _ => 0,
+    };
+    Ok(FieldType { name, type_id, nested_type_name: nested, capacity, string_capacity, shape })
+}
+
+/// Parse one ROS `.msg` definition. Comments and constants are discarded from the type model.
+pub fn parse_msg(type_name: &str, input: &str) -> Result<Message, ParseError> {
+    if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
+    if type_name.len() > MAX_TEXT_BYTES { return Err(ParseError::TextTooLong); }
+    let type_name = normalize_nested(type_name).ok_or(ParseError::InvalidType)?;
+    let mut fields = Vec::new();
+    for raw in input.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let line = match line.split('#').next() { Some(value) => value.trim(), None => continue };
+        if line.is_empty() || line.contains('=') { continue; }
+        let mut words = line.split_whitespace();
+        let ty = words.next().ok_or(ParseError::MissingType)?;
+        let name = words.next().ok_or(ParseError::MissingName)?;
+        if words.next().is_some() || !valid_identifier(name) { return Err(ParseError::InvalidIdentifier); }
+        if fields.len() >= MAX_FIELDS { return Err(ParseError::TooManyFields); }
+        fields.push(Field { name: name.to_string(), ty: parse_type(ty)?, default_value: String::new() });
+    }
+    Ok(Message { type_name, fields })
+}
+
+/// Parse a service with exactly one request/response divider.
+pub fn parse_srv(type_name: &str, input: &str) -> Result<(Message, Message), ParseError> {
+    let mut request = String::new();
+    let mut response = String::new();
+    let mut divider = false;
+    for line in input.lines() {
+        if line.trim() == "---" {
+            if divider { return Err(ParseError::InvalidSeparator); }
+            divider = true;
+        } else if divider {
+            response.push_str(line);
+            response.push('\n');
+        } else {
+            request.push_str(line);
+            request.push('\n');
+        }
+    }
+    if !divider { return Err(ParseError::InvalidSeparator); }
+    let request_name = format!("{}/Request", type_name);
+    let response_name = format!("{}/Response", type_name);
+    Ok((parse_msg(&request_name, &request)?, parse_msg(&response_name, &response)?))
+}
+
+fn main() {}

@@ -1,0 +1,29 @@
+//! Small, versioned ros/catalog model shared by Rust and browser bindings.
+
+use crate::ast::Message;
+use crate::rihs01::{canonical_json, hash};
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct CatalogType {
+    pub type_name: String,
+    pub type_hash: String,
+    pub definition: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Catalog {
+    pub version: u16,
+    pub types: Vec<CatalogType>,
+}
+
+pub fn type_entry(message: &Message) -> CatalogType {
+    CatalogType { type_name: message.type_name.clone(), type_hash: hash(message), definition: canonical_json(message) }
+}
+
+pub fn catalog(version: u16, message: &Message) -> Catalog {
+    let mut types = Vec::new();
+    types.push(type_entry(message));
+    Catalog { version, types }
+}
+
+fn main() {}

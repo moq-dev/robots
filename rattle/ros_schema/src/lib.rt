@@ -1,0 +1,6 @@
+#![total]
+#![never_panics]
+
+pub mod ast;
+pub mod catalog;
+pub mod rihs01;

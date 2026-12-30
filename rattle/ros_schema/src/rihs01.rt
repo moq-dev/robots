@@ -1,0 +1,73 @@
+//! REP-2011 RIHS01 canonical JSON and SHA-256.
+
+use crate::ast::{FieldType, Message};
+
+fn json_escape(value: &str, out: &mut String) {
+    out.push('"');
+    for byte in value.as_bytes() {
+        match *byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0..=31 => out.push_str("\\u00"),
+            _ => out.push(*byte as char),
+        }
+    }
+    out.push('"');
+}
+
+fn append_type(ty: &FieldType, out: &mut String) {
+    out.push_str("{\"type_id\":");
+    out.push_str(&ty.type_id.to_string());
+    out.push_str(", \"capacity\":");
+    out.push_str(&ty.capacity.to_string());
+    out.push_str(", \"string_capacity\":");
+    out.push_str(&ty.string_capacity.to_string());
+    out.push_str(", \"nested_type_name\":");
+    json_escape(&ty.nested_type_name, out);
+    out.push('}');
+}
+
+/// The exact hashable JSON form emitted by rosidl_generator_type_description.
+pub fn canonical_json(message: &Message) -> String {
+    let mut out = String::new();
+    out.push_str("{\"type_description\":{\"type_name\":");
+    json_escape(&message.type_name, &mut out);
+    out.push_str(", \"fields\":[");
+    for (index, field) in message.fields.iter().enumerate() {
+        if index != 0 { out.push_str(", "); }
+        out.push_str("{\"name\":");
+        json_escape(&field.name, &mut out);
+        out.push_str(", \"type\":");
+        append_type(&field.ty, &mut out);
+        out.push('}');
+    }
+    out.push_str("]}, \"referenced_type_descriptions\":[]}");
+    out
+}
+
+fn nibble(value: u8) -> char {
+    match value {
+        0 => '0', 1 => '1', 2 => '2', 3 => '3', 4 => '4', 5 => '5', 6 => '6', 7 => '7',
+        8 => '8', 9 => '9', 10 => 'a', 11 => 'b', 12 => 'c', 13 => 'd', 14 => 'e', _ => 'f',
+    }
+}
+
+/// Return `RIHS01_` followed by the SHA-256 digest of hashable canonical JSON.
+pub fn hash(message: &Message) -> String {
+    let text = canonical_json(message);
+    let digest = sha256::sha256(text.into_bytes());
+    let mut result = String::from("RIHS01_");
+    for byte in digest {
+        result.push(nibble(byte >> 4));
+        result.push(nibble(byte & 15));
+    }
+    result
+}
+
+pub fn hash_msg(type_name: &str, input: &str) -> Result<String, crate::ast::ParseError> {
+    let message = crate::ast::parse_msg(type_name, input)?;
+    Ok(hash(&message))
+}
