@@ -72,6 +72,5 @@ Implementation guidance:
 ## Related
 
 - [Proven Rattle ROS schema parser and RIHS01 hasher (ros_schema)](/quest/m0/ros-schema-and-rihs01.md) - supplies Draft 2020-12 JSON Schemas for `topic_info` and tool argument validation
-- [Proven sans-IO ROS-over-MoQ bridge core (ros_bridge)](/quest/m0/ros-bridge-core.md) - proves monotonic `lease_epoch`, atomic `expected_lease_epoch` claims, `estop_rank` clear protection, and zero-Twist on every ownership loss
 - [Foxglove and Lichtblick local WebSocket bridge (moq-ros foxglove)](/quest/m3/foxglove-bridge.md) - shares loopback Origin/Host hardening and read-only / `--allow-write` / `--allow-teleop` CLI conventions
 - [Native kixel-00 DIAL and MoqPush transport upgrade](/quest/m3/kixel-native-transport.md) - upgrades `moq-ros mcp`'s underlying Service/Action and teleop transport seamlessly when connected to a `kixel-00`-capable local `kixel` daemon

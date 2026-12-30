@@ -1,0 +1,48 @@
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Demand {
+    pub remote_subscribers: u64,
+    pub local_readers: u64,
+    pub local_attached: bool,
+    pub remote_attached: bool,
+    pub latched: bool,
+    pub ring: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DemandActions {
+    pub attach_local: bool,
+    pub detach_local: bool,
+    pub subscribe_remote: bool,
+    pub unsubscribe_remote: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DemandEvent { AttachLocalSub, DetachLocalSub, SubscribeRemoteMoq, UnsubscribeRemoteMoq, Noop }
+
+pub fn demand_actions(state: Demand, remote_subscribers: u64, local_readers: u64) -> DemandActions {
+    let keep_local = state.latched || state.ring;
+    let next_local = keep_local || remote_subscribers > 0;
+    let next_remote = local_readers > 0;
+    DemandActions {
+        attach_local: !state.local_attached && next_local,
+        detach_local: state.local_attached && !next_local,
+        subscribe_remote: !state.remote_attached && next_remote,
+        unsubscribe_remote: state.remote_attached && !next_remote,
+    }
+}
+
+pub fn demand_step(state: Demand, remote_subscribers: u64, local_readers: u64) -> (Demand, DemandEvent) {
+    let keep_local = state.latched || state.ring;
+    let next_local = keep_local || remote_subscribers > 0;
+    let next_remote = local_readers > 0;
+    let actions = demand_actions(state, remote_subscribers, local_readers);
+    let event = if actions.attach_local { DemandEvent::AttachLocalSub }
+        else if actions.detach_local { DemandEvent::DetachLocalSub }
+        else if actions.subscribe_remote { DemandEvent::SubscribeRemoteMoq }
+        else if actions.unsubscribe_remote { DemandEvent::UnsubscribeRemoteMoq }
+        else { DemandEvent::Noop };
+    (Demand { remote_subscribers, local_readers, local_attached: next_local, remote_attached: next_remote, latched: state.latched, ring: state.ring }, event)
+}
+
+pub fn loop_allowed(origin: u64, bridge: u64) -> bool { origin != bridge }

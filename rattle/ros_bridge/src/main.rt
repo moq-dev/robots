@@ -1,0 +1,14 @@
+#![total]
+#![never_panics]
+
+pub mod paths;
+pub mod demand;
+pub mod qos;
+pub mod lease;
+
+/// A small deterministic invariant oracle used by generated Rust and WASM tests.
+pub fn conservation(local_readers: u64, remote_subscribers: u64, attached: bool) -> bool {
+    if attached { local_readers > 0 || remote_subscribers > 0 } else { local_readers == 0 && remote_subscribers == 0 }
+}
+
+fn main() {}

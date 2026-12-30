@@ -1,0 +1,52 @@
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reliability { BestEffort, Reliable }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Durability { Volatile, TransientLocal }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TopicClass { Lease, CmdVel, Transform, Sensor, PointCloud, Other }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind { Datagram, Ascending, Descending, LatchedSnapshot }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TrackPolicy {
+    pub kind: TrackKind,
+    pub priority: u8,
+    pub max_age_ms: u64,
+    pub reliable: bool,
+    pub latched: bool,
+}
+
+pub fn policy(reliability: Reliability, durability: Durability, class: TopicClass, payload_bytes: u64) -> TrackPolicy {
+    if class == TopicClass::Lease { return TrackPolicy { kind: TrackKind::LatchedSnapshot, priority: 127, max_age_ms: 0, reliable: true, latched: true }; }
+    if class == TopicClass::CmdVel { return TrackPolicy { kind: if payload_bytes <= 1200 { TrackKind::Datagram } else { TrackKind::Descending }, priority: 120, max_age_ms: 0, reliable: false, latched: false }; }
+    if class == TopicClass::Transform { return TrackPolicy { kind: TrackKind::Ascending, priority: 100, max_age_ms: 0, reliable: true, latched: false }; }
+    if class == TopicClass::PointCloud { return TrackPolicy { kind: TrackKind::Descending, priority: 20, max_age_ms: 1000, reliable: false, latched: false }; }
+    if durability == Durability::TransientLocal { return TrackPolicy { kind: TrackKind::LatchedSnapshot, priority: 60, max_age_ms: 0, reliable: reliability == Reliability::Reliable, latched: true }; }
+    if reliability == Reliability::Reliable { TrackPolicy { kind: TrackKind::Ascending, priority: 60, max_age_ms: 0, reliable: true, latched: false } }
+    else { TrackPolicy { kind: if payload_bytes <= 1200 { TrackKind::Datagram } else { TrackKind::Descending }, priority: 60, max_age_ms: 0, reliable: false, latched: false } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WriterSlot { pub gid: u64, pub frames: u64, pub bytes: u64, pub live: bool }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotBounds { pub writers: u64, pub frames: u64, pub bytes: u64 }
+
+pub fn snapshot_within_bounds(bounds: SnapshotBounds, max_writers: u64, max_frames: u64, max_bytes: u64) -> bool {
+    bounds.writers <= max_writers && bounds.frames <= max_frames && bounds.bytes <= max_bytes
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotResult { pub snapshot: SnapshotBounds, pub accepted: bool }
+
+/// Add one live writer's retained frames atomically. A rejected update returns the old snapshot, so a late joiner never sees
+/// a partially evicted multi-writer group.
+pub fn snapshot_add(snapshot: SnapshotBounds, frames: u64, bytes: u64, max_writers: u64, max_frames: u64, max_bytes: u64) -> SnapshotResult {
+    let next = SnapshotBounds { writers: snapshot.writers.saturating_add(1), frames: snapshot.frames.saturating_add(frames), bytes: snapshot.bytes.saturating_add(bytes) };
+    if snapshot_within_bounds(next, max_writers, max_frames, max_bytes) { SnapshotResult { snapshot: next, accepted: true } }
+    else { SnapshotResult { snapshot, accepted: false } }
+}
+
+pub fn snapshot_remove(snapshot: SnapshotBounds, frames: u64, bytes: u64) -> SnapshotBounds {
+    SnapshotBounds { writers: snapshot.writers.saturating_sub(1), frames: snapshot.frames.saturating_sub(frames), bytes: snapshot.bytes.saturating_sub(bytes) }
+}
