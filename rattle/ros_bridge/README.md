@@ -20,5 +20,5 @@ Topic names use a zero-allocation byte-stepping percent encoder and decoder. The
 | Dead-man and latched E-stop admission gates reject unsafe commands. | **Proven** by MIR postconditions and **tested** by randomized Rust/WASM transition sequences. |
 | Transition helpers preserve lease target fields and accepted claims clamp rank to the verified ceiling. | **Proven** by MIR postconditions. |
 | Path parsing recursion and all public state transitions remain bounded and panic-free. | **Proven** by MIR termination and panic-freedom checks, with safety behavior **tested** using Rust/WASM parity and randomized host-side sequences. |
-| Topic escaping is reversible at the byte level without allocation. | **Proven** by bounded MIR byte-step functions and **tested** across all non-control byte values in generated Rust/WASM parity tests. |
+| Topic escaping is reversible at the byte level without allocation. | **Tested** across all non-control byte values in generated Rust/WASM parity tests. |
 <!-- /proven -->

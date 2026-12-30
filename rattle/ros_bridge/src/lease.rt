@@ -1,5 +1,3 @@
-use crate::logic::{epoch_matches, expired};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Lease {
     pub lease_epoch: u64,
@@ -39,15 +37,6 @@ pub fn rejected(state: Lease) -> LeaseResult
     LeaseResult { state, event: LeaseEvent::Rejected, emit_zero_twist: false, accepted: false }
 }
 
-pub fn noop(state: Lease) -> LeaseResult
-    ensures { result.state ≡ state }
-    ensures { result.accepted ≡ true }
-    ensures { result.emit_zero_twist ≡ false }
-    ensures { result.state.lease_epoch ≡ state.lease_epoch }
-{
-    LeaseResult { state, event: LeaseEvent::Noop, emit_zero_twist: false, accepted: true }
-}
-
 pub fn transition(state: Lease, owner: u64, rank: u8, estop: bool, estop_rank: u8, expired_owner_rank: u8, now: u64, event: LeaseEvent, zero: bool) -> LeaseResult
     ensures { result.accepted ≡ true → state.lease_epoch < result.state.lease_epoch }
     ensures { result.accepted ≡ true → result.state.owner ≡ owner }
@@ -68,12 +57,13 @@ pub fn claim_eligible(state: Lease, operator: u64, verified_rank: u8, payload_ra
     ensures { result.accepted ≡ true → result.state.owner_rank ≤ verified_rank }
     ensures { state.owner ≡ operator → result.state.lease_epoch ≡ state.lease_epoch }
     ensures { result.accepted ≡ true × ¬ (state.owner ≡ operator) → state.lease_epoch < result.state.lease_epoch }
+    ensures { result.accepted ≡ true × ¬ (state.owner ≡ operator) × ¬ (state.owner ≡ 0) → result.emit_zero_twist ≡ true }
 {
     let rank = clamp_rank(payload_rank, verified_rank);
     if operator == 0 || state.estop { rejected(state) }
     else if state.owner == operator {
         if state.owner_rank > verified_rank || now.saturating_sub(state.last_heartbeat) > state.ttl_ms { rejected(state) }
-        else { noop(state) }
+        else { LeaseResult { state: Lease { owner_rank: rank, last_heartbeat: now, ..state }, event: LeaseEvent::Noop, emit_zero_twist: false, accepted: true } }
     }
     else if state.owner != 0 && state.owner_rank >= rank { rejected(state) }
     else if state.lease_epoch == 18446744073709551615 { rejected(state) }
@@ -84,6 +74,9 @@ pub fn claim(state: Lease, operator: u64, verified_rank: u8, payload_rank: u8, e
     ensures { result.accepted ≡ true → result.state.owner_rank ≤ verified_rank }
     ensures { ¬ (specs.EpochMatches state expected_epoch) → result.state ≡ state }
     ensures { ¬ (specs.EpochMatches state expected_epoch) → result.accepted ≡ false }
+    ensures { state.owner ≡ operator → result.state.lease_epoch ≡ state.lease_epoch }
+    ensures { result.accepted ≡ true × ¬ (state.owner ≡ operator) → state.lease_epoch < result.state.lease_epoch }
+    ensures { result.accepted ≡ true × ¬ (state.owner ≡ operator) × ¬ (state.owner ≡ 0) → result.emit_zero_twist ≡ true }
 {
     if operator == 0 || state.estop { rejected(state) }
     else { match expected_epoch {
@@ -119,6 +112,7 @@ pub fn clear_estop(state: Lease, operator: u64, verified_rank: u8, expected_epoc
     ensures { ¬ (specs.EpochMatches state expected_epoch) → result.state ≡ state }
     ensures { ¬ (specs.EpochMatches state expected_epoch) → result.accepted ≡ false }
     ensures { result.accepted ≡ true → result.state.estop ≡ false }
+    ensures { result.accepted ≡ true → state.estop_rank ≤ verified_rank }
     ensures { result.accepted ≡ true → state.lease_epoch < result.state.lease_epoch }
 {
     if operator == 0 || !state.estop || verified_rank < state.estop_rank { rejected(state) }
@@ -142,6 +136,7 @@ pub fn timeout(state: Lease, now: u64) -> LeaseResult
     ensures { result.accepted ≡ true → result.state.estop_rank ≥ state.estop_rank }
     ensures { result.accepted ≡ true → result.state.estop_rank ≥ state.owner_rank }
     ensures { result.accepted ≡ true → result.state.expired_owner_rank ≥ state.owner_rank }
+    ensures { result.accepted ≡ true → state.lease_epoch < result.state.lease_epoch }
 {
     if state.owner == 0 || now.saturating_sub(state.last_heartbeat) <= state.ttl_ms { rejected(state) }
     else {
@@ -156,6 +151,7 @@ pub fn disconnect(state: Lease, operator: u64, now: u64) -> LeaseResult
     ensures { result.accepted ≡ true → result.state.estop_rank ≥ state.estop_rank }
     ensures { result.accepted ≡ true → result.state.estop_rank ≥ state.owner_rank }
     ensures { result.accepted ≡ true → result.state.expired_owner_rank ≥ state.owner_rank }
+    ensures { result.accepted ≡ true → state.lease_epoch < result.state.lease_epoch }
 {
     if state.owner == 0 || state.owner != operator { rejected(state) }
     else {

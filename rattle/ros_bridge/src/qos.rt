@@ -1,6 +1,4 @@
 
-use crate::logic::{kind_is_latched, kind_is_datagram};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Reliability { BestEffort, Reliable }
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,6 +1,4 @@
 
-use crate::logic::{origin_is_local, origin_is_remote};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DemandOrigin { Local, Remote }
 
