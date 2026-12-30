@@ -22,7 +22,7 @@ Non-goals: GStreamer pipeline strings or `libwebrtc` dependencies, browser WebCo
     - Support `--decode-image` opt-in using `moq_video::decode::Consumer` (NVDEC / Jetson / VAAPI hardware decode) to output raw `sensor_msgs/msg/Image` directly into local DDS without LiveKit's decode → CPU JPEG Q90 → decode round-trip.
 - **Audio topics (`moq-audio`):**
   - Bridge `foxglove_msgs/msg/RawAudio` and `CompressedAudio` onto Opus `hang` audio tracks at high priority (`100`), supporting mono and stereo and arbitrary standard sample rates (resampling cleanly rather than fixing 100 Hz steps or requiring restarts).
-- **Catalog integration:** list all active camera/video/audio broadcasts in `ros/catalog` with source metadata (topic vs direct device, codec, resolutions) so `@moq/ros` and `<moq-ros>` discover them automatically.
+- **Catalog integration:** list all active camera/video/audio broadcasts in `ros/catalog` with source metadata (topic vs direct device, codec, resolutions) and stamp `<prefix>/cam/*.hang` frames on the same shared bridge clock epoch as `<prefix>/ros` (including `lease.changed_at`) so `@moq/ros`, `<moq-ros>`, `moq-ros mcp`, and MCAP exports align cameras with telemetry and E-stop transitions accurately.
 - **Verification:**
   - Automated CI tests with synthetic raw `sensor_msgs/Image` (including mid-stream 320×240 → 640×480 resolution change), pre-encoded H.264 `CompressedVideo` verifying zero-copy byte identity end-to-end, on-demand idle test verifying 0 frames encoded at 0 subscribers, and `moq-audio` round-trip.
   - Documented hardware smoke target (`just test-video-hw`) for Jetson Orin NX / VAAPI / NVENC hosts.

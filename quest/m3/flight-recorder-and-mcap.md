@@ -9,19 +9,20 @@ Non-goals: cloud video transcoding/compositing (like LiveKit Egress), custom pro
 ## Plan
 
 - **On-robot flight recorder (`moq-ros up --ring 60s [--ring-bytes 256MiB]`):**
-  - Configure `max_age` on designated topics and camera tracks (and subscribe locally even at 0 remote viewers only for explicitly ringed tracks, bounded by a strict RAM budget) so the robot's local `moq-net` cache (or local `kixel` daemon) always holds the trailing window leading up to a fault or E-stop.
+  - Configure `max_age` on designated topics, `<prefix>/ros` `lease` snapshots, and camera tracks (and subscribe locally even at 0 remote viewers only for explicitly ringed tracks, bounded by a strict RAM budget) so the robot's local `moq-net` cache (or local `kixel` daemon) always holds the trailing window of telemetry, video, and lease/E-stop transitions leading up to a fault or E-stop.
   - Add `moq-ros dump <url> --from -60s --to now --out incident.mcap` to pull that exact pre-incident window over cellular on demand via `moq-lite-07` `Start::Time` ranged subscriptions.
 - **Cloud rosbag recording (`moq-ros record` & `moq-ros replay`):**
-  - Wrap `moq-archive::Producer` to record `<prefix>/ros` (catalog + all CDR topics) and sibling `<prefix>/cam/*.hang` broadcasts into any `object_store` backend (local filesystem, S3, R2, GCS, Azure) with zero transcoding and optional `--retention <dur>` DVR pruning.
-  - Wrap `moq-archive::Consumer` in `moq-ros replay <store-url>` so any recorded session serves back as a live time-seekable MoQ broadcast playable in `<moq-ros>`, `moq-ros join` (RViz), or `moq-ros foxglove`.
+  - Wrap `moq-archive::Producer` to record `<prefix>/ros` (`catalog`, `lease` snapshot history, and all CDR topics) and sibling `<prefix>/cam/*.hang` broadcasts into any `object_store` backend (local filesystem, S3, R2, GCS, Azure) with zero transcoding and optional `--retention <dur>` DVR pruning.
+  - Wrap `moq-archive::Consumer` in `moq-ros replay <store-url>` so any recorded session serves back as a live time-seekable MoQ broadcast (including its timestamped `lease` transitions) playable in `<moq-ros>`, `moq-ros join` (RViz), `moq-ros foxglove`, or `moq-ros mcp`.
 - **Lossless MCAP exporter (`rs/moq-ros-mcap`, `moq-ros export mcap`):**
   - Map `moq-archive` (or a live `Start::Time` range) 1:1 into MCAP:
     - `ros/catalog` schemas → MCAP `Schema` records (`ros2msg` / `ros2idl` + `cdr` message encoding).
+    - `<prefix>/ros` `lease` snapshot transitions → JSON-encoded `/moq/lease` MCAP channel preserving exact timestamps and E-stop/ownership transitions.
     - CDR topic tracks → MCAP `Channel` + `Message` records preserving exact nanosecond log/publish timestamps and raw CDR bytes verbatim.
     - `hang` H.264/H.265/AV1 video tracks → MCAP `foxglove.CompressedVideo` CDR messages so Foxglove Studio plays back recorded video + point clouds + `/tf` in frame-accurate sync with zero re-encoding.
   - Support optional `zstd` MCAP chunk compression.
 - **Verification:**
-  - Round-trip test: publish synthetic ROS 2 topics + `/tf_static` + H.264 camera → `moq-ros up --ring 30s` → trigger `moq-ros dump` & `moq-ros record` → `moq-ros export mcap` → validate resulting `.mcap` with an independent MCAP reader asserting exact message counts, schema names, CDR byte equality, monotonic timestamps, and valid `foxglove.CompressedVideo` keyframes.
+  - Round-trip test: publish synthetic ROS 2 topics + `/tf_static` + H.264 camera + lease/E-stop transitions → `moq-ros up --ring 30s` → trigger `moq-ros dump` & `moq-ros record` → `moq-ros replay` & `moq-ros export mcap` → validate resulting `.mcap` and replayed `lease` track with an independent MCAP reader asserting exact message counts, schema names, CDR byte equality, monotonic timestamps, timestamped lease/E-stop history fidelity, and valid `foxglove.CompressedVideo` keyframes.
 
 ## Required
 
