@@ -23,10 +23,6 @@ Non-goals: filesystem scanning of `$AMENT_PREFIX_PATH` or DDS XTypes wire querie
   - Differential-test `rihs01` hashes against a committed golden fixture corpus generated with official ROS 2 Jazzy (or Kilted) `rosidl_generator_type_description` (RIHS01 first shipped in Iron, not Humble) covering `std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `tf2_msgs`, `std_srvs`, `rcl_interfaces`, and `action_msgs`. Run Humble's `.msg` files through the same canonical generator to assert 100% hash equality for structurally unchanged types (including under injected comment/whitespace mutations) and hash inequality as a negative control for types whose fields genuinely changed between Humble and Jazzy (such as `sensor_msgs/Range`).
   - Run Rust (`mir2rs`) and browser WASM (`snek js`) parity, byte-mutation fuzzing, and OOM-injection suites.
 
-## Required
-
-- [Bootstrap snek/Rattle toolchain, Nix dev shell, workspaces, and CI](/quest/m0/toolchain-and-ci.md) - needs the `snek` workspace and proof runner
-
 ## Related
 
 - [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - consumes `ros_schema`'s canonical AST to transcode wire CDR and JSON

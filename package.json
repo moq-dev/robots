@@ -1,0 +1,15 @@
+{
+	"name": "@moq/robots",
+	"private": true,
+	"type": "module",
+	"packageManager": "bun@1.4.5",
+	"workspaces": [
+		"js/*"
+	],
+	"scripts": {
+		"check": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.5.0"
+	}
+}

@@ -1,0 +1,40 @@
+name: Queue
+
+on:
+  push:
+    branches: [quest-queue/main/candidate]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  build:
+    name: Queue
+    uses: moq-dev/robots/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] only main can use the runner group
+
+  post:
+    needs: build
+    if: always()
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Install Quest
+        run: |
+          curl -fsSL https://github.com/kixel-ai/quest/releases/download/v0.39.41/quest-x86_64-unknown-linux-gnu.tar.gz -o quest.tar.gz
+          echo "110f49dedf3beae3656c1468989a4e0ec71e97a1eeb79b0d1e04b6fe1c3b05b0  quest.tar.gz" | sha256sum --check
+          tar -xzf quest.tar.gz quest
+      - name: Report the build from this attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEST_INGEST_URL: https://kixel.quest
+        run: |
+          job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "Queue / Check" and .conclusion != "skipped")')
+          [[ -n "$job" ]] || exit 0
+          status=$(jq -er .conclusion <<<"$job")
+          [[ "$status" == timed_out ]] && status=failure
+          ./quest ci post --job build --status "$status" --started-at "$(jq -er .started_at <<<"$job")" --ended-at "$(jq -er .completed_at <<<"$job")"

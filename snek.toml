@@ -1,0 +1,4 @@
+# Shared Rattle compiler and public MIR object store.
+targets = ["host", "wasm32"]
+repository = "moq-dev/robots"
+mir-url = "https://mir.moq.dev"
