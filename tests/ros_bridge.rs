@@ -9,6 +9,30 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(!check_path(b"a\\q").valid);
     assert_eq!(unescape_code(escape_code(b'/')), b'/');
     assert_eq!(unescape_code(escape_code(b'x')), b'x');
+    assert_eq!(escape_byte_at(b'/', 0), b'%');
+    assert_eq!(escape_byte_at(b'/', 1), b'2');
+    assert_eq!(escape_byte_at(b'/', 2), b'F');
+    assert_eq!(decode_escape(b'%', b'2', b'F').byte, b'/');
+    assert!(decode_escape(b'%', b'2', b'F').valid);
+    assert!(!decode_escape(b'%', b'Z', b'F').valid);
+    for value in 0..=255u16 {
+        let byte = value as u8;
+        if byte < 0x20 {
+            continue;
+        }
+        let width = escaped_byte_len(byte);
+        if width == 1 {
+            assert_eq!(escape_byte_at(byte, 0), byte);
+        } else {
+            let decoded = decode_escape(
+                escape_byte_at(byte, 0),
+                escape_byte_at(byte, 1),
+                escape_byte_at(byte, 2),
+            );
+            assert!(decoded.valid);
+            assert_eq!(decoded.byte, byte);
+        }
+    }
     let escaped = escape_topic(b"/camera/image");
     assert!(escaped.valid && escaped.segments == 1 && escaped.bytes > 13);
     assert!(unescape_topic(b"%2Fcamera%2Fimage").valid);
@@ -17,6 +41,10 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(broadcast_path(b"fleet/bot-42").valid);
     assert!(track_path(b"fleet/bot-42", b"/scan").valid);
     assert!(command_path(b"fleet/bot-42", 7, b"operator").valid);
+    assert!(command_path(b"fleet/bot-42", 0, b"operator").valid);
+    assert!(unranked_command_path(b"fleet/bot-42", b"operator").valid);
+    assert!(publish_path(b"fleet/bot-42", b"/scan").valid);
+    assert!(camera_path(b"fleet/bot-42", b"front").valid);
     assert!(!parse_command_path(b"rank-7/a/b").valid);
     assert!(!parse_command_path(b"rank-7/../x").valid);
     assert!(!parse_command_path(b"rank-7/%zz").valid);
@@ -234,13 +262,16 @@ fn qos_preserves_control_priority_and_latching() {
 #[test]
 fn lease_fences_rank_epoch_and_dead_man() {
     let empty = empty_lease(100);
-    let first = claim(empty, 7, 5, 9, 0, 10);
+    let first = claim(empty, 7, 5, 9, Some(0), 10);
     assert!(first.accepted);
     assert_eq!(first.state.owner_rank, 5);
     assert_eq!(first.state.lease_epoch, 1);
-    assert!(!claim(first.state, 8, 4, 4, 0, 11).accepted);
-    assert!(!claim(first.state, 8, 9, 9, 0, 11).accepted);
-    assert!(!claim(first.state, 8, 9, 9, first.state.lease_epoch + 1, 11).accepted);
+    let lowered = claim(empty_lease(100), 8, 5, 2, None, 10);
+    assert!(lowered.accepted);
+    assert_eq!(lowered.state.owner_rank, 2);
+    assert!(!claim(first.state, 8, 4, 4, Some(0), 11).accepted);
+    assert!(!claim(first.state, 8, 9, 9, Some(0), 11).accepted);
+    assert!(!claim(first.state, 8, 9, 9, Some(first.state.lease_epoch + 1), 11).accepted);
     let beat = heartbeat(first.state, 7, 20);
     assert_eq!(beat.state.lease_epoch, 1);
     let supervisor = estop(beat.state, 99, 10, 21);
@@ -254,12 +285,12 @@ fn lease_fences_rank_epoch_and_dead_man() {
     let stopped = timeout(beat.state, 121);
     assert!(stopped.accepted && stopped.state.estop && stopped.emit_zero_twist);
     assert_eq!(stopped.state.estop_rank, 5);
-    assert!(!clear_estop(stopped.state, 9, 4, stopped.state.lease_epoch, 122).accepted);
-    let clear = clear_estop(stopped.state, 9, 5, stopped.state.lease_epoch, 123);
+    assert!(!clear_estop(stopped.state, 9, 4, Some(stopped.state.lease_epoch), 122).accepted);
+    let clear = clear_estop(stopped.state, 9, 5, Some(stopped.state.lease_epoch), 123);
     assert!(clear.accepted && !clear.state.estop);
     assert_eq!(clear.state.owner, 0);
     assert_eq!(clear.state.estop_rank, 0);
-    let held = claim(clear.state, 9, 3, 1, clear.state.lease_epoch, 124);
+    let held = claim(clear.state, 9, 3, 1, None, 124);
     assert!(held.accepted);
     let released = release(held.state, 9, 125);
     assert!(released.accepted && released.emit_zero_twist);
@@ -269,17 +300,17 @@ fn lease_fences_rank_epoch_and_dead_man() {
         released.state.lease_epoch,
         125
     ));
-    assert!(!claim(released.state, 0, 9, 9, released.state.lease_epoch, 126).accepted);
+    assert!(!claim(released.state, 0, 9, 9, None, 126).accepted);
 }
 
 #[test]
 fn disconnect_preserves_expired_owner_rank() {
-    let first = claim(empty_lease(100), 4, 7, 7, 0, 1);
+    let first = claim(empty_lease(100), 4, 7, 7, Some(0), 1);
     let lost = disconnect(first.state, 4, 2);
     assert!(lost.accepted && lost.emit_zero_twist);
     assert_eq!(lost.state.expired_owner_rank, 7);
     assert_eq!(lost.state.estop_rank, 7);
-    assert!(!clear_estop(lost.state, 5, 6, lost.state.lease_epoch, 3).accepted);
+    assert!(!clear_estop(lost.state, 5, 6, Some(lost.state.lease_epoch), 3).accepted);
 }
 
 #[test]
@@ -291,13 +322,19 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
         let operator = (seed % 4) + 1;
         let rank = (seed >> 8) as u8;
         let result = match seed % 6 {
-            0 => claim(state, operator, rank, rank, state.lease_epoch, now),
+            0 => claim(state, operator, rank, rank, Some(state.lease_epoch), now),
             1 => heartbeat(state, operator, now),
             2 => estop(state, operator, rank, now),
             3 => timeout(state, now),
             4 => {
                 if state.estop {
-                    clear_estop(state, operator, state.estop_rank, state.lease_epoch, now)
+                    clear_estop(
+                        state,
+                        operator,
+                        state.estop_rank,
+                        Some(state.lease_epoch),
+                        now,
+                    )
                 } else {
                     release(state, operator, now)
                 }

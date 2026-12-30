@@ -65,21 +65,27 @@ api.arena(() => {
 	assert.equal(r.SnapshotResult.split(added).fields.accepted, true);
 
 	const lease = r.empty_lease(100n);
-	let result = r.claim(lease, 7n, 5, 9, 0n, 10n);
+	let result = r.claim(lease, 7n, 5, 9, api.types.Option_u64.make("Some", { _0: 0n }), 10n);
 	const state = r.LeaseResult.split(result).fields.state;
 	result = r.timeout(state, 121n);
 	const stopped = r.LeaseResult.split(result).fields;
 	assert.equal(stopped.accepted, true);
 	assert.equal(stopped.emit_zero_twist, true);
 	assert.equal(r.Lease.split(stopped.state).fields.estop, true);
-	const supervisorBase = r.claim(r.empty_lease(100n), 7n, 5, 5, 0n, 10n);
+	const supervisorBase = r.claim(r.empty_lease(100n), 7n, 5, 5, api.types.Option_u64.make("Some", { _0: 0n }), 10n);
 	const supervisorState = r.LeaseResult.split(supervisorBase).fields.state;
 	const supervisor = r.estop(supervisorState, 99n, 10, 20n);
 	const supervisorFields = r.LeaseResult.split(supervisor).fields;
 	assert.equal(supervisorFields.emit_zero_twist, true);
 	const supervisorStopped = supervisorFields.state;
 	const supervisorEpoch = r.Lease.split(api.duplicate(supervisorStopped)).fields.lease_epoch;
-	const cleared = r.clear_estop(supervisorStopped, 99n, 10, supervisorEpoch, 21n);
+	const cleared = r.clear_estop(
+		supervisorStopped,
+		99n,
+		10,
+		api.types.Option_u64.make("Some", { _0: supervisorEpoch }),
+		21n,
+	);
 	const clearedFields = r.LeaseResult.split(cleared).fields;
 	const clearedState = clearedFields.state;
 	const clearedInfo = r.Lease.split(clearedState);

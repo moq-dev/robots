@@ -1,4 +1,6 @@
 
+use crate::logic::{origin_is_local, origin_is_remote};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DemandOrigin { Local, Remote }
 
@@ -26,6 +28,11 @@ pub struct DemandActions {
 /// Compute every edge action without losing simultaneous local and remote transitions. A local topic only attaches DDS,
 /// while a mirrored topic only subscribes upstream. This origin fence is the loop-prevention boundary.
 pub fn demand_actions(state: Demand, remote_subscribers: u64, local_readers: u64) -> DemandActions
+    ensures { specs.OriginLocal state.origin → result.subscribe_remote ≡ false }
+    ensures { specs.OriginLocal state.origin → result.advertise_local_pub ≡ false }
+    ensures { (specs.OriginLocal state.origin) × (state.local_attached ≡ true) → result.attach_local ≡ false }
+    ensures { specs.OriginRemote state.origin → result.attach_local ≡ false }
+    ensures { (specs.OriginRemote state.origin) × (state.remote_attached ≡ true) → result.subscribe_remote ≡ false }
 {
     let keep_local = state.latched || state.ring;
     let next_local = state.origin == DemandOrigin::Local && (keep_local || remote_subscribers > 0);
@@ -42,6 +49,17 @@ pub fn demand_actions(state: Demand, remote_subscribers: u64, local_readers: u64
 pub fn demand_step(state: Demand, remote_subscribers: u64, local_readers: u64) -> (Demand, DemandActions)
     ensures { result.0.remote_subscribers ≡ remote_subscribers }
     ensures { result.0.local_readers ≡ local_readers }
+    ensures { (specs.OriginLocal result.0.origin) × (result.0.latched ≡ true) → result.0.local_attached ≡ true }
+    ensures { (specs.OriginLocal result.0.origin) × (result.0.ring ≡ true) → result.0.local_attached ≡ true }
+    ensures { (specs.OriginLocal result.0.origin) × (result.0.latched ≡ false) × (result.0.ring ≡ false) × (remote_subscribers > 0) → result.0.local_attached ≡ true }
+    ensures { (specs.OriginLocal result.0.origin) × (result.0.latched ≡ false) × (result.0.ring ≡ false) × (remote_subscribers ≡ 0) → result.0.local_attached ≡ false }
+    ensures { specs.OriginLocal result.0.origin → result.0.remote_attached ≡ false }
+    ensures { specs.OriginLocal result.0.origin → result.1.subscribe_remote ≡ false }
+    ensures { specs.OriginLocal result.0.origin → result.1.advertise_local_pub ≡ false }
+    ensures { (specs.OriginRemote result.0.origin) × (local_readers > 0) → result.0.remote_attached ≡ true }
+    ensures { (specs.OriginRemote result.0.origin) × (local_readers ≡ 0) → result.0.remote_attached ≡ false }
+    ensures { specs.OriginRemote result.0.origin → result.0.local_attached ≡ false }
+    ensures { specs.OriginRemote result.0.origin → result.1.attach_local ≡ false }
 {
     let keep_local = state.latched || state.ring;
     let actions = demand_actions(state, remote_subscribers, local_readers);

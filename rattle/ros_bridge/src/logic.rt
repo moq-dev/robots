@@ -1,0 +1,15 @@
+use crate::demand::DemandOrigin;
+use crate::qos::TrackKind;
+use crate::lease::Lease;
+
+pub fn origin_is_local(origin: DemandOrigin) -> bool { origin == DemandOrigin::Local }
+pub fn origin_is_remote(origin: DemandOrigin) -> bool { origin == DemandOrigin::Remote }
+pub fn kind_is_latched(kind: TrackKind) -> bool { kind == TrackKind::LatchedSnapshot }
+pub fn kind_is_datagram(kind: TrackKind) -> bool { kind == TrackKind::Datagram }
+pub fn epoch_matches(state: Lease, expected_epoch: Option<u64>) -> bool {
+    match expected_epoch {
+        None => true,
+        Some(epoch) => state.lease_epoch == epoch,
+    }
+}
+pub fn expired(state: Lease, now: u64) -> bool { now.saturating_sub(state.last_heartbeat) > state.ttl_ms }

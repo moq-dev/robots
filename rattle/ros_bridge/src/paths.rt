@@ -82,9 +82,54 @@ pub fn check_path_contract(bytes: u64, segments: u64, empty_segment: bool, navig
 // The scalar form is used by shells that own a bounded output buffer. A
 // special byte is expanded as `%HH`, and no special byte maps to `/`.
 pub fn escape_code(byte: u8) -> u16 {
-    if byte == b'/' || byte == b'\\' || byte == b'%' || byte == b'.' || byte < 0x20 { 0x1000 | byte as u16 } else { byte as u16 }
+    if escaped_byte_len(byte) == 3 { 0x1000 | byte as u16 } else { byte as u16 }
 }
 pub fn unescape_code(code: u16) -> u8 { if code & 0xf000 == 0x1000 { (code & 0xff) as u8 } else { (code & 0xff) as u8 } }
+
+fn is_safe_topic_byte(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' && byte <= b'9') || byte == b'-' || byte == b'_' || byte == b'~'
+}
+
+pub fn escaped_byte_len(byte: u8) -> u8 { if is_safe_topic_byte(byte) { 1 } else { 3 } }
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10 { b'0' + value }
+    else if value == 10 { b'A' }
+    else if value == 11 { b'B' }
+    else if value == 12 { b'C' }
+    else if value == 13 { b'D' }
+    else if value == 14 { b'E' }
+    else { b'F' }
+}
+
+/// Return one byte of the canonical percent encoding. `offset` is 0, 1, or 2
+/// for an escaped byte and 0 for a safe byte. Other offsets fail closed.
+pub fn escape_byte_at(byte: u8, offset: u8) -> u8 {
+    if is_safe_topic_byte(byte) { if offset == 0 { byte } else { 0 } }
+    else if offset == 0 { b'%' }
+    else if offset == 1 { hex_digit(byte >> 4) }
+    else if offset == 2 { hex_digit(byte & 0x0f) }
+    else { 0 }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DecodedByte { pub valid: bool, pub byte: u8 }
+
+fn decode_hex(byte: u8) -> DecodedByte {
+    if byte >= b'0' && byte <= b'9' { DecodedByte { valid: true, byte: byte - b'0' } }
+    else if byte >= b'a' && byte <= b'f' { DecodedByte { valid: true, byte: byte - b'a' + 10 } }
+    else if byte >= b'A' && byte <= b'F' { DecodedByte { valid: true, byte: byte - b'A' + 10 } }
+    else { DecodedByte { valid: false, byte: 0 } }
+}
+
+/// Decode one `%HH` triplet. The returned byte is zero when the triplet is
+/// malformed, while `valid` carries the fail-closed result.
+pub fn decode_escape(percent: u8, high: u8, low: u8) -> DecodedByte {
+    let h = decode_hex(high);
+    let l = decode_hex(low);
+    if percent != b'%' || !h.valid || !l.valid { DecodedByte { valid: false, byte: 0 } }
+    else { DecodedByte { valid: true, byte: (h.byte << 4) | l.byte } }
+}
 
 fn escaped_topic(bytes: &[u8], length: u64, fuel: u64) -> PathCheck {
     if fuel == 0 { return result(false, 1, length, PathError::TooLong); }
@@ -94,7 +139,7 @@ fn escaped_topic(bytes: &[u8], length: u64, fuel: u64) -> PathCheck {
             let byte = *byte;
             if byte < 0x20 { result(false, 1, length, PathError::ControlChar) }
             else {
-                let encoded = if byte == b'/' || byte == b'\\' || byte == b'%' || byte == b'.' { 3 } else { 1 };
+                let encoded = escaped_byte_len(byte) as u64;
                 let next = length.saturating_add(encoded);
                 if next > MAX_PATH_BYTES { result(false, 1, next, PathError::TooLong) }
                 else { escaped_topic(rest, next, fuel.saturating_sub(1)) }
@@ -136,13 +181,30 @@ pub fn action_path(prefix: &[u8], action: &[u8]) -> PathCheck {
     if !escaped.valid { escaped } else { append(prefix, 10u64.saturating_add(escaped.bytes), 3) }
 }
 
+pub fn publish_path(prefix: &[u8], topic: &[u8]) -> PathCheck {
+    let escaped = escape_topic(topic);
+    if !escaped.valid { escaped } else { append(prefix, 10u64.saturating_add(escaped.bytes), 3) }
+}
+
+pub fn camera_path(prefix: &[u8], name: &[u8]) -> PathCheck {
+    let escaped = escape_topic(name);
+    if !escaped.valid { escaped } else { append(prefix, 10u64.saturating_add(escaped.bytes), 2) }
+}
+
 fn decimal_digits(value: u64) -> u64 {
     if value < 10 { 1 } else if value < 100 { 2 } else if value < 1000 { 3 } else if value < 10000 { 4 } else if value < 100000 { 5 } else if value < 1000000 { 6 } else if value < 10000000 { 7 } else if value < 100000000 { 8 } else if value < 1000000000 { 9 } else if value < 10000000000 { 10 } else if value < 100000000000 { 11 } else if value < 1000000000000 { 12 } else if value < 10000000000000 { 13 } else if value < 100000000000000 { 14 } else if value < 1000000000000000 { 15 } else if value < 10000000000000000 { 16 } else if value < 100000000000000000 { 17 } else if value < 1000000000000000000 { 18 } else { 19 }
 }
 
 pub fn command_path(prefix: &[u8], rank: u8, operator: &[u8]) -> PathCheck {
     let escaped = escape_topic(operator);
-    if !escaped.valid { escaped } else { append(prefix, 16u64.saturating_add(decimal_digits(rank as u64)).saturating_add(escaped.bytes), 4) }
+    if !escaped.valid { escaped }
+    else if rank == 0 { append(prefix, 10u64.saturating_add(escaped.bytes), 3) }
+    else { append(prefix, 16u64.saturating_add(decimal_digits(rank as u64)).saturating_add(escaped.bytes), 4) }
+}
+
+pub fn unranked_command_path(prefix: &[u8], operator: &[u8]) -> PathCheck {
+    let escaped = escape_topic(operator);
+    if !escaped.valid { escaped } else { append(prefix, 10u64.saturating_add(escaped.bytes), 3) }
 }
 
 fn rank_prefix(bytes: &[u8], step: u64) -> bool {
