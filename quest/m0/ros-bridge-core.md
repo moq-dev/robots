@@ -40,7 +40,7 @@ Non-goals: RTPS/UDP sockets or `moq-tokio` session drivers (owned by `/quest/m1/
 
 ## Related
 
-- [Proven Rattle ROS schema parser and RIHS01 hasher (ros_schema)](/quest/m0/ros-schema-and-rihs01.md) - supplies catalog and RIHS01 schema entries managed by the bridge state machine
+- The landed `rattle/ros_schema` crate supplies catalog and RIHS01 schema entries managed by the bridge state machine.
 - [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - Rust IO shell driving `ros_bridge`
 
 ## Hosts
