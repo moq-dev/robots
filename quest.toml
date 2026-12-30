@@ -1,5 +1,4 @@
 [repo]
-decisions = "orchestrator"
 ci = false
 cache = ["devShells.default", "devShells.check", "devShells.lint"]
 task_cache = "public"
