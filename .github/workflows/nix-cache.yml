@@ -1,0 +1,27 @@
+name: Nix cache
+
+on:
+  push:
+    branches: [main]
+    paths: [flake.nix, flake.lock, rust-toolchain.toml, quest.toml, .github/workflows/nix-cache.yml]
+  schedule:
+    - cron: "37 4 * * 2"
+  workflow_dispatch:
+
+concurrency:
+  group: nix-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    uses: kixel-ai/quest/.github/workflows/nix-cache-publish.yml@6d94411d58d36c8a8bb518d2e64558169a7b647d
+    with:
+      runners: '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]'
+      verify: true

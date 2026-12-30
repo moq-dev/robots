@@ -38,10 +38,6 @@ Non-goals: RTPS/UDP sockets or `moq-tokio` session drivers (owned by `/quest/m1/
   - Prove `#![never_panics]`, `#![total]`, demand refcount conservation (no orphaned local or remote subscriptions), multi-writer latched snapshot preservation/eviction bounds, loop-prevention invariants, rank-ceiling enforcement (no client payload can escalate above its granted ceiling), `estop_rank` clear-gate enforcement (including preserving `expired_owner_rank` on dead-man timeout/disconnect so no lower-rank operator can clear a higher-rank E-stop), atomic `expected_lease_epoch` claim and `clear_estop` checks, monotonic `lease_epoch` progression across all ownership/E-stop transitions, unconditional zero-velocity emission on every ownership loss (`release`, `takeover`, `timeout`, `estop`), and dead-man / latched E-stop safety (no motion admitted while E-stop is asserted or lease is expired) in Rattle.
   - Verify Rust (`mir2rs`) and WASM (`snek js`) parity under randomized event sequences and OOM-injection tests.
 
-## Required
-
-- [Bootstrap snek/Rattle toolchain, Nix dev shell, workspaces, and CI](/quest/m0/toolchain-and-ci.md) - needs the `snek` workspace and proof runner
-
 ## Related
 
 - [Proven Rattle ROS schema parser and RIHS01 hasher (ros_schema)](/quest/m0/ros-schema-and-rihs01.md) - supplies catalog and RIHS01 schema entries managed by the bridge state machine

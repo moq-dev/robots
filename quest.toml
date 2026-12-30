@@ -1,0 +1,90 @@
+[repo]
+ci = false
+cache = ["devShells.default", "devShells.check", "devShells.lint"]
+task_cache = "public"
+platforms = ["linux/x86_64", "linux/aarch64", "macos/aarch64"]
+shell = ["rust-toolchain.toml"]
+invalidate_all = ["justfile", "quest.toml"]
+
+[tests.format]
+dev_shell = "check"
+tier = "gate"
+phase = "fast"
+tags = ["check"]
+paths = [
+  "**/*.rs",
+  "**/*.nix",
+  "**/*.toml",
+  "**/*.sh",
+  ".githooks/**",
+  ".editorconfig",
+  "js/**",
+  "tests/**/*.mjs",
+  "*.json",
+  "*.jsonc",
+]
+run = '''
+format_files() {
+  git ls-files -coz --exclude-standard -- "$@" |
+    while IFS= read -r -d '' file; do
+      if [ -f "$file" ]; then printf './%s\0' "$file"; fi
+    done
+}
+format_files '*.rs' | xargs -0 -r rustfmt --edition 2024 --check
+format_files '*.nix' | xargs -0 -r nixfmt --check
+format_files '*.toml' | xargs -0 -r taplo fmt --check
+format_files '*.sh' '.githooks/*' | xargs -0 -r shfmt -d
+biome check js tests package.json tsconfig.json biome.jsonc
+'''
+
+[tests.workflows]
+dev_shell = "lint"
+tier = "gate"
+phase = "fast"
+tags = ["check"]
+paths = [".github/**"]
+run = '''
+actionlint
+zizmor --offline .github/workflows
+'''
+
+# A local proof cache can hide a missing package from other hosts.
+[tests.published]
+tier = "gate"
+cache = false
+paths = ["snek.toml", "rattle/**"]
+run = "snek upload --check"
+
+[tests.prove]
+tier = "gate"
+platforms = ["linux/x86_64", "linux/aarch64"]
+paths = [".gitattributes", "snek.toml", "rattle/**"]
+run = "just prove"
+
+[tests.smoke]
+tier = "gate"
+tags = ["test"]
+paths = [
+  "snek.toml",
+  "rattle/ros_smoke/**",
+  "tests/ros_smoke.*",
+  "package.json",
+  "bun.lock",
+  "tsconfig.json",
+  "js/**",
+]
+run = '''
+just test-crate ros_smoke
+bun install --frozen-lockfile
+bun run check
+bun test js
+'''
+
+[tests.rust]
+tier = "gate"
+tags = ["test"]
+paths = ["Cargo.toml", "Cargo.lock", "rs/**"]
+run = '''
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+'''
