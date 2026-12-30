@@ -16,35 +16,45 @@ pub enum PathError { Empty, EmptySegment, Navigation, TooLong, TooDeep, InvalidE
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PathCheck { pub valid: bool, pub segments: u64, pub bytes: u64, pub error: PathError }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CommandPath { pub valid: bool, pub rank: u8, pub ranked: bool, pub operator_bytes: u64, pub error: PathError }
+
 fn result(valid: bool, segments: u64, bytes: u64, error: PathError) -> PathCheck {
     PathCheck { valid, segments, bytes, error }
 }
 
-fn finish(segments: u64, length: u64, segment_len: u64, dots: u64, other: bool, escaped: bool) -> PathCheck {
-    if escaped { result(false, segments, length, PathError::InvalidEscape) }
+fn is_hex(byte: u8) -> bool {
+    (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f') || (byte >= b'A' && byte <= b'F')
+}
+
+fn finish(segments: u64, length: u64, segment_len: u64, dots: u64, other: bool, escapes: u64) -> PathCheck {
+    if escapes != 0 { result(false, segments, length, PathError::InvalidEscape) }
     else if segment_len == 0 { result(false, segments, length, PathError::EmptySegment) }
     else if !other && (segment_len == 1 || segment_len == 2) && dots == segment_len { result(false, segments, length, PathError::Navigation) }
     else { result(true, segments, length, PathError::Empty) }
 }
 
-fn scan(bytes: &[u8], segments: u64, length: u64, segment_len: u64, dots: u64, other: bool, escaped: bool, fuel: u64) -> PathCheck {
+// MoQ splits on literal slashes. Wire escapes therefore use percent encoding,
+// which never introduces another path separator.
+fn scan(bytes: &[u8], segments: u64, length: u64, segment_len: u64, dots: u64, other: bool, escapes: u64, fuel: u64) -> PathCheck {
     if fuel == 0 { return result(false, segments, length, PathError::TooLong); }
     match bytes.split_first() {
-        None => finish(segments, length, segment_len, dots, other, escaped),
+        None => finish(segments, length, segment_len, dots, other, escapes),
         Some((byte, rest)) => {
             let byte = *byte;
             if byte < 0x20 { result(false, segments, length, PathError::ControlChar) }
-            else if escaped {
-                if byte != b'/' && byte != b'\\' { result(false, segments, length, PathError::InvalidEscape) }
-                else { scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(1), dots, other, false, fuel.saturating_sub(1)) }
-            } else if byte == b'\\' { scan(rest, segments, length.saturating_add(1), segment_len, dots, other, true, fuel.saturating_sub(1)) }
+            else if escapes != 0 {
+                if !is_hex(byte) { result(false, segments, length, PathError::InvalidEscape) }
+                else { scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(if escapes == 1 { 1 } else { 0 }), dots, other, escapes.saturating_sub(1), fuel.saturating_sub(1)) }
+            } else if byte == b'\\' { result(false, segments, length, PathError::InvalidEscape) }
+            else if byte == b'%' { scan(rest, segments, length.saturating_add(1), segment_len, dots, other, 2, fuel.saturating_sub(1)) }
             else if byte == b'/' {
                 if segment_len == 0 { result(false, segments, length, PathError::EmptySegment) }
                 else if !other && (segment_len == 1 || segment_len == 2) && dots == segment_len { result(false, segments, length, PathError::Navigation) }
                 else if segments >= MAX_PATH_SEGMENTS { result(false, segments.saturating_add(1), length, PathError::TooDeep) }
-                else { scan(rest, segments.saturating_add(1), length.saturating_add(1), 0, 0, false, false, fuel.saturating_sub(1)) }
+                else { scan(rest, segments.saturating_add(1), length.saturating_add(1), 0, 0, false, 0, fuel.saturating_sub(1)) }
             } else {
-                scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(1), if byte == b'.' { dots.saturating_add(1) } else { dots }, other || byte != b'.', false, fuel.saturating_sub(1))
+                scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(1), dots.saturating_add(if byte == b'.' { 1 } else { 0 }), other || byte != b'.', 0, fuel.saturating_sub(1))
             }
         }
     }
@@ -54,7 +64,7 @@ pub fn check_path(bytes: &[u8]) -> PathCheck {
     let length = bytes.len() as u64;
     if length > MAX_PATH_BYTES { result(false, 0, length, PathError::TooLong) }
     else if length == 0 { result(false, 0, 0, PathError::Empty) }
-    else { scan(bytes, 1, 0, 0, 0, false, false, length.saturating_add(1)) }
+    else { scan(bytes, 1, 0, 0, 0, false, 0, length.saturating_add(1)) }
 }
 
 pub fn check_segments(bytes: u64, segments: u64) -> PathCheck { check_path_contract(bytes, segments, false, false, false) }
@@ -69,6 +79,110 @@ pub fn check_path_contract(bytes: u64, segments: u64, empty_segment: bool, navig
     else { result(true, segments, bytes, PathError::Empty) }
 }
 
-pub fn escape_code(byte: u8) -> u16 { if byte == b'/' || byte == b'\\' { 0x5c00 | byte as u16 } else { byte as u16 } }
-pub fn unescape_code(code: u16) -> u8 { if code & 0xff00 == 0x5c00 { (code & 0xff) as u8 } else { (code & 0xff) as u8 } }
-pub fn escape_topic(bytes: &[u8]) -> PathCheck { check_path(bytes) }
+// The scalar form is used by shells that own a bounded output buffer. A
+// special byte is expanded as `%HH`, and no special byte maps to `/`.
+pub fn escape_code(byte: u8) -> u16 {
+    if byte == b'/' || byte == b'\\' || byte == b'%' || byte == b'.' || byte < 0x20 { 0x1000 | byte as u16 } else { byte as u16 }
+}
+pub fn unescape_code(code: u16) -> u8 { if code & 0xf000 == 0x1000 { (code & 0xff) as u8 } else { (code & 0xff) as u8 } }
+
+fn escaped_topic(bytes: &[u8], length: u64, fuel: u64) -> PathCheck {
+    if fuel == 0 { return result(false, 1, length, PathError::TooLong); }
+    match bytes.split_first() {
+        None => if length == 0 { result(false, 1, 0, PathError::Empty) } else if length > MAX_PATH_BYTES { result(false, 1, length, PathError::TooLong) } else { result(true, 1, length, PathError::Empty) },
+        Some((byte, rest)) => {
+            let byte = *byte;
+            if byte < 0x20 { result(false, 1, length, PathError::ControlChar) }
+            else {
+                let encoded = if byte == b'/' || byte == b'\\' || byte == b'%' || byte == b'.' { 3 } else { 1 };
+                let next = length.saturating_add(encoded);
+                if next > MAX_PATH_BYTES { result(false, 1, next, PathError::TooLong) }
+                else { escaped_topic(rest, next, fuel.saturating_sub(1)) }
+            }
+        }
+    }
+}
+
+/// Return the canonical one-segment wire representation size for a ROS name.
+pub fn escape_topic(bytes: &[u8]) -> PathCheck { escaped_topic(bytes, 0, (bytes.len() as u64).saturating_add(1)) }
+
+/// Validate an escaped topic as one MoQ segment.
+pub fn unescape_topic(bytes: &[u8]) -> PathCheck {
+    let checked = check_path(bytes);
+    if checked.valid && checked.segments == 1 { checked }
+    else if checked.valid { result(false, checked.segments, checked.bytes, PathError::TooDeep) }
+    else { checked }
+}
+
+fn append(prefix: &[u8], extra_bytes: u64, extra_segments: u64) -> PathCheck {
+    let base = check_path(prefix);
+    if !base.valid { base }
+    else if base.segments.saturating_add(extra_segments) > MAX_PATH_SEGMENTS { result(false, base.segments.saturating_add(extra_segments), base.bytes, PathError::TooDeep) }
+    else if base.bytes.saturating_add(extra_bytes) > MAX_PATH_BYTES { result(false, base.segments.saturating_add(extra_segments), base.bytes.saturating_add(extra_bytes), PathError::TooLong) }
+    else { result(true, base.segments.saturating_add(extra_segments), base.bytes.saturating_add(extra_bytes), PathError::Empty) }
+}
+
+pub fn broadcast_path(prefix: &[u8]) -> PathCheck { append(prefix, 4, 1) }
+pub fn track_path(prefix: &[u8], topic: &[u8]) -> PathCheck {
+    let escaped = escape_topic(topic);
+    if !escaped.valid { escaped } else { append(prefix, 7u64.saturating_add(escaped.bytes), 3) }
+}
+pub fn service_path(prefix: &[u8], service: &[u8]) -> PathCheck {
+    let escaped = escape_topic(service);
+    if !escaped.valid { escaped } else { append(prefix, 10u64.saturating_add(escaped.bytes), 3) }
+}
+pub fn action_path(prefix: &[u8], action: &[u8]) -> PathCheck {
+    let escaped = escape_topic(action);
+    if !escaped.valid { escaped } else { append(prefix, 10u64.saturating_add(escaped.bytes), 3) }
+}
+
+fn decimal_digits(value: u64) -> u64 {
+    if value < 10 { 1 } else if value < 100 { 2 } else if value < 1000 { 3 } else if value < 10000 { 4 } else if value < 100000 { 5 } else if value < 1000000 { 6 } else if value < 10000000 { 7 } else if value < 100000000 { 8 } else if value < 1000000000 { 9 } else if value < 10000000000 { 10 } else if value < 100000000000 { 11 } else if value < 1000000000000 { 12 } else if value < 10000000000000 { 13 } else if value < 100000000000000 { 14 } else if value < 1000000000000000 { 15 } else if value < 10000000000000000 { 16 } else if value < 100000000000000000 { 17 } else if value < 1000000000000000000 { 18 } else { 19 }
+}
+
+pub fn command_path(prefix: &[u8], rank: u64, operator: &[u8]) -> PathCheck {
+    let escaped = escape_topic(operator);
+    if !escaped.valid { escaped } else { append(prefix, 16u64.saturating_add(decimal_digits(rank)).saturating_add(escaped.bytes), 4) }
+}
+
+fn rank_prefix(bytes: &[u8], step: u64) -> bool {
+    if step >= 5 { true } else { match bytes.split_first() {
+        None => false,
+        Some((byte, rest)) => {
+            let expected = if step == 0 { b'r' } else if step == 1 { b'a' } else if step == 2 { b'n' } else if step == 3 { b'k' } else { b'-' };
+            *byte == expected && rank_prefix(rest, step.saturating_add(1))
+        }
+    } }
+}
+
+fn skip(bytes: &[u8], count: u64) -> &[u8] {
+    if count == 0 { bytes }
+    else { match bytes.split_first() { None => &[], Some((_, rest)) => skip(rest, count.saturating_sub(1)) } }
+}
+
+fn parse_rank(bytes: &[u8], rank: u64, digits: u64, fuel: u64) -> CommandPath {
+    if fuel == 0 { return CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::TooLong }; }
+    match bytes.split_first() {
+        None => CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::EmptySegment },
+        Some((byte, rest)) => {
+            let byte = *byte;
+            if byte == b'/' {
+                if digits == 0 || rest.len() == 0 { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::EmptySegment } }
+                else if rank > 255 { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::TooDeep } }
+                else { CommandPath { valid: true, rank: rank as u8, ranked: true, operator_bytes: rest.len() as u64, error: PathError::Empty } }
+            } else if byte < b'0' || byte > b'9' { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::InvalidEscape } }
+            else { parse_rank(rest, rank.saturating_mul(10).saturating_add((byte - b'0') as u64), digits.saturating_add(1), fuel.saturating_sub(1)) }
+        }
+    }
+}
+
+/// Parse the `.ros/cmd` suffix after relay prefix authorization.
+pub fn parse_command_path(bytes: &[u8]) -> CommandPath {
+    if bytes.len() == 0 { return CommandPath { valid: false, rank: 0, ranked: false, operator_bytes: 0, error: PathError::Empty }; }
+    if rank_prefix(bytes, 0) {
+        let tail = skip(bytes, 5);
+        parse_rank(tail, 0, 0, bytes.len() as u64)
+    } else if check_path(bytes).valid && check_path(bytes).segments == 1 {
+        CommandPath { valid: true, rank: 0, ranked: false, operator_bytes: bytes.len() as u64, error: PathError::Empty }
+    } else { CommandPath { valid: false, rank: 0, ranked: false, operator_bytes: 0, error: PathError::InvalidEscape } }
+}

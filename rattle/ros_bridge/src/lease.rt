@@ -22,11 +22,21 @@ pub fn empty_lease(ttl_ms: u64) -> Lease
 { Lease { lease_epoch: 0, owner: 0, owner_rank: 0, estop: false, estop_rank: 0, changed_at: 0, ttl_ms, last_heartbeat: 0, expired_owner_rank: 0 } }
 
 fn max_rank(a: u8, b: u8) -> u8 { if a > b { a } else { b } }
-fn transition(state: Lease, owner: u64, rank: u8, estop: bool, estop_rank: u8, expired_owner_rank: u8, now: u64, event: LeaseEvent, zero: bool) -> LeaseResult {
-    LeaseResult { state: Lease { lease_epoch: state.lease_epoch.saturating_add(1), owner, owner_rank: rank, estop, estop_rank, changed_at: now, ttl_ms: state.ttl_ms, last_heartbeat: now, expired_owner_rank }, event, emit_zero_twist: zero, accepted: true }
+fn transition(state: Lease, owner: u64, rank: u8, estop: bool, estop_rank: u8, expired_owner_rank: u8, now: u64, event: LeaseEvent, zero: bool) -> LeaseResult
+    ensures { result.accepted ≡ true → state.lease_epoch < result.state.lease_epoch }
+    ensures { result.accepted ≡ true → result.state.owner ≡ owner }
+    ensures { result.accepted ≡ true → result.state.owner_rank ≡ rank }
+    ensures { result.accepted ≡ true → result.state.estop ≡ estop }
+    ensures { result.accepted ≡ true → result.state.estop_rank ≡ estop_rank }
+    ensures { result.accepted ≡ true → result.emit_zero_twist ≡ zero }
+{
+    if state.lease_epoch == 18446744073709551615 { LeaseResult { state, event: LeaseEvent::Rejected, emit_zero_twist: false, accepted: false } }
+    else { LeaseResult { state: Lease { lease_epoch: state.lease_epoch.saturating_add(1), owner, owner_rank: rank, estop, changed_at: now, estop_rank, ttl_ms: state.ttl_ms, last_heartbeat: now, expired_owner_rank }, event, emit_zero_twist: zero, accepted: true } }
 }
 
-pub fn claim(state: Lease, operator: u64, verified_rank: u8, payload_rank: u8, expected_epoch: u64, now: u64) -> LeaseResult {
+pub fn claim(state: Lease, operator: u64, verified_rank: u8, payload_rank: u8, expected_epoch: u64, now: u64) -> LeaseResult
+    ensures { result.accepted ≡ true → result.state.owner_rank ≤ verified_rank }
+{
     let rank = if payload_rank < verified_rank { payload_rank } else { verified_rank };
     if operator == 0 || state.lease_epoch != expected_epoch || state.estop { return LeaseResult { state, event: LeaseEvent::Rejected, emit_zero_twist: false, accepted: false }; }
     if state.owner == operator {
@@ -42,14 +52,16 @@ pub fn heartbeat(state: Lease, operator: u64, now: u64) -> LeaseResult {
     LeaseResult { state: Lease { last_heartbeat: now, ..state }, event: LeaseEvent::Heartbeat, emit_zero_twist: false, accepted: true }
 }
 
-pub fn estop(state: Lease, operator: u64, verified_rank: u8, now: u64) -> LeaseResult {
+pub fn estop(state: Lease, operator: u64, verified_rank: u8, now: u64) -> LeaseResult
+{
     if operator == 0 { return LeaseResult { state, event: LeaseEvent::Rejected, emit_zero_twist: false, accepted: false }; }
     if state.estop && verified_rank <= state.estop_rank { return LeaseResult { state, event: LeaseEvent::Noop, emit_zero_twist: false, accepted: true }; }
     let rank = max_rank(state.estop_rank, max_rank(verified_rank, state.owner_rank));
     transition(state, 0, 0, true, rank, max_rank(state.expired_owner_rank, state.owner_rank), now, LeaseEvent::Estop, true)
 }
 
-pub fn clear_estop(state: Lease, operator: u64, verified_rank: u8, expected_epoch: u64, now: u64) -> LeaseResult {
+pub fn clear_estop(state: Lease, operator: u64, verified_rank: u8, expected_epoch: u64, now: u64) -> LeaseResult
+{
     if operator == 0 || !state.estop || state.lease_epoch != expected_epoch || verified_rank < state.estop_rank { return LeaseResult { state, event: LeaseEvent::Rejected, emit_zero_twist: false, accepted: false }; }
     transition(state, 0, 0, false, 0, 0, now, LeaseEvent::ClearEstop, false)
 }
@@ -59,19 +71,22 @@ pub fn release(state: Lease, operator: u64, now: u64) -> LeaseResult {
     transition(state, 0, 0, state.estop, state.estop_rank, max_rank(state.expired_owner_rank, state.owner_rank), now, LeaseEvent::Release, true)
 }
 
-pub fn timeout(state: Lease, now: u64) -> LeaseResult {
+pub fn timeout(state: Lease, now: u64) -> LeaseResult
+{
     if state.owner == 0 || now.saturating_sub(state.last_heartbeat) <= state.ttl_ms { return LeaseResult { state, event: LeaseEvent::Noop, emit_zero_twist: false, accepted: false }; }
     let rank = max_rank(state.estop_rank, state.owner_rank);
     transition(state, 0, 0, true, rank, max_rank(state.expired_owner_rank, state.owner_rank), now, LeaseEvent::Timeout, true)
 }
 
-pub fn disconnect(state: Lease, operator: u64, now: u64) -> LeaseResult {
+pub fn disconnect(state: Lease, operator: u64, now: u64) -> LeaseResult
+{
     if state.owner == 0 || state.owner != operator { return LeaseResult { state, event: LeaseEvent::Rejected, emit_zero_twist: false, accepted: false }; }
     let rank = max_rank(state.estop_rank, state.owner_rank);
     transition(state, 0, 0, true, rank, max_rank(state.expired_owner_rank, state.owner_rank), now, LeaseEvent::Disconnect, true)
 }
 
 fn admit_cmd(state: Lease, operator: u64, epoch: u64) -> bool { state.owner != 0 && state.owner == operator && state.lease_epoch == epoch && !state.estop }
-pub fn admit_cmd_at(state: Lease, operator: u64, epoch: u64, now: u64) -> bool {
+pub fn admit_cmd_at(state: Lease, operator: u64, epoch: u64, now: u64) -> bool
+{
     admit_cmd(state, operator, epoch) && now.saturating_sub(state.last_heartbeat) <= state.ttl_ms
 }

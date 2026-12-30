@@ -25,7 +25,8 @@ pub struct DemandActions {
 
 /// Compute every edge action without losing simultaneous local and remote transitions. A local topic only attaches DDS,
 /// while a mirrored topic only subscribes upstream. This origin fence is the loop-prevention boundary.
-pub fn demand_actions(state: Demand, remote_subscribers: u64, local_readers: u64) -> DemandActions {
+pub fn demand_actions(state: Demand, remote_subscribers: u64, local_readers: u64) -> DemandActions
+{
     let keep_local = state.latched || state.ring;
     let next_local = state.origin == DemandOrigin::Local && (keep_local || remote_subscribers > 0);
     let next_remote = state.origin == DemandOrigin::Remote && local_readers > 0;
@@ -38,7 +39,10 @@ pub fn demand_actions(state: Demand, remote_subscribers: u64, local_readers: u64
     }
 }
 
-pub fn demand_step(state: Demand, remote_subscribers: u64, local_readers: u64) -> (Demand, DemandActions) {
+pub fn demand_step(state: Demand, remote_subscribers: u64, local_readers: u64) -> (Demand, DemandActions)
+    ensures { result.0.remote_subscribers ≡ remote_subscribers }
+    ensures { result.0.local_readers ≡ local_readers }
+{
     let keep_local = state.latched || state.ring;
     let actions = demand_actions(state, remote_subscribers, local_readers);
     let next_local = state.origin == DemandOrigin::Local && (keep_local || remote_subscribers > 0);

@@ -36,6 +36,7 @@ Implementation guidance:
 ## Required
 
 - [Proven Rattle ROS schema parser and RIHS01 hasher (ros_schema)](/quest/m0/ros-schema-and-rihs01.md) - provides schema parsing, RIHS01 hashes, and `ros/catalog`
+- [Proven sans-IO ROS-over-MoQ bridge core (ros_bridge)](/quest/m0/ros-bridge-core.md) - provides the shared path layout, lazy demand, QoS policy, and teleop lease state machine
 
 ## Related
 

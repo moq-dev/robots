@@ -4,11 +4,19 @@ use ros_bridge::*;
 fn paths_are_bounded_and_fail_closed() {
     assert!(!check_path(&[]).valid);
     assert!(check_path(&[b'a']).valid);
-    assert!(check_path(b"a\\/b").valid);
+    assert!(check_path(b"a%2Fb").valid);
     assert!(!check_path(b"fleet/../other//ros").valid);
     assert!(!check_path(b"a\\q").valid);
     assert_eq!(unescape_code(escape_code(b'/')), b'/');
     assert_eq!(unescape_code(escape_code(b'x')), b'x');
+    let escaped = escape_topic(b"/camera/image");
+    assert!(escaped.valid && escaped.segments == 1 && escaped.bytes > 13);
+    assert!(unescape_topic(b"%2Fcamera%2Fimage").valid);
+    assert_eq!(parse_command_path(b"rank-7/operator").rank, 7);
+    assert!(parse_command_path(b"rank-300/operator").valid == false);
+    assert!(broadcast_path(b"fleet/bot-42").valid);
+    assert!(track_path(b"fleet/bot-42", b"/scan").valid);
+    assert!(command_path(b"fleet/bot-42", 7, b"operator").valid);
     assert!(!check_segments(4097, 1).valid);
     assert!(!check_segments(2, 33).valid);
     let huge = [0u8; 4097];
@@ -142,15 +150,62 @@ fn qos_preserves_control_priority_and_latching() {
     assert!(!rejected.accepted && rejected.snapshot == kept.snapshot);
     let override_policy = PolicyOverride {
         allowed: true,
-        max_age_ms: 10,
-        priority: 42,
+        max_age_ms: Some(10),
+        max_rate_hz: Some(20),
+        priority: Some(42),
         force_datagram: true,
         force_reliable: false,
     };
-    assert_eq!(
-        policy_with_override(lease, override_policy).kind,
-        TrackKind::Datagram
+    let overridden = policy_with_override(lease, override_policy);
+    assert_eq!(overridden.kind, TrackKind::LatchedSnapshot);
+    assert!(overridden.reliable && overridden.latched);
+    assert_eq!(overridden.priority, 42);
+    assert_eq!(overridden.max_rate_hz, 20);
+    assert!(
+        !policy_with_override(
+            lease,
+            PolicyOverride {
+                allowed: false,
+                max_age_ms: None,
+                max_rate_hz: None,
+                priority: None,
+                force_datagram: false,
+                force_reliable: false
+            }
+        )
+        .allowed
     );
+    assert!(prefix_matches(b"/scan/raw", b"/scan"));
+    assert!(!prefix_matches(b"/scanner", b"/scan"));
+    assert!(!topic_allowed(b"/scan/raw", b"/scan", b"/scan/raw"));
+    assert!(!policy_for_topic(lease, b"/cmd_vel", b"/scan", b"", override_policy).allowed);
+    let oversize = snapshot_add(
+        SnapshotBounds {
+            writers: 0,
+            frames: 0,
+            bytes: 0,
+        },
+        5,
+        101,
+        2,
+        4,
+        100,
+    );
+    assert!(!oversize.accepted);
+    let oversize_replace = snapshot_replace(
+        SnapshotBounds {
+            writers: 1,
+            frames: 1,
+            bytes: 10,
+        },
+        1,
+        10,
+        5,
+        101,
+        4,
+        100,
+    );
+    assert!(!oversize_replace.accepted);
     let replaced = snapshot_replace(kept.snapshot, 2, 20, 3, 30, 4, 100);
     assert!(replaced.accepted && replaced.snapshot.frames == 4 && replaced.snapshot.bytes == 40);
     let slot = WriterSlot {

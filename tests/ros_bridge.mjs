@@ -8,6 +8,13 @@ api.arena(() => {
 	const checked = r.PathCheck.split(check);
 	assert.equal(checked.fields.valid, true);
 	assert.equal(checked.fields.segments, 2n);
+	const escapedTopic = r.PathCheck.split(r.escape_topic(api.copy(new TextEncoder().encode("/camera/image")))).fields;
+	assert.equal(escapedTopic.valid, true);
+	assert.equal(escapedTopic.segments, 1n);
+	assert.equal(
+		r.CommandPath.split(r.parse_command_path(api.copy(new TextEncoder().encode("rank-7/operator")))).fields.rank,
+		7,
+	);
 
 	const origin = r.DemandOrigin.make("Local", {});
 	const demand = r.Demand.make({
