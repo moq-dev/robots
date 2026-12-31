@@ -178,6 +178,20 @@ api.arena(() => {
 	assert.equal(removed.frames, 2n);
 	assert.equal(removed.bytes, 20n);
 
+	const expiredBase = r.claim(r.empty_lease(100n), 7n, 5, 5, api.types.Option_u64.make("Some", { _0: 0n }), 0n);
+	const expiredClaim = r.LeaseResult.split(
+		r.claim(
+			r.LeaseResult.split(expiredBase).fields.state,
+			8n,
+			9,
+			9,
+			api.types.Option_u64.make("Some", { _0: 1n }),
+			101n,
+		),
+	).fields;
+	assert.equal(expiredClaim.accepted, false);
+	assert.equal(expiredClaim.state_changed, true);
+	assert.equal(r.Lease.split(expiredClaim.state).fields.estop, true);
 	const lease = r.empty_lease(100n);
 	let result = r.claim(lease, 7n, 5, 9, api.types.Option_u64.make("Some", { _0: 0n }), 10n);
 	const state = r.LeaseResult.split(result).fields.state;
@@ -312,7 +326,7 @@ api.arena(() => {
 			now,
 		);
 		digest = foldDigest(digest, sequenceFields, admitted);
-		if (sequenceFields.accepted) sequenceState = sequenceFields.state;
+		if (sequenceFields.accepted || sequenceFields.state_changed) sequenceState = sequenceFields.state;
 		if (sequenceInfo.estop) assert.equal(admitted, false);
 	}
 	assert.equal(digest, 0xfa0b41a00221aa88n);

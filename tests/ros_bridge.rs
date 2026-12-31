@@ -1,4 +1,24 @@
 use ros_bridge::*;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ptr;
+
+struct FailAlloc;
+thread_local! { static FAIL_ALLOCATIONS: Cell<bool> = const { Cell::new(false) }; }
+unsafe impl GlobalAlloc for FailAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_ALLOCATIONS.with(Cell::get) {
+            ptr::null_mut()
+        } else {
+            unsafe { System.alloc(layout) }
+        }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: FailAlloc = FailAlloc;
 
 #[test]
 fn paths_are_bounded_and_fail_closed() {
@@ -23,6 +43,16 @@ fn paths_are_bounded_and_fail_closed() {
     );
     assert_eq!(unranked_command_path(b"", b"operator"), ".ros/cmd/operator");
     assert_eq!(unranked_command_path(b"fleet/bot-42", b"rank-255"), "");
+    assert_eq!(command_path(b"", 0, b"rank-5"), "");
+    assert!(!parse_command_path(b"rank-0/operator").valid);
+    assert_eq!(escape_topic("café".as_bytes()), "caf%C3%A9");
+    assert_eq!(unescape_topic(b"caf%C3%A9"), "café");
+    assert_eq!(broadcast_path("café".as_bytes()), "café/ros");
+    assert_eq!(track_path(b"../evil", b"/scan"), "");
+    assert_eq!(action_path(b"", b"/do"), ".ros/act/%2Fdo");
+    assert_eq!(publish_path(b"", b"/out"), ".ros/pub/%2Fout");
+    assert_eq!(escape_topic(&[b'/'; 2000]), "");
+    assert_eq!(broadcast_path(&[b'a'; 4096]), "");
     assert_eq!(parse_command_path(b"rank-7/operator").rank, 7);
     assert!(!parse_command_path(b"rank-300/operator").valid);
     assert!(!parse_command_path(b"rank-7/a/b").valid);
@@ -36,6 +66,16 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(!check_path_contract(2, 1, false, false, true).valid);
     assert!(check_segments(7, 2).valid);
 }
+#[test]
+fn allocating_paths_fail_closed_on_oom() {
+    FAIL_ALLOCATIONS.with(|flag| flag.set(true));
+    assert_eq!(escape_topic(b"/scan"), "");
+    assert_eq!(unescape_topic(b"%2Fscan"), "");
+    assert_eq!(track_path(b"fleet", b"/scan"), "");
+    assert_eq!(camera_path(b"fleet", b"front"), "");
+    FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+}
+
 #[test]
 fn demand_edges_conserve_subscriptions() {
     let state = Demand {
@@ -420,7 +460,7 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
         };
         let admitted = admit_cmd_at(result.state, operator, result.state.lease_epoch, now);
         digest = fold_digest(digest, result, admitted);
-        if result.accepted {
+        if result.accepted || result.state_changed {
             match result.event {
                 LeaseEvent::Heartbeat | LeaseEvent::Noop => {
                     assert_eq!(result.state.lease_epoch, state.lease_epoch)

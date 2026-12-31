@@ -4,7 +4,7 @@
 
 Add a shared `rs/moq-ros-rattle` Cargo workspace crate that generates and compiles `mir2rs` bindings from fetched Rattle MIR at build time (`build.rs` + `snek fetch` / `snek rs emit` into `OUT_DIR`), prevent generated `src/generated/` trees from being committed to git, and fix `.githooks/pre-push` so `quest start` claim pushes from another branch succeed cleanly.
 
-Non-goals: modifying Rattle crate logic (owned by `/quest/m0/ros-schema-hardening.md`, `/quest/m0/ros-bridge-api-cleanup.md`, and `/quest/m0/ros-cdr-codec.md`) or wiring RTPS/DDS transport (owned by `/quest/m1/dds-rtps-bridge.md`).
+Non-goals: modifying Rattle crate logic (owned by `/quest/m0/ros-schema-hardening.md` and `/quest/m0/ros-cdr-codec.md`) or wiring RTPS/DDS transport (owned by `/quest/m1/dds-rtps-bridge.md`).
 
 ## Plan
 
