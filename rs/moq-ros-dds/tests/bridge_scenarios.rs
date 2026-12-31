@@ -268,6 +268,23 @@ fn twist_requires_an_explicit_lease_epoch() {
 }
 
 #[test]
+fn relay_authorized_cmd_vel_frame_reaches_live_bridge() {
+    let mut bridge = LiveCommandBridge::new(BridgeConfig::default());
+    let claim =
+        CommandMessage::from_relay_path("robot/.ros/cmd/rank-3/operator", CommandKind::Claim, [])
+            .unwrap();
+    let claimed = bridge.apply(&claim, 1).unwrap();
+    let frame = CommandMessage::from_relay_path(
+        "robot/.ros/cmd/rank-3/operator",
+        CommandKind::Twist,
+        [0, 1, 0, 0, 9],
+    )
+    .unwrap()
+    .with_expected_epoch(claimed.state.lease_epoch);
+    assert!(bridge.apply(&frame, 2).unwrap().accepted);
+}
+
+#[test]
 fn rejected_pending_command_does_not_drop_following_estop() {
     let relay = MockRelay::new();
     let mut bridge = CommandBridge::new(

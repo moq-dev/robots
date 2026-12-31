@@ -3,9 +3,9 @@
 use base64::Engine;
 use bytes::Bytes;
 use moq_ros_dds::{
-    BridgeConfig, CatalogDocument, CatalogTopic, CatalogType, CommandKind, CommandMessage,
-    DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, PublishTarget, RawCdrAdapter, SchemaCatalog,
-    dds_topic_name, dds_type_name, ros_topic_name, ros_type_name,
+    BridgeConfig, CatalogDocument, CatalogTopic, CatalogType, CmdVelFrame, CommandKind,
+    CommandMessage, DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, PublishTarget, RawCdrAdapter,
+    SchemaCatalog, dds_topic_name, dds_type_name, ros_topic_name, ros_type_name,
 };
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
 use rustdds::RTPSEntity;
@@ -777,16 +777,6 @@ fn command_subscription() -> moq_net::track::Subscription {
     .with_order(moq_net::track::Order::Ascending)])
 }
 
-fn cmd_vel_subscription() -> moq_net::track::Subscription {
-    moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-        moq_net::track::Start::Live {
-            min: Some(std::time::Duration::ZERO),
-            max: None,
-        },
-    )
-    .with_order(moq_net::track::Order::Descending)])
-}
-
 type RawCdrReader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
 type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
@@ -1128,26 +1118,23 @@ async fn consume_command_track(
 }
 
 async fn consume_cmd_vel_track(
-    track: moq_net::track::Consumer,
+    mut datagrams: moq_net::datagram::Consumer,
     sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
     trusted_path: String,
 ) {
-    let Ok(subscription) = track.subscribe(cmd_vel_subscription()).await else {
-        return;
-    };
-    let mut ordered = subscription.ordered();
     loop {
-        let group = match ordered.next_group().await {
-            Ok(Some(group)) => group,
+        let datagram = match datagrams.recv().await {
+            Ok(Some(datagram)) => datagram,
             Ok(None) | Err(_) => return,
         };
-        let mut group = group;
-        while let Ok(Some(frame)) = group.read_frame().await {
-            let command = CommandMessage::from_cmd_vel_frame(&trusted_path, &frame.payload)
-                .map_err(|error| CliError::Session(error.to_string()));
-            if sender.send(command).await.is_err() {
-                return;
-            }
+        let command = CmdVelFrame::decode(&datagram.payload)
+            .and_then(|frame| {
+                CommandMessage::from_relay_path(&trusted_path, CommandKind::Twist, frame.cdr)
+                    .map(|command| command.with_expected_epoch(frame.lease_epoch))
+            })
+            .map_err(|error| CliError::Session(error.to_string()));
+        if sender.send(command).await.is_err() {
+            return;
         }
     }
 }
@@ -1174,9 +1161,9 @@ async fn consume_command_path(
                 trusted_path.clone(),
             ));
         }
-        if let Ok(track) = broadcast.track("cmd_vel") {
+        if let Ok(datagrams) = broadcast.datagrams("cmd_vel") {
             tokio::spawn(consume_cmd_vel_track(
-                track,
+                datagrams,
                 sender.clone(),
                 trusted_path.clone(),
             ));
