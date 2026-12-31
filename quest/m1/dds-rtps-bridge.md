@@ -36,7 +36,6 @@ Implementation guidance:
 ## Required
 
 - [Clean up ros_bridge path, lease, and policy APIs](/quest/m0/ros-bridge-api-cleanup.md) - provides the cleaned-up single-pass `ros_bridge` path, lease, and QoS APIs
-- [Shared build-time Rust bindings for Rattle crates (moq-ros-rattle)](/quest/m0/rust-rattle-bindings.md) - provides `moq-ros-rattle` build-time `mir2rs` bindings so `rs/moq-ros-dds` never commits `src/generated/`
 
 ## Related
 

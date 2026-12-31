@@ -89,7 +89,14 @@ run = "just test-crate ros_bridge"
 [tests.rust]
 tier = "gate"
 tags = ["test"]
-paths = ["Cargo.toml", "Cargo.lock", "rs/**"]
+paths = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "rs/**",
+  "snek.toml",
+  "rattle/*/snek.toml",
+  "rattle/*/mir/**",
+]
 run = '''
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
