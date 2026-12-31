@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::{
-    CliError, RelayUrl, decode_remote_catalog, now_micros, session_error, token_credentials,
-    topic_track_name,
+    CliError, RelayUrl, decode_remote_catalog, session_error, token_credentials, topic_track_name,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -835,26 +834,25 @@ async fn run_echo(
         .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
         .await
         .map_err(session_error)?;
-    let mut track = broadcast
+    let track = broadcast
         .track(&topic_track_name(&topic))
         .map_err(session_error)?;
-    let stale_group = if once && max_delay.is_none() {
-        track.largest().await.map(|position| position.group)
+    let live_max = if once && max_delay.is_none() && !entry.qos_profile.contains("transient_local")
+    {
+        Some(Duration::ZERO)
     } else {
-        None
-    };
-    let start = if once && max_delay.is_none() {
-        moq_net::track::Start::Time(now_micros().map_err(session_error)?.value())
-    } else {
-        moq_net::track::Start::Live {
-            min: Some(Duration::ZERO),
-            max: max_delay,
-        }
+        max_delay
     };
     let mut ordered = track
-        .subscribe(moq_net::track::Subscription::default().with_ranges([
-            moq_net::track::Range::from(start).with_order(moq_net::track::Order::Ascending),
-        ]))
+        .subscribe(
+            moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+                moq_net::track::Start::Live {
+                    min: Some(Duration::ZERO),
+                    max: live_max,
+                },
+            )
+            .with_order(moq_net::track::Order::Ascending)]),
+        )
         .await
         .map_err(session_error)?
         .ordered();
@@ -865,9 +863,6 @@ async fn run_echo(
             Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
             Err(error) => return Err(session_error(error)),
         };
-        if stale_group.is_some_and(|start| group.start <= start) {
-            continue;
-        }
         loop {
             let Some(frame) = (match group.read_frame().await {
                 Ok(frame) => frame,
@@ -927,7 +922,10 @@ async fn run_hz(
         .map_err(session_error)?;
     let subscription =
         moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-            moq_net::track::Start::Time(now_micros().map_err(session_error)?.value()),
+            moq_net::track::Start::Live {
+                min: Some(Duration::ZERO),
+                max: None,
+            },
         )
         .with_order(moq_net::track::Order::Ascending)]);
     let mut arrivals = Vec::new();
@@ -1253,10 +1251,15 @@ async fn run_pub(
                     false
                 }
                 _ = kio::wait(|waiter| {
-                    if datagrams.priority().is_some() {
-                        std::task::Poll::Ready(())
-                    } else {
-                        datagrams.poll_priority_changed(waiter).map(|_| ())
+                    loop {
+                        if datagrams.priority().is_some() {
+                            return std::task::Poll::Ready(());
+                        }
+                        match datagrams.poll_priority_changed(waiter) {
+                            std::task::Poll::Ready(Some(_)) => return std::task::Poll::Ready(()),
+                            std::task::Poll::Ready(None) => continue,
+                            std::task::Poll::Pending => return std::task::Poll::Pending,
+                        }
                     }
                 }) => true,
             }
@@ -1729,6 +1732,21 @@ mod tests {
         })
         .await
         .unwrap();
+        let echo_topic = robot_topic.clone();
+        let echo_cdr = cdr.clone();
+        tokio::spawn(async move {
+            let mut demand = echo_topic.demand();
+            if !demand.wanted() {
+                demand.wanted_changed().await.unwrap();
+            }
+            let group = echo_topic
+                .append_group(moq_net::frame::Frame::new(
+                    moq_net::Timestamp::from_millis(300).unwrap(),
+                    &echo_cdr,
+                ))
+                .unwrap();
+            group.finish().unwrap();
+        });
         run(Command::TopicEcho {
             url: url.clone(),
             token: None,
@@ -1769,7 +1787,7 @@ mod tests {
                 tick.tick().await;
                 let group = hz_topic
                     .append_group(moq_net::frame::Frame::new(
-                        moq_net::Timestamp::from_millis(200 + index).unwrap(),
+                        moq_net::Timestamp::from_millis(400 + index).unwrap(),
                         &cdr,
                     ))
                     .unwrap();

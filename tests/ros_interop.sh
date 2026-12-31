@@ -90,13 +90,19 @@ AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic echo "$RELAY_URL" /cmd_vel --once --js
 AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic hz "$RELAY_URL" /cmd_vel --window 2 --json >/tmp/moq-ros-topic-hz.json
 AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" graph "$RELAY_URL" --json >/tmp/moq-ros-graph.json
 AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic pub "$RELAY_URL" /cmd_vel geometry_msgs/msg/Twist \
-    '{"linear":{"x":0.01},"angular":{"z":0.01}}' --once --lease \
+    '{"linear":{"x":0.01,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.01}}' --once --lease \
     --command-path .ros/cmd/interop --json >/tmp/moq-ros-topic-pub.json
 grep -q '"/cmd_vel"' /tmp/moq-ros-topic-list.json
 grep -q 'geometry_msgs/msg/Twist' /tmp/moq-ros-topic-info.json
 grep -q '"linear"' /tmp/moq-ros-topic-echo.ndjson
-grep -q '"rate_hz"' /tmp/moq-ros-topic-hz.json
-grep -q '"robots"' /tmp/moq-ros-graph.json
+python3 - <<'PY'
+import json
+
+graph = json.load(open('/tmp/moq-ros-graph.json', encoding='utf-8'))
+assert any(robot.get('prefix') == 'ros' or robot.get('prefix', '').endswith('/ros') for robot in graph['robots'])
+hz = json.load(open('/tmp/moq-ros-topic-hz.json', encoding='utf-8'))
+assert hz['rate_hz'] > 0
+PY
 grep -q '"published":true' /tmp/moq-ros-topic-pub.json
 
 echo "Checking Humble subscribers for /interop/cmd_vel and /interop/tf_static"
