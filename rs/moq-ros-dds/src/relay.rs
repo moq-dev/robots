@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 const MAX_TOPICS: usize = 4096;
 const MAX_FRAMES_PER_TOPIC: usize = 4096;
-const MAX_CATALOG_ENTRIES: usize = 16_384;
+const MAX_CATALOG_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogEntry {
@@ -84,6 +84,24 @@ pub struct CommandMessage {
 }
 
 impl CommandMessage {
+    pub fn for_operator(
+        prefix: &str,
+        rank: u8,
+        operator: &str,
+        kind: CommandKind,
+        payload: impl Into<Vec<u8>>,
+    ) -> Result<Self, RelayError> {
+        let path = if rank == 0 {
+            proven::unranked_command_path(prefix.as_bytes(), operator.as_bytes())
+        } else {
+            proven::command_path(prefix.as_bytes(), rank, operator.as_bytes())
+        };
+        if path.is_empty() {
+            return Err(RelayError::UnauthorizedPath);
+        }
+        Self::new(path, kind, payload)
+    }
+
     pub fn new(
         path: impl Into<String>,
         kind: CommandKind,

@@ -157,10 +157,11 @@ impl LiveCommandBridge {
                     event: LeaseEvent::Noop,
                     emit_zero_twist: false,
                     accepted: true,
+                    state_changed: false,
                 }
             }
         };
-        if result.accepted {
+        if result.state_changed {
             self.lease = result.state;
         }
         Ok(CommandResult {
@@ -173,7 +174,7 @@ impl LiveCommandBridge {
 
     pub fn tick(&mut self, now: u64) -> CommandResult {
         let result = proven::timeout(self.lease, now);
-        if result.accepted {
+        if result.state_changed {
             self.lease = result.state;
         }
         CommandResult {
@@ -535,7 +536,7 @@ impl LocalMirror {
         let Some(frame) = self.subscription.poll()? else {
             return Ok(None);
         };
-        if !proven::loop_allowed(frame.source_bridge, self.source_bridge) {
+        if frame.source_bridge == self.source_bridge {
             return Ok(None);
         }
         if frame.topic != self.topic || frame.type_hash != self.expected_hash {
@@ -680,10 +681,11 @@ impl CommandBridge {
                     event: LeaseEvent::Noop,
                     emit_zero_twist: false,
                     accepted: true,
+                    state_changed: false,
                 }
             }
         };
-        if !result.accepted {
+        if !result.state_changed && !result.accepted {
             return Ok(CommandResult {
                 accepted: false,
                 event: result.event,
@@ -691,16 +693,20 @@ impl CommandBridge {
                 state: self.lease.into(),
             });
         }
-        self.lease = result.state;
+        if result.state_changed {
+            self.lease = result.state;
+        }
         if result.emit_zero_twist
             && let Some(writer) = self.cmd_writer.as_mut()
         {
             writer.publish(zero_twist_payload())?;
             self.zero_twists = self.zero_twists.saturating_add(1);
         }
-        self.relay.publish_lease(self.lease.into())?;
+        if result.state_changed {
+            self.relay.publish_lease(self.lease.into())?;
+        }
         Ok(CommandResult {
-            accepted: true,
+            accepted: result.accepted,
             event: result.event,
             emitted_zero_twist: result.emit_zero_twist,
             state: self.lease.into(),
@@ -709,7 +715,7 @@ impl CommandBridge {
 
     pub fn tick(&mut self, now: u64) -> Result<CommandResult, BridgeError> {
         let result = proven::timeout(self.lease, now);
-        if result.accepted {
+        if result.state_changed {
             self.lease = result.state;
             if result.emit_zero_twist
                 && let Some(writer) = self.cmd_writer.as_mut()

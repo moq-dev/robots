@@ -2,8 +2,9 @@
 
 use bytes::Bytes;
 use moq_ros_dds::{
-    BridgeConfig, CommandKind, CommandMessage, DdsConfig, LiveCommandBridge, RawCdrAdapter,
-    SchemaCatalog, dds_topic_name, dds_type_name, ros_topic_name, ros_type_name,
+    BridgeConfig, CatalogDocument, CatalogTopic, CatalogType, CommandKind, CommandMessage,
+    DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, RawCdrAdapter, SchemaCatalog, dds_topic_name,
+    dds_type_name, ros_topic_name, ros_type_name,
 };
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
@@ -40,7 +41,7 @@ pub struct RelayUrl(String);
 impl RelayUrl {
     pub fn parse(value: &str) -> Result<Self, CliError> {
         let (scheme, rest) = value.split_once("://").ok_or(CliError::InvalidUrl)?;
-        if !matches!(scheme, "http" | "https" | "quic" | "moq")
+        if !matches!(scheme, "http" | "https" | "quic" | "moq" | "tcp" | "tls")
             || rest.is_empty()
             || rest.bytes().any(|byte| byte.is_ascii_whitespace())
         {
@@ -166,7 +167,9 @@ pub enum CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidUrl => f.write_str("URL must use http://, https://, quic://, or moq://"),
+            Self::InvalidUrl => {
+                f.write_str("URL must use http://, https://, quic://, moq://, tcp://, or tls://")
+            }
             Self::MissingValue(option) => write!(f, "missing value for {option}"),
             Self::UnknownArgument(value) => write!(f, "unexpected argument {value}"),
             Self::Config { path, source } => write!(f, "{}: {source}", path.display()),
@@ -365,12 +368,10 @@ fn token_credentials(token: Option<String>) -> Result<Option<Vec<moq_net::auth::
 }
 
 fn topic_track_name(topic: &str) -> String {
-    let name = topic.trim_start_matches('/').replace('/', "~");
-    if name.is_empty() {
-        "topic-root".into()
-    } else {
-        format!("topic-{name}")
-    }
+    let path = moq_ros_dds::ros_bridge::track_path(b"", topic.as_bytes());
+    path.strip_prefix("ros/")
+        .unwrap_or(path.as_str())
+        .to_owned()
 }
 
 fn topic_qos() -> rustdds::QosPolicies {
@@ -432,8 +433,47 @@ fn discovered_qos(qos: &rustdds::QosPolicies) -> rustdds::QosPolicies {
         .build()
 }
 
-const MAX_REMOTE_TOPICS: usize = 4096;
 const MAX_LOCAL_TOPICS: usize = 4096;
+
+fn catalog_value(
+    types: &[CatalogType],
+    topics: &[CatalogTopic],
+    qos_profiles: &BTreeSet<String>,
+) -> Result<serde_json::Value, CliError> {
+    let document = CatalogDocument {
+        version: 1,
+        types: types.to_vec(),
+        topics: topics.to_vec(),
+        services: Vec::new(),
+        actions: Vec::new(),
+        cameras: Vec::new(),
+        qos_profiles: qos_profiles.iter().cloned().collect(),
+    };
+    let bytes = document
+        .to_json_bytes()
+        .map_err(|error| CliError::Session(error.to_string()))?;
+    serde_json::from_slice(&bytes).map_err(session_error)
+}
+
+fn qos_profile(qos: &rustdds::QosPolicies) -> String {
+    let reliability = match qos.reliability() {
+        Some(rustdds::dds::qos::policy::Reliability::Reliable { .. }) => "reliable",
+        _ => "best_effort",
+    };
+    let durability = match qos.durability() {
+        Some(rustdds::dds::qos::policy::Durability::TransientLocal) => "transient_local",
+        _ => "volatile",
+    };
+    format!("{reliability}|{durability}|256")
+}
+
+fn parse_qos_profile(profile: &str) -> (Option<&str>, Option<&str>, Option<u64>) {
+    let mut parts = profile.split('|');
+    let reliability = parts.next();
+    let durability = parts.next();
+    let history_depth = parts.next().and_then(|value| value.parse().ok());
+    (durability, reliability, history_depth)
+}
 
 type RawCdrReader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
 type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
@@ -446,26 +486,6 @@ struct LiveTopic {
     timestamp: MonotonicTimestamp,
     retained: BTreeSet<(rustdds::GUID, i64, Bytes)>,
     last_emit_micros: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RemoteCatalog {
-    #[serde(default)]
-    topics: Vec<RemoteTopic>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RemoteTopic {
-    topic: String,
-    type_name: String,
-    type_hash: String,
-    track: String,
-    #[serde(default)]
-    durability: Option<String>,
-    #[serde(default)]
-    reliability: Option<String>,
-    #[serde(default)]
-    history_depth: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -583,14 +603,14 @@ fn warn_fastdds_transport() {
     }
 }
 
-fn decode_remote_catalog(value: serde_json::Value) -> Result<RemoteCatalog, CliError> {
-    let remote: RemoteCatalog = serde_json::from_value(value).map_err(session_error)?;
-    if remote.topics.len() > MAX_REMOTE_TOPICS {
+fn decode_remote_catalog(value: serde_json::Value) -> Result<CatalogDocument, CliError> {
+    let bytes = serde_json::to_vec(&value).map_err(session_error)?;
+    if bytes.len() > MAX_CATALOG_BYTES {
         return Err(CliError::Session(
-            "remote catalog topic limit exceeded".into(),
+            "remote catalog exceeds the 1 MiB bound".into(),
         ));
     }
-    Ok(remote)
+    CatalogDocument::from_json_bytes(&bytes).map_err(|error| CliError::Session(error.to_string()))
 }
 
 fn local_topic_name(prefix: &str, remote: &str) -> Option<String> {
@@ -745,11 +765,15 @@ async fn run_up(
     let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
     let origin = moq_tokio::origin::spawn();
     let route = origin
-        .route("ros", moq_net::origin::RouteOptions::default())
+        .route(
+            moq_ros_dds::ros_bridge::broadcast_path(b""),
+            moq_net::origin::RouteOptions::default(),
+        )
         .map_err(session_error)?;
     let track_info = || {
         let mut info = moq_net::track::Info::default()
             .with_timescale(moq_net::Timescale::MICRO)
+            .with_max_age(None)
             .with_compression(moq_net::track::Compression::Deflate);
         if let Some(priority) = config_file.as_ref().and_then(|file| file.priority) {
             info = info.with_priority(priority.min(i8::MAX as u8) as i8);
@@ -783,7 +807,9 @@ async fn run_up(
         .map_err(session_error)?;
     let publisher = rtps.create_publisher(&topic_qos()).map_err(session_error)?;
     let mut live_topics = BTreeMap::<String, LiveTopic>::new();
-    let mut catalog_topics = Vec::new();
+    let catalog_types = schemas.catalog_types()?;
+    let mut catalog_topics = Vec::<CatalogTopic>::new();
+    let mut qos_profiles = BTreeSet::<String>::new();
     let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
     let mut lease_producer = moq_json::snapshot::Producer::new(lease_track, Default::default());
     publish_lease_snapshot(
@@ -793,14 +819,11 @@ async fn run_up(
     )?;
     catalog
         .update(
-            &serde_json::json!({
-                "domain_id": dds.domain_id,
-                "schemas": schemas.len(),
-                "config": config_file.is_some(),
-            }),
+            &catalog_value(&catalog_types, &catalog_topics, &qos_profiles)?,
             catalog_clock.next()?,
         )
         .map_err(session_error)?;
+    let mut catalog_published = true;
 
     let subscriber_origin = moq_tokio::origin::spawn();
     let remote_consumer = subscriber_origin.consume();
@@ -816,6 +839,11 @@ async fn run_up(
         .connect(Url::parse(url.as_str()).map_err(session_error)?)
         .await
         .map_err(session_error)?;
+    publish_lease_snapshot(
+        &mut lease_producer,
+        &mut lease_clock,
+        command_bridge.lease(),
+    )?;
     println!(
         "moq-ros up connected {} domain={} schemas={}",
         url.redacted(),
@@ -825,12 +853,14 @@ async fn run_up(
 
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
     let (marker_tx, mut marker_rx) = tokio::sync::mpsc::channel(256);
+    let mut marker_subscribed = false;
     if let Ok(remote) = remote_consumer.request("ros", None).await {
         if let Ok(track) = remote.track("commands") {
             tokio::spawn(consume_command_track(track, command_tx));
         }
         if let Ok(track) = remote.track("bridge-origin") {
-            tokio::spawn(consume_bridge_origin_track(track, marker_tx));
+            tokio::spawn(consume_bridge_origin_track(track, marker_tx.clone()));
+            marker_subscribed = true;
         }
     }
     let mut ignored_bridge_writers = BTreeSet::<rustdds::GUID>::new();
@@ -855,6 +885,13 @@ async fn run_up(
     };
 
     loop {
+        if !marker_subscribed
+            && let Ok(remote) = remote_consumer.request("ros", None).await
+            && let Ok(track) = remote.track("bridge-origin")
+        {
+            tokio::spawn(consume_bridge_origin_track(track, marker_tx.clone()));
+            marker_subscribed = true;
+        }
         while let Ok((_, writer)) = marker_rx.try_recv() {
             ignored_bridge_writers.insert(writer);
         }
@@ -922,21 +959,14 @@ async fn run_up(
                 .broadcast()
                 .create_track(track_name.clone(), track_info())
                 .ok_or_else(|| CliError::Session("DDS topic track already exists".into()))?;
-            catalog_topics.push(serde_json::json!({
-                "topic": remote_name,
-                "type_name": type_name,
-                "type_hash": schema.type_hash,
-                "track": track_name,
-                "reliability": qos.reliability().map(|value| match value {
-                    rustdds::dds::qos::policy::Reliability::Reliable { .. } => "reliable",
-                    rustdds::dds::qos::policy::Reliability::BestEffort => "best_effort",
-                }),
-                "history_depth": 256,
-                "durability": qos.durability().map(|value| match value {
-                    rustdds::dds::qos::policy::Durability::TransientLocal => "transient_local",
-                    _ => "volatile",
-                }),
-            }));
+            let profile = qos_profile(&qos);
+            qos_profiles.insert(profile.clone());
+            catalog_topics.push(CatalogTopic {
+                name: remote_name.clone(),
+                type_name,
+                type_hash: schema.type_hash.clone(),
+                qos_profile: profile,
+            });
             live_topics.insert(
                 remote_name,
                 LiveTopic {
@@ -950,17 +980,19 @@ async fn run_up(
                 },
             );
         }
-        catalog
-            .update(
-                &serde_json::json!({
-                    "domain_id": dds.domain_id,
-                    "schemas": schemas.len(),
-                    "config": config_file.is_some(),
-                    "topics": catalog_topics,
-                }),
-                catalog_clock.next()?,
-            )
-            .map_err(session_error)?;
+        let catalog_document = catalog_value(&catalog_types, &catalog_topics, &qos_profiles)?;
+        // A relay cannot replay a group that was published before any remote
+        // subscriber existed.  Publish the first snapshot only after the
+        // catalog track reports demand, then publish subsequent graph changes.
+        let catalog_wanted = catalog.demand().wanted();
+        if !catalog_published && !catalog_wanted {
+            // Keep the rendezvous track announced while waiting for a join.
+        } else {
+            catalog
+                .update(&catalog_document, catalog_clock.next()?)
+                .map_err(session_error)?;
+            catalog_published = true;
+        }
 
         for live in live_topics.values_mut() {
             let transient_local = live.qos.durability()
@@ -1044,7 +1076,9 @@ async fn run_up(
         }
         tokio::select! {
             result = connection.closed() => {
-                result.map_err(session_error)?;
+                result.map_err(|error| {
+                    CliError::Session(format!("up connection closed: {error}"))
+                })?;
                 break;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
@@ -1074,20 +1108,6 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             let (dds, schemas, config_file) = load_runtime(config)?;
             let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
             let origin = moq_tokio::origin::spawn();
-            let marker_route = origin
-                .route("ros", moq_net::origin::RouteOptions::default())
-                .map_err(session_error)?;
-            let marker_info = moq_net::track::Info::default()
-                .with_timescale(moq_net::Timescale::MICRO)
-                .with_compression(moq_net::track::Compression::Deflate);
-            let marker_track = marker_route
-                .broadcast()
-                .create_track("bridge-origin", marker_info)
-                .ok_or_else(|| CliError::Session("bridge-origin track already exists".into()))?;
-            let marker = Arc::new(tokio::sync::Mutex::new((
-                marker_track,
-                MonotonicTimestamp::default(),
-            )));
             let subscriber_origin = origin.clone();
             let consumer = subscriber_origin.consume();
             let client = moq_tokio::connect::Config::default()
@@ -1099,6 +1119,24 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 .connect(Url::parse(url.as_str()).map_err(session_error)?)
                 .await
                 .map_err(session_error)?;
+            let broadcast = consumer
+                .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+                .await
+                .map_err(|error| {
+                    CliError::Session(format!("ros broadcast request failed: {error}"))
+                })?;
+            let catalog_track = broadcast.track("catalog").map_err(|error| {
+                CliError::Session(format!("ros catalog track is unavailable: {error}"))
+            })?;
+            let mut catalog_config = moq_json::snapshot::consumer::Config::default();
+            catalog_config.max_size = Some(MAX_CATALOG_BYTES);
+            let mut catalog_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
+                catalog_track,
+                catalog_config,
+            );
+            let mut marker: Option<
+                Arc<tokio::sync::Mutex<(moq_net::track::Producer, MonotonicTimestamp)>>,
+            > = None;
             println!(
                 "moq-ros join connected {} prefix={} domain={} schemas={}",
                 url.redacted(),
@@ -1106,72 +1144,94 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 dds.domain_id,
                 schemas.len()
             );
-            let broadcast = consumer.request("ros", None).await.map_err(session_error)?;
-            let catalog_track = broadcast.track("catalog").map_err(session_error)?;
-            let mut catalog_config = moq_json::snapshot::consumer::Config::default();
-            catalog_config.max_size = Some(8 * 1024 * 1024);
-            let mut catalog_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
-                catalog_track,
-                catalog_config,
-            );
             let publisher = rtps.create_publisher(&topic_qos()).map_err(session_error)?;
             let mut tasks = Vec::new();
             let mut seen_tracks = BTreeSet::new();
             loop {
                 tokio::select! {
                     snapshot = catalog_reader.next() => {
-                        let Some(snapshot) = snapshot.map_err(session_error)? else {
+                        let Some(snapshot) = snapshot.map_err(|error| {
+                            CliError::Session(format!("ros catalog snapshot failed: {error}"))
+                        })? else {
                             break;
                         };
                         let remote = decode_remote_catalog(snapshot.value)?;
+                        if marker.is_none() {
+                            // Keep the catalog subscription on the remote
+                            // route while it resolves.  The marker shares the
+                            // `ros` broadcast path, so announcing it first can
+                            // make a relay select this empty local route.
+                            let marker_route = origin
+                                .route(
+                                    moq_ros_dds::ros_bridge::broadcast_path(b""),
+                                    moq_net::origin::RouteOptions::default(),
+                                )
+                                .map_err(session_error)?;
+                            let marker_info = moq_net::track::Info::default()
+                                .with_timescale(moq_net::Timescale::MICRO)
+                                .with_max_age(None)
+                                .with_compression(moq_net::track::Compression::Deflate);
+                            let marker_track = marker_route
+                                .broadcast()
+                                .create_track("bridge-origin", marker_info)
+                                .ok_or_else(|| {
+                                    CliError::Session("bridge-origin track already exists".into())
+                                })?;
+                            marker = Some(Arc::new(tokio::sync::Mutex::new((
+                                marker_track,
+                                MonotonicTimestamp::default(),
+                            ))));
+                        }
+                        let marker = marker.as_ref().expect("marker route initialized");
                         for entry in remote.topics {
-                            if !seen_tracks.insert(entry.track.clone()) {
+                            let track_name = topic_track_name(&entry.name);
+                            if !seen_tracks.insert(track_name.clone()) {
                                 continue;
                             }
                             if config_file
                                 .as_ref()
-                                .is_some_and(|file| !file.allows_topic(&entry.topic))
+                                .is_some_and(|file| !file.allows_topic(&entry.name))
                             {
                                 continue;
                             }
-                            let Some(local_name) = local_topic_name(&prefix, &entry.topic) else {
-                                eprintln!("moq-ros: skipping invalid remote topic {:?}", entry.topic);
+                            let Some(local_name) = local_topic_name(&prefix, &entry.name) else {
+                                eprintln!("moq-ros: skipping invalid remote topic {:?}", entry.name);
                                 continue;
                             };
                             let Some(schema) = schemas.get(&entry.type_name) else {
                                 eprintln!(
                                     "moq-ros: skipping {} because {} is not installed locally",
-                                    entry.topic, entry.type_name
+                                    entry.name, entry.type_name
                                 );
                                 continue;
                             };
                             if schema.type_hash != entry.type_hash {
                                 eprintln!(
                                     "moq-ros: skipping {} because its RIHS01 hash does not match",
-                                    entry.topic
+                                    entry.name
                                 );
                                 continue;
                             }
                             let Some(dds_name) = dds_topic_name(&local_name) else {
                                 eprintln!(
                                     "moq-ros: skipping {} because its local DDS topic name is invalid",
-                                    entry.topic
+                                    entry.name
                                 );
                                 continue;
                             };
                             let Some(dds_type) = dds_type_name(&entry.type_name) else {
                                 eprintln!(
                                     "moq-ros: skipping {} because its ROS message type is invalid",
-                                    entry.topic
+                                    entry.name
                                 );
                                 continue;
                             };
-                            let remote_qos = remote_topic_qos(
-                                entry.durability.as_deref(),
-                                entry.reliability.as_deref(),
-                                entry.history_depth,
-                            );
-                            let track = broadcast.track(&entry.track).map_err(session_error)?;
+                            let (durability, reliability, history_depth) =
+                                parse_qos_profile(&entry.qos_profile);
+                            let remote_qos = remote_topic_qos(durability, reliability, history_depth);
+                            let track = broadcast.track(&track_name).map_err(|error| {
+                                CliError::Session(format!("topic track {track_name} is unavailable: {error}"))
+                            })?;
                             tasks.push(tokio::spawn(forward_remote_topic(
                                 rtps.clone(),
                                 publisher.clone(),
@@ -1184,7 +1244,9 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                         }
                     }
                     result = connection.closed() => {
-                        result.map_err(session_error)?;
+                        result.map_err(|error| {
+                            CliError::Session(format!("join connection closed: {error}"))
+                        })?;
                         break;
                     }
                 }

@@ -1,5 +1,6 @@
 //! Bounded schema discovery at the `$AMENT_PREFIX_PATH` boundary.
 
+use crate::catalog::{CatalogDefinition, CatalogType};
 use crate::ros_schema;
 use std::collections::BTreeMap;
 use std::env;
@@ -33,6 +34,7 @@ pub enum SchemaError {
         source: std::io::Error,
     },
     TooManyFiles,
+    TooManyCatalogTypes,
     TooLarge {
         path: PathBuf,
     },
@@ -50,6 +52,7 @@ impl fmt::Display for SchemaError {
             Self::InvalidTypeName => f.write_str("invalid ROS type name"),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::TooManyFiles => f.write_str("AMENT schema file limit exceeded"),
+            Self::TooManyCatalogTypes => f.write_str("ROS catalog type limit exceeded"),
             Self::TooLarge { path } => {
                 write!(f, "{} exceeds the schema size limit", path.display())
             }
@@ -101,17 +104,18 @@ impl SchemaCatalog {
         let definitions = files.clone();
         for (type_name, (source, definition)) in files {
             let references = references_for(&type_name, &definition, &definitions);
-            let hash = if source.extension().and_then(|value| value.to_str()) == Some("idl") {
-                ros_schema::hash_idl_text(&type_name, &definition, &references)
-            } else {
-                ros_schema::hash_msg_with_references_text(&type_name, &definition, &references)
-            };
+            let hash = hash_definition(&type_name, &source, &definition, &references);
             if !valid_type_hash(&hash) {
-                eprintln!(
-                    "moq-ros-dds: skipping {} because its RIHS01 hash could not be computed",
-                    source.display()
-                );
-                continue;
+                let valid_service_or_action =
+                    match source.extension().and_then(|value| value.to_str()) {
+                        Some("srv") => ros_schema::parse_srv_text(&type_name, &definition),
+                        Some("action") => ros_schema::parse_action_text(&type_name, &definition),
+                        _ => false,
+                    };
+                if valid_service_or_action {
+                    continue;
+                }
+                return Err(SchemaError::InvalidDefinition { path: source });
             }
             catalog.entries.insert(
                 type_name.clone(),
@@ -188,6 +192,52 @@ impl SchemaCatalog {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Materialize the proven RIHS01 TypeDescription documents for message
+    /// entries. Service and action wrapper definitions remain represented by
+    /// their topic hashes and can be added when their wire tracks are enabled.
+    pub fn catalog_types(&self) -> Result<Vec<CatalogType>, SchemaError> {
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut types = Vec::new();
+        for entry in self.entries.values() {
+            if !entry.type_name.contains("/msg/") {
+                continue;
+            }
+            if types.len() >= crate::catalog::MAX_CATALOG_ENTRIES {
+                return Err(SchemaError::TooManyCatalogTypes);
+            }
+            let references = references_for(&entry.type_name, &entry.definition, &definitions);
+            let text = ros_schema::canonical_json_with_references_text(
+                &entry.type_name,
+                &entry.definition,
+                &references,
+            );
+            if text.is_empty() {
+                return Err(SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                });
+            }
+            let definition: CatalogDefinition =
+                serde_json::from_str(&text).map_err(|_| SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                })?;
+            types.push(CatalogType {
+                type_name: entry.type_name.clone(),
+                type_hash: entry.type_hash.clone(),
+                definition,
+            });
+        }
+        Ok(types)
+    }
 }
 
 fn collect_files(
@@ -214,7 +264,7 @@ fn collect_files(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if matches!(
                     entry_path.extension().and_then(|value| value.to_str()),
-                    Some("msg" | "idl")
+                    Some("msg" | "srv" | "action" | "idl")
                 ) {
                     eprintln!(
                         "moq-ros-dds: skipping dangling schema link {}",
@@ -239,7 +289,7 @@ fn collect_files(
         }
         if !matches!(
             entry_path.extension().and_then(|value| value.to_str()),
-            Some("msg" | "idl")
+            Some("msg" | "srv" | "action" | "idl")
         ) {
             continue;
         }
@@ -361,14 +411,29 @@ fn validate_type_name(type_name: &str) -> Result<(), SchemaError> {
 fn type_name_for_path(path: &Path) -> Option<String> {
     let file = path.file_stem()?.to_str()?;
     let parent = path.parent()?;
-    let kind = parent.file_name()?.to_str()?;
-    if !matches!(kind, "msg" | "idl") {
+    let parent_kind = parent.file_name()?.to_str()?;
+    let extension = path.extension()?.to_str()?;
+    let kind = match parent_kind {
+        "msg" | "srv" | "action" => parent_kind,
+        "idl" if extension == "idl" => "msg",
+        _ => return None,
+    };
+    if !matches!(extension, "msg" | "srv" | "action" | "idl") {
         return None;
     }
     let package = parent.parent()?.file_name()?.to_str()?;
     let type_name = format!("{package}/{kind}/{file}");
     validate_type_name(&type_name).ok()?;
     Some(type_name)
+}
+
+fn hash_definition(type_name: &str, source: &Path, definition: &str, references: &str) -> String {
+    match source.extension().and_then(|value| value.to_str()) {
+        Some("srv") => ros_schema::hash_srv_text(type_name, definition, references),
+        Some("action") => ros_schema::hash_action_text(type_name, definition, references),
+        Some("idl") => ros_schema::hash_idl_text(type_name, definition, references),
+        _ => ros_schema::hash_msg_with_references_text(type_name, definition, references),
+    }
 }
 
 #[cfg(test)]
@@ -426,5 +491,13 @@ mod tests {
         assert!(references.contains("geometry_msgs/msg/Transform\n"));
         assert!(references.contains("geometry_msgs/msg/Vector3"));
         assert!(!references.contains("tf2_msgs/msg/Transform"));
+    }
+
+    #[test]
+    fn parses_service_definition() {
+        assert!(ros_schema::parse_srv_text(
+            "std_srvs/srv/SetBool",
+            "bool data # e.g. for hardware enabling / disabling\n---\nbool success\nstring message\n",
+        ));
     }
 }

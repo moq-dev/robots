@@ -1615,8 +1615,11 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "moq-net",
+ "moq-ros-rattle",
  "moq-tokio",
  "rustdds",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
