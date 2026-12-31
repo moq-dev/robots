@@ -959,16 +959,17 @@ async fn run_up(
                 | moq_net::announce::Event::Absent(announce) => announce.prefix.as_str().to_owned(),
                 _ => continue,
             };
-            if command_route(&prefix) && matches!(event, moq_net::announce::Event::Present(_)) {
-                if command_paths.insert(prefix.clone()) {
-                    let done = command_done_tx.clone();
-                    let consumer = remote_consumer.clone();
-                    let sender = command_tx.clone();
-                    tokio::spawn(async move {
-                        let path = consume_command_path(consumer, prefix, sender).await;
-                        let _ = done.send(path).await;
-                    });
-                }
+            if command_route(&prefix)
+                && matches!(event, moq_net::announce::Event::Present(_))
+                && command_paths.insert(prefix.clone())
+            {
+                let done = command_done_tx.clone();
+                let consumer = remote_consumer.clone();
+                let sender = command_tx.clone();
+                tokio::spawn(async move {
+                    let path = consume_command_path(consumer, prefix, sender).await;
+                    let _ = done.send(path).await;
+                });
             }
         }
         while let Ok(command) = command_rx.try_recv() {
