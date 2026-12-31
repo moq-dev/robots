@@ -16,7 +16,7 @@ Path builders use bounded, single-pass percent encoding and fallible `String` al
 | QoS classes preserve control priorities and latched reliability. | **Tested** by generated Rust and WASM policy tests. |
 | Policy overrides preserve the latched-snapshot safety boundary, reliable forcing, and deny behavior. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM policy tests. |
 | Removing a writer is monotonically non-increasing in writer, frame, and byte counts. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM snapshot tests. |
-| Lease epoch, rank ceiling, verified-rank dead-man fencing, optional epoch fences, E-stop clear gate, timeout fencing, and zero-twist ownership-loss signals are deterministic. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM transition tests. |
+| Lease epoch, rank ceiling, verified-rank dead-man fencing, optional epoch fences, E-stop clear gate, timeout fencing, and zero-twist ownership-loss signals are deterministic. Callers retain the returned state whenever `state_changed` is true, including rejected timeout claims. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM transition tests. |
 | Dead-man and latched E-stop admission gates reject unsafe commands. | **Proven** by MIR postconditions and **tested** by randomized Rust/WASM transition sequences. |
 | Transition helpers preserve lease target fields and accepted claims clamp rank to the verified ceiling. | **Proven** by MIR postconditions. |
 | Path parsing recursion and all public state transitions remain bounded and panic-free. | **Proven** by MIR termination and panic-freedom checks, with safety behavior **tested** using Rust/WASM parity and randomized host-side sequences. |
