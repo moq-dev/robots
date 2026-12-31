@@ -8,6 +8,8 @@ exports = [
   "ros_schema::catalog::catalog_round_trip_text",
   "ros_schema::catalog::catalog_encode_text",
   "ros_schema::catalog::catalog_decode_text",
+  "ros_schema::catalog::catalog_encode_full_text",
+  "ros_schema::catalog::catalog_decode_full_text",
   "ros_schema::catalog::catalog_round_trip_multi_text",
   "ros_schema::catalog::catalog_round_trip_with_references_text",
   "ros_schema::catalog::catalog_round_trip_populated_text",

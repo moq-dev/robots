@@ -3,8 +3,8 @@ use ros_schema::{
     catalog_round_trip_populated_text, catalog_round_trip_text,
     catalog_round_trip_with_references_text, hash_action_text, hash_canonical_text, hash_msg_text,
     hash_msg_with_references_text, hash_srv_text, json_schema_with_references_text,
-    parse_action_text, parse_action_wrappers_text, parse_idl_text, parse_srv_text,
-    parse_srv_wrappers_text,
+    parse_action_text, parse_action_wrappers_text, parse_idl_text, parse_msg_text,
+    parse_srv_text, parse_srv_wrappers_text,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -189,7 +189,7 @@ fn parser_matches_char_empty_defaults_and_bounded_strings() {
         "RIHS01_8a765f66778c8ff7c8ab94afcc590a2ed5325a1d9a076ffff38fbce36f458684"
     );
     let bounded = canonical_json_msg("example/msg/Bounded", "string<=10[<=5] names\n");
-    assert!(bounded.contains("\"type_id\": 117"));
+    assert!(bounded.contains("\"type_id\": 116"));
     assert!(bounded.contains("\"capacity\": 5"));
     assert!(bounded.contains("\"string_capacity\": 10"));
     assert!(hash_msg_text("example/msg/Bounded", "string<=10 name\n").starts_with("RIHS01_"));
@@ -249,6 +249,38 @@ fn official_package_corpus_and_humble_negative_control() {
     let humble =
         include_str!("../rattle/ros_schema/fixtures/humble/canonical/sensor_msgs_Range.json");
     assert_ne!(hash_canonical_text(jazzy), hash_canonical_text(humble));
+    assert!(parse_msg_text(
+        "sensor_msgs/msg/Range",
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/sensor_msgs/msg/Range.msg")
+    ));
+    assert!(parse_msg_text(
+        "sensor_msgs/msg/Range",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/Range.msg")
+    ));
+}
+
+#[test]
+fn official_action_source_hash_matches_jazzy_fixture() {
+    let action = include_str!(
+        "../rattle/ros_schema/fixtures/jazzy/official/tf2_msgs/action/LookupTransform.action"
+    );
+    let references = format!(
+        "builtin_interfaces/msg/Duration\n{}\n===\nbuiltin_interfaces/msg/Time\n{}\n===\ngeometry_msgs/msg/Quaternion\n{}\n===\ngeometry_msgs/msg/Transform\n{}\n===\ngeometry_msgs/msg/TransformStamped\n{}\n===\ngeometry_msgs/msg/Vector3\n{}\n===\nservice_msgs/msg/ServiceEventInfo\n{}\n===\nstd_msgs/msg/Header\n{}\n===\ntf2_msgs/msg/TF2Error\n{}\n===\nunique_identifier_msgs/msg/UUID\n{}",
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Duration.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Time.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Quaternion.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Transform.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/TransformStamped.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Vector3.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/service_msgs/msg/ServiceEventInfo.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/std_msgs/msg/Header.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/tf2_msgs/msg/TF2Error.msg"),
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/unique_identifier_msgs/msg/UUID.msg"),
+    );
+    assert_eq!(
+        hash_action_text("tf2_msgs/action/LookupTransform", action, &references),
+        "RIHS01_0b8adf6bc0b5958879e3265b41a457e03558fe523890a81252c70eba97a82c5d"
+    );
 }
 
 #[test]
@@ -304,6 +336,16 @@ fn catalog_round_trip_is_canonical() {
     assert!(!ros_schema::catalog_decode_text(
         "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
     ));
+    assert!(!ros_schema::catalog_decode_text(
+        "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\": {\"type_name\": oops, \"fields\": []}, \"referenced_type_descriptions\": []}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
+    ));
+    assert!(!ros_schema::catalog_decode_text(
+        "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\": {\"type_name\": \"x\", \"fields\": [{\"name\": \"x\", \"type\": {\"type_id\": 17, \"capacity\": 0, \"string_capacity\": 0, \"nested_type_name\": \"\"}}]}, \"referenced_type_descriptions\": []}}],\"topics\":[{\"name\":\"n\",\"type_name\":\"x\",\"type_hash\":\"h\",\"qos_profile\":\"reliable\",\"extra\":\"x\"}],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
+    ));
+    let full_catalog = "{\"version\":3,\"types\":[],\"topics\":[{\"name\":\"/cam\",\"type_name\":\"sensor_msgs/msg/Image\",\"type_hash\":\"RIHS01_x\",\"qos_profile\":\"reliable\"}],\"services\":[{\"name\":\"/svc\",\"request_type\":\"std_srvs/srv/SetBool_Request\",\"response_type\":\"std_srvs/srv/SetBool_Response\",\"request_hash\":\"RIHS01_r\",\"response_hash\":\"RIHS01_s\"}],\"actions\":[{\"name\":\"/act\",\"goal_type\":\"example/action/DoThing_Goal\",\"result_type\":\"example/action/DoThing_Result\",\"feedback_type\":\"example/action/DoThing_Feedback\",\"goal_hash\":\"RIHS01_g\",\"result_hash\":\"RIHS01_r\",\"feedback_hash\":\"RIHS01_f\"}],\"cameras\":[{\"name\":\"cam\",\"track\":\"/cam.hang\",\"codec\":\"h264\",\"width\":640,\"height\":480}],\"qos_profiles\":[\"reliable\"]}";
+    let canonical = ros_schema::catalog_encode_full_text(full_catalog);
+    assert!(canonical.contains("\"topics\":[{\"name\":\"/cam\""));
+    assert_eq!(ros_schema::catalog_decode_full_text(full_catalog), canonical);
 }
 
 #[test]
@@ -356,7 +398,7 @@ fn service_and_action_dividers_are_structural() {
     ));
     assert!(parse_idl_text(
         "example/msg/Idl",
-        "module example { struct Idl { unsigned long count; octet bytes[4]; sequence<double> values; }; };"
+        "// struct in a comment\nmodule example { struct Idl { unsigned long count; octet bytes[4]; sequence<double> values; sequence<unsigned long> more; }; };"
     ));
     assert!(parse_idl_text(
         "example/msg/IdlBounded",
@@ -367,14 +409,27 @@ fn service_and_action_dividers_are_structural() {
         "module sensor_msgs { module msg { typedef double double__36[36]; @verbatim(language=\"comment\") struct Image { sequence<uint8> data; sequence<string> labels; double__36 covariance; }; }; };"
     ));
     assert!(parse_idl_text(
+        "unique_identifier_msgs/msg/UUID",
+        "// struct before the declaration\nmodule unique_identifier_msgs { module msg { typedef uint8 uint8__16[16]; struct UUID { uint8__16 uuid; }; }; };"
+    ));
+    assert!(parse_idl_text(
         "example/msg/IdlExtra",
         "/* leading */ module example { typedef double Covariance[9]; @verbatim(language=\"comment;with:semicolon\") struct IdlExtra { @key boolean enabled; sequence<boolean> flags; Covariance covariance; // trailing\n }; };"
     ));
     assert!(ros_schema::hash_idl_text(
         "example/msg/IdlExtra",
-        "module example { typedef double Covariance[9]; struct IdlExtra { sequence<boolean> flags; Covariance covariance; }; };"
+        "module example { typedef double Covariance[9]; struct IdlExtra { sequence<boolean> flags; Covariance covariance; }; };",
+        ""
     )
     .starts_with("RIHS01_"));
+    assert_eq!(
+        ros_schema::hash_idl_text(
+            "example/msg/Root",
+            "module example { struct Root { geometry_msgs::msg::Point point; }; };",
+            "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n"
+        ),
+        "RIHS01_84ae195686f09abe8bd1c40370d6c2cd7ee72477ef84ea188b1b5305affb4fed"
+    );
 }
 
 #[test]

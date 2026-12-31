@@ -28,5 +28,27 @@ api.arena(() => {
 		),
 		true,
 	);
+	assert.equal(
+		ros.parse_idl_text(
+			encode("example/msg/Idl"),
+			encode("module example { struct Idl { sequence<unsigned long> values; }; };"),
+		),
+		true,
+	);
+	const idlReferences = "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n";
+	assert.equal(
+		text(
+			ros.hash_idl_text(
+				encode("example/msg/Root"),
+				encode("module example { struct Root { geometry_msgs::msg::Point point; }; };"),
+				encode(idlReferences),
+			),
+		),
+		"RIHS01_84ae195686f09abe8bd1c40370d6c2cd7ee72477ef84ea188b1b5305affb4fed",
+	);
+	const fullCatalog =
+		'{"version":3,"types":[],"topics":[{"name":"/cam","type_name":"sensor_msgs/msg/Image","type_hash":"RIHS01_x","qos_profile":"reliable"}],"services":[{"name":"/svc","request_type":"std_srvs/srv/SetBool_Request","response_type":"std_srvs/srv/SetBool_Response","request_hash":"RIHS01_r","response_hash":"RIHS01_s"}],"actions":[{"name":"/act","goal_type":"example/action/DoThing_Goal","result_type":"example/action/DoThing_Result","feedback_type":"example/action/DoThing_Feedback","goal_hash":"RIHS01_g","result_hash":"RIHS01_r","feedback_hash":"RIHS01_f"}],"cameras":[{"name":"cam","track":"/cam.hang","codec":"h264","width":640,"height":480}],"qos_profiles":["reliable"]}';
+	assert.equal(text(ros.catalog_encode_full_text(encode(fullCatalog))), fullCatalog);
+	assert.equal(text(ros.catalog_decode_full_text(encode(fullCatalog))), fullCatalog);
 });
 console.log("ros_schema wasm32 parity passed");

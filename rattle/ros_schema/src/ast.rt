@@ -104,7 +104,7 @@ pub fn parse_type(value: &str) -> Result<FieldType, ParseError> {
     } else { (base_with_bound, 0usize, "") };
     let primitive = primitive_id(base);
     let (name, type_id, nested) = if let Some(mut id) = primitive {
-        if !string_bound_text.is_empty() { id = id.checked_add(4).ok_or(ParseError::InvalidBound)?; }
+        if !string_bound_text.is_empty() { id = if base == "string" { 20 } else { 22 }; }
         (copy_string(base).ok_or(ParseError::OutOfMemory)?, id, String::new())
     } else {
         let nested = normalize_nested(base).ok_or(ParseError::InvalidType)?;
@@ -222,18 +222,29 @@ fn normalize_idl_name(value: &str) -> Option<String> {
 
 fn compact_idl_line(value: &str) -> Option<String> {
     let mut out = String::new();
-    let mut join = false;
     for token in value.split_whitespace() {
-        let punctuation = token == "<" || token == ">" || token == "," || token == "[" || token == "]" || token == "::" || token.starts_with("<") || token.starts_with(",") || token.starts_with(">") || token.starts_with("]") || token.ends_with("<") || token.ends_with(",") || token.ends_with("[") || token.ends_with("::");
-        if !out.is_empty() && !join && !punctuation { out.try_push(' ').ok()?; }
+        // Keep spaces in multi-word primitive names, while joining punctuation
+        // and the words inside a `sequence<...>` declaration.
+        let no_space_before = token.starts_with('<') || token.starts_with('>') || token.starts_with(',') || token.starts_with(']') || token == "::";
+        let no_space_after = out.ends_with('<') || out.ends_with('>') && token.starts_with(',') || out.ends_with(',') || out.ends_with('[') || out.ends_with("::");
+        let sequence_inner = out.starts_with("sequence<") && !out.contains('>');
+        if !out.is_empty() && !no_space_before && !no_space_after && !sequence_inner { out.try_push(' ').ok()?; }
         if out.try_push_str(token).is_err() { return None; }
-        join = punctuation;
     }
     Some(out)
 }
 
 fn idl_scalar_type(value: &str) -> Option<&'static str> {
-    match value { "boolean" => Some("bool"), "octet" => Some("byte"), "char" => Some("char"), "wchar" => Some("wchar"), "short" => Some("int16"), "unsigned short" => Some("uint16"), "long" => Some("int32"), "unsigned long" => Some("uint32"), "long long" => Some("int64"), "unsigned long long" => Some("uint64"), "float" => Some("float32"), "double" => Some("float64"), "string" => Some("string"), "wstring" => Some("wstring"), _ => None }
+    match value {
+        "boolean" | "bool" => Some("bool"), "octet" | "byte" => Some("byte"),
+        "char" => Some("char"), "wchar" => Some("wchar"), "short" | "int16" => Some("int16"),
+        "unsigned short" | "uint16" => Some("uint16"), "long" | "int32" => Some("int32"),
+        "unsigned long" | "uint32" => Some("uint32"), "long long" | "int64" => Some("int64"),
+        "unsigned long long" | "uint64" => Some("uint64"), "int8" => Some("int8"),
+        "uint8" => Some("uint8"), "float" | "float32" => Some("float32"),
+        "double" | "float64" => Some("float64"), "string" => Some("string"),
+        "wstring" => Some("wstring"), _ => None,
+    }
 }
 
 fn idl_alias_type(value: &str) -> Option<String> {
@@ -303,9 +314,13 @@ fn idl_alias_from_prefix(prefix: &str, name: &str) -> Option<String> {
         let alias_name = alias.split_once('[').map(|value| value.0).unwrap_or(alias);
         if alias_name != name { continue; }
         let alias_bound = match alias.split_once('[') { Some((_, suffix)) => match suffix.strip_suffix(']') { Some(value) => value, None => continue }, None => "" };
-        let scalar = match idl_scalar_type(base.trim()) { Some(value) => value, None => continue };
         let mut value = String::new();
-        if value.try_push_str(scalar).is_err() { return None; }
+        if let Some(scalar) = idl_scalar_type(base.trim()) {
+            if value.try_push_str(scalar).is_err() { return None; }
+        } else {
+            let nested = normalize_idl_name(base.trim())?;
+            if value.try_push_str(&nested).is_err() { return None; }
+        }
         if alias_bound.is_empty() { return Some(value); }
         if parse_usize(alias_bound).is_none() || value.try_push('[').is_err() || value.try_push_str(alias_bound).is_err() || value.try_push(']').is_err() { return None; }
         return Some(value);
@@ -505,7 +520,7 @@ pub fn parse_action_text(type_name: &str, input: &str) -> bool { parse_action(ty
 /// Comments, module wrappers, and annotations are ignored at this boundary.
 pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
     if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
-    let (prefix, after_struct) = input.split_once("struct").ok_or(ParseError::InvalidType)?;
+    let (prefix, after_struct) = input.rsplit_once("struct ").ok_or(ParseError::InvalidType)?;
     let after_open = after_struct.split_once('{').ok_or(ParseError::InvalidType)?.1;
     let body = after_open.split_once('}').ok_or(ParseError::InvalidType)?.0;
     let mut msg = Vec::new();
@@ -539,7 +554,7 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
         } else if first.starts_with("sequence<") {
             let inner = first.strip_prefix("sequence<").and_then(|value| value.strip_suffix('>')).ok_or(ParseError::InvalidType)?;
             let (inner, bound) = if let Some((inner, bound)) = inner.split_once(',') { (inner, Some(bound)) } else { (inner, None) };
-            let base = match inner { "boolean" => "bool", "double" => "float64", "float" => "float32", "long" => "int32", "unsigned long" => "uint32", "octet" => "byte", "uint8" => "uint8", "int32" => "int32", "string" => "string", _ => { let nested = normalize_idl_name(inner).ok_or(ParseError::InvalidType)?; let mut value = String::new(); if value.try_push_str(&nested).is_err() { return Err(ParseError::OutOfMemory); } if let Some(bound) = bound { if parse_usize(bound.trim()).is_none() || value.try_push_str("[<=").is_err() || value.try_push_str(bound.trim()).is_err() || value.try_push(']').is_err() { return Err(ParseError::InvalidBound); } } else if value.try_push_str("[]").is_err() { return Err(ParseError::OutOfMemory); } let name = words.next().ok_or(ParseError::MissingName)?; if words.next().is_some() { return Err(ParseError::InvalidType); } if !valid_identifier(name) { return Err(ParseError::InvalidIdentifier); } if !push_bytes(&mut msg, value.as_bytes()) || !push_bytes(&mut msg, b" ") || !push_bytes(&mut msg, name.as_bytes()) || !push_bytes(&mut msg, b"\n") { return Err(ParseError::OutOfMemory); } continue; } };
+            let base = match inner.trim() { "boolean" | "bool" => "bool", "double" | "float64" => "float64", "float" | "float32" => "float32", "long" | "int32" => "int32", "unsigned long" | "unsignedlong" | "uint32" => "uint32", "long long" | "longlong" | "int64" => "int64", "unsigned long long" | "unsignedlonglong" | "uint64" => "uint64", "short" | "int16" => "int16", "unsigned short" | "unsignedshort" | "uint16" => "uint16", "int8" => "int8", "uint8" => "uint8", "octet" | "byte" => "byte", "string" => "string", _ => { let nested = normalize_idl_name(inner.trim()).ok_or(ParseError::InvalidType)?; let mut value = String::new(); if value.try_push_str(&nested).is_err() { return Err(ParseError::OutOfMemory); } if let Some(bound) = bound { if parse_usize(bound.trim()).is_none() || value.try_push_str("[<=").is_err() || value.try_push_str(bound.trim()).is_err() || value.try_push(']').is_err() { return Err(ParseError::InvalidBound); } } else if value.try_push_str("[]").is_err() { return Err(ParseError::OutOfMemory); } let name = words.next().ok_or(ParseError::MissingName)?; if words.next().is_some() { return Err(ParseError::InvalidType); } if !valid_identifier(name) { return Err(ParseError::InvalidIdentifier); } if !push_bytes(&mut msg, value.as_bytes()) || !push_bytes(&mut msg, b" ") || !push_bytes(&mut msg, name.as_bytes()) || !push_bytes(&mut msg, b"\n") { return Err(ParseError::OutOfMemory); } continue; } };
             let ros_type = if let Some(bound) = bound {
                 if parse_usize(bound.trim()).is_none() { return Err(ParseError::InvalidBound); }
                 let mut value = String::new();
@@ -581,8 +596,19 @@ pub fn parse_idl_text(type_name: &str, input: &str) -> bool { parse_idl(type_nam
 
 pub fn parse_msg_text(type_name: &str, input: &str) -> bool { parse_msg(type_name, input).is_ok() }
 
-pub fn hash_idl_text(type_name: &str, input: &str) -> String {
-    match parse_idl(type_name, input) { Ok(value) => crate::rihs01::hash(&value), Err(_) => String::new() }
+pub fn hash_idl_text(type_name: &str, input: &str, references_text: &str) -> String {
+    if references_text.len() > crate::rihs01::MAX_HASH_BYTES { return String::new(); }
+    let message = match parse_idl(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    let mut references = Vec::new();
+    if !references_text.is_empty() {
+        for record in references_text.split("\n===\n") {
+            if references.len() >= crate::rihs01::MAX_REFERENCES { return String::new(); }
+            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
+            let reference = match parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
+            if references.try_push(reference).is_err() { return String::new(); }
+        }
+    }
+    crate::rihs01::hash_with_references(&message, &references)
 }
 
 fn main() {}

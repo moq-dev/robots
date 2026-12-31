@@ -4,7 +4,7 @@
 | Claim | How we know |
 |---|---|
 | [`sha256`](src/lib.rt) and its `initial`, `compress` and `bytes` functions return the values in [their specification](specs/Lib.antt) | **Proven** by Rattle, about their 64-bit MIR |
-| [`sha256_borrowed`](src/lib.rt) returns the same FIPS 180-4 digest without heap allocation | **Proven** by Rattle's loop, bounds, and hashing contracts |
+| [`sha256_borrowed`](src/lib.rt) stays within its fixed block, loop, and indexing bounds without heap allocation | **Proven** by Rattle's loop and bounds contracts; digest parity is covered by the Rust and WASM tests |
 <!-- /proven -->
 
 `sha256` takes ownership of the message and pads it in place. To process whole blocks, start with `initial()`, pass the state and a borrowed 64-byte block to `compress` for each block, then call `bytes` to serialize the state. Callers using these three functions supply the padding and the original message length themselves.

@@ -175,11 +175,12 @@ fn append_u32(out: &mut String, value: u32) -> bool {
 }
 
 fn valid_definition(value: &str) -> bool {
-    value.starts_with("{\"type_description\": {\"type_name\": ") &&
+    value.starts_with("{\"type_description\": {\"type_name\": \"") &&
         value.contains(", \"fields\": [") &&
         value.contains("}, \"referenced_type_descriptions\": [") &&
-        value.ends_with("]}")
+        value.ends_with("]}") && split_objects(value).is_some()
 }
+
 
 fn hex_value(value: char) -> Option<u32> {
     match value { '0'..='9' => Some((value as u32) - ('0' as u32)), 'a'..='f' => Some((value as u32) - ('a' as u32) + 10), 'A'..='F' => Some((value as u32) - ('A' as u32) + 10), _ => None }
@@ -199,6 +200,7 @@ fn json_unescape(value: &str) -> Option<String> {
             escaped = false;
             match character { '"' => out.try_push('"').ok()?, '\\' => out.try_push('\\').ok()?, '/' => out.try_push('/').ok()?, 'b' => out.try_push('\u{8}').ok()?, 'f' => out.try_push('\u{c}').ok()?, 'n' => out.try_push('\n').ok()?, 'r' => out.try_push('\r').ok()?, 't' => out.try_push('\t').ok()?, 'u' => { unicode_digits = 4; unicode_value = 0; }, _ => return None }
         } else if character == '\\' { escaped = true; }
+        else if character == '"' { return None; }
         else { out.try_push(character).ok()?; }
     }
     if escaped || unicode_digits != 0 { return None; }
@@ -280,7 +282,7 @@ fn split_objects(value: &str) -> Option<Vec<String>> {
 
 /// Encode the versioned one-type catalog in its canonical JSON form.
 pub fn encode(value: &Catalog) -> String {
-    if value.types.is_empty() || value.types.len() > MAX_CATALOG_ENTRIES { return String::new(); }
+    if value.types.len() > MAX_CATALOG_ENTRIES || value.topics.len() > MAX_CATALOG_ENTRIES || value.services.len() > MAX_CATALOG_ENTRIES || value.actions.len() > MAX_CATALOG_ENTRIES || value.cameras.len() > MAX_CATALOG_ENTRIES || value.qos_profiles.len() > MAX_CATALOG_ENTRIES { return String::new(); }
     let mut out = String::new();
     if !append(&mut out, "{\"version\":") || !append_u32(&mut out, value.version as u32) || !append(&mut out, ",\"types\":[") { return String::new(); }
     for (index, item) in value.types.iter().enumerate() {
@@ -339,7 +341,6 @@ pub fn decode(value: &str) -> Option<Catalog> {
             types.try_push(CatalogType { type_name: json_unescape(type_name)?, type_hash: json_unescape(type_hash)?, definition: copy(definition)? }).ok()?;
         }
     }
-    if types.is_empty() { return None; }
     let tail = tail.strip_suffix("]}")?;
     let (topics_text, tail) = tail.split_once("],\"services\":[")?;
     let (services_text, tail) = tail.split_once("],\"actions\":[")?;
@@ -353,6 +354,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
         let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
         let (type_hash, qos) = item.split_once("\",\"qos_profile\":\"")?;
         let qos = qos.strip_suffix("}").unwrap_or(qos).strip_suffix('"')?;
+        if qos.contains("\",\"") { return None; }
         topics.try_push(CatalogTopic { name: json_unescape(name)?, type_name: json_unescape(type_name)?, type_hash: json_unescape(type_hash)?, qos_profile: json_unescape(qos)? }).ok()?;
     }
     let mut services = Vec::new();
@@ -364,6 +366,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
         let (response_type, item) = item.split_once("\",\"request_hash\":\"")?;
         let (request_hash, item) = item.split_once("\",\"response_hash\":\"")?;
         let response_hash = item.strip_suffix("}").unwrap_or(item).strip_suffix('"')?;
+        if response_hash.contains("\",\"") { return None; }
         services.try_push(CatalogService { name: json_unescape(name)?, request_type: json_unescape(request_type)?, response_type: json_unescape(response_type)?, request_hash: json_unescape(request_hash)?, response_hash: json_unescape(response_hash)? }).ok()?;
     }
     let mut actions = Vec::new();
@@ -377,6 +380,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
         let (goal_hash, item) = item.split_once("\",\"result_hash\":\"")?;
         let (result_hash, item) = item.split_once("\",\"feedback_hash\":\"")?;
         let feedback_hash = item.strip_suffix("}").unwrap_or(item).strip_suffix('"')?;
+        if feedback_hash.contains("\",\"") { return None; }
         actions.try_push(CatalogAction { name: json_unescape(name)?, goal_type: json_unescape(goal_type)?, result_type: json_unescape(result_type)?, feedback_type: json_unescape(feedback_type)?, goal_hash: json_unescape(goal_hash)?, result_hash: json_unescape(result_hash)?, feedback_hash: json_unescape(feedback_hash)? }).ok()?;
     }
     let mut cameras = Vec::new();
@@ -416,6 +420,19 @@ pub fn catalog_encode_text(type_name: &str, input: &str, version: u16) -> String
 }
 
 pub fn catalog_decode_text(value: &str) -> bool { decode(value).is_some() }
+
+/// Canonicalize a complete catalog document at the text boundary. The input
+/// contains every catalog section, including empty sections, and the result
+/// preserves all decoded entries in the canonical field order.
+pub fn catalog_encode_full_text(value: &str) -> String {
+    match decode(value) { Some(value) => encode(&value), None => String::new() }
+}
+
+/// Decode a complete catalog document and return its canonical data rather
+/// than only a validity bit.
+pub fn catalog_decode_full_text(value: &str) -> String {
+    catalog_encode_full_text(value)
+}
 
 pub fn catalog_round_trip_multi_text(type_name: &str, input: &str, second_type_name: &str, second_input: &str, version: u16) -> bool {
     let first = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
