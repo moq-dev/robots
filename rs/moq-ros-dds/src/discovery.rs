@@ -3,7 +3,7 @@
 use std::fmt;
 
 /// ROS 2 service endpoint names as they appear in the RTPS graph.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ServiceEndpointKind {
     Request,
     Reply,
@@ -18,7 +18,7 @@ pub struct ServiceEndpoint {
 }
 
 /// ROS 2 action endpoint names as they appear in the RTPS graph.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ActionEndpointKind {
     SendGoal,
     GetResult,

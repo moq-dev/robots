@@ -19,6 +19,7 @@ pub const MAX_RPC_PATH_BYTES: usize = 4096;
 pub const MAX_RPC_ACCEPTED_INCARNATIONS: usize = 1024;
 pub const MAX_RPC_CONCURRENCY: usize = 64;
 pub const MAX_RPC_FRAMES_PER_CALL: usize = 4096;
+const RPC_RESPONSE_LINGER: std::time::Duration = std::time::Duration::from_millis(250);
 const MAGIC: &[u8; 4] = b"MRPC";
 const VERSION: u8 = 1;
 
@@ -406,7 +407,16 @@ impl ReplayGuard {
         if !self.high_water.contains_key(identity)
             && self.high_water.len() >= MAX_RPC_ACCEPTED_INCARNATIONS
         {
-            return Err(RpcError::Busy);
+            let Some((evicted, _)) = self
+                .high_water
+                .iter()
+                .min_by_key(|(_, value)| *value)
+                .map(|(identity, value)| (identity.clone(), *value))
+            else {
+                return Err(RpcError::Busy);
+            };
+            self.high_water.remove(&evicted);
+            self.accepted.retain(|(known, _)| known != &evicted);
         }
         if let Some(previous) = self.high_water.insert(identity.to_owned(), incarnation) {
             self.accepted.remove(&(identity.to_owned(), previous));
@@ -1122,6 +1132,32 @@ async fn read_socket_frames_with_incarnation(
     Ok(frames)
 }
 
+async fn read_socket_first_frame_with_incarnation(
+    track: moq_net::track::Consumer,
+) -> Result<(u64, RpcFrame), RpcError> {
+    let subscription = track
+        .subscribe(moq_net::track::Subscription::default())
+        .await
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let mut ordered = subscription.ordered();
+    let Some(mut group) = ordered
+        .next_group()
+        .await
+        .map_err(|error| RpcError::Transport(error.to_string()))?
+    else {
+        return Err(RpcError::Closed);
+    };
+    let Some(frame) = group
+        .read_frame()
+        .await
+        .map_err(|error| RpcError::Transport(error.to_string()))?
+    else {
+        return Err(RpcError::Closed);
+    };
+    decode_socket_payload(&frame.payload)
+        .or_else(|_| RpcFrame::decode(&frame.payload).map(|frame| (0, frame)))
+}
+
 /// One relay-backed moq-socket call. The request lives on the hidden client
 /// callback and the server publishes its response beneath the same callback.
 /// This is a reliable framed stream and preserves the callback identity
@@ -1163,9 +1199,9 @@ pub async fn relay_call(
     let mut following = consumer
         .follow(response_path, None)
         .map_err(|error| RpcError::Transport(error.to_string()))?;
-    let response = following
-        .available()
+    let response = tokio::time::timeout(std::time::Duration::from_secs(15), following.available())
         .await
+        .map_err(|_| RpcError::Transport("RPC response timed out".into()))?
         .map_err(|error| RpcError::Transport(error.to_string()))?
         .ok_or(RpcError::Closed)?;
     read_socket_frames(
@@ -1189,6 +1225,7 @@ where
 {
     let mut announced = consumer.clone().with_hidden(true).announced();
     let replay = Arc::new(Mutex::new(ReplayGuard::default()));
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_RPC_CONCURRENCY));
     loop {
         let Some(event) = announced.next().await else {
             return Ok(());
@@ -1209,7 +1246,11 @@ where
         let origin = origin.clone();
         let consumer = consumer.clone();
         let handler = handler.clone();
+        let permits = permits.clone();
         tokio::spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
                 serve_one_moq_socket_callback(
@@ -1238,15 +1279,12 @@ where
         .request(callback.clone(), None)
         .await
         .map_err(|error| RpcError::Transport(error.to_string()))?;
-    let frames = read_socket_frames_with_incarnation(
+    let (incarnation, frame) = read_socket_first_frame_with_incarnation(
         callback_consumer
             .track("request")
             .map_err(|error| RpcError::Transport(error.to_string()))?,
     )
     .await?;
-    let Some((incarnation, frame)) = frames.into_iter().next() else {
-        return Err(RpcError::Closed);
-    };
     if replay
         .lock()
         .map_err(|_| RpcError::Closed)?
@@ -1292,6 +1330,11 @@ where
     let _ = track
         .finish()
         .map_err(|error| RpcError::Transport(error.to_string()))?;
+    // Keep the route alive briefly after the reliable group is finished.  A
+    // relay may deliver the announcement and the first response on separate
+    // event-loop turns, and dropping the route immediately retracts it before
+    // a slow client can subscribe.
+    tokio::time::sleep(RPC_RESPONSE_LINGER).await;
     Ok(())
 }
 
@@ -1448,11 +1491,12 @@ fn fence_check(
             lease: snapshot.clone(),
         });
     }
-    let operator_hash = operator_hash(dialer).to_string();
+    let operator = moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes());
+    let operator_hash = operator_hash(&operator).to_string();
     if snapshot
         .owner
         .as_deref()
-        .is_some_and(|owner| owner != dialer && owner != operator_hash)
+        .is_some_and(|owner| owner != operator && owner != operator_hash)
     {
         return Err(FenceRejection {
             code: RpcStatusCode::LeaseHeld,
@@ -1506,7 +1550,11 @@ impl FenceGate {
             }
         } else if takeover {
             for (owner, cancelled) in state.active_actions.values() {
-                if snapshot.owner.as_deref() != Some(owner) {
+                if !snapshot
+                    .owner
+                    .as_deref()
+                    .is_some_and(|value| owner_matches(value, owner))
+                {
                     cancelled.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
@@ -1533,9 +1581,10 @@ impl FenceGate {
         let id = state.next_action;
         state.next_action = state.next_action.saturating_add(1);
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let operator = moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes());
         state
             .active_actions
-            .insert(id, (dialer.to_owned(), cancelled.clone()));
+            .insert(id, (operator, cancelled.clone()));
         Ok((id, cancelled))
     }
     pub fn finish_action(&self, id: u64) {
@@ -1562,14 +1611,19 @@ impl FenceGate {
     }
 
     pub fn cancel_actions_for(&self, dialer: &str) {
+        let operator = moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes());
         if let Ok(state) = self.state.lock() {
             for (owner, cancelled) in state.active_actions.values() {
-                if owner == dialer {
+                if owner_matches(owner, &operator) {
                     cancelled.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
         }
     }
+}
+
+fn owner_matches(owner: &str, operator: &str) -> bool {
+    owner == operator || owner == operator_hash(operator).to_string()
 }
 
 pub mod client {
