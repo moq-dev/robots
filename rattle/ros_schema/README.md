@@ -13,8 +13,8 @@ The parser refuses oversized input, malformed identifiers and types, duplicate s
 | Inputs are bounded before allocation. | **Tested** by `MAX_INPUT_BYTES`, `MAX_FIELDS`, `MAX_REFERENCES`, and fallible parser errors. |
 | Comments and defaults do not affect the canonical message hash. | **Tested** by parser normalization, default-value fixtures, and canonical JSON construction. |
 | RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
-| Nested references are resolved, acyclic, and emitted in canonical type-name order. | **Tested** by the Pose reference corpus, long-chain and cycle tests, and the bounded reference-set API. The MIR proves bounded traversal and loop measures. |
-| Catalog payloads round-trip without dropping type entries. | **Tested** by single- and multi-type catalog round trips and malformed-input rejection in the Rust and WASM bindings. |
+| Nested references are resolved, acyclic, and emitted in canonical type-name order. | **Tested** by the Pose reference corpus, long-chain and cycle tests, and the bounded reference-set API. The MIR proves bounded traversal and loop measures. Formal cycle-freedom proof follow-up is tracked in [issue #7](https://github.com/moq-dev/robots/issues/7). |
+| Catalog payloads round-trip without dropping type entries. | **Tested** by single- and multi-type catalog round trips and malformed-input rejection in the Rust and WASM bindings. Formal encode/decode proof follow-up is tracked in [issue #7](https://github.com/moq-dev/robots/issues/7). |
 | Draft 2020-12 object schemas are generated from the AST. | **Tested** by the generated schema binding and bounded field mapping. |
 | Rust and browser bindings share one implementation. | **Tested** through `snek.toml` exports for both generated targets. |
 <!-- /proven -->
