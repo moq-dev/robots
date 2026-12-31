@@ -160,6 +160,18 @@ impl LiveCommandBridge {
                     state_changed: false,
                 }
             }
+            CommandKind::Publish => {
+                if command.publish.is_none() || self.lease.estop {
+                    return Err(BridgeError::Unauthorized);
+                }
+                LeaseResult {
+                    state: self.lease,
+                    event: LeaseEvent::Noop,
+                    emit_zero_twist: false,
+                    accepted: true,
+                    state_changed: false,
+                }
+            }
         };
         if result.state_changed {
             self.lease = result.state;
@@ -675,6 +687,18 @@ impl CommandBridge {
                 }
                 if let Some(writer) = self.cmd_writer.as_mut() {
                     writer.publish(command.payload.clone())?;
+                }
+                LeaseResult {
+                    state: self.lease,
+                    event: LeaseEvent::Noop,
+                    emit_zero_twist: false,
+                    accepted: true,
+                    state_changed: false,
+                }
+            }
+            CommandKind::Publish => {
+                if command.publish.is_none() || self.lease.estop {
+                    return Err(BridgeError::Unauthorized);
                 }
                 LeaseResult {
                     state: self.lease,

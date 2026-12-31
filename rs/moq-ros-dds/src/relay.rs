@@ -69,6 +69,16 @@ pub enum CommandKind {
     Estop,
     ClearEstop,
     Twist,
+    /// Publish an arbitrary ROS CDR sample after the robot-side topic policy
+    /// and E-stop gate have admitted it.
+    Publish,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishTarget {
+    pub topic: String,
+    pub type_name: String,
+    pub type_hash: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,6 +89,7 @@ pub struct CommandMessage {
     pub kind: CommandKind,
     pub expected_lease_epoch: Option<u64>,
     pub payload: Vec<u8>,
+    pub publish: Option<PublishTarget>,
     /// Set only by the relay after it authenticates the publish prefix.
     pub relay_authorized: bool,
 }
@@ -142,12 +153,18 @@ impl CommandMessage {
             kind,
             expected_lease_epoch: None,
             payload: payload.into(),
+            publish: None,
             relay_authorized: false,
         })
     }
 
     pub fn with_expected_epoch(mut self, epoch: u64) -> Self {
         self.expected_lease_epoch = Some(epoch);
+        self
+    }
+
+    pub fn with_publish_target(mut self, target: PublishTarget) -> Self {
+        self.publish = Some(target);
         self
     }
 }

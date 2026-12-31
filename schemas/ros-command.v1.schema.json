@@ -8,7 +8,7 @@
 	"properties": {
 		"kind": {
 			"type": "string",
-			"enum": ["claim", "heartbeat", "release", "takeover", "estop", "clear_estop", "twist"]
+			"enum": ["claim", "heartbeat", "release", "takeover", "estop", "clear_estop", "twist", "publish"]
 		},
 		"expected_lease_epoch": {
 			"type": ["integer", "null"],
@@ -22,6 +22,30 @@
 				"minimum": 0,
 				"maximum": 255
 			}
+		},
+		"payload_base64": {
+			"type": "string",
+			"contentEncoding": "base64",
+			"maxLength": 87384
+		},
+		"topic": {
+			"type": "string",
+			"pattern": "^/[^.].{0,4094}$"
+		},
+		"type": {
+			"type": "string",
+			"pattern": "^[A-Za-z][A-Za-z0-9_]*\\/msg\\/[A-Za-z][A-Za-z0-9_]*$"
+		},
+		"type_hash": {
+			"type": "string",
+			"pattern": "^RIHS01_[0-9a-fA-F]{64}$"
 		}
-	}
+	},
+	"allOf": [{
+		"if": {"properties": {"kind": {"const": "publish"}}},
+		"then": {
+			"required": ["topic", "type", "type_hash"],
+			"anyOf": [{"required": ["payload"]}, {"required": ["payload_base64"]}]
+		}
+	}]
 }

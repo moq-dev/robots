@@ -1,10 +1,11 @@
 //! Command-line surface for the zero-config ROS bridge.
 
+use base64::Engine;
 use bytes::Bytes;
 use moq_ros_dds::{
     BridgeConfig, CatalogDocument, CatalogTopic, CatalogType, CommandKind, CommandMessage,
-    DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, RawCdrAdapter, SchemaCatalog, dds_topic_name,
-    dds_type_name, ros_topic_name, ros_type_name,
+    DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, PublishTarget, RawCdrAdapter, SchemaCatalog,
+    dds_topic_name, dds_type_name, ros_topic_name, ros_type_name,
 };
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
 use rustdds::RTPSEntity;
@@ -24,8 +25,8 @@ pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
 Usage: moq-ros [command]
 
 Usage:
-  moq-ros up <url> [--token <jwt>] [--config <moq-ros.toml>]
-  moq-ros join <url> [--prefix <path>] [--config <moq-ros.toml>]
+  moq-ros up <url> [--token <jwt>] [--config <moq-ros.toml>] [--msg-path <dir>]...
+  moq-ros join <url> [--prefix <path>] [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros [--help | --version]
 
 Commands:
@@ -35,7 +36,8 @@ Commands:
 Options:
   --token     Bearer JWT used for the relay session. It is never logged.
   --prefix    Local ROS namespace for a joined graph (default: /)
-  --config    Optional topic/QoS overrides. No config file is required.";
+  --config    Optional topic/QoS overrides. No config file is required.
+  --msg-path  Additional ROS schema directory. May be repeated.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayUrl(String);
@@ -85,6 +87,30 @@ pub struct BridgeConfigFile {
     pub max_rate_hz: Option<u64>,
     #[serde(default)]
     pub priority: Option<u8>,
+    #[serde(default)]
+    pub max_age_ms: Option<u64>,
+    #[serde(default)]
+    pub force_reliable: bool,
+    #[serde(default)]
+    pub force_datagram: bool,
+    #[serde(default)]
+    pub reliability: Option<String>,
+    #[serde(default)]
+    pub durability: Option<String>,
+    #[serde(default, alias = "topics")]
+    pub topic_overrides: BTreeMap<String, TopicOverride>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TopicOverride {
+    pub max_rate_hz: Option<u64>,
+    pub max_age_ms: Option<u64>,
+    pub priority: Option<u8>,
+    pub force_reliable: bool,
+    pub force_datagram: bool,
+    pub reliability: Option<String>,
+    pub durability: Option<String>,
 }
 
 impl BridgeConfigFile {
@@ -128,8 +154,86 @@ impl BridgeConfigFile {
         {
             return Err("topic prefixes must start with / and be at most 4096 bytes".into());
         }
+        if result.force_reliable && result.force_datagram {
+            return Err("force_reliable and force_datagram cannot both be enabled".into());
+        }
+        validate_qos_override(result.reliability.as_deref(), result.durability.as_deref())?;
+        for (topic, override_policy) in &result.topic_overrides {
+            if !topic.starts_with('/') || topic.len() > 4096 || topic.contains("..") {
+                return Err(format!("invalid topic override {topic:?}"));
+            }
+            if override_policy.force_reliable && override_policy.force_datagram {
+                return Err(format!(
+                    "topic override {topic:?} enables force_reliable and force_datagram"
+                ));
+            }
+            if (result.force_reliable && override_policy.force_datagram)
+                || (result.force_datagram && override_policy.force_reliable)
+            {
+                return Err(format!(
+                    "topic override {topic:?} conflicts with the global force policy"
+                ));
+            }
+            validate_qos_override(
+                override_policy.reliability.as_deref(),
+                override_policy.durability.as_deref(),
+            )?;
+        }
         Ok(result)
     }
+
+    fn override_for(&self, topic: &str) -> TopicOverride {
+        let mut value = TopicOverride {
+            max_rate_hz: self.max_rate_hz,
+            max_age_ms: self.max_age_ms,
+            priority: self.priority,
+            force_reliable: self.force_reliable,
+            force_datagram: self.force_datagram,
+            reliability: self.reliability.clone(),
+            durability: self.durability.clone(),
+        };
+        if let Some(specific) = self
+            .topic_overrides
+            .iter()
+            .filter(|(prefix, _)| {
+                topic == prefix.as_str() || topic.starts_with(&format!("{prefix}/"))
+            })
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, value)| value)
+        {
+            if specific.max_rate_hz.is_some() {
+                value.max_rate_hz = specific.max_rate_hz;
+            }
+            if specific.max_age_ms.is_some() {
+                value.max_age_ms = specific.max_age_ms;
+            }
+            if specific.priority.is_some() {
+                value.priority = specific.priority;
+            }
+            if specific.reliability.is_some() {
+                value.reliability = specific.reliability.clone();
+            }
+            if specific.durability.is_some() {
+                value.durability = specific.durability.clone();
+            }
+            value.force_reliable |= specific.force_reliable;
+            value.force_datagram |= specific.force_datagram;
+        }
+        value
+    }
+}
+
+fn validate_qos_override(
+    reliability: Option<&str>,
+    durability: Option<&str>,
+) -> Result<(), String> {
+    if reliability.is_some_and(|value| !matches!(value, "reliable" | "best_effort")) {
+        return Err("reliability must be reliable or best_effort".into());
+    }
+    if durability.is_some_and(|value| !matches!(value, "transient_local" | "volatile")) {
+        return Err("durability must be transient_local or volatile".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -138,11 +242,13 @@ pub enum Command {
         url: RelayUrl,
         token: Option<String>,
         config: Option<PathBuf>,
+        msg_paths: Vec<PathBuf>,
     },
     Join {
         url: RelayUrl,
         prefix: String,
         config: Option<PathBuf>,
+        msg_paths: Vec<PathBuf>,
     },
     Help,
     Version,
@@ -225,6 +331,7 @@ where
             let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
             let mut token = None;
             let mut config = None;
+            let mut msg_paths = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--token" => {
@@ -235,15 +342,24 @@ where
                             args.next().ok_or(CliError::MissingValue("--config"))?,
                         ))
                     }
+                    "--msg-path" => msg_paths.push(PathBuf::from(
+                        args.next().ok_or(CliError::MissingValue("--msg-path"))?,
+                    )),
                     _ => return Err(CliError::UnknownArgument(arg)),
                 }
             }
-            Ok(Command::Up { url, token, config })
+            Ok(Command::Up {
+                url,
+                token,
+                config,
+                msg_paths,
+            })
         }
         "join" => {
             let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
             let mut prefix = "/".to_owned();
             let mut config = None;
+            let mut msg_paths = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--prefix" => prefix = args.next().ok_or(CliError::MissingValue("--prefix"))?,
@@ -252,6 +368,9 @@ where
                             args.next().ok_or(CliError::MissingValue("--config"))?,
                         ))
                     }
+                    "--msg-path" => msg_paths.push(PathBuf::from(
+                        args.next().ok_or(CliError::MissingValue("--msg-path"))?,
+                    )),
                     _ => return Err(CliError::UnknownArgument(arg)),
                 }
             }
@@ -262,6 +381,7 @@ where
                 url,
                 prefix,
                 config,
+                msg_paths,
             })
         }
         _ => Err(CliError::UnknownArgument(command)),
@@ -276,21 +396,25 @@ pub fn execute(command: Command) -> Result<String, CliError> {
             url,
             token: _,
             config,
+            msg_paths,
         } => {
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
             // Schema discovery is optional when no ROS installation is present,
             // while an explicitly set AMENT_PREFIX_PATH remains fail-closed.
-            let schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-                SchemaCatalog::from_env()?.len()
+            let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
+                SchemaCatalog::from_env()?
             } else {
-                0
+                SchemaCatalog::new()
             };
+            for path in &msg_paths {
+                schemas.scan_prefix(path)?;
+            }
             Ok(format!(
                 "moq-ros up {} domain={} schemas={} config={}",
                 url.redacted(),
                 dds.domain_id,
-                schemas,
+                schemas.len(),
                 config_file.is_some()
             ))
         }
@@ -298,14 +422,24 @@ pub fn execute(command: Command) -> Result<String, CliError> {
             url,
             prefix,
             config,
+            msg_paths,
         } => {
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
+            let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
+                SchemaCatalog::from_env()?
+            } else {
+                SchemaCatalog::new()
+            };
+            for path in &msg_paths {
+                schemas.scan_prefix(path)?;
+            }
             Ok(format!(
-                "moq-ros join {} prefix={} domain={} config={}",
+                "moq-ros join {} prefix={} domain={} schemas={} config={}",
                 url.redacted(),
                 prefix,
                 dds.domain_id,
+                schemas.len(),
                 config_file.is_some()
             ))
         }
@@ -360,14 +494,18 @@ fn session_error(error: impl fmt::Display) -> CliError {
 
 fn load_runtime(
     config: Option<PathBuf>,
+    msg_paths: &[PathBuf],
 ) -> Result<(DdsConfig, SchemaCatalog, Option<BridgeConfigFile>), CliError> {
     let config_file = config.map(BridgeConfigFile::read).transpose()?;
     let dds = DdsConfig::from_env()?;
-    let schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
+    let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
         SchemaCatalog::from_env()?
     } else {
         SchemaCatalog::new()
     };
+    for path in msg_paths {
+        schemas.scan_prefix(path)?;
+    }
     Ok((dds, schemas, config_file))
 }
 
@@ -468,6 +606,113 @@ fn discovered_qos(qos: &rustdds::QosPolicies) -> rustdds::QosPolicies {
         .build()
 }
 
+fn topic_class(topic: &str) -> moq_ros_dds::ros_bridge::TopicClass {
+    use moq_ros_dds::ros_bridge::TopicClass;
+    if topic == "/tf" || topic == "/tf_static" {
+        TopicClass::Transform
+    } else if topic == "/cmd_vel" {
+        TopicClass::CmdVel
+    } else if topic.contains("pointcloud") || topic.contains("points") {
+        TopicClass::PointCloud
+    } else {
+        TopicClass::Other
+    }
+}
+
+fn track_policy(
+    topic: &str,
+    qos: &rustdds::QosPolicies,
+    payload_bytes: usize,
+    config: Option<&BridgeConfigFile>,
+) -> moq_ros_dds::ros_bridge::TrackPolicy {
+    use moq_ros_dds::ros_bridge::{
+        Durability, PolicyOverride, Reliability, policy, policy_with_override,
+    };
+    let reliability = if matches!(
+        qos.reliability(),
+        Some(rustdds::dds::qos::policy::Reliability::Reliable { .. })
+    ) {
+        Reliability::Reliable
+    } else {
+        Reliability::BestEffort
+    };
+    let durability =
+        if qos.durability() == Some(rustdds::dds::qos::policy::Durability::TransientLocal) {
+            Durability::TransientLocal
+        } else {
+            Durability::Volatile
+        };
+    let base = policy(
+        reliability,
+        durability,
+        topic_class(topic),
+        payload_bytes as u64,
+        256,
+    );
+    let Some(config) = config else {
+        return base;
+    };
+    let value = config.override_for(topic);
+    policy_with_override(
+        base,
+        PolicyOverride {
+            allowed: config.allows_topic(topic),
+            max_age_ms: value.max_age_ms,
+            max_rate_hz: value.max_rate_hz,
+            priority: value.priority,
+            force_datagram: value.force_datagram,
+            force_reliable: value.force_reliable,
+        },
+    )
+}
+
+fn qos_with_override(
+    qos: &rustdds::QosPolicies,
+    topic: &str,
+    config: Option<&BridgeConfigFile>,
+) -> rustdds::QosPolicies {
+    let Some(config) = config else {
+        return qos.clone();
+    };
+    let value = config.override_for(topic);
+    let mut builder = rustdds::QosPolicyBuilder::new();
+    if value.durability.as_deref() == Some("transient_local") {
+        builder = builder.durability(rustdds::dds::qos::policy::Durability::TransientLocal);
+    } else if value.durability.as_deref() == Some("volatile") {
+        builder = builder.durability(rustdds::dds::qos::policy::Durability::Volatile);
+    } else if qos.durability() == Some(rustdds::dds::qos::policy::Durability::TransientLocal) {
+        builder = builder.durability(rustdds::dds::qos::policy::Durability::TransientLocal);
+    }
+    if value.reliability.as_deref() == Some("reliable") || value.force_reliable {
+        builder = builder.reliable(std::time::Duration::from_millis(100).into());
+    } else if value.reliability.as_deref() == Some("best_effort") || value.force_datagram {
+        builder = builder.best_effort();
+    } else if matches!(
+        qos.reliability(),
+        Some(rustdds::dds::qos::policy::Reliability::Reliable { .. })
+    ) {
+        builder = builder.reliable(std::time::Duration::from_millis(100).into());
+    } else {
+        builder = builder.best_effort();
+    }
+    let depth = qos
+        .history()
+        .and_then(|history| match history {
+            rustdds::dds::qos::policy::History::KeepLast { depth } => Some(depth),
+            rustdds::dds::qos::policy::History::KeepAll => None,
+        })
+        .unwrap_or(256)
+        .clamp(1, 4096);
+    builder
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth })
+        .resource_limits(rustdds::dds::qos::policy::ResourceLimits {
+            max_samples: 16_384,
+            max_instances: 1024,
+            max_samples_per_instance: depth,
+        })
+        .build()
+}
+
 const MAX_LOCAL_TOPICS: usize = 4096;
 
 fn catalog_value(
@@ -544,6 +789,7 @@ struct LiveTopic {
     retained: BTreeMap<rustdds::GUID, VecDeque<(i64, Bytes)>>,
     retained_limit: usize,
     last_emit_micros: Option<u64>,
+    max_rate_hz: u64,
 }
 
 const MAX_RETAINED_PER_WRITER: usize = 256;
@@ -558,6 +804,14 @@ struct CommandWire {
     expected_lease_epoch: Option<u64>,
     #[serde(default)]
     payload: Vec<u8>,
+    #[serde(default)]
+    payload_base64: Option<String>,
+    #[serde(default, alias = "topic", alias = "target_topic")]
+    publish_topic: Option<String>,
+    #[serde(default, alias = "type", alias = "type_name")]
+    publish_type: Option<String>,
+    #[serde(default)]
+    type_hash: Option<String>,
 }
 
 fn command_kind(value: &str) -> Option<CommandKind> {
@@ -569,6 +823,7 @@ fn command_kind(value: &str) -> Option<CommandKind> {
         "estop" => Some(CommandKind::Estop),
         "clear_estop" => Some(CommandKind::ClearEstop),
         "twist" => Some(CommandKind::Twist),
+        "publish" => Some(CommandKind::Publish),
         _ => None,
     }
 }
@@ -577,7 +832,17 @@ fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, Cl
     if value.len() > 1024 * 1024 {
         return Err(CliError::Session("command frame exceeds 1 MiB".into()));
     }
-    let wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
+    let mut wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
+    if let Some(encoded) = wire.payload_base64.take() {
+        if !wire.payload.is_empty() {
+            return Err(CliError::Session(
+                "command payload has both payload and payload_base64".into(),
+            ));
+        }
+        wire.payload = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| CliError::Session("command payload_base64 is invalid".into()))?;
+    }
     if trusted_path.len() > 4096 || wire.payload.len() > 64 * 1024 {
         return Err(CliError::Session("command frame exceeds its bound".into()));
     }
@@ -585,6 +850,32 @@ fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, Cl
         command_kind(&wire.kind).ok_or_else(|| CliError::Session("unknown command kind".into()))?;
     let mut command = CommandMessage::from_relay_path(trusted_path.to_owned(), kind, wire.payload)
         .map_err(|error| CliError::Session(error.to_string()))?;
+    if kind == CommandKind::Publish {
+        let topic = wire
+            .publish_topic
+            .ok_or_else(|| CliError::Session("publish command is missing topic".into()))?;
+        let type_name = wire
+            .publish_type
+            .ok_or_else(|| CliError::Session("publish command is missing type".into()))?;
+        let type_hash = wire
+            .type_hash
+            .ok_or_else(|| CliError::Session("publish command is missing type_hash".into()))?;
+        if !topic.starts_with('/')
+            || topic.contains("..")
+            || topic.len() > 4096
+            || type_name.len() > 4096
+            || type_hash.len() > 256
+        {
+            return Err(CliError::Session(
+                "publish command target is invalid".into(),
+            ));
+        }
+        command = command.with_publish_target(PublishTarget {
+            topic,
+            type_name,
+            type_hash,
+        });
+    }
     command.expected_lease_epoch = wire.expected_lease_epoch;
     Ok(command)
 }
@@ -811,8 +1102,9 @@ async fn run_up(
     url: RelayUrl,
     token: Option<String>,
     config: Option<PathBuf>,
+    msg_paths: Vec<PathBuf>,
 ) -> Result<(), CliError> {
-    let (dds, schemas, config_file) = load_runtime(config)?;
+    let (dds, schemas, config_file) = load_runtime(config, &msg_paths)?;
     let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
     let mut discovery_monitor = DiscoveryMonitor::default();
     let origin = moq_tokio::origin::spawn();
@@ -838,7 +1130,7 @@ async fn run_up(
         .ok_or_else(|| CliError::Session("catalog track already exists".into()))?;
     let lease_track = route
         .broadcast()
-        .create_track("lease", track_info())
+        .create_track("lease", track_info().with_priority(127))
         .ok_or_else(|| CliError::Session("lease track already exists".into()))?;
     let mut catalog_clock = MonotonicTimestamp::default();
     let mut lease_clock = MonotonicTimestamp::default();
@@ -857,6 +1149,12 @@ async fn run_up(
         .map_err(session_error)?;
     let mut marker_reader = subscriber
         .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(
+            &marker_topic,
+            Some(bridge_marker_qos()),
+        )
+        .map_err(session_error)?;
+    let marker_writer = publisher
+        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(
             &marker_topic,
             Some(bridge_marker_qos()),
         )
@@ -909,6 +1207,7 @@ async fn run_up(
     let (command_done_tx, mut command_done_rx) = tokio::sync::mpsc::channel(64);
     let mut announcements = remote_consumer.clone().with_hidden(true).announced();
     let mut command_paths = BTreeSet::<String>::new();
+    let mut publish_writers = BTreeMap::<String, RawCdrWriter>::new();
     let mut ignored_bridge_writers = BTreeSet::<rustdds::GUID>::new();
     let local_participant = rtps.guid();
     let mut cmd_writer: Option<RawCdrWriter> = if schemas.get("geometry_msgs/msg/Twist").is_some() {
@@ -978,6 +1277,58 @@ async fn run_up(
                 && command.kind == CommandKind::Twist
                 && let Some(writer) = cmd_writer.as_mut()
             {
+                writer
+                    .write(command.payload.clone(), None)
+                    .map_err(session_error)?;
+            }
+            if result.accepted && command.kind == CommandKind::Publish {
+                let target = command.publish.as_ref().ok_or_else(|| {
+                    CliError::Session("publish command has no target metadata".into())
+                })?;
+                if config_file
+                    .as_ref()
+                    .is_some_and(|file| !file.allows_topic(&target.topic))
+                {
+                    eprintln!("moq-ros: dropping publish excluded by topic policy");
+                    continue;
+                }
+                let Some(schema) = schemas.get(&target.type_name) else {
+                    eprintln!(
+                        "moq-ros: dropping publish for unknown type {}",
+                        target.type_name
+                    );
+                    continue;
+                };
+                if schema.type_hash != target.type_hash {
+                    eprintln!("moq-ros: dropping publish with RIHS01 hash mismatch");
+                    continue;
+                }
+                let dds_name = dds_topic_name(&target.topic)
+                    .ok_or_else(|| CliError::Session("publish target topic is invalid".into()))?;
+                let dds_type = dds_type_name(&target.type_name)
+                    .ok_or_else(|| CliError::Session("publish target type is invalid".into()))?;
+                let qos = qos_with_override(
+                    &remote_topic_qos(Some("volatile"), Some("best_effort"), Some(64)),
+                    &target.topic,
+                    config_file.as_ref(),
+                );
+                let writer = if let Some(writer) = publish_writers.get_mut(&target.topic) {
+                    writer
+                } else {
+                    let topic = rtps
+                        .create_topic(dds_name, dds_type, &qos, rustdds::TopicKind::NoKey)
+                        .map_err(session_error)?;
+                    let writer = publisher
+                        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
+                        .map_err(session_error)?;
+                    publish_writers.insert(target.topic.clone(), writer);
+                    publish_writers.get_mut(&target.topic).ok_or_else(|| {
+                        CliError::Session("publish writer was not retained".into())
+                    })?
+                };
+                marker_writer
+                    .write(writer_guid_bytes(writer.guid()), None)
+                    .map_err(session_error)?;
                 writer.write(command.payload, None).map_err(session_error)?;
             }
             if result.emitted_zero_twist
@@ -1026,7 +1377,15 @@ async fn run_up(
             }
             let source_qos = discovered.topic_data.qos();
             let writer_retained_limit = retained_limit(&source_qos);
-            let qos = discovered_qos(&source_qos);
+            let qos = qos_with_override(
+                &discovered_qos(&source_qos),
+                &remote_name,
+                config_file.as_ref(),
+            );
+            let policy = track_policy(&remote_name, &qos, 1200, config_file.as_ref());
+            if !policy.allowed {
+                continue;
+            }
             let topic = rtps
                 .create_topic(
                     discovered.topic_name().clone(),
@@ -1038,7 +1397,16 @@ async fn run_up(
             let track_name = topic_track_name(&remote_name);
             let track = route
                 .broadcast()
-                .create_track(track_name.clone(), track_info())
+                .create_track(
+                    track_name.clone(),
+                    track_info()
+                        .with_priority(policy.priority.min(i8::MAX as u8) as i8)
+                        .with_max_age(if policy.max_age_ms == 0 {
+                            None
+                        } else {
+                            Some(std::time::Duration::from_millis(policy.max_age_ms))
+                        }),
+                )
                 .ok_or_else(|| CliError::Session("DDS topic track already exists".into()))?;
             let profile = qos_profile(&qos);
             qos_profiles.insert(profile.clone());
@@ -1061,6 +1429,7 @@ async fn run_up(
                     retained: BTreeMap::new(),
                     retained_limit: writer_retained_limit,
                     last_emit_micros: None,
+                    max_rate_hz: policy.max_rate_hz,
                 },
             );
         }
@@ -1148,16 +1517,11 @@ async fn run_up(
                     }
                     changed = true;
                 } else {
-                    let allowed = config_file
-                        .as_ref()
-                        .and_then(|file| file.max_rate_hz)
-                        .is_none_or(|rate| {
-                            rate == 0
-                                || live.last_emit_micros.is_none_or(|last| {
-                                    now_micros().ok().is_some_and(|now| {
-                                        now.value() >= last.saturating_add(1_000_000 / rate.max(1))
-                                    })
-                                })
+                    let allowed = live.max_rate_hz == 0
+                        || live.last_emit_micros.is_none_or(|last| {
+                            now_micros().ok().is_some_and(|now| {
+                                now.value() >= last.saturating_add(1_000_000 / live.max_rate_hz)
+                            })
                         });
                     if allowed {
                         live.track
@@ -1218,13 +1582,19 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             println!("{}", execute(command)?);
             Ok(())
         }
-        Command::Up { url, token, config } => run_up(url, token, config).await,
+        Command::Up {
+            url,
+            token,
+            config,
+            msg_paths,
+        } => run_up(url, token, config, msg_paths).await,
         Command::Join {
             url,
             prefix,
             config,
+            msg_paths,
         } => {
-            let (dds, schemas, config_file) = load_runtime(config)?;
+            let (dds, schemas, config_file) = load_runtime(config, &msg_paths)?;
             let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
             let mut discovery_monitor = DiscoveryMonitor::default();
             let origin = moq_tokio::origin::spawn();
@@ -1335,7 +1705,11 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             };
                             let (durability, reliability, history_depth) =
                                 parse_qos_profile(&entry.qos_profile);
-                            let remote_qos = remote_topic_qos(durability, reliability, history_depth);
+                            let remote_qos = qos_with_override(
+                                &remote_topic_qos(durability, reliability, history_depth),
+                                &entry.name,
+                                config_file.as_ref(),
+                            );
                             let track = broadcast.track(&track_name).map_err(|error| {
                                 CliError::Session(format!("topic track {track_name} is unavailable: {error}"))
                             })?;
@@ -1384,11 +1758,55 @@ mod tests {
     #[test]
     fn config_is_bounded_and_explicit() {
         let config =
-            BridgeConfigFile::parse("include_prefix = [\"/tf\", \"/scan\"]\npriority = 42")
+            BridgeConfigFile::parse("include_prefix = [\"/tf\", \"/scan\"]\npriority = 42\nmax_age_ms = 100\nforce_reliable = true\n[topic_overrides.\"/scan\"]\nmax_rate_hz = 20\nreliability = \"reliable\"")
                 .unwrap();
         assert_eq!(config.include_prefixes.len(), 2);
         assert_eq!(config.priority, Some(42));
+        assert_eq!(config.max_age_ms, Some(100));
+        assert_eq!(config.topic_overrides["/scan"].max_rate_hz, Some(20));
+        assert!(BridgeConfigFile::parse("force_reliable = true\nforce_datagram = true").is_err());
+        assert!(BridgeConfigFile::parse("reliability = \"sometimes\"").is_err());
         assert!(BridgeConfigFile::parse("unknown = 1").is_err());
+    }
+
+    #[test]
+    fn parses_msg_paths_for_up_and_join() {
+        let up = parse_args([
+            "up",
+            "https://relay.example",
+            "--msg-path",
+            "/one",
+            "--msg-path",
+            "/two",
+        ])
+        .unwrap();
+        assert!(
+            matches!(up, Command::Up { msg_paths, .. } if msg_paths == [PathBuf::from("/one"), PathBuf::from("/two")])
+        );
+        let join = parse_args(["join", "https://relay.example", "--msg-path", "/schemas"]).unwrap();
+        assert!(
+            matches!(join, Command::Join { msg_paths, .. } if msg_paths == [PathBuf::from("/schemas")])
+        );
+    }
+
+    #[test]
+    fn publish_commands_decode_cdr_and_base64_targets() {
+        let target_hash = format!("RIHS01_{}", "a".repeat(64));
+        let json = serde_json::json!({
+            "kind": "publish",
+            "topic": "/status",
+            "type": "std_msgs/msg/String",
+            "type_hash": target_hash,
+            "payload_base64": "AQI="
+        });
+        let command = decode_command(
+            serde_json::to_string(&json).unwrap().as_bytes(),
+            ".ros/cmd/rank-1/operator",
+        )
+        .unwrap();
+        assert_eq!(command.kind, CommandKind::Publish);
+        assert_eq!(command.payload, [1, 2]);
+        assert_eq!(command.publish.unwrap().topic, "/status");
     }
 
     #[test]
@@ -1397,5 +1815,31 @@ mod tests {
         let mut payload = writer_guid_bytes(guid);
         payload.extend_from_slice(&[0, 0, 0]);
         assert_eq!(is_bridge_marker(&payload), Some(guid));
+    }
+
+    #[test]
+    fn qos_override_is_enforced_by_proven_policy() {
+        let config = BridgeConfigFile::parse(
+            "max_rate_hz = 20\nmax_age_ms = 10\nforce_reliable = true\npriority = 42",
+        )
+        .unwrap();
+        let qos = remote_topic_qos(Some("volatile"), Some("best_effort"), Some(16));
+        let policy = track_policy("/scan", &qos, 2048, Some(&config));
+        assert!(policy.reliable);
+        assert_eq!(policy.max_rate_hz, 20);
+        assert_eq!(policy.max_age_ms, 10);
+        assert_eq!(policy.priority, 42);
+        let static_config =
+            BridgeConfigFile::parse("reliability = \"reliable\"\ndurability = \"transient_local\"")
+                .unwrap();
+        let overridden = qos_with_override(&qos, "/scan", Some(&static_config));
+        assert!(matches!(
+            overridden.reliability(),
+            Some(rustdds::dds::qos::policy::Reliability::Reliable { .. })
+        ));
+        assert_eq!(
+            overridden.durability(),
+            Some(rustdds::dds::qos::policy::Durability::TransientLocal)
+        );
     }
 }
