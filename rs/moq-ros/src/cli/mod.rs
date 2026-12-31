@@ -785,10 +785,10 @@ fn schema_for_topic(
             topic.name
         )));
     }
-    // A caller-provided workspace, or AMENT_PREFIX_PATH, is an explicit
-    // override when it contains this root.  It is still checked against the
-    // catalog hash before it can reach the codec.  An unrelated AMENT tree is
-    // allowed to fall back to the self-describing catalog.
+    // An explicit --msg-path workspace is an override when it contains this
+    // root.  It is still checked against the catalog hash before it can reach
+    // the codec.  Ambient AMENT_PREFIX_PATH remains isolated from the remote
+    // catalog so a sourced local distro cannot change the wire layout.
     if !paths.is_empty() {
         let local = local_schemas(paths)?;
         if local.get(&topic.type_name).is_some() {
@@ -853,22 +853,10 @@ async fn run_echo(
         .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
         .await
         .map_err(session_error)?;
-    let mut track = broadcast
+    let track = broadcast
         .track(&topic_track_name(&topic))
         .map_err(session_error)?;
-    // Read the already-published edge before creating demand.  This is
-    // deliberately a non-blocking probe.  A source with no retained group
-    // reports no baseline, so the first group delivered after subscription is
-    // still valid for a one-shot read.
-    let stale_group = if once && !entry.qos_profile.contains("transient_local") {
-        match track.poll_largest(&kio::Waiter::noop()) {
-            std::task::Poll::Ready(position) => position.map(|position| position.group),
-            std::task::Poll::Pending => None,
-        }
-    } else {
-        None
-    };
-    let mut ordered = track
+    let mut subscriber = track
         .subscribe(
             moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
                 moq_net::track::Start::Live {
@@ -879,8 +867,13 @@ async fn run_echo(
             .with_order(moq_net::track::Order::Ascending)]),
         )
         .await
-        .map_err(session_error)?
-        .ordered();
+        .map_err(session_error)?;
+    let stale_group = if once && !entry.qos_profile.contains("transient_local") {
+        subscriber.largest().await.map(|position| position.group)
+    } else {
+        None
+    };
+    let mut ordered = subscriber.ordered();
     loop {
         let mut group = match ordered.next_group().await {
             Ok(Some(group)) => group,
@@ -1760,34 +1753,43 @@ mod tests {
         })
         .await
         .unwrap();
+        let baseline = robot_topic
+            .append_group(moq_net::frame::Frame::new(
+                moq_net::Timestamp::from_millis(300).unwrap(),
+                &cdr,
+            ))
+            .unwrap();
+        let mut baseline_demand = baseline.demand();
+        baseline.finish().unwrap();
         let echo_topic = robot_topic.clone();
         let echo_cdr = cdr.clone();
-        tokio::spawn(async move {
-            let mut demand = echo_topic.demand();
-            if !demand.wanted() {
-                demand.wanted_changed().await.unwrap();
+        let echo = tokio::spawn({
+            let echo_url = url.clone();
+            async move {
+                run(Command::TopicEcho {
+                    url: echo_url,
+                    token: None,
+                    topic: "/chatter".into(),
+                    once: true,
+                    raw_cdr: false,
+                    pretty: false,
+                    max_delay: None,
+                    json: true,
+                    msg_paths: vec![],
+                })
+                .await
             }
-            let group = echo_topic
-                .append_group(moq_net::frame::Frame::new(
-                    moq_net::Timestamp::from_millis(300).unwrap(),
-                    &echo_cdr,
-                ))
-                .unwrap();
-            group.finish().unwrap();
         });
-        run(Command::TopicEcho {
-            url: url.clone(),
-            token: None,
-            topic: "/chatter".into(),
-            once: true,
-            raw_cdr: false,
-            pretty: false,
-            max_delay: None,
-            json: true,
-            msg_paths: vec![],
-        })
-        .await
-        .unwrap();
+        while !baseline_demand.wanted_changed().await.unwrap() {}
+        while baseline_demand.wanted_changed().await.unwrap() {}
+        let group = echo_topic
+            .append_group(moq_net::frame::Frame::new(
+                moq_net::Timestamp::from_millis(400).unwrap(),
+                &echo_cdr,
+            ))
+            .unwrap();
+        group.finish().unwrap();
+        echo.await.unwrap().unwrap();
         run(Command::TopicPub {
             url: url.clone(),
             token: None,
@@ -1815,7 +1817,7 @@ mod tests {
                 tick.tick().await;
                 let group = hz_topic
                     .append_group(moq_net::frame::Frame::new(
-                        moq_net::Timestamp::from_millis(400 + index).unwrap(),
+                        moq_net::Timestamp::from_millis(500 + index).unwrap(),
                         &cdr,
                     ))
                     .unwrap();
