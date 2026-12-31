@@ -85,6 +85,17 @@ api.arena(() => {
 	assert.equal(remoteFields.attach_local, false);
 	assert.equal(remoteFields.subscribe_remote, true);
 	assert.equal(remoteFields.advertise_local_pub, true);
+	const advertisedRemote = r.Demand.make({
+		remote_subscribers: 0n,
+		local_readers: 1n,
+		local_attached: false,
+		remote_attached: true,
+		latched: false,
+		ring: false,
+		origin: r.DemandOrigin.make("Remote", {}),
+		local_pub_advertised: true,
+	});
+	assert.equal(r.DemandActions.split(r.demand_actions(advertisedRemote, 1n, 1n)).fields.advertise_local_pub, false);
 	const localAttached = r.Demand.make({
 		remote_subscribers: 0n,
 		local_readers: 0n,
@@ -150,6 +161,28 @@ api.arena(() => {
 	).fields;
 	assert.equal(highPriority.priority, 126);
 	assert.equal(highPriority.max_rate_hz, 0n);
+	const reliableOther = r.policy(
+		r.Reliability.make("Reliable", {}),
+		r.Durability.make("Volatile", {}),
+		r.TopicClass.make("Other", {}),
+		1n,
+		0n,
+	);
+	const reliableOtherOverride = r.TrackPolicy.split(
+		r.policy_with_override(
+			reliableOther,
+			r.PolicyOverride.make({
+				allowed: true,
+				max_age_ms: api.types.Option_u64.make("Some", { _0: 10n }),
+				max_rate_hz: api.types.Option_u64.make("Some", { _0: 20n }),
+				priority: api.types.Option_u8.make("None", {}),
+				force_datagram: false,
+				force_reliable: false,
+			}),
+		),
+	).fields;
+	assert.equal(reliableOtherOverride.max_rate_hz, 20n);
+	assert.equal(reliableOtherOverride.max_age_ms, 10n);
 	const added = r.snapshot_add(
 		r.SnapshotBounds.make({ writers: 1n, frames: 1n, bytes: 10n }),
 		2n,
