@@ -389,29 +389,11 @@ fn topic_track_name(topic: &str) -> String {
         .to_owned()
 }
 
-fn bridge_marker_path(guid: rustdds::GUID) -> String {
-    let mut name = String::from("bridge-origin-");
-    for byte in guid.to_bytes() {
-        use std::fmt::Write as _;
-        let _ = write!(name, "{byte:02x}");
-    }
-    moq_ros_dds::ros_bridge::publish_path(b"", name.as_bytes())
-}
-
 fn command_route(prefix: &str) -> bool {
     prefix == ".ros/cmd"
         || prefix.starts_with(".ros/cmd/")
         || prefix.contains("/.ros/cmd/")
         || prefix.ends_with("/.ros/cmd")
-}
-
-fn marker_route(prefix: &str) -> bool {
-    prefix.strip_prefix(".ros/pub/").is_some_and(|name| {
-        name.starts_with("bridge-origin-")
-            || prefix
-                .split_once("/.ros/pub/")
-                .is_some_and(|(_, suffix)| suffix.starts_with("bridge-origin-"))
-    })
 }
 
 fn topic_qos() -> rustdds::QosPolicies {
@@ -421,6 +403,19 @@ fn topic_qos() -> rustdds::QosPolicies {
             max_samples: 4096,
             max_instances: 1024,
             max_samples_per_instance: 64,
+        })
+        .build()
+}
+
+fn bridge_marker_qos() -> rustdds::QosPolicies {
+    rustdds::QosPolicyBuilder::new()
+        .reliable(std::time::Duration::from_millis(100).into())
+        .durability(rustdds::dds::qos::policy::Durability::TransientLocal)
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 4096 })
+        .resource_limits(rustdds::dds::qos::policy::ResourceLimits {
+            max_samples: 4096,
+            max_instances: 1,
+            max_samples_per_instance: 4096,
         })
         .build()
 }
@@ -463,17 +458,12 @@ fn discovered_qos(qos: &rustdds::QosPolicies) -> rustdds::QosPolicies {
     } else {
         builder = builder.best_effort();
     }
-    let depth = match qos.history() {
-        Some(rustdds::dds::qos::policy::History::KeepLast { depth }) => depth.clamp(1, 4096),
-        Some(rustdds::dds::qos::policy::History::KeepAll) => 256,
-        None => 1,
-    };
     builder
-        .history(rustdds::dds::qos::policy::History::KeepLast { depth })
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 256 })
         .resource_limits(rustdds::dds::qos::policy::ResourceLimits {
             max_samples: 16_384,
             max_instances: 1024,
-            max_samples_per_instance: depth,
+            max_samples_per_instance: 256,
         })
         .build()
 }
@@ -531,10 +521,14 @@ fn retained_limit(qos: &rustdds::QosPolicies) -> usize {
     .min(MAX_RETAINED_PER_WRITER)
 }
 
-fn history_subscription() -> moq_net::track::Subscription {
-    moq_net::track::Subscription::default()
-        .with_ranges([moq_net::track::Range::from(moq_net::track::Start::Oldest)
-            .with_order(moq_net::track::Order::Ascending)])
+fn command_subscription() -> moq_net::track::Subscription {
+    moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+        moq_net::track::Start::Live {
+            min: Some(std::time::Duration::ZERO),
+            max: None,
+        },
+    )
+    .with_order(moq_net::track::Order::Ascending)])
 }
 
 type RawCdrReader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
@@ -548,17 +542,14 @@ struct LiveTopic {
     reader: Option<RawCdrReader>,
     timestamp: MonotonicTimestamp,
     retained: BTreeMap<rustdds::GUID, VecDeque<(i64, Bytes)>>,
+    retained_limit: usize,
     last_emit_micros: Option<u64>,
-}
-
-struct MarkerTrack {
-    _route: moq_net::origin::Route,
-    producer: moq_net::track::Producer,
-    timestamp: MonotonicTimestamp,
 }
 
 const MAX_RETAINED_PER_WRITER: usize = 256;
 const MAX_RETAINED_FRAMES: usize = 4096;
+const BRIDGE_MARKER_DDS_TOPIC: &str = "rt/__moq_ros_bridge_origin";
+const BRIDGE_MARKER_DDS_TYPE: &str = "moq::ros::BridgeOrigin";
 
 #[derive(Debug, Deserialize)]
 struct CommandWire {
@@ -723,7 +714,7 @@ async fn forward_remote_topic(
     dds_type: String,
     qos: rustdds::QosPolicies,
     track: moq_net::track::Consumer,
-    marker: Arc<tokio::sync::Mutex<MarkerTrack>>,
+    marker: Arc<tokio::sync::Mutex<RawCdrWriter>>,
 ) -> Result<(), CliError> {
     loop {
         while !has_local_reader(&participant, &dds_name) {
@@ -745,17 +736,11 @@ async fn forward_remote_topic(
             "writer_guid": writer_guid_bytes(writer.guid()),
         }))
         .map_err(session_error)?;
-        {
-            let mut marker = marker.lock().await;
-            let timestamp = marker.timestamp.next()?;
-            marker
-                .producer
-                .write_frame(moq_net::frame::Frame::new(
-                    timestamp,
-                    Bytes::from(marker_value),
-                ))
-                .map_err(session_error)?;
-        }
+        marker
+            .lock()
+            .await
+            .write(marker_value, None)
+            .map_err(session_error)?;
         let subscription = track.subscribe(None).await.map_err(session_error)?;
         let mut ordered = subscription.ordered();
         loop {
@@ -785,7 +770,7 @@ async fn consume_command_track(
     sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
     trusted_path: String,
 ) {
-    let Ok(subscription) = track.subscribe(history_subscription()).await else {
+    let Ok(subscription) = track.subscribe(command_subscription()).await else {
         return;
     };
     let mut ordered = subscription.ordered();
@@ -835,57 +820,6 @@ async fn consume_command_path(
     }
 }
 
-async fn consume_bridge_origin_track(
-    track: moq_net::track::Consumer,
-    sender: tokio::sync::mpsc::Sender<(String, rustdds::GUID)>,
-) {
-    let Ok(subscription) = track.subscribe(history_subscription()).await else {
-        return;
-    };
-    let mut ordered = subscription.ordered();
-    loop {
-        let group = match ordered.next_group().await {
-            Ok(Some(group)) => group,
-            Ok(None) | Err(_) => return,
-        };
-        let mut group = group;
-        loop {
-            match group.read_frame().await {
-                Ok(Some(frame)) => {
-                    if let Some(marker) = is_bridge_marker(&frame.payload)
-                        && sender.send(marker).await.is_err()
-                    {
-                        return;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => return,
-            }
-        }
-    }
-}
-
-async fn consume_bridge_origin_path(
-    consumer: moq_net::origin::Consumer,
-    path: String,
-    sender: tokio::sync::mpsc::Sender<(String, rustdds::GUID)>,
-) -> String {
-    let Ok(mut following) = consumer.follow(path.clone(), None) else {
-        return path;
-    };
-    loop {
-        let broadcast = match following.available().await {
-            Ok(Some(broadcast)) => broadcast,
-            Ok(None) => continue,
-            Err(_) => return path,
-        };
-        let Ok(track) = broadcast.track("bridge-origin") else {
-            continue;
-        };
-        consume_bridge_origin_track(track, sender.clone()).await;
-    }
-}
-
 async fn run_up(
     url: RelayUrl,
     token: Option<String>,
@@ -926,6 +860,20 @@ async fn run_up(
         .create_subscriber(&topic_qos())
         .map_err(session_error)?;
     let publisher = rtps.create_publisher(&topic_qos()).map_err(session_error)?;
+    let marker_topic = rtps
+        .create_topic(
+            BRIDGE_MARKER_DDS_TOPIC.to_owned(),
+            BRIDGE_MARKER_DDS_TYPE.to_owned(),
+            &bridge_marker_qos(),
+            rustdds::TopicKind::NoKey,
+        )
+        .map_err(session_error)?;
+    let mut marker_reader = subscriber
+        .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(
+            &marker_topic,
+            Some(bridge_marker_qos()),
+        )
+        .map_err(session_error)?;
     let mut live_topics = BTreeMap::<String, LiveTopic>::new();
     let mut catalog_topics = Vec::<CatalogTopic>::new();
     let mut qos_profiles = BTreeSet::<String>::new();
@@ -971,12 +919,9 @@ async fn run_up(
     );
 
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
-    let (marker_tx, mut marker_rx) = tokio::sync::mpsc::channel(256);
     let (command_done_tx, mut command_done_rx) = tokio::sync::mpsc::channel(64);
-    let (marker_done_tx, mut marker_done_rx) = tokio::sync::mpsc::channel(64);
     let mut announcements = remote_consumer.clone().with_hidden(true).announced();
     let mut command_paths = BTreeSet::<String>::new();
-    let mut marker_paths = BTreeSet::<String>::new();
     let mut ignored_bridge_writers = BTreeSet::<rustdds::GUID>::new();
     let local_participant = rtps.guid();
     let mut cmd_writer: Option<RawCdrWriter> = if schemas.get("geometry_msgs/msg/Twist").is_some() {
@@ -1003,8 +948,10 @@ async fn run_up(
         while let Ok(path) = command_done_rx.try_recv() {
             command_paths.remove(&path);
         }
-        while let Ok(path) = marker_done_rx.try_recv() {
-            marker_paths.remove(&path);
+        while let Some(sample) = marker_reader.take_next_sample().map_err(session_error)? {
+            if let Some((_, writer)) = is_bridge_marker(&sample.into_value()) {
+                ignored_bridge_writers.insert(writer);
+            }
         }
         while let Some(event) = announcements.try_next() {
             let prefix = match &event {
@@ -1022,21 +969,7 @@ async fn run_up(
                         let _ = done.send(path).await;
                     });
                 }
-            } else if marker_route(&prefix)
-                && matches!(event, moq_net::announce::Event::Present(_))
-                && marker_paths.insert(prefix.clone())
-            {
-                let done = marker_done_tx.clone();
-                let consumer = remote_consumer.clone();
-                let sender = marker_tx.clone();
-                tokio::spawn(async move {
-                    let path = consume_bridge_origin_path(consumer, prefix, sender).await;
-                    let _ = done.send(path).await;
-                });
             }
-        }
-        while let Ok((_, writer)) = marker_rx.try_recv() {
-            ignored_bridge_writers.insert(writer);
         }
         while let Ok(command) = command_rx.try_recv() {
             let command = match command {
@@ -1081,6 +1014,9 @@ async fn run_up(
         }
 
         for discovered in rtps.discovered_topics() {
+            if discovered.topic_name() == BRIDGE_MARKER_DDS_TOPIC {
+                continue;
+            }
             let Some(remote_name) = ros_topic_name(discovered.topic_name()) else {
                 continue;
             };
@@ -1100,7 +1036,9 @@ async fn run_up(
             if live_topics.len() >= MAX_LOCAL_TOPICS {
                 return Err(CliError::Session("local ROS topic limit exceeded".into()));
             }
-            let qos = discovered_qos(&discovered.topic_data.qos());
+            let source_qos = discovered.topic_data.qos();
+            let writer_retained_limit = retained_limit(&source_qos);
+            let qos = discovered_qos(&source_qos);
             let topic = rtps
                 .create_topic(
                     discovered.topic_name().clone(),
@@ -1133,6 +1071,7 @@ async fn run_up(
                     reader: None,
                     timestamp: MonotonicTimestamp::default(),
                     retained: BTreeMap::new(),
+                    retained_limit: writer_retained_limit,
                     last_emit_micros: None,
                 },
             );
@@ -1192,7 +1131,7 @@ async fn run_up(
                 if transient_local {
                     let writer_samples = live.retained.entry(writer_guid).or_default();
                     writer_samples.push_back((sequence, payload));
-                    while writer_samples.len() > retained_limit(&live.qos) {
+                    while writer_samples.len() > live.retained_limit {
                         writer_samples.pop_front();
                     }
                     while live.retained.values().map(VecDeque::len).sum::<usize>()
@@ -1327,7 +1266,6 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 catalog_track,
                 catalog_config,
             );
-            let mut marker: Option<Arc<tokio::sync::Mutex<MarkerTrack>>> = None;
             println!(
                 "moq-ros join connected {} prefix={} domain={} schemas={}",
                 url.redacted(),
@@ -1336,6 +1274,22 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 schemas.len()
             );
             let publisher = rtps.create_publisher(&topic_qos()).map_err(session_error)?;
+            let marker_topic = rtps
+                .create_topic(
+                    BRIDGE_MARKER_DDS_TOPIC.to_owned(),
+                    BRIDGE_MARKER_DDS_TYPE.to_owned(),
+                    &bridge_marker_qos(),
+                    rustdds::TopicKind::NoKey,
+                )
+                .map_err(session_error)?;
+            let marker = Arc::new(tokio::sync::Mutex::new(
+                publisher
+                    .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(
+                        &marker_topic,
+                        Some(bridge_marker_qos()),
+                    )
+                    .map_err(session_error)?,
+            ));
             let mut tasks = Vec::new();
             let mut seen_tracks = BTreeSet::new();
             loop {
@@ -1348,30 +1302,6 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             break;
                         };
                         let remote = decode_remote_catalog(snapshot.value)?;
-                        if marker.is_none() {
-                            let marker_route = origin
-                                .route(
-                                    bridge_marker_path(rtps.guid()),
-                                    moq_net::origin::RouteOptions::default(),
-                                )
-                                .map_err(session_error)?;
-                            let marker_info = moq_net::track::Info::default()
-                                .with_timescale(moq_net::Timescale::MICRO)
-                                .with_max_age(None)
-                                .with_compression(moq_net::track::Compression::Deflate);
-                            let marker_track = marker_route
-                                .broadcast()
-                                .create_track("bridge-origin", marker_info)
-                                .ok_or_else(|| {
-                                    CliError::Session("bridge-origin track already exists".into())
-                                })?;
-                            marker = Some(Arc::new(tokio::sync::Mutex::new(MarkerTrack {
-                                _route: marker_route,
-                                producer: marker_track,
-                                timestamp: MonotonicTimestamp::default(),
-                            })));
-                        }
-                        let marker = marker.as_ref().expect("marker route initialized");
                         for entry in remote.topics {
                             let track_name = topic_track_name(&entry.name);
                             if !seen_tracks.insert(track_name.clone()) {
