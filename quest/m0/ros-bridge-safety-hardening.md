@@ -16,7 +16,8 @@ Decided 2026-12-31 with the maintainer (`/quest-plan`):
 Implementation guidance:
 
 1. **Path validation & MIR proofs (`rattle/ros_bridge/src/paths.rt`, `specs/Lib.antt`, `proofs/`):**
-   - Decode `%XX` sequences inside `check_path` / `valid_prefix` and reject percent-encoded navigation (`%2e`, `%2e%2e`), encoded path separators (`%2f`, `%5c`), control characters (`0x00..=0x1f`, `0x7f` DEL), and invalid UTF-8 bytes so inputs like `fleet/%2e%2e/other` and `fleet/%00/bot` fail closed everywhere (`check_path`, `broadcast_path`, `track_path`, `service_path`, `action_path`, `publish_path`, `camera_path`, `command_path`).
+   - Decode `%XX` sequences inside `check_path` to reject percent-encoded control characters (`%00`..`%1f`, `%7f`), raw `0x7f` (DEL), and invalid UTF-8 bytes while preserving canonical `%2F` in escaped topic/service/action/publish segments (matching `tests/ros_bridge.rs` where `track_path(b"", b"/scan") == "ros/t/%2Fscan"` and `check_path(b"a%2Fb").valid`).
+   - In caller-supplied prefix validation (`valid_prefix`), additionally reject percent-encoded navigation (`%2e`, `%2e%2e`) and percent-encoded path separators (`%2f`, `%5c`) so inputs like `fleet/%2e%2e/other`, `fleet/a%2fb`, and `fleet/%00/bot` fail closed across `broadcast_path`, `track_path`, `service_path`, `action_path`, `publish_path`, `camera_path`, and `command_path`.
    - Reject raw `0x7f` (DEL) consistently in `check_path`, `canonical_topic`, `escape_topic`, and `unescape_topic`.
    - Add MIR postconditions proving `check_path` rejects empty, oversized, over-deep, navigation, and control-char inputs and proving `escape_topic` / `unescape_topic` output bounds.
 2. **QoS prefix matching, override enum, and snapshot accounting (`rattle/ros_bridge/src/qos.rt`):**
@@ -25,12 +26,13 @@ Implementation guidance:
    - Fix `snapshot_replace` to reject `snapshot.writers == 0`, `old_frames > snapshot.frames`, `old_bytes > snapshot.bytes`, and `snapshot.writers > max_writers` (passing `max_writers`) instead of silently saturating, and prove non-underflow and `snapshot_add`/`snapshot_remove` accounting invariants in MIR.
 3. **Lease dead-state & monotonic-clock hardening (`rattle/ros_bridge/src/lease.rt`):**
    - Remove the write-only `expired_owner_rank` field from `Lease` (and its unused parameter/postconditions on `transition`, `estop`, `timeout`, `disconnect`, `release`).
-   - Reject regressed timestamps (`now < state.last_heartbeat`) in `heartbeat`, `admit_cmd_at`, `claim`, `release`, `timeout`, and `disconnect` so an out-of-order clock can never rewind `last_heartbeat` or bypass expiry checks, and prove `state.last_heartbeat <= result.state.last_heartbeat` on accepted heartbeats.
+   - Reject regressed timestamps (`now < state.last_heartbeat`) in `heartbeat`, `claim`, `admit_cmd_at`, and `timeout` so an out-of-order clock can never rewind `last_heartbeat` or admit commands against a regressed timestamp, and prove `state.last_heartbeat <= result.state.last_heartbeat` on accepted heartbeats.
+   - For safety-stopping transitions (`disconnect`, `release`, `estop`), never suppress the dead-man stop on a regressed timestamp: clamp `effective_now = max(now, state.last_heartbeat)` and still perform the E-stop / zero-Twist transition immediately.
 4. **Bindings & CI hygiene (`rs/moq-ros-rattle/build.rs`, `quest.toml`):**
    - Watch `../../rattle/sha256/mir` in `rs/moq-ros-rattle/build.rs` (transitive dependency of `ros_schema`) and recurse into subdirectories when rewriting generated `.rs` files in `OUT_DIR`.
    - Add `schemas/**` to `[tests.format]` `paths` in `quest.toml` and include `schemas` in its `biome check` command.
 5. **Verification:**
-   - Update `tests/ros_bridge.rs`, `tests/ros_bridge.mjs`, and `rs/moq-ros-rattle/tests/exports.rs` with Rust/WASM parity tests covering percent-encoded traversal/separators/NUL/DEL/invalid-UTF-8 prefixes, fail-closed empty `prefix_matches`, `TransportOverride`, `snapshot_replace` zero-writer/underflow rejection, regressed clock rejection in `heartbeat`/`admit_cmd_at`/`claim`/`timeout`, and randomized lease sequences.
+   - Update `tests/ros_bridge.rs`, `tests/ros_bridge.mjs`, and `rs/moq-ros-rattle/tests/exports.rs` with Rust/WASM parity tests covering percent-encoded traversal/separators/NUL/DEL/invalid-UTF-8 prefixes (while preserving canonical `%2F` in `track_path`/`service_path`/`action_path`/`publish_path`), fail-closed empty `prefix_matches`, `TransportOverride`, `snapshot_replace` zero-writer/underflow rejection, regressed clock rejection in `heartbeat`/`claim`/`admit_cmd_at`, clamped immediate stop on regressed `disconnect`/`release`/`estop`, and randomized lease sequences.
    - Regenerate `rattle/ros_bridge/mir/` on Linux with `snek prove --write --affected ros_bridge` and publish with `snek upload`.
 
 ## Hosts
