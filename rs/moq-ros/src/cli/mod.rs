@@ -504,8 +504,23 @@ pub async fn run(command: Command) -> Result<(), CliError> {
         Command::Graph { url, token, json } => {
             let (_connection, consumer) = connect(&url, token).await?;
             let mut announced = consumer.clone().announced();
-            kio::wait(|waiter| announced.poll_synced(waiter)).await;
+            let first = tokio::time::timeout(Duration::from_secs(5), announced.next())
+                .await
+                .map_err(|_| CliError::Session("fleet announcement sync timed out".into()))?
+                .ok_or_else(|| CliError::Session("fleet announcement stream ended".into()))?;
             let mut paths = std::collections::BTreeSet::new();
+            if let moq_net::announce::Event::Present(announce) = first {
+                let path = announce.prefix.as_str();
+                if path == "ros" || path.ends_with("/ros") {
+                    paths.insert(path.to_owned());
+                }
+            }
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                kio::wait(|waiter| announced.poll_synced(waiter)),
+            )
+            .await
+            .map_err(|_| CliError::Session("fleet announcement sync timed out".into()))?;
             while let Some(event) = announced.try_next() {
                 if let moq_net::announce::Event::Present(announce) = event {
                     let path = announce.prefix.as_str();
@@ -1049,7 +1064,7 @@ async fn run_pub(
     }
     let producer = moq_tokio::origin::spawn();
     let route = producer
-        .route(path.clone(), moq_net::origin::RouteOptions::default())
+        .route(path.clone(), moq_net::origin::RouteOptions::hidden())
         .map_err(session_error)?;
     let mut info = moq_net::track::Info::default()
         .with_priority(127)
@@ -1075,6 +1090,7 @@ async fn run_pub(
     } else {
         None
     };
+    route.announce().map_err(session_error)?;
     let subscriber_origin = moq_tokio::origin::spawn();
     let mut config = moq_tokio::connect::Config::default()
         .init(Default::default())
@@ -1178,6 +1194,9 @@ async fn run_pub(
     };
     if !interrupted {
         tokio::time::timeout(Duration::from_secs(5), async {
+            if demand.wanted() {
+                return Ok::<(), CliError>(());
+            }
             loop {
                 tokio::select! {
                     changed = demand.wanted_changed() => {
@@ -1303,7 +1322,7 @@ async fn run_pub(
                     }
                 }
             }
-        } else if once && needs_lease {
+        } else if needs_lease {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {},
                 _ = &mut signal => { interrupted = true; }
@@ -1336,6 +1355,313 @@ async fn run_pub(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_catalog() -> (CatalogDocument, String, Vec<u8>) {
+        let definition = CatalogDefinition {
+            type_description: CatalogDescription {
+                type_name: "std_msgs/msg/String".into(),
+                fields: vec![moq_ros_dds::CatalogField {
+                    name: "data".into(),
+                    field_type: CatalogFieldType {
+                        type_id: 17,
+                        capacity: 0,
+                        string_capacity: 0,
+                        nested_type_name: String::new(),
+                    },
+                }],
+            },
+            referenced_type_descriptions: vec![],
+        };
+        let root = "string data\n";
+        let hash =
+            moq_ros_dds::ros_schema::hash_msg_with_references_text("std_msgs/msg/String", root, "");
+        let schema = CompiledSchema::new("std_msgs/msg/String", root, "").unwrap();
+        let cdr = schema.encode(r#"{"data":"hello"}"#);
+        let document = CatalogDocument {
+            version: 1,
+            types: vec![CatalogType {
+                type_name: "std_msgs/msg/String".into(),
+                type_hash: hash.clone(),
+                definition,
+            }],
+            topics: vec![
+                CatalogTopic {
+                    name: "/chatter".into(),
+                    type_name: "std_msgs/msg/String".into(),
+                    type_hash: hash.clone(),
+                    qos_profile: "default".into(),
+                },
+                CatalogTopic {
+                    name: "/cmd_vel".into(),
+                    type_name: "std_msgs/msg/String".into(),
+                    type_hash: hash.clone(),
+                    qos_profile: "default".into(),
+                },
+            ],
+            services: vec![],
+            actions: vec![],
+            cameras: vec![],
+            qos_profiles: vec!["default".into()],
+        };
+        (document, hash, cdr)
+    }
+
+    fn test_robot_route(
+        origin: &moq_net::origin::Producer,
+        prefix: &str,
+        document: &CatalogDocument,
+        cdr: &[u8],
+    ) -> (
+        moq_net::origin::Route,
+        moq_json::snapshot::Producer<serde_json::Value>,
+        moq_json::snapshot::Producer<serde_json::Value>,
+        moq_net::track::Producer,
+    ) {
+        let route = origin
+            .route(prefix, moq_net::origin::RouteOptions::default())
+            .unwrap();
+        let info = moq_net::track::Info::default()
+            .with_timescale(moq_net::Timescale::MICRO)
+            .with_max_age(None);
+        let catalog_track = route
+            .broadcast()
+            .create_track("catalog", info.clone())
+            .unwrap();
+        let lease_track = route
+            .broadcast()
+            .create_track("lease", info.clone())
+            .unwrap();
+        let topic_track = route
+            .broadcast()
+            .create_track("t/%2Fchatter", info.clone())
+            .unwrap();
+        let mut catalog = moq_json::snapshot::Producer::new(catalog_track, Default::default());
+        let mut lease = moq_json::snapshot::Producer::new(lease_track, Default::default());
+        let value = serde_json::to_value(document).unwrap();
+        catalog
+            .update(&value, moq_net::Timestamp::from_millis(1).unwrap())
+            .unwrap();
+        lease
+            .update(
+                &serde_json::json!({"lease_epoch":0,"owner":0,"rank":0,"estop":false,"ttl_ms":2000}),
+                moq_net::Timestamp::from_millis(1).unwrap(),
+            )
+            .unwrap();
+        for index in 0..4 {
+            let group = topic_track
+                .append_group(moq_net::frame::Frame::new(
+                    moq_net::Timestamp::from_millis(100 + index).unwrap(),
+                    cdr,
+                ))
+                .unwrap();
+            group.finish().unwrap();
+        }
+        (route, catalog, lease, topic_track)
+    }
+
+    #[tokio::test]
+    async fn remote_cli_commands_use_a_live_moq_session() {
+        let (document, type_hash, cdr) = test_catalog();
+        let robot_origin = moq_tokio::origin::spawn();
+        let (_robot_route, _robot_catalog, robot_lease, robot_topic) =
+            test_robot_route(&robot_origin, "ros", &document, &cdr);
+
+        let mut listen = moq_tokio::listen::Config::default();
+        listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+        let mut listener = listen.init_streams().unwrap().listen().await.unwrap();
+        let port = listener.tcp_local_addr().unwrap().port();
+        let command_origin = moq_tokio::origin::spawn();
+        let command_consumer = command_origin.clone().consume();
+        let publisher = robot_origin.clone();
+        let subscriber = command_origin.clone();
+        let accept = tokio::spawn(async move {
+            loop {
+                let request = match listener.accept().await {
+                    Ok(request) => request,
+                    Err(_) => break,
+                };
+                let publisher = publisher.clone();
+                let subscriber = subscriber.clone();
+                tokio::spawn(async move {
+                    if let Ok(session) = request
+                        .with_publisher(&publisher)
+                        .with_subscriber(subscriber)
+                        .ok()
+                        .await
+                    {
+                        let _ = session.closed().await;
+                    }
+                });
+            }
+        });
+        let mut command_lease = robot_lease.clone();
+        let command_type_hash = type_hash.clone();
+        let non_motion_consumer = command_consumer.clone();
+        let non_motion_reader = tokio::spawn(async move {
+            let broadcast = non_motion_consumer
+                .follow("robot/.ros/cmd/bob", None)
+                .unwrap()
+                .available()
+                .await
+                .unwrap()
+                .unwrap();
+            let track = broadcast.track("lease").unwrap();
+            let mut reader = track
+                .subscribe(moq_net::track::Subscription::default())
+                .await
+                .unwrap()
+                .ordered();
+            while let Some(mut group) = reader.next_group().await.unwrap() {
+                let Some(frame) = group.read_frame().await.unwrap() else {
+                    continue;
+                };
+                let value: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+                if value["kind"] == "publish" {
+                    return value;
+                }
+            }
+            panic!("non-motion publish track ended before publish")
+        });
+        let command_reader = tokio::spawn(async move {
+            let broadcast = command_consumer
+                .follow("robot/.ros/cmd/alice", None)
+                .unwrap()
+                .available()
+                .await
+                .unwrap()
+                .unwrap();
+            let track = broadcast.track("lease").unwrap();
+            let mut datagrams = broadcast.datagrams("cmd_vel").unwrap();
+            let mut reader = track
+                .subscribe(moq_net::track::Subscription::default())
+                .await
+                .unwrap()
+                .ordered();
+            loop {
+                tokio::select! {
+                    group = reader.next_group() => {
+                        let Some(mut group) = group.unwrap() else { continue };
+                        let Some(frame) = group.read_frame().await.unwrap() else { continue };
+                        let value: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+                        if value["kind"] == "claim" {
+                            command_lease
+                                .update(
+                                    &serde_json::json!({"lease_epoch":1,"owner":12291101616808316325u64,"rank":0,"estop":false,"ttl_ms":2000}),
+                                    moq_net::Timestamp::from_millis(2).unwrap(),
+                                )
+                                .unwrap();
+                        }
+                        if value["kind"] == "release" {
+                            return serde_json::json!({"type_hash": command_type_hash.clone()});
+                        }
+                    }
+                    datagram = datagrams.recv() => {
+                        let datagram = datagram.unwrap().expect("cmd_vel datagram track ended");
+                        let frame = moq_ros_dds::CmdVelFrame::decode(&datagram.payload).unwrap();
+                        assert_eq!(frame.lease_epoch, 1);
+                        return serde_json::json!({"type_hash": command_type_hash.clone()});
+                    }
+                }
+            }
+        });
+        let url = RelayUrl::parse(&format!("tcp://127.0.0.1:{port}")).unwrap();
+        run(Command::TopicList {
+            url: url.clone(),
+            token: None,
+            types: true,
+            qos: true,
+            json: true,
+        })
+        .await
+        .unwrap();
+        run(Command::Graph {
+            url: url.clone(),
+            token: None,
+            json: true,
+        })
+        .await
+        .unwrap();
+        run(Command::TopicInfo {
+            url: url.clone(),
+            token: None,
+            topic: "/chatter".into(),
+            json: true,
+        })
+        .await
+        .unwrap();
+        run(Command::TopicEcho {
+            url: url.clone(),
+            token: None,
+            topic: "/chatter".into(),
+            once: true,
+            raw_cdr: false,
+            pretty: false,
+            max_delay: None,
+            json: true,
+            msg_paths: vec![],
+        })
+        .await
+        .unwrap();
+        run(Command::TopicPub {
+            url: url.clone(),
+            token: None,
+            topic: "/chatter".into(),
+            type_name: "std_msgs/msg/String".into(),
+            value: r#"{"data":"hello"}"#.into(),
+            rate: None,
+            once: true,
+            lease: false,
+            command_path: Some("robot/.ros/cmd/bob".into()),
+            msg_paths: vec![],
+            json: true,
+        })
+        .await
+        .unwrap();
+        let non_motion = non_motion_reader.await.unwrap();
+        assert_eq!(non_motion["kind"], "publish");
+        assert_eq!(non_motion["topic"], "/chatter");
+        assert_eq!(non_motion["type_hash"], type_hash);
+        let hz_topic = robot_topic.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            for index in 0..3 {
+                tick.tick().await;
+                let group = hz_topic
+                    .append_group(moq_net::frame::Frame::new(
+                        moq_net::Timestamp::from_millis(200 + index).unwrap(),
+                        &cdr,
+                    ))
+                    .unwrap();
+                group.finish().unwrap();
+            }
+        });
+        run(Command::TopicHz {
+            url: url.clone(),
+            token: None,
+            topic: "/chatter".into(),
+            window: 2,
+            json: true,
+        })
+        .await
+        .unwrap();
+        run(Command::TopicPub {
+            url: url.clone(),
+            token: None,
+            topic: "/cmd_vel".into(),
+            type_name: "std_msgs/msg/String".into(),
+            value: r#"{"data":"hello"}"#.into(),
+            rate: None,
+            once: false,
+            lease: false,
+            command_path: Some("robot/.ros/cmd/alice".into()),
+            msg_paths: vec![],
+            json: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(command_reader.await.unwrap()["type_hash"], type_hash);
+        accept.abort();
+    }
     #[test]
     fn parses_environment_url_and_topic_options() {
         let parsed = parse([

@@ -32,10 +32,10 @@ Usage:
   moq-ros join <url> [--prefix <path>] [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros topic list [<url>] [--types] [--qos] [--json]
   moq-ros topic info [<url>] <topic> [--json]
-  moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>]
+  moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt>]
   moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
-  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] [--command-path <path>]
-  moq-ros graph <url> [--json]
+  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] --command-path <path> [--msg-path <dir>]... [--token <jwt>]
+  moq-ros graph <url> [--json] [--token <jwt>]
   moq-ros [--help | --version]
 
 Commands:
