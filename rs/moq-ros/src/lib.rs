@@ -10,6 +10,7 @@ use moq_ros_dds::{
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
+use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -793,14 +794,25 @@ struct LiveTopic {
 }
 
 struct PublishWriter {
-    dds_name: String,
     type_name: String,
     type_hash: String,
     writer: RawCdrWriter,
+    matched_readers: i32,
+}
+
+impl PublishWriter {
+    fn poll_status(&mut self) {
+        while let Some(status) = self.writer.try_recv_status() {
+            if let DataWriterStatus::PublicationMatched { current, .. } = status {
+                self.matched_readers = current.count();
+            }
+        }
+    }
 }
 
 const MAX_RETAINED_PER_WRITER: usize = 256;
 const MAX_RETAINED_FRAMES: usize = 4096;
+const MAX_PENDING_PUBLISH_AGE_MS: u64 = 5_000;
 const BRIDGE_MARKER_DDS_TOPIC: &str = "rt/__moq_ros_bridge_origin";
 const BRIDGE_MARKER_DDS_TYPE: &str = "moq::ros::BridgeOrigin";
 
@@ -1027,11 +1039,18 @@ async fn forward_remote_topic(
             .await
             .write(marker_value, None)
             .map_err(session_error)?;
-        marker
-            .lock()
-            .await
-            .wait_for_acknowledgments(std::time::Duration::from_secs(2))
-            .map_err(session_error)?;
+        let acknowledged = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            marker.lock().await.async_wait_for_acknowledgments(),
+        )
+        .await
+        .map_err(|_| CliError::Session("bridge-origin marker acknowledgement timed out".into()))?
+        .map_err(session_error)?;
+        if !acknowledged {
+            return Err(CliError::Session(
+                "bridge-origin marker was not acknowledged".into(),
+            ));
+        }
         let subscription = track.subscribe(None).await.map_err(session_error)?;
         let mut ordered = subscription.ordered();
         loop {
@@ -1221,7 +1240,7 @@ async fn run_up(
     let mut announcements = remote_consumer.clone().with_hidden(true).announced();
     let mut command_paths = BTreeSet::<String>::new();
     let mut publish_writers = BTreeMap::<String, PublishWriter>::new();
-    let mut pending_publishes = BTreeMap::<String, VecDeque<Vec<u8>>>::new();
+    let mut pending_publishes = BTreeMap::<String, VecDeque<(u64, Vec<u8>)>>::new();
     let mut ignored_bridge_writers = BTreeSet::<rustdds::GUID>::new();
     let local_participant = rtps.guid();
     let mut cmd_writer: Option<RawCdrWriter> = if schemas.get("geometry_msgs/msg/Twist").is_some() {
@@ -1353,10 +1372,10 @@ async fn run_up(
                         publish_writers.insert(
                             target.topic.clone(),
                             PublishWriter {
-                                dds_name,
                                 type_name: target.type_name.clone(),
                                 type_hash: target.type_hash.clone(),
                                 writer,
+                                matched_readers: 0,
                             },
                         );
                         publish_writers.get_mut(&target.topic).ok_or_else(|| {
@@ -1367,7 +1386,7 @@ async fn run_up(
                     if pending.len() >= 64 {
                         return Err(CliError::Session("publish queue is full".into()));
                     }
-                    pending.push_back(command.payload.clone());
+                    pending.push_back((now_millis(), command.payload.clone()));
                     let _ = writer;
                     Ok(())
                 })();
@@ -1384,15 +1403,23 @@ async fn run_up(
             }
             publish_lease_snapshot(&mut lease_producer, &mut lease_clock, result.state)?;
         }
+        if command_bridge.lease().estop {
+            pending_publishes.clear();
+        }
         for (topic, pending) in &mut pending_publishes {
             let Some(writer) = publish_writers.get_mut(topic) else {
                 pending.clear();
                 continue;
             };
-            if !has_local_reader(&rtps, &writer.dds_name) {
+            writer.poll_status();
+            if writer.matched_readers <= 0 {
                 continue;
             }
-            while let Some(payload) = pending.pop_front() {
+            while let Some((enqueued_at, payload)) = pending.pop_front() {
+                if now_millis().saturating_sub(enqueued_at) > MAX_PENDING_PUBLISH_AGE_MS {
+                    eprintln!("moq-ros: dropping expired queued publish for {topic}");
+                    continue;
+                }
                 if let Err(error) = writer.writer.write(payload, None) {
                     eprintln!("moq-ros: dropping queued publish for {topic}: {error}");
                     pending.clear();
