@@ -112,25 +112,25 @@ fn consume_budget(budget: usize) -> usize
     if budget == 0 { 0 } else { budget - 1 }
 }
 
-fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Message>) -> bool {
-    let start_index = match node_index(&start.type_name, root, references) { Some(value) => value, None => return false };
+fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Message>) -> Option<bool> {
+    let start_index = match node_index(&start.type_name, root, references) { Some(value) => value, None => return Some(false) };
     let mut work = Vec::new();
     let mut seen = Vec::new();
-    let mut budget = match references.len().checked_add(1) { Some(value) => value, None => return false };
-    if work.try_push(start_index).is_err() { return false; }
+    let mut budget = match references.len().checked_add(1) { Some(value) => value, None => return Some(false) };
+    if work.try_push(start_index).is_err() { return None; }
     while budget != 0 {
         budget = consume_budget(budget);
         let index = match work.pop() { Some(value) => value, None => break };
         let name = node_name(index, root, references);
-        if name.is_empty() { return false; }
+        if name.is_empty() { return Some(false); }
         if seen.iter().any(|previous| *previous == index) { continue; }
-        if seen.try_push(index).is_err() { return false; }
-        if node_fields_reach(index, target, root, references) { return true; }
-        if seen.len() > MAX_REFERENCES { return false; }
+        if seen.try_push(index).is_err() { return None; }
+        if node_fields_reach(index, target, root, references) { return Some(true); }
+        if seen.len() > MAX_REFERENCES { return Some(false); }
         if index == 0 {
             for field in root.fields.iter() {
                 if let Some(next) = node_index(&field.ty.nested_type_name, root, references) {
-                    if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return false; }
+                    if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return None; }
                 }
             }
         } else {
@@ -138,13 +138,13 @@ fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Mes
                 if candidate.checked_add(1) != Some(index) { continue; }
                 for field in reference.fields.iter() {
                     if let Some(next) = node_index(&field.ty.nested_type_name, root, references) {
-                        if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return false; }
+                        if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return None; }
                     }
                 }
             }
         }
     }
-    false
+    Some(false)
 }
 
 /// Return whether the root's bounded reference graph has no path back to the
@@ -152,7 +152,7 @@ fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Mes
 /// resolver and gives the MIR a single bounded call site to discharge.
 fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool {
     if message.fields.len() > 512 { return false; }
-    !reachable(message, &message.type_name, message, references)
+    matches!(reachable(message, &message.type_name, message, references), Some(false))
 }
 
 fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool {
@@ -169,8 +169,8 @@ fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool
         for field in reference.fields.iter() {
             if !field.ty.nested_type_name.is_empty() && field.ty.nested_type_name != message.type_name && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
         }
-        if reachable(reference, &reference.type_name, message, references) { return false; }
-        if !reachable(message, &reference.type_name, message, references) { return false; }
+        if !matches!(reachable(reference, &reference.type_name, message, references), Some(false)) { return false; }
+        if !matches!(reachable(message, &reference.type_name, message, references), Some(true)) { return false; }
     }
     references_are_acyclic(message, references)
 }

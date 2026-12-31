@@ -1,0 +1,9 @@
+{
+	"version": 1,
+	"types": [{ "type_name": "bad", "type_hash": "RIHS01_not-a-hash", "definition": {} }],
+	"topics": [],
+	"services": [],
+	"actions": [],
+	"cameras": [],
+	"qos_profiles": []
+}
