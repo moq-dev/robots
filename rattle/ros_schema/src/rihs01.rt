@@ -3,6 +3,7 @@
 use crate::ast::{FieldType, Message};
 
 pub const MAX_HASH_BYTES: usize = 1024 * 1024;
+pub const MAX_REFERENCES: usize = 512;
 
 fn append(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
 
@@ -73,22 +74,58 @@ fn fields_reach(message: &Message, target: &str) -> bool {
     false
 }
 
+fn node_index(name: &str, root: &Message, references: &Vec<Message>) -> Option<usize> {
+    if name == root.type_name { return Some(0); }
+    for (index, reference) in references.iter().enumerate() {
+        let index = index.checked_add(1)?;
+        if name == reference.type_name { return Some(index); }
+    }
+    None
+}
+
+fn node_name<'a>(index: usize, root: &'a Message, references: &'a Vec<Message>) -> &'a str {
+    if index == 0 { return &root.type_name; }
+    for (candidate, reference) in references.iter().enumerate() {
+        if candidate.checked_add(1) == Some(index) { return &reference.type_name; }
+    }
+    ""
+}
+
+fn node_fields_reach(index: usize, target: &str, root: &Message, references: &Vec<Message>) -> bool {
+    if index == 0 { return fields_reach(root, target); }
+    for (candidate, reference) in references.iter().enumerate() {
+        if candidate.checked_add(1) == Some(index) { return fields_reach(reference, target); }
+    }
+    false
+}
+
 fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Message>) -> bool {
-    if fields_reach(start, target) { return true; }
-    if fields_reach(start, &root.type_name) && fields_reach(root, target) { return true; }
-    for first in references.iter() {
-        if fields_reach(start, &first.type_name) {
-            if fields_reach(first, target) { return true; }
-            for second in references.iter() {
-                if fields_reach(first, &second.type_name) {
-                    if fields_reach(second, target) { return true; }
-                    for third in references.iter() {
-                        if fields_reach(second, &third.type_name) {
-                            if fields_reach(third, target) { return true; }
-                            for fourth in references.iter() {
-                                if fields_reach(third, &fourth.type_name) && fields_reach(fourth, target) { return true; }
-                            }
-                        }
+    let start_index = match node_index(&start.type_name, root, references) { Some(value) => value, None => return false };
+    let mut work = Vec::new();
+    let mut seen = Vec::new();
+    let mut budget = match references.len().checked_add(1) { Some(value) => value, None => return false };
+    if work.try_push(start_index).is_err() { return false; }
+    while budget != 0 {
+        budget -= 1;
+        let index = match work.pop() { Some(value) => value, None => break };
+        let name = node_name(index, root, references);
+        if name.is_empty() { return false; }
+        if seen.iter().any(|previous| *previous == index) { continue; }
+        if seen.try_push(index).is_err() { return false; }
+        if node_fields_reach(index, target, root, references) { return true; }
+        if seen.len() > MAX_REFERENCES { return false; }
+        if index == 0 {
+            for field in root.fields.iter() {
+                if let Some(next) = node_index(&field.ty.nested_type_name, root, references) {
+                    if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return false; }
+                }
+            }
+        } else {
+            for (candidate, reference) in references.iter().enumerate() {
+                if candidate.checked_add(1) != Some(index) { continue; }
+                for field in reference.fields.iter() {
+                    if let Some(next) = node_index(&field.ty.nested_type_name, root, references) {
+                        if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return false; }
                     }
                 }
             }
@@ -98,6 +135,12 @@ fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Mes
 }
 
 fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool {
+    if references.len() > MAX_REFERENCES { return false; }
+    let mut previous = "";
+    for reference in references.iter() {
+        if !previous.is_empty() && previous >= reference.type_name.as_str() { return false; }
+        previous = &reference.type_name;
+    }
     for field in message.fields.iter() {
         if !field.ty.nested_type_name.is_empty() && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
     }
@@ -172,8 +215,7 @@ fn insert_sorted_message(messages: &mut Vec<Message>, message: Message) -> bool 
         index = match index.checked_add(1) { Some(value) => value, None => return false };
     }
     if index > messages.len() { return false; }
-    messages.insert(index, message);
-    true
+    messages.try_insert(index, message).is_ok()
 }
 
 pub fn hash_with_owned_references(message: &Message, references: Vec<Message>) -> String {
@@ -186,10 +228,12 @@ pub fn hash_with_owned_references(message: &Message, references: Vec<Message>) -
 /// reference record is `pkg/msg/Type\n<msg text>`, separated by `\n===\n`,
 /// and records must already be lexicographically ordered by type name.
 pub fn hash_msg_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
+    if references_text.len() > MAX_HASH_BYTES { return String::new(); }
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
     let mut references = Vec::new();
     if !references_text.is_empty() {
         for record in references_text.split("\n===\n") {
+            if references.len() >= MAX_REFERENCES { return String::new(); }
             let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
             let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
             if references.try_push(reference).is_err() { return String::new(); }

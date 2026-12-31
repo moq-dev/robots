@@ -29,30 +29,33 @@ pub struct Catalog {
     pub qos_profiles: Vec<String>,
 }
 
-fn copy(value: &str) -> String {
+pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+pub const MAX_CATALOG_ENTRIES: usize = 4096;
+
+fn copy(value: &str) -> Option<String> {
     let mut out = String::new();
-    if out.try_push_str(value).is_err() { return String::new(); }
-    out
+    if out.try_push_str(value).is_err() { return None; }
+    Some(out)
 }
 
-pub fn type_entry(message: &Message) -> CatalogType {
-    CatalogType { type_name: copy(&message.type_name), type_hash: hash(message), definition: canonical_json(message) }
+pub fn type_entry(message: &Message) -> Option<CatalogType> {
+    Some(CatalogType { type_name: copy(&message.type_name)?, type_hash: hash(message), definition: canonical_json(message) })
 }
 
-pub fn type_entry_with_references(message: &Message, references: &Vec<Message>) -> CatalogType {
-    CatalogType { type_name: copy(&message.type_name), type_hash: hash_with_references(message, references), definition: canonical_json_with_references(message, references) }
+pub fn type_entry_with_references(message: &Message, references: &Vec<Message>) -> Option<CatalogType> {
+    Some(CatalogType { type_name: copy(&message.type_name)?, type_hash: hash_with_references(message, references), definition: canonical_json_with_references(message, references) })
 }
 
-pub fn catalog(version: u16, message: &Message) -> Catalog {
+pub fn catalog(version: u16, message: &Message) -> Option<Catalog> {
     let mut types = Vec::new();
-    if types.try_push(type_entry(message)).is_err() { return Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }; }
-    Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }
+    types.try_push(type_entry(message)?).ok()?;
+    Some(Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() })
 }
 
-pub fn catalog_with_references(version: u16, message: &Message, references: &Vec<Message>) -> Catalog {
+pub fn catalog_with_references(version: u16, message: &Message, references: &Vec<Message>) -> Option<Catalog> {
     let mut types = Vec::new();
-    if types.try_push(type_entry_with_references(message, references)).is_err() { return Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }; }
-    Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }
+    types.try_push(type_entry_with_references(message, references)?).ok()?;
+    Some(Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() })
 }
 
 fn append(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
@@ -76,7 +79,14 @@ fn append_schema_atom(ty: &crate::ast::FieldType, references: &Vec<Message>, out
     if !ty.nested_type_name.is_empty() {
         if !has_reference_name(&ty.nested_type_name, references) { return false; }
         let mut reference = String::new();
-        if reference.try_push_str("#/$defs/").is_err() || reference.try_push_str(&ty.nested_type_name).is_err() { return false; }
+        if reference.try_push_str("#/$defs/").is_err() { return false; }
+        for character in ty.nested_type_name.chars() {
+            if character == '~' {
+                if reference.try_push_str("~0").is_err() { return false; }
+            } else if character == '/' {
+                if reference.try_push_str("~1").is_err() { return false; }
+            } else if reference.try_push(character).is_err() { return false; }
+        }
         return append(out, "\"$ref\":") && json_escape(&reference, out);
     }
     append(out, "\"type\":\"") && append(out, json_type(ty)) && append(out, "\"")
@@ -111,6 +121,7 @@ pub fn json_schema(message: &Message) -> String {
 }
 
 pub fn json_schema_with_references(message: &Message, references: &Vec<Message>) -> String {
+    if references.len() > crate::rihs01::MAX_REFERENCES { return String::new(); }
     let mut out = String::new();
     if !append(&mut out, "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":") || !json_escape(&message.type_name, &mut out) || !append(&mut out, ",") || !append_schema_object_inner(message, references, &mut out) { return String::new(); }
     if !references.is_empty() {
@@ -143,6 +154,31 @@ fn parse_u32(value: &str) -> Option<u32> {
         result = result.checked_mul(10)?.checked_add((*byte - b'0') as u32)?;
     }
     Some(result)
+}
+
+fn decimal_digit(value: u32) -> Option<char> {
+    match value { 0 => Some('0'), 1 => Some('1'), 2 => Some('2'), 3 => Some('3'), 4 => Some('4'), 5 => Some('5'), 6 => Some('6'), 7 => Some('7'), 8 => Some('8'), 9 => Some('9'), _ => None }
+}
+
+fn append_u32(out: &mut String, value: u32) -> bool {
+    let places = [1000000000u32, 100000000u32, 10000000u32, 1000000u32, 100000u32, 10000u32, 1000u32, 100u32, 10u32, 1u32];
+    let mut started = false;
+    for place in places.iter() {
+        if *place == 0 { return false; }
+        let digit = (value / *place) % 10;
+        if started || digit != 0 || *place == 1 {
+            if out.try_push(match decimal_digit(digit) { Some(value) => value, None => return false }).is_err() { return false; }
+            started = true;
+        }
+    }
+    true
+}
+
+fn valid_definition(value: &str) -> bool {
+    value.starts_with("{\"type_description\": {\"type_name\": ") &&
+        value.contains(", \"fields\": [") &&
+        value.contains("}, \"referenced_type_descriptions\": [") &&
+        value.ends_with("]}")
 }
 
 fn hex_value(value: char) -> Option<u32> {
@@ -244,9 +280,11 @@ fn split_objects(value: &str) -> Option<Vec<String>> {
 
 /// Encode the versioned one-type catalog in its canonical JSON form.
 pub fn encode(value: &Catalog) -> String {
+    if value.types.is_empty() || value.types.len() > MAX_CATALOG_ENTRIES { return String::new(); }
     let mut out = String::new();
-    if !append(&mut out, "{\"version\":") || !append(&mut out, &value.version.to_string()) || !append(&mut out, ",\"types\":[") { return String::new(); }
+    if !append(&mut out, "{\"version\":") || !append_u32(&mut out, value.version as u32) || !append(&mut out, ",\"types\":[") { return String::new(); }
     for (index, item) in value.types.iter().enumerate() {
+        if item.type_name.is_empty() || item.type_hash.is_empty() || !item.type_hash.starts_with("RIHS01_") || !valid_definition(&item.definition) { return String::new(); }
         if index != 0 && !append(&mut out, ",") { return String::new(); }
         if !append(&mut out, "{\"type_name\":") || !json_escape(&item.type_name, &mut out) || !append(&mut out, ",\"type_hash\":") || !json_escape(&item.type_hash, &mut out) || !append(&mut out, ",\"definition\":") || !append(&mut out, &item.definition) || !append(&mut out, "}") { return String::new(); }
     }
@@ -268,7 +306,7 @@ pub fn encode(value: &Catalog) -> String {
     if !append(&mut out, "],\"cameras\":[") { return String::new(); }
     for (index, item) in value.cameras.iter().enumerate() {
         if index != 0 && !append(&mut out, ",") { return String::new(); }
-        if !append(&mut out, "{\"name\":") || !json_escape(&item.name, &mut out) || !append(&mut out, ",\"track\":") || !json_escape(&item.track, &mut out) || !append(&mut out, ",\"codec\":") || !json_escape(&item.codec, &mut out) || !append(&mut out, ",\"width\":") || !append(&mut out, &item.width.to_string()) || !append(&mut out, ",\"height\":") || !append(&mut out, &item.height.to_string()) || !append(&mut out, "}") { return String::new(); }
+        if !append(&mut out, "{\"name\":") || !json_escape(&item.name, &mut out) || !append(&mut out, ",\"track\":") || !json_escape(&item.track, &mut out) || !append(&mut out, ",\"codec\":") || !json_escape(&item.codec, &mut out) || !append(&mut out, ",\"width\":") || !append_u32(&mut out, item.width) || !append(&mut out, ",\"height\":") || !append_u32(&mut out, item.height) || !append(&mut out, "}") { return String::new(); }
     }
     if !append(&mut out, "],\"qos_profiles\":[") { return String::new(); }
     for (index, item) in value.qos_profiles.iter().enumerate() {
@@ -282,6 +320,7 @@ pub fn encode(value: &Catalog) -> String {
 /// Decode the canonical catalog emitted by [`encode`]. Unknown fields and
 /// multiple type entries are rejected so callers cannot observe partial data.
 pub fn decode(value: &str) -> Option<Catalog> {
+    if value.len() > MAX_CATALOG_BYTES { return None; }
     let body = value.strip_prefix("{\"version\":")?;
     let (version_text, body) = body.split_once(",\"types\":[")?;
     let version = parse_usize(version_text)?;
@@ -290,15 +329,17 @@ pub fn decode(value: &str) -> Option<Catalog> {
     let mut types = Vec::new();
     if !type_body.trim().is_empty() {
         for item in split_objects(type_body)?.iter() {
+            if types.len() >= MAX_CATALOG_ENTRIES { return None; }
             let item = item.strip_prefix("{\"type_name\":\"")?;
             let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
             let (type_hash, definition) = item.split_once("\",\"definition\":")?;
             let definition = definition.strip_suffix('}')?;
             if type_name.is_empty() || type_hash.is_empty() || definition.is_empty() { return None; }
-            if !definition.starts_with('{') || !definition.ends_with('}') { return None; }
-            types.try_push(CatalogType { type_name: json_unescape(type_name)?, type_hash: json_unescape(type_hash)?, definition: copy(definition) }).ok()?;
+            if !valid_definition(definition) { return None; }
+            types.try_push(CatalogType { type_name: json_unescape(type_name)?, type_hash: json_unescape(type_hash)?, definition: copy(definition)? }).ok()?;
         }
     }
+    if types.is_empty() { return None; }
     let tail = tail.strip_suffix("]}")?;
     let (topics_text, tail) = tail.split_once("],\"services\":[")?;
     let (services_text, tail) = tail.split_once("],\"actions\":[")?;
@@ -306,6 +347,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
     let (cameras_text, qos_text) = tail.split_once("],\"qos_profiles\":[")?;
     let mut topics = Vec::new();
     for item in split_objects(topics_text)?.iter() {
+        if topics.len() >= MAX_CATALOG_ENTRIES { return None; }
         let item = item.strip_prefix("{\"name\":\"")?;
         let (name, item) = item.split_once("\",\"type_name\":\"")?;
         let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
@@ -315,6 +357,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
     }
     let mut services = Vec::new();
     for item in split_objects(services_text)?.iter() {
+        if services.len() >= MAX_CATALOG_ENTRIES { return None; }
         let item = item.strip_prefix("{\"name\":\"")?;
         let (name, item) = item.split_once("\",\"request_type\":\"")?;
         let (request_type, item) = item.split_once("\",\"response_type\":\"")?;
@@ -325,6 +368,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
     }
     let mut actions = Vec::new();
     for item in split_objects(actions_text)?.iter() {
+        if actions.len() >= MAX_CATALOG_ENTRIES { return None; }
         let item = item.strip_prefix("{\"name\":\"")?;
         let (name, item) = item.split_once("\",\"goal_type\":\"")?;
         let (goal_type, item) = item.split_once("\",\"result_type\":\"")?;
@@ -337,6 +381,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
     }
     let mut cameras = Vec::new();
     for item in split_objects(cameras_text)?.iter() {
+        if cameras.len() >= MAX_CATALOG_ENTRIES { return None; }
         let item = item.strip_prefix("{\"name\":\"")?;
         let (name, item) = item.split_once("\",\"track\":\"")?;
         let (track, item) = item.split_once("\",\"codec\":\"")?;
@@ -348,7 +393,10 @@ pub fn decode(value: &str) -> Option<Catalog> {
     let mut qos_profiles = Vec::new();
     let qos_text = qos_text.trim();
     if !qos_text.is_empty() {
-        for item in split_json_strings(qos_text)?.iter() { qos_profiles.try_push(copy(item)).ok()?; }
+        for item in split_json_strings(qos_text)?.iter() {
+            if qos_profiles.len() >= MAX_CATALOG_ENTRIES { return None; }
+            qos_profiles.try_push(copy(item)?).ok()?;
+        }
     }
     Some(Catalog { version: version as u16, types, topics, services, actions, cameras, qos_profiles })
 }
@@ -357,13 +405,14 @@ pub fn decode(value: &str) -> Option<Catalog> {
 /// Rust and WASM boundary.
 pub fn catalog_round_trip_text(type_name: &str, input: &str, version: u16) -> bool {
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
-    let encoded = encode(&catalog(version, &message));
+    let value = match catalog(version, &message) { Some(value) => value, None => return false };
+    let encoded = encode(&value);
     match decode(&encoded) { Some(value) => encode(&value) == encoded, None => false }
 }
 
 pub fn catalog_encode_text(type_name: &str, input: &str, version: u16) -> String {
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
-    encode(&catalog(version, &message))
+    match catalog(version, &message) { Some(value) => encode(&value), None => String::new() }
 }
 
 pub fn catalog_decode_text(value: &str) -> bool { decode(value).is_some() }
@@ -372,23 +421,25 @@ pub fn catalog_round_trip_multi_text(type_name: &str, input: &str, second_type_n
     let first = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
     let second = match crate::ast::parse_msg(second_type_name, second_input) { Ok(value) => value, Err(_) => return false };
     let mut types = Vec::new();
-    if types.try_push(type_entry(&first)).is_err() || types.try_push(type_entry(&second)).is_err() { return false; }
+    if types.try_push(match type_entry(&first) { Some(value) => value, None => return false }).is_err() || types.try_push(match type_entry(&second) { Some(value) => value, None => return false }).is_err() { return false; }
     let value = Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() };
     let encoded = encode(&value);
     match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
 }
 
 pub fn catalog_round_trip_with_references_text(type_name: &str, input: &str, references_text: &str, version: u16) -> bool {
+    if references_text.len() > crate::rihs01::MAX_HASH_BYTES { return false; }
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
     let mut references = Vec::new();
     if !references_text.is_empty() {
         for record in references_text.split("\n===\n") {
+            if references.len() >= crate::rihs01::MAX_REFERENCES { return false; }
             let (name, source) = match record.split_once('\n') { Some(value) => value, None => return false };
             let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return false };
             if references.try_push(reference).is_err() { return false; }
         }
     }
-    let value = catalog_with_references(version, &message, &references);
+    let value = match catalog_with_references(version, &message, &references) { Some(value) => value, None => return false };
     let first = match value.types.iter().next() { Some(value) => value, None => return false };
     if first.type_hash.is_empty() || first.definition.is_empty() { return false; }
     let encoded = encode(&value);
@@ -397,14 +448,14 @@ pub fn catalog_round_trip_with_references_text(type_name: &str, input: &str, ref
 
 pub fn catalog_round_trip_populated_text(type_name: &str, input: &str, version: u16) -> bool {
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
-    let entry = type_entry(&message);
+    let entry = match type_entry(&message) { Some(value) => value, None => return false };
     let mut types = Vec::new();
     let mut topics = Vec::new();
     let mut services = Vec::new();
     let mut actions = Vec::new();
     let mut cameras = Vec::new();
     let mut qos_profiles = Vec::new();
-    if types.try_push(entry).is_err() || topics.try_push(CatalogTopic { name: copy("/demo"), type_name: copy(&message.type_name), type_hash: hash(&message), qos_profile: copy("reliable") }).is_err() || services.try_push(CatalogService { name: copy("/demo_service"), request_type: copy(&message.type_name), response_type: copy(&message.type_name), request_hash: hash(&message), response_hash: hash(&message) }).is_err() || actions.try_push(CatalogAction { name: copy("/demo_action"), goal_type: copy(&message.type_name), result_type: copy(&message.type_name), feedback_type: copy(&message.type_name), goal_hash: hash(&message), result_hash: hash(&message), feedback_hash: hash(&message) }).is_err() || cameras.try_push(CatalogCamera { name: copy("cam"), track: copy("/cam.hang"), codec: copy("h264"), width: 640, height: 480 }).is_err() || qos_profiles.try_push(copy("reliable")).is_err() { return false; }
+    if types.try_push(entry).is_err() || topics.try_push(CatalogTopic { name: match copy("/demo") { Some(value) => value, None => return false }, type_name: match copy(&message.type_name) { Some(value) => value, None => return false }, type_hash: hash(&message), qos_profile: match copy("reliable") { Some(value) => value, None => return false } }).is_err() || services.try_push(CatalogService { name: match copy("/demo_service") { Some(value) => value, None => return false }, request_type: match copy(&message.type_name) { Some(value) => value, None => return false }, response_type: match copy(&message.type_name) { Some(value) => value, None => return false }, request_hash: hash(&message), response_hash: hash(&message) }).is_err() || actions.try_push(CatalogAction { name: match copy("/demo_action") { Some(value) => value, None => return false }, goal_type: match copy(&message.type_name) { Some(value) => value, None => return false }, result_type: match copy(&message.type_name) { Some(value) => value, None => return false }, feedback_type: match copy(&message.type_name) { Some(value) => value, None => return false }, goal_hash: hash(&message), result_hash: hash(&message), feedback_hash: hash(&message) }).is_err() || cameras.try_push(CatalogCamera { name: match copy("cam") { Some(value) => value, None => return false }, track: match copy("/cam.hang") { Some(value) => value, None => return false }, codec: match copy("h264") { Some(value) => value, None => return false }, width: 640, height: 480 }).is_err() || qos_profiles.try_push(match copy("reliable") { Some(value) => value, None => return false }).is_err() { return false; }
     let value = Catalog { version, types, topics, services, actions, cameras, qos_profiles };
     let encoded = encode(&value);
     match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
@@ -416,7 +467,7 @@ pub fn catalog_round_trip_escaped_text() -> bool {
     let mut topics = Vec::new();
     let mut cameras = Vec::new();
     let mut qos_profiles = Vec::new();
-    if types.try_push(type_entry(&message)).is_err() || topics.try_push(CatalogTopic { name: copy("front \"left\""), type_name: copy(&message.type_name), type_hash: hash(&message), qos_profile: copy("reliable,keep_last(10)") }).is_err() || cameras.try_push(CatalogCamera { name: copy("cam\\main"), track: copy("/cam\\front"), codec: copy("h264"), width: 640, height: 480 }).is_err() || qos_profiles.try_push(copy("reliable,keep_last(10)")).is_err() { return false; }
+    if types.try_push(match type_entry(&message) { Some(value) => value, None => return false }).is_err() || topics.try_push(CatalogTopic { name: match copy("front \"left\"") { Some(value) => value, None => return false }, type_name: match copy(&message.type_name) { Some(value) => value, None => return false }, type_hash: hash(&message), qos_profile: match copy("reliable,keep_last(10)") { Some(value) => value, None => return false } }).is_err() || cameras.try_push(CatalogCamera { name: match copy("cam\\main") { Some(value) => value, None => return false }, track: match copy("/cam\\front") { Some(value) => value, None => return false }, codec: match copy("h264") { Some(value) => value, None => return false }, width: 640, height: 480 }).is_err() || qos_profiles.try_push(match copy("reliable,keep_last(10)") { Some(value) => value, None => return false }).is_err() { return false; }
     let value = Catalog { version: 1, types, topics, services: Vec::new(), actions: Vec::new(), cameras, qos_profiles };
     let encoded = encode(&value);
     match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
@@ -427,10 +478,12 @@ pub fn json_schema_text(type_name: &str, input: &str) -> String {
 }
 
 pub fn json_schema_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
+    if references_text.len() > crate::rihs01::MAX_HASH_BYTES { return String::new(); }
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
     let mut references = Vec::new();
     if !references_text.is_empty() {
         for record in references_text.split("\n===\n") {
+            if references.len() >= crate::rihs01::MAX_REFERENCES { return String::new(); }
             let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
             let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
             if references.try_push(reference).is_err() { return String::new(); }
