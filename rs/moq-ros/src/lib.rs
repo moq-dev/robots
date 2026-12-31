@@ -1039,17 +1039,27 @@ async fn forward_remote_topic(
             .await
             .write(marker_value, None)
             .map_err(session_error)?;
-        let acknowledged = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            marker.lock().await.async_wait_for_acknowledgments(),
-        )
-        .await
-        .map_err(|_| CliError::Session("bridge-origin marker acknowledgement timed out".into()))?
-        .map_err(session_error)?;
-        if !acknowledged {
-            return Err(CliError::Session(
-                "bridge-origin marker was not acknowledged".into(),
-            ));
+        loop {
+            if !has_local_reader(&participant, &dds_name) {
+                return Ok(());
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                marker.lock().await.async_wait_for_acknowledgments(),
+            )
+            .await
+            {
+                Ok(Ok(true)) => break,
+                Ok(Ok(false)) => {
+                    eprintln!("moq-ros: bridge-origin marker was not acknowledged, retrying");
+                }
+                Ok(Err(error)) => {
+                    eprintln!("moq-ros: bridge-origin marker acknowledgement failed: {error}");
+                }
+                Err(_) => {
+                    eprintln!("moq-ros: bridge-origin marker acknowledgement timed out, retrying");
+                }
+            }
         }
         let subscription = track.subscribe(None).await.map_err(session_error)?;
         let mut ordered = subscription.ordered();
@@ -1411,6 +1421,15 @@ async fn run_up(
                 pending.clear();
                 continue;
             };
+            while pending.front().is_some_and(|(enqueued_at, _)| {
+                now_millis().saturating_sub(*enqueued_at) > MAX_PENDING_PUBLISH_AGE_MS
+            }) {
+                pending.pop_front();
+                eprintln!("moq-ros: dropping expired queued publish for {topic}");
+            }
+            if pending.is_empty() {
+                continue;
+            }
             writer.poll_status();
             if writer.matched_readers <= 0 {
                 continue;
