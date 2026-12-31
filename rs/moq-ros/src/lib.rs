@@ -1067,7 +1067,7 @@ async fn forward_remote_topic(
             tokio::select! {
                 group = ordered.next_group() => {
                     let Some(mut group) = group.map_err(session_error)? else {
-                        continue 'outer;
+                        return Ok(());
                     };
                     while let Some(frame) = group.read_frame().await.map_err(session_error)? {
                         writer
