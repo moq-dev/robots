@@ -36,7 +36,6 @@ Implementation guidance:
 ## Required
 
 - [Harden ros_schema, prune fixtures, and prove cycle-freedom](/quest/m0/ros-schema-hardening.md) - provides the hardened `ros_schema` API and canonical `schemas/ros-catalog.v1.schema.json` contract
-- [Clean up ros_bridge path, lease, and policy APIs](/quest/m0/ros-bridge-api-cleanup.md) - provides the cleaned-up single-pass `ros_bridge` path, lease, and QoS APIs
 
 ## Related
 
