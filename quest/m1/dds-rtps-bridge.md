@@ -35,6 +35,5 @@ Implementation guidance:
 
 ## Related
 
-- [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - used by `remote-cli.md` and `js-ros-sdk.md` on the same CDR tracks
 - [Zero-ROS remote CLI (topic list, echo, pub, hz)](/quest/m1/remote-cli.md) - extends the `moq-ros` CLI built here
 - [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - attaches camera/image/audio tracks beside the DDS bridge

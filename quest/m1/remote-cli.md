@@ -20,7 +20,6 @@ Non-goals: Services and Actions CLI subcommands (owned by `/quest/m1/services-an
 
 ## Required
 
-- [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - decodes wire CDR to JSON for `echo` and encodes JSON to CDR for `pub`
 - [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - provides the `moq-ros` CLI binary and `ros/catalog` + topic tracks
 
 ## Related

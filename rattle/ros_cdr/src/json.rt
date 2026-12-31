@@ -1,0 +1,1 @@
+//! JSON boundary aliases are kept in cdr.rt so Rust and WASM use one codec.

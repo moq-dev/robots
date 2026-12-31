@@ -114,3 +114,16 @@ paths = [
   "snek.toml",
 ]
 run = "just test-crate ros_schema"
+
+[tests.ros_cdr]
+dev_shell = "default"
+tier = "gate"
+tags = ["test"]
+paths = [
+  "rattle/ros_cdr/**",
+  "tests/ros_cdr.*",
+  "snek.toml",
+  "quest.toml",
+  "justfile",
+]
+run = "just test-crate ros_cdr"

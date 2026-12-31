@@ -1,6 +1,6 @@
 use std::{env, fs, path::Path, process::Command};
 
-const CRATES: [&str; 2] = ["ros_schema", "ros_bridge"];
+const CRATES: [&str; 3] = ["ros_schema", "ros_bridge", "ros_cdr"];
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(mir2rs_scalar)");
