@@ -90,12 +90,10 @@ fn official_hashes_and_comment_whitespace_normalization() {
             .is_empty()
     );
     let long_cycle_refs = "example/msg/A\nexample/msg/B b\n===\nexample/msg/B\nexample/msg/C c\n===\nexample/msg/C\nexample/msg/D d\n===\nexample/msg/D\nexample/msg/E e\n===\nexample/msg/E\nexample/msg/F f\n===\nexample/msg/F\nexample/msg/G g\n===\nexample/msg/G\nexample/msg/H h\n===\nexample/msg/H\nexample/msg/A a\n";
-    assert!(hash_msg_with_references_text(
-        "example/msg/Root",
-        "example/msg/A a\n",
-        long_cycle_refs
-    )
-    .is_empty());
+    assert!(
+        hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", long_cycle_refs)
+            .is_empty()
+    );
     let mut too_many_refs = String::new();
     for index in 0..513 {
         too_many_refs.push_str(&format!(
@@ -128,17 +126,21 @@ fn bounded_parser_fails_closed_when_allocator_refuses_memory() {
 
 #[test]
 fn malformed_and_bounds_fail_closed() {
-    assert!(hash_msg_text(
-        "std_msgs/msg/String",
-        "string data\n".repeat(200_000).as_str()
-    )
-    .is_empty());
+    assert!(
+        hash_msg_text(
+            "std_msgs/msg/String",
+            "string data\n".repeat(200_000).as_str()
+        )
+        .is_empty()
+    );
     assert!(hash_msg_text("std_msgs/msg/String", "string[<=] data\n").is_empty());
-    assert!(hash_msg_text(
-        "std_srvs/srv/SetBool",
-        "bool data\n---\nbool success\n---\n"
-    )
-    .is_empty());
+    assert!(
+        hash_msg_text(
+            "std_srvs/srv/SetBool",
+            "bool data\n---\nbool success\n---\n"
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -264,16 +266,30 @@ fn official_action_source_hash_matches_jazzy_fixture() {
     );
     let references = format!(
         "builtin_interfaces/msg/Duration\n{}\n===\nbuiltin_interfaces/msg/Time\n{}\n===\ngeometry_msgs/msg/Quaternion\n{}\n===\ngeometry_msgs/msg/Transform\n{}\n===\ngeometry_msgs/msg/TransformStamped\n{}\n===\ngeometry_msgs/msg/Vector3\n{}\n===\nservice_msgs/msg/ServiceEventInfo\n{}\n===\nstd_msgs/msg/Header\n{}\n===\ntf2_msgs/msg/TF2Error\n{}\n===\nunique_identifier_msgs/msg/UUID\n{}",
-        include_str!("../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Duration.msg"),
-        include_str!("../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Time.msg"),
-        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Quaternion.msg"),
-        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Transform.msg"),
-        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/TransformStamped.msg"),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Duration.msg"
+        ),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Time.msg"
+        ),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Quaternion.msg"
+        ),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Transform.msg"
+        ),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/TransformStamped.msg"
+        ),
         include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Vector3.msg"),
-        include_str!("../rattle/ros_schema/fixtures/jazzy/official/service_msgs/msg/ServiceEventInfo.msg"),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/service_msgs/msg/ServiceEventInfo.msg"
+        ),
         include_str!("../rattle/ros_schema/fixtures/jazzy/official/std_msgs/msg/Header.msg"),
         include_str!("../rattle/ros_schema/fixtures/jazzy/official/tf2_msgs/msg/TF2Error.msg"),
-        include_str!("../rattle/ros_schema/fixtures/jazzy/official/unique_identifier_msgs/msg/UUID.msg"),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/unique_identifier_msgs/msg/UUID.msg"
+        ),
     );
     assert_eq!(
         hash_action_text("tf2_msgs/action/LookupTransform", action, &references),
@@ -381,12 +397,14 @@ fn service_and_action_dividers_are_structural() {
         "int32 goal\n---\nbool result\n---\nstring feedback\n"
     ));
     let action_refs = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n===\nservice_msgs/msg/ServiceEventInfo\nuint8 event_type\nbuiltin_interfaces/msg/Time stamp\nuint8[16] client_gid\nint64 sequence_number\n===\nunique_identifier_msgs/msg/UUID\nuint8[16] uuid\n";
-    assert!(!hash_action_text(
-        "example/action/DoThing",
-        "int32 goal\n---\nbool result\n---\nstring feedback\n",
-        action_refs,
-    )
-    .is_empty());
+    assert!(
+        !hash_action_text(
+            "example/action/DoThing",
+            "int32 goal\n---\nbool result\n---\nstring feedback\n",
+            action_refs,
+        )
+        .is_empty()
+    );
     assert!(!parse_action_text(
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n"
