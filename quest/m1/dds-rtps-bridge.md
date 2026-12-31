@@ -36,7 +36,6 @@ Implementation guidance:
 ## Required
 
 - [Harden ros_schema, prune fixtures, and prove cycle-freedom](/quest/m0/ros-schema-hardening.md) - provides the hardened `ros_schema` API and canonical `schemas/ros-catalog.v1.schema.json` contract
-- [Shared build-time Rust bindings for Rattle crates (moq-ros-rattle)](/quest/m0/rust-rattle-bindings.md) - provides `moq-ros-rattle` build-time `mir2rs` bindings so `rs/moq-ros-dds` never commits `src/generated/`
 
 ## Related
 
