@@ -30,6 +30,12 @@ Usage: moq-ros [command]
 Usage:
   moq-ros up <url> [--token <jwt>] [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros join <url> [--prefix <path>] [--config <moq-ros.toml>] [--msg-path <dir>]...
+  moq-ros topic list [<url>] [--types] [--qos] [--json]
+  moq-ros topic info [<url>] <topic> [--json]
+  moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>]
+  moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
+  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] [--command-path <path>]
+  moq-ros graph <url> [--json]
   moq-ros [--help | --version]
 
 Commands:
@@ -46,7 +52,10 @@ Options:
   --token     Bearer JWT used for the relay session. It is never logged.
   --prefix    Local ROS namespace for a joined graph (default: /)
   --config    Optional topic/QoS overrides. No config file is required.
-  --msg-path  Additional ROS schema directory. May be repeated.";
+  --msg-path  Additional ROS schema directory. May be repeated.
+
+Remote commands use MOQ_URL when <url> is omitted and MOQ_TOKEN when --token is omitted.
+Use --help for the complete command synopsis.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayUrl(String);
@@ -326,7 +335,11 @@ where
         return Ok(Command::Help);
     };
     if command == "topic" || command == "graph" {
-        return cli::parse(std::iter::once(command).chain(args)).map(Command::Remote);
+        let rest = args.collect::<Vec<_>>();
+        if rest.iter().any(|value| value == "--help") {
+            return Ok(Command::Help);
+        }
+        return cli::parse(std::iter::once(command).chain(rest)).map(Command::Remote);
     }
     if command == "--help" {
         return Ok(Command::Help);
@@ -1162,7 +1175,15 @@ async fn consume_cmd_vel_track(
         loop {
             let datagram = match datagrams.recv().await {
                 Ok(Some(datagram)) => datagram,
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
+                    next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
+                    break;
+                }
+                Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)) | Err(_) => {
+                    next_datagram_lookup = Instant::now() + std::time::Duration::from_millis(20);
+                    break;
+                }
             };
             // QUIC datagrams can arrive out of order. Keep the newest timestamp
             // across a source handover so a late packet cannot move the robot
