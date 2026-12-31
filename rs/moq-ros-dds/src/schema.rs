@@ -327,16 +327,14 @@ impl SchemaCatalog {
             .collect::<BTreeMap<_, _>>();
         let mut result = Vec::new();
         for entry in self.entries.values() {
-            if !roots.is_empty()
-                && !roots.iter().any(|root| {
-                    root.strip_suffix("_Request")
-                        .or_else(|| root.strip_suffix("_Response"))
-                        .or_else(|| root.strip_suffix("_Goal"))
-                        .or_else(|| root.strip_suffix("_Result"))
-                        .or_else(|| root.strip_suffix("_Feedback"))
-                        == Some(entry.type_name.as_str())
-                })
-            {
+            if !roots.iter().any(|root| {
+                root.strip_suffix("_Request")
+                    .or_else(|| root.strip_suffix("_Response"))
+                    .or_else(|| root.strip_suffix("_Goal"))
+                    .or_else(|| root.strip_suffix("_Result"))
+                    .or_else(|| root.strip_suffix("_Feedback"))
+                    == Some(entry.type_name.as_str())
+            }) {
                 continue;
             }
             let (suffixes, sections): (&[&str], Vec<String>) = if entry.type_name.contains("/srv/")

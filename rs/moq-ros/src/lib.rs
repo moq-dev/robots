@@ -441,6 +441,11 @@ where
                 ("service", "list") => {
                     let mut token = None;
                     while let Some(value) = args.next() {
+                        if value.starts_with("--token=") {
+                            return Err(CliError::UnknownArgument(
+                                "invalid service call option".into(),
+                            ));
+                        }
                         if value != "--token" {
                             return Err(CliError::UnknownArgument(
                                 "unexpected service list option".into(),
@@ -496,6 +501,9 @@ where
                 ("action", "send_goal") => {
                     let action = args.next().ok_or(CliError::MissingValue("<act>"))?;
                     let json = args.next().ok_or(CliError::MissingValue("<json>"))?;
+                    if json.starts_with("--") {
+                        return Err(CliError::UnknownArgument("missing action goal JSON".into()));
+                    }
                     let mut lease_epoch = None;
                     let mut token = None;
                     while let Some(value) = args.next() {

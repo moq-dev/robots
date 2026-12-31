@@ -609,8 +609,8 @@ impl FenceGate {
 
 pub mod client {
     pub use super::{
-        ActionGoal, CausalFence, RpcClient, RpcError, RpcFrame, RpcKind, RpcStatus, RpcStatusCode,
-        ServiceRequest, TopicPublishRequest,
+        ActionGoal, CausalFence, RpcClient, RpcError, RpcFrame, RpcHashes, RpcKind, RpcStatus,
+        RpcStatusCode, ServiceRequest, TopicPublishRequest,
     };
 }
 pub mod server {
@@ -625,6 +625,14 @@ pub enum RpcSessionMode {
     Service,
     Action,
     Publish,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RpcHashes {
+    pub request: String,
+    pub response: String,
+    pub feedback: String,
+    pub result: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -643,7 +651,7 @@ pub struct RpcSession {
     mode: RpcSessionMode,
     state: RpcSessionState,
     fence: CausalFence,
-    type_hash: String,
+    hashes: RpcHashes,
 }
 impl RpcSession {
     pub fn new(
@@ -652,18 +660,49 @@ impl RpcSession {
         fence: CausalFence,
     ) -> Result<Self, RpcError> {
         let type_hash = type_hash.into();
-        if !valid_hash(&type_hash) {
+        Self::new_with_hashes(
+            mode,
+            RpcHashes {
+                request: type_hash.clone(),
+                response: type_hash.clone(),
+                feedback: type_hash.clone(),
+                result: type_hash,
+            },
+            fence,
+        )
+    }
+    pub fn new_with_hashes(
+        mode: RpcSessionMode,
+        hashes: RpcHashes,
+        fence: CausalFence,
+    ) -> Result<Self, RpcError> {
+        if !valid_hash(&hashes.request)
+            || !valid_hash(&hashes.response)
+            || !valid_hash(&hashes.feedback)
+            || !valid_hash(&hashes.result)
+        {
             return Err(RpcError::InvalidHash);
         }
         Ok(Self {
             mode,
             state: RpcSessionState::Open,
             fence,
-            type_hash,
+            hashes,
         })
     }
     pub fn receive(&mut self, frame: &RpcFrame) -> Result<(), RpcError> {
-        if frame.fence != self.fence || frame.type_hash != self.type_hash {
+        let expected_hash = match frame.kind {
+            RpcKind::ServiceRequest
+            | RpcKind::ActionGoal
+            | RpcKind::ActionCancel
+            | RpcKind::TopicPublish => &self.hashes.request,
+            RpcKind::ServiceResponse | RpcKind::ActionAccepted | RpcKind::Status => {
+                &self.hashes.response
+            }
+            RpcKind::ActionFeedback => &self.hashes.feedback,
+            RpcKind::ActionResult => &self.hashes.result,
+        };
+        if frame.fence != self.fence || &frame.type_hash != expected_hash {
             return Err(RpcError::InvalidFrame("RPC fence or type hash changed"));
         }
         match (self.mode, self.state, frame.kind) {
@@ -695,14 +734,14 @@ impl RpcSession {
         if self.mode == RpcSessionMode::Publish {
             Ok(RpcFrame::status_with_hash(
                 RpcKind::Status,
-                self.type_hash.clone(),
+                self.hashes.response.clone(),
                 self.fence.clone(),
                 RpcStatus::ok(),
             ))
         } else {
             RpcFrame::new(
                 RpcKind::ServiceResponse,
-                self.type_hash.clone(),
+                self.hashes.response.clone(),
                 self.fence.clone(),
                 payload,
             )
@@ -714,7 +753,7 @@ impl RpcSession {
         }
         RpcFrame::new(
             RpcKind::ActionAccepted,
-            self.type_hash.clone(),
+            self.hashes.response.clone(),
             self.fence.clone(),
             Vec::new(),
         )
@@ -727,7 +766,7 @@ impl RpcSession {
         }
         RpcFrame::new(
             RpcKind::ActionFeedback,
-            self.type_hash.clone(),
+            self.hashes.feedback.clone(),
             self.fence.clone(),
             payload,
         )
@@ -739,7 +778,7 @@ impl RpcSession {
         self.state = RpcSessionState::Closed;
         RpcFrame::new(
             RpcKind::ActionResult,
-            self.type_hash.clone(),
+            self.hashes.result.clone(),
             self.fence.clone(),
             payload,
         )
@@ -753,7 +792,7 @@ impl RpcSession {
         self.state = RpcSessionState::Closed;
         Ok(RpcFrame::status_with_hash(
             RpcKind::ActionCancel,
-            self.type_hash.clone(),
+            self.hashes.request.clone(),
             self.fence.clone(),
             RpcStatus::error(RpcStatusCode::Cancelled, "client cancelled", None),
         ))
