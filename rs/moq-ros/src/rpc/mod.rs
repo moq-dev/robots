@@ -1217,9 +1217,7 @@ where
                 ),
             )
             .await;
-            if result.is_err() || result.ok().is_some_and(|value| value.is_err()) {
-                return;
-            }
+            let _ = result;
         });
     }
 }
