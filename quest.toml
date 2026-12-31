@@ -106,5 +106,11 @@ cargo test --locked --workspace
 dev_shell = "default"
 tier = "gate"
 tags = ["test"]
-paths = ["rattle/ros_schema/**", "rattle/sha256/**", "tests/ros_schema.*"]
+paths = [
+  "rattle/ros_schema/**",
+  "rattle/sha256/**",
+  "tests/ros_schema.*",
+  "tests/fixtures/ros_schema/**",
+  "snek.toml",
+]
 run = "just test-crate ros_schema"

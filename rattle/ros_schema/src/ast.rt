@@ -131,13 +131,14 @@ fn qualify_relative(type_name: &str, field_type: &str) -> Option<String> {
 
 fn strip_comment(value: &str) -> Option<String> {
     let mut out = String::new();
-    let mut quoted = false;
+    let mut quote = '\0';
     let mut escaped = false;
     for character in value.chars() {
         if escaped { escaped = false; if out.try_push(character).is_err() { return None; } continue; }
-        if quoted && character == '\\' { escaped = true; if out.try_push(character).is_err() { return None; } continue; }
-        if character == '"' { quoted = !quoted; if out.try_push(character).is_err() { return None; } continue; }
-        if character == '#' && !quoted { break; }
+        if quote != '\0' && character == '\\' { escaped = true; if out.try_push(character).is_err() { return None; } continue; }
+        if quote == '\0' && (character == '"' || character == '\'') { quote = character; if out.try_push(character).is_err() { return None; } continue; }
+        if quote != '\0' && character == quote { quote = '\0'; if out.try_push(character).is_err() { return None; } continue; }
+        if character == '#' && quote == '\0' { break; }
         if out.try_push(character).is_err() { return None; }
     }
     Some(out)
@@ -166,14 +167,13 @@ pub fn parse_msg(type_name: &str, input: &str) -> Result<Message, ParseError> {
         let uppercase_name = name.as_bytes().iter().all(|byte| {
             (*byte >= b'A' && *byte <= b'Z') || (*byte >= b'0' && *byte <= b'9') || *byte == b'_'
         });
-        let (is_constant, default_value) = if inline_constant.is_some() && uppercase_name {
+        if (inline_constant.is_some() || after_name.starts_with('=')) && !uppercase_name {
+            return Err(ParseError::InvalidIdentifier);
+        }
+        let (is_constant, default_value) = if inline_constant.is_some() {
             (true, inline_constant.unwrap_or(""))
-        } else if inline_constant.is_some() {
-            (false, inline_constant.unwrap_or(""))
-        } else if after_name.starts_with('=') && uppercase_name {
-            (true, after_name.strip_prefix('=').unwrap_or("").trim())
         } else if after_name.starts_with('=') {
-            (false, after_name.strip_prefix('=').unwrap_or("").trim())
+            (true, after_name.strip_prefix('=').unwrap_or("").trim())
         } else {
             (false, after_name)
         };

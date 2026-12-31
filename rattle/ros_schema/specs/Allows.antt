@@ -53,6 +53,7 @@ allowances = [
   ("rihs01::hash_with_owned_references", fallible_allocations),
   ("rihs01::references_are_resolved", fallible_allocations),
   ("rihs01::references_are_acyclic", fallible_allocations),
+  ("rihs01::no_cycle_relation", fallible_allocations),
   ("rihs01::node_index", fallible_allocations),
   ("rihs01::node_name", fallible_allocations),
   ("rihs01::node_fields_reach", fallible_allocations),

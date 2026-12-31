@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 from Rattle.ros_schema.crate.needs use rihs01-reachable-loop-budget-smaller-goal
 from Rattle.ros_schema.crate.needs use rihs01-reachable-loop-budget-smaller-2-goal
+from Rattle.ros_schema.crate.needs use rihs01-no_cycle_relation-returns-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
@@ -9,3 +10,6 @@ rihs01-reachable-loop-budget-smaller known = omega
 
 pub rihs01-reachable-loop-budget-smaller-2 {𝓁} : rihs01-reachable-loop-budget-smaller-2-goal {𝓁}
 rihs01-reachable-loop-budget-smaller-2 known = omega
+
+pub rihs01-no_cycle_relation-returns {𝓁} : rihs01-no_cycle_relation-returns-goal {𝓁}
+rihs01-no_cycle_relation-returns known = grind_qf

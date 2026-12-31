@@ -11,12 +11,21 @@ use std::ptr;
 struct FailAlloc;
 
 thread_local! {
-    static FAIL_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    // usize::MAX disables failure. Otherwise allocations at and after this
+    // attempt number fail, allowing the test to sweep every allocation point.
+    static FAIL_ALLOCATIONS: Cell<usize> = const { Cell::new(usize::MAX) };
+    static ALLOCATION_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for FailAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if FAIL_ALLOCATIONS.with(Cell::get) {
+        let attempt = ALLOCATION_ATTEMPTS.with(|count| {
+            let value = count.get();
+            count.set(value.saturating_add(1));
+            value
+        });
+        let fail_at = FAIL_ALLOCATIONS.with(Cell::get);
+        if attempt >= fail_at {
             ptr::null_mut()
         } else {
             unsafe { System.alloc(layout) }
@@ -114,9 +123,10 @@ fn sha256_padding_covers_second_block_without_allocation() {
 
 #[test]
 fn bounded_parser_fails_closed_when_allocator_refuses_memory() {
-    FAIL_ALLOCATIONS.with(|value| value.set(true));
+    ALLOCATION_ATTEMPTS.with(|value| value.set(0));
+    FAIL_ALLOCATIONS.with(|value| value.set(0));
     let result = hash_msg_text("example/msg/Oom", "string data\n");
-    FAIL_ALLOCATIONS.with(|value| value.set(false));
+    FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
     assert!(result.is_empty());
 }
 
@@ -171,7 +181,7 @@ fn canonical_json_is_stable_and_excludes_defaults() {
 fn comments_inside_quoted_defaults_and_constants_are_preserved() {
     assert!(parse_msg_text(
         "example/msg/Color",
-        "string COLOR=\"#ff0000\"\nstring data=\"a#b\" # trailing comment\n",
+        "string COLOR=\"#ff0000\"\nstring data \"a#b\" # trailing comment\n",
     ));
     assert_eq!(
         hash_msg_text(
@@ -184,18 +194,46 @@ fn comments_inside_quoted_defaults_and_constants_are_preserved() {
         ),
     );
     assert_eq!(
-        hash_msg_text("example/msg/Color", "string data=\"a#b\" # trailing\n"),
+        hash_msg_text("example/msg/Color", "string data \"a#b\" # trailing\n"),
         hash_msg_text("example/msg/Color", "string data\n"),
     );
+    assert!(parse_msg_text(
+        "example/msg/Color",
+        "string data '#ff0000' # trailing\n"
+    ));
+    assert!(!parse_msg_text(
+        "example/msg/Color",
+        "string data=\"a#b\"\n"
+    ));
 }
 
 #[test]
 fn cyclic_references_reject_when_cycle_detection_allocation_fails() {
     let references = "example/msg/A\nexample/msg/B b\n===\nexample/msg/B\nexample/msg/A a\n";
-    FAIL_ALLOCATIONS.with(|value| value.set(true));
-    let result = hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", references);
-    FAIL_ALLOCATIONS.with(|value| value.set(false));
-    assert!(result.is_empty());
+    // Establish the allocation count for the cyclic input before sweeping
+    // failures through the later reachability worklist.
+    FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
+    ALLOCATION_ATTEMPTS.with(|value| value.set(0));
+    assert!(
+        hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", references)
+            .is_empty()
+    );
+    let baseline = ALLOCATION_ATTEMPTS.with(Cell::get);
+    assert!(baseline > 8);
+    let mut reached_cycle_detection = false;
+    for failure in 1..=baseline {
+        FAIL_ALLOCATIONS.with(|value| value.set(failure));
+        ALLOCATION_ATTEMPTS.with(|value| value.set(0));
+        let result =
+            hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", references);
+        let attempts = ALLOCATION_ATTEMPTS.with(Cell::get);
+        if attempts > failure {
+            reached_cycle_detection = true;
+        }
+        assert!(result.is_empty());
+    }
+    FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
+    assert!(reached_cycle_detection);
 }
 
 #[test]

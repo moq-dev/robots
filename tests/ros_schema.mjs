@@ -16,7 +16,7 @@ api.arena(() => {
 	const expected = "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18";
 	assert.equal(text(ros.hash_msg_text(encode(name), encode(source))), expected);
 	assert.equal(text(ros.hash_msg_text(encode(name), encode("# comment\n string   data # trailing\n"))), expected);
-	assert.equal(ros.parse_msg_text(encode(name), encode('string COLOR="#ff0000"\nstring data\n')), true);
+	assert.equal(ros.parse_msg_text(encode(name), encode('string COLOR="#ff0000"\nstring data "a#b"\n')), true);
 	assert.equal(
 		ros.parse_srv_text(encode("std_srvs/srv/SetBool"), encode("bool data\n---\nbool success\nstring message\n")),
 		true,
@@ -35,6 +35,27 @@ api.arena(() => {
 		),
 		true,
 	);
+	const idlReferences = "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n";
+	assert.equal(
+		text(
+			ros.hash_idl_text(
+				encode("example/msg/Root"),
+				encode("module example { struct Root { geometry_msgs::msg::Point point; }; };"),
+				encode(idlReferences),
+			),
+		),
+		"RIHS01_84ae195686f09abe8bd1c40370d6c2cd7ee72477ef84ea188b1b5305affb4fed",
+	);
+	const poseReferences =
+		"geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n===\ngeometry_msgs/msg/Quaternion\nfloat64 x 0\nfloat64 y 0\nfloat64 z 0\nfloat64 w 1\n";
+	const poseHash = text(
+		ros.hash_msg_with_references_text(
+			encode("geometry_msgs/msg/Pose"),
+			encode("Point position\nQuaternion orientation\n"),
+			encode(poseReferences),
+		),
+	);
+	assert.equal(poseHash, "RIHS01_d501954e9476cea2996984e812054b68026ae0bfae789d9a10b23daf35cc90fa");
 	const schema = text(ros.json_schema_text(encode(name), encode(source)));
 	assert.ok(schema.includes('"additionalProperties":false'));
 });

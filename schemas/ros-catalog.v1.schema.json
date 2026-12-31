@@ -164,11 +164,13 @@
 				},
 				"width": {
 					"type": "integer",
-					"minimum": 1
+					"minimum": 1,
+					"maximum": 4294967295
 				},
 				"height": {
 					"type": "integer",
-					"minimum": 1
+					"minimum": 1,
+					"maximum": 4294967295
 				}
 			}
 		},

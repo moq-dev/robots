@@ -1,1 +1,8 @@
 pub mod Allows
+from Rattle.ros_schema.types use ast-Message
+from native.List use length
+from std.List use List
+from Prim.Native.Nat use ◌≤◌
+
+abbrev pub NoCycle : ast-Message → List ast-Message → Type 0
+NoCycle message references = (length message.fields ≤ 512) × (length references ≤ 512)

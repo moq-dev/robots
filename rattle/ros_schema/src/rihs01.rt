@@ -150,12 +150,24 @@ fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Mes
 /// Return whether the root's bounded reference graph has no path back to the
 /// root. Keeping this guard separate makes the cycle check explicit in the
 /// resolver and gives the MIR a single bounded call site to discharge.
-fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool {
-    if message.fields.len() > 512 { return false; }
+/// The formal cycle-freedom relation. A graph is safe exactly when bounded
+/// reachability from the root cannot return to the root type name.
+pub fn no_cycle_relation(message: &Message, references: &Vec<Message>) -> bool
+    ensures { result ≡ true → specs.NoCycle message.now references.now }
+{
+    if message.fields.len() > 512 || references.len() > MAX_REFERENCES { return false; }
     matches!(reachable(message, &message.type_name, message, references), Some(false))
 }
 
-fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool {
+fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool
+    ensures { result ≡ true → specs.NoCycle message.now references.now }
+{
+    no_cycle_relation(message, references)
+}
+
+fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool
+    ensures { result ≡ true → specs.NoCycle message.now references.now }
+{
     if references.len() > MAX_REFERENCES { return false; }
     let mut previous = "";
     for reference in references.iter() {
