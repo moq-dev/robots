@@ -19,6 +19,7 @@ pub const MAX_RPC_PATH_BYTES: usize = 4096;
 pub const MAX_RPC_ACCEPTED_INCARNATIONS: usize = 1024;
 pub const MAX_RPC_CONCURRENCY: usize = 64;
 pub const MAX_RPC_FRAMES_PER_CALL: usize = 4096;
+const ACTION_CANCEL_MAGIC: &[u8; 8] = b"MCANCL01";
 const RPC_RESPONSE_LINGER: std::time::Duration = std::time::Duration::from_secs(5);
 const MAGIC: &[u8; 4] = b"MRPC";
 const VERSION: u8 = 1;
@@ -371,6 +372,29 @@ pub fn publish_track_path(prefix: &str, topic: &str) -> Result<String, RpcError>
     } else {
         Ok(path)
     }
+}
+
+pub fn action_cancel_payload(dialer: &str, payload: &[u8]) -> Result<Vec<u8>, RpcError> {
+    if dialer.is_empty() || dialer.len() > 512 {
+        return Err(RpcError::InvalidPath);
+    }
+    let mut result = Vec::with_capacity(10 + dialer.len() + payload.len());
+    result.extend_from_slice(ACTION_CANCEL_MAGIC);
+    result.extend_from_slice(&(dialer.len() as u16).to_be_bytes());
+    result.extend_from_slice(dialer.as_bytes());
+    result.extend_from_slice(payload);
+    Ok(result)
+}
+
+pub fn action_cancel_target(payload: &[u8]) -> Option<&str> {
+    if payload.len() < ACTION_CANCEL_MAGIC.len() + 2
+        || &payload[..ACTION_CANCEL_MAGIC.len()] != ACTION_CANCEL_MAGIC
+    {
+        return None;
+    }
+    let length = u16::from_be_bytes(payload[8..10].try_into().ok()?) as usize;
+    let end = 10usize.checked_add(length)?;
+    std::str::from_utf8(payload.get(10..end)?).ok()
 }
 pub fn server_namespace(path: &str) -> Result<String, RpcError> {
     if path.is_empty()

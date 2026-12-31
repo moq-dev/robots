@@ -1103,8 +1103,63 @@ struct ActionCallContext<'a> {
     gate: &'a rpc::FenceGate,
     dialer: &'a str,
     fence: &'a rpc::CausalFence,
-    result_alignment: usize,
+    result_codec: &'a ActionResultCodec,
     event_sink: &'a mut dyn FnMut(ActionEvent) -> Result<(), rpc::RpcError>,
+}
+
+struct ActionResultCodec {
+    full: CompiledSchema,
+    result: CompiledSchema,
+}
+
+struct ActionResultSpec {
+    codec: ActionResultCodec,
+    default_payload: Vec<u8>,
+}
+
+fn action_result_codec(
+    types: &[CatalogType],
+    definition: &moq_ros_dds::CatalogAction,
+) -> Result<ActionResultCodec, CliError> {
+    let result_type = types
+        .iter()
+        .find(|entry| entry.type_name == definition.result_type)
+        .ok_or_else(|| CliError::Session("action result type is absent from the catalog".into()))?;
+    let result_definition = catalog_description_text(&result_type.definition.type_description)
+        .ok_or_else(|| CliError::Session("action result definition is invalid".into()))?;
+    let references = result_type
+        .definition
+        .referenced_type_descriptions
+        .iter()
+        .map(|description| {
+            Some(format!(
+                "{}\n{}",
+                description.type_name,
+                catalog_description_text(description)?
+            ))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| CliError::Session("action result references are invalid".into()))?
+        .join("\n===\n");
+    let result = CompiledSchema::new(&definition.result_type, &result_definition, &references)
+        .ok_or_else(|| CliError::Session("could not compile action result schema".into()))?;
+    let full_definition = format!("int8 status\n{} result\n", definition.result_type);
+    let full = CompiledSchema::new(
+        &format!("{}__GetResult_Response", definition.result_type),
+        &full_definition,
+        &format!(
+            "{}\n{}{}",
+            definition.result_type,
+            result_definition,
+            if references.is_empty() {
+                String::new()
+            } else {
+                format!("\n===\n{references}")
+            }
+        ),
+    )
+    .ok_or_else(|| CliError::Session("could not compile action result response schema".into()))?;
+    Ok(ActionResultCodec { full, result })
 }
 
 impl ActionCallContext<'_> {
@@ -1520,7 +1575,7 @@ impl DdsRpcRuntime {
         // gives this bridge a bounded completion point even when a server
         // emits no feedback samples.
         while Instant::now() < deadline {
-            if context.cancelled.load(Ordering::Acquire) {
+            if context.is_cancelled() {
                 let _ = endpoint
                     .cancel_goal_writer
                     .write(action_cancel_request(&uuid), None);
@@ -1572,8 +1627,20 @@ impl DdsRpcRuntime {
                     .related_sample_identity()
                     .is_some_and(|identity| Some(identity) == result_request_id)
             {
-                let result =
-                    strip_action_result_status(&sample.into_value(), context.result_alignment)?;
+                let response_json = context.result_codec.full.decode(&sample.into_value());
+                let response_value: serde_json::Value = serde_json::from_str(&response_json)
+                    .map_err(|_| RpcDispatchError::Dds("invalid ROS action result".into()))?;
+                let result_value = response_value.get("result").ok_or_else(|| {
+                    RpcDispatchError::Dds("ROS action result has no result field".into())
+                })?;
+                let result_json = serde_json::to_string(result_value)
+                    .map_err(|_| RpcDispatchError::Dds("invalid ROS action result value".into()))?;
+                let result = context.result_codec.result.encode(&result_json);
+                if result.is_empty() {
+                    return Err(RpcDispatchError::Dds(
+                        "could not encode ROS action result".into(),
+                    ));
+                }
                 return Ok(result);
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1633,26 +1700,6 @@ fn action_feedback_for_uuid(payload: &[u8], uuid: &[u8; 16]) -> Option<Vec<u8>> 
         return None;
     }
     Some(strip_action_goal_id(payload))
-}
-
-fn strip_action_result_status(
-    payload: &[u8],
-    alignment: usize,
-) -> Result<Vec<u8>, RpcDispatchError> {
-    if payload.len() < 5 {
-        return Err(RpcDispatchError::Dds("truncated ROS action result".into()));
-    }
-    if payload[4] != 4 {
-        return Err(RpcDispatchError::Cancelled);
-    }
-    let offset = cdr_result_offset(alignment);
-    if payload.len() < offset {
-        return Err(RpcDispatchError::Dds("truncated ROS action result".into()));
-    }
-    let mut result = Vec::with_capacity(payload.len() - offset + 4);
-    result.extend_from_slice(&payload[..4]);
-    result.extend_from_slice(&payload[offset..]);
-    Ok(result)
 }
 
 #[derive(Debug)]
@@ -1954,30 +2001,62 @@ fn catalog_field_type(field: &moq_ros_dds::CatalogFieldType) -> Option<String> {
     Some(value)
 }
 
-fn cdr_alignment_for_type(types: &[CatalogType], type_name: &str) -> usize {
+fn default_catalog_value(
+    types: &[CatalogType],
+    type_name: &str,
+    stack: &mut BTreeSet<String>,
+) -> serde_json::Value {
+    if !stack.insert(type_name.to_owned()) {
+        return serde_json::Value::Object(serde_json::Map::new());
+    }
     let Some(description) = types
         .iter()
         .find(|entry| entry.type_name == type_name)
         .map(|entry| &entry.definition.type_description)
     else {
-        return 4;
+        stack.remove(type_name);
+        return serde_json::Value::Object(serde_json::Map::new());
     };
-    let Some(field) = description.fields.first() else {
-        return 1;
-    };
-    let base = field.field_type.type_id % 48;
-    match base {
-        2 | 3 | 15 | 16 => 1,
-        4 | 5 => 2,
-        6 | 7 | 10 | 14 | 17 | 18 | 21 | 22 | 1 => 4,
-        8 | 9 | 11 => 8,
-        _ => 4,
+    let mut object = serde_json::Map::new();
+    for field in &description.fields {
+        let field_type = &field.field_type;
+        let base = field_type.type_id % 48;
+        let scalar = match base {
+            1 => default_catalog_value(types, &field_type.nested_type_name, stack),
+            2 | 4 | 6 | 8 => serde_json::Value::Number(0.into()),
+            3 | 5 | 7 | 9 | 10 | 11 | 14 | 16 => serde_json::json!(0),
+            15 => serde_json::Value::Bool(false),
+            17 | 18 | 21 | 22 => serde_json::Value::String(String::new()),
+            _ => serde_json::Value::Null,
+        };
+        let shape = field_type.type_id / 48;
+        let value = if shape == 1 {
+            serde_json::Value::Array(vec![scalar; field_type.capacity.min(4096) as usize])
+        } else if shape >= 2 {
+            serde_json::Value::Array(Vec::new())
+        } else {
+            scalar
+        };
+        object.insert(field.name.clone(), value);
     }
+    stack.remove(type_name);
+    serde_json::Value::Object(object)
 }
 
-fn cdr_result_offset(alignment: usize) -> usize {
-    let alignment = alignment.clamp(1, 8);
-    (5 + alignment - 1) & !(alignment - 1)
+fn action_result_default_payload(
+    types: &[CatalogType],
+    definition: &moq_ros_dds::CatalogAction,
+) -> Result<Vec<u8>, CliError> {
+    let codec = action_result_codec(types, definition)?;
+    let value = default_catalog_value(types, &definition.result_type, &mut BTreeSet::new());
+    let json = serde_json::to_string(&value).map_err(session_error)?;
+    let payload = codec.result.encode(&json);
+    if payload.is_empty() {
+        return Err(CliError::Session(
+            "could not encode default action result".into(),
+        ));
+    }
+    Ok(payload)
 }
 
 fn catalog_description_text(description: &moq_ros_dds::CatalogDescription) -> Option<String> {
@@ -2369,14 +2448,16 @@ fn action_cancel_response() -> Vec<u8> {
     vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-fn action_result_response(payload: &[u8], alignment: usize, status: u8) -> Vec<u8> {
-    let offset = cdr_result_offset(alignment);
-    let padding = offset.saturating_sub(5);
-    let mut result = Vec::with_capacity(payload.len() + padding + 1);
-    result.extend_from_slice(&[0, 1, 0, 0, status]);
-    result.resize(result.len() + padding, 0);
-    result.extend_from_slice(payload.get(4..).unwrap_or_default());
-    result
+fn action_result_response(payload: &[u8], codec: &ActionResultCodec, status: i8) -> Vec<u8> {
+    let value = if payload.len() >= 4 {
+        let decoded = codec.result.decode(payload);
+        serde_json::from_str::<serde_json::Value>(&decoded)
+            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+    } else {
+        serde_json::Value::Object(serde_json::Map::new())
+    };
+    let response = serde_json::json!({"status": status, "result": value});
+    codec.full.encode(&response.to_string())
 }
 
 async fn forward_local_action_proxy(
@@ -2385,7 +2466,7 @@ async fn forward_local_action_proxy(
     remote_consumer: moq_net::origin::Consumer,
     prefix: String,
     definition: moq_ros_dds::CatalogAction,
-    result_alignment: usize,
+    result_spec: ActionResultSpec,
     lease: Arc<std::sync::Mutex<Option<rpc::LeaseSnapshot>>>,
 ) -> Result<(), CliError> {
     let local = local_topic_name(&prefix, &definition.name)
@@ -2449,7 +2530,7 @@ async fn forward_local_action_proxy(
                         if let Some(status) = frame.status {
                             if status.code != rpc::RpcStatusCode::Ok {
                                 if accepted {
-                                    result_payload = Some(action_result_response(&[], result_alignment, 6));
+                                    result_payload = Some(action_result_response(&result_spec.default_payload, &result_spec.codec, 6));
                                 } else {
                                     proxy.send_goal_writer.write_with_options(
                                         action_rejected_response(),
@@ -2477,11 +2558,7 @@ async fn forward_local_action_proxy(
                                 proxy.feedback_writer.write(feedback, None).map_err(session_error)?;
                             }
                             rpc::RpcKind::ActionResult if accepted => {
-                                result_payload = Some(action_result_response(
-                                    &frame.payload,
-                                    result_alignment,
-                                    4,
-                                ));
+                                result_payload = Some(action_result_response(&frame.payload, &result_spec.codec, 4));
                             }
                             _ => {}
                         }
@@ -2499,7 +2576,7 @@ async fn forward_local_action_proxy(
                             Ok(Ok(())) => false,
                         };
                         if relay_failed && accepted {
-                            result_payload = Some(action_result_response(&[], result_alignment, 6));
+                            result_payload = Some(action_result_response(&result_spec.default_payload, &result_spec.codec, 6));
                         } else if relay_failed {
                             proxy.send_goal_writer.write_with_options(
                                 action_rejected_response(),
@@ -2511,7 +2588,7 @@ async fn forward_local_action_proxy(
                         while let Ok(frame) = frame_rx.try_recv() {
                             if frame.status.is_some() {
                                 if accepted {
-                                    result_payload = Some(action_result_response(&[], result_alignment, 6));
+                                    result_payload = Some(action_result_response(&result_spec.default_payload, &result_spec.codec, 6));
                                 }
                                 continue;
                             }
@@ -2531,29 +2608,40 @@ async fn forward_local_action_proxy(
                                     proxy.feedback_writer.write(feedback, None).map_err(session_error)?;
                                 }
                                 rpc::RpcKind::ActionResult if accepted => {
-                                    result_payload = Some(action_result_response(&frame.payload, result_alignment, 4));
+                                    result_payload = Some(action_result_response(&frame.payload, &result_spec.codec, 4));
                                 }
                                 _ => {}
                             }
                         }
                         if result_payload.is_none() && accepted {
-                            result_payload = Some(action_result_response(&[], result_alignment, 6));
+                            result_payload = Some(action_result_response(&result_spec.default_payload, &result_spec.codec, 6));
+                        }
+                        if result_payload.is_none() && !accepted {
+                            proxy.send_goal_writer.write_with_options(
+                                action_rejected_response(),
+                                rustdds::WriteOptionsBuilder::new()
+                                    .related_sample_identity(goal_request_identity)
+                                    .build(),
+                            ).map_err(session_error)?;
+                            break;
                         }
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {
                         while let Some(cancel) = proxy.cancel_reader.take_next_sample().map_err(session_error)? {
                             let cancel_request_identity = cancel.sample_info().sample_identity();
                             let Some(current_lease) = lease.lock().ok().and_then(|value| value.clone()) else { continue };
+                            let cancel_payload = rpc::action_cancel_payload(&dialer, &cancel.into_value())
+                                .map_err(session_error)?;
                             let cancel_frame = rpc::RpcFrame::new(
                                 rpc::RpcKind::ActionCancel,
                                 definition.goal_hash.clone(),
                                 rpc::CausalFence::new(current_lease.broadcast_identity, current_lease.lease_epoch).map_err(session_error)?,
-                                cancel.into_value(),
+                                cancel_payload,
                             ).map_err(session_error)?;
                             let cancel_origin = remote_origin.clone();
                             let cancel_consumer = remote_consumer.clone();
                             let cancel_path = path.clone();
-                            let cancel_dialer = dialer.clone();
+                            let cancel_dialer = rpc_cli_dialer()?;
                             tokio::spawn(async move {
                                 let _ = rpc::relay_call(&cancel_origin, &cancel_consumer, &cancel_path, &cancel_dialer, now_millis(), cancel_frame).await;
                             });
@@ -2602,16 +2690,18 @@ async fn forward_local_action_proxy(
             let Some(lease) = lease.lock().ok().and_then(|value| value.clone()) else {
                 continue;
             };
+            let dialer = rpc_cli_dialer()?;
+            let cancel_payload =
+                rpc::action_cancel_payload(&dialer, &payload).map_err(session_error)?;
             let frame = rpc::RpcFrame::new(
                 rpc::RpcKind::ActionCancel,
                 definition.goal_hash.clone(),
                 rpc::CausalFence::new(lease.broadcast_identity, lease.lease_epoch)
                     .map_err(session_error)?,
-                payload,
+                cancel_payload,
             )
             .map_err(session_error)?;
             let path = rpc::action_track_path("", &definition.name).map_err(session_error)?;
-            let dialer = rpc_cli_dialer()?;
             let _ = rpc::relay_call(
                 &remote_origin,
                 &remote_consumer,
@@ -2987,13 +3077,14 @@ async fn run_action_send_goal(
         result = call => result.map_err(session_error)?,
         signal = tokio::signal::ctrl_c() => {
             signal.map_err(session_error)?;
+            let cancel_payload = rpc::action_cancel_payload(&dialer, &[]).map_err(session_error)?;
             let cancel = rpc::RpcFrame::new(
                 rpc::RpcKind::ActionCancel,
                 cancel_hash,
                 cancel_fence,
-                Vec::new(),
+                cancel_payload,
             ).map_err(session_error)?;
-            let cancel_dialer = dialer.clone();
+            let cancel_dialer = rpc_cli_dialer()?;
             let _ = rpc::relay_call(
                 &cancel_origin,
                 &cancel_consumer,
@@ -3139,7 +3230,16 @@ async fn run_up(
                   disconnected: rpc::RpcDisconnect| {
                 let frame = request.frame;
                 if frame.kind == rpc::RpcKind::ActionCancel {
-                    rpc_gate_for_handler.cancel_action_for_dialer(&request.context.dialer);
+                    if let Some(target) = rpc::action_cancel_target(&frame.payload)
+                        && {
+                            let operator = moq_ros_dds::ros_bridge::unescape_topic(
+                                target.split('/').next().unwrap_or_default().as_bytes(),
+                            );
+                            operator == request.context.operator_id
+                        }
+                    {
+                        rpc_gate_for_handler.cancel_action_for_dialer(target);
+                    }
                     return send_rpc_frames(
                         &sender,
                         vec![rpc::RpcFrame::status_with_hash(
@@ -3354,8 +3454,8 @@ async fn run_up(
                         let result_types = rpc_schemas_for_handler
                             .catalog_rpc_types_for(std::slice::from_ref(&definition.result_type))
                             .map_err(|error| rpc::RpcError::Transport(error.to_string()))?;
-                        let result_alignment =
-                            cdr_alignment_for_type(&result_types, &definition.result_type);
+                        let result_codec = action_result_codec(&result_types, definition)
+                            .map_err(|error| rpc::RpcError::Transport(error.to_string()))?;
                         let event_sender = sender.clone();
                         let feedback_hash = definition.feedback_hash.clone();
                         let event_fence = action_fence.clone();
@@ -3365,7 +3465,7 @@ async fn run_up(
                             ActionCallContext {
                                 cancelled: &cancelled,
                                 disconnected: &disconnected,
-                                result_alignment,
+                                result_codec: &result_codec,
                                 gate: &rpc_gate_for_handler,
                                 dialer: &request.context.operator_id,
                                 fence: &frame.fence,
@@ -4040,7 +4140,10 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                                     consumer.clone(),
                                     prefix.clone(),
                                     action.clone(),
-                                    cdr_alignment_for_type(&remote.types, &action.result_type),
+                                    ActionResultSpec {
+                                        codec: action_result_codec(&remote.types, action)?,
+                                        default_payload: action_result_default_payload(&remote.types, action)?,
+                                    },
                                     lease_state.clone(),
                                 )));
                             }
@@ -4319,19 +4422,21 @@ mod tests {
     }
 
     #[test]
-    fn action_result_cdr_alignment_preserves_primitive_boundaries() {
-        let result = [0, 1, 0, 0, 4, 0, 0x34, 0x12, 0xab];
-        assert_eq!(cdr_result_offset(1), 5);
-        assert_eq!(cdr_result_offset(2), 6);
-        assert_eq!(cdr_result_offset(4), 8);
+    fn action_result_response_round_trips_through_full_schema() {
+        let codec = ActionResultCodec {
+            result: CompiledSchema::new("demo/action/Test_Result", "uint8 value\n", "").unwrap(),
+            full: CompiledSchema::new(
+                "demo/action/Test_GetResult_Response",
+                "int8 status\ndemo/action/Test_Result result\n",
+                "demo/action/Test_Result\nuint8 value\n",
+            )
+            .unwrap(),
+        };
+        let payload = codec.result.encode("{\"value\":7}");
+        let response = action_result_response(&payload, &codec, 4);
         assert_eq!(
-            strip_action_result_status(&result[..5], 1).unwrap(),
-            [0, 1, 0, 0]
+            codec.full.decode(&response),
+            "{\"status\":4,\"result\":{\"value\":7}}"
         );
-        assert_eq!(
-            strip_action_result_status(&result, 2).unwrap(),
-            [0, 1, 0, 0, 0x34, 0x12, 0xab]
-        );
-        assert!(strip_action_result_status(&result[..7], 4).is_err());
     }
 }
