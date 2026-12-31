@@ -7,7 +7,6 @@ pub const MAX_HASH_BYTES: usize = 1024 * 1024;
 pub const MAX_REFERENCES: usize = 512;
 
 fn append(out: &mut String, value: &str) -> bool {
-    if out.len().checked_add(value.len()).map_or(true, |size| size > MAX_HASH_BYTES) { return false; }
     out.try_push_str(value).is_ok()
 }
 
@@ -28,7 +27,7 @@ pub fn json_escape(value: &str, out: &mut String) -> bool {
             '"' => append(out, "\\\""), '\\' => append(out, "\\\\"),
             '\n' => append(out, "\\n"), '\r' => append(out, "\\r"), '\t' => append(out, "\\t"),
             character if (character as u32) < 32 => append_control(character, out),
-            character => out.len().checked_add(character.len_utf8()).map_or(false, |size| size <= MAX_HASH_BYTES) && out.try_push(character).is_ok(),
+            character => out.try_push(character).is_ok(),
         };
         if !ok { return false; }
     }
@@ -65,7 +64,7 @@ pub fn canonical_json(message: &Message) -> String {
     if !references_are_resolved(message, &Vec::new()) { return String::new(); }
     let mut out = String::new();
     if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": []}") { return String::new(); }
-    out
+    if out.len() > MAX_HASH_BYTES { String::new() } else { out }
 }
 
 fn has_reference_name(name: &str, references: &[Message]) -> bool {
@@ -219,13 +218,18 @@ fn append_description(message: &Message, out: &mut String) -> bool {
 /// every nested name must resolve to one of its entries or the root.
 pub fn canonical_json_with_references(message: &Message, references: &[Message]) -> String {
     if !references_are_resolved(message, references) { return String::new(); }
+    let mut previous = "";
+    for reference in references.iter() {
+        if !previous.is_empty() && previous >= reference.type_name.as_str() { return String::new(); }
+        previous = &reference.type_name;
+    }
     let mut out = String::new();
     if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": [") { return String::new(); }
     for (index, reference) in references.iter().enumerate() {
         if index != 0 && !append(&mut out, ", ") { return String::new(); }
         if !append_description(reference, &mut out) { return String::new(); }
     }
-    if !append(&mut out, "]}") { return String::new(); }
+    if !append(&mut out, "]}") || out.len() > MAX_HASH_BYTES { return String::new(); }
     out
 }
 

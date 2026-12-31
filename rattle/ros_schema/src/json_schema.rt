@@ -2,7 +2,10 @@
 
 use crate::ast::{Message, Shape};
 use crate::rihs01::json_escape;
-fn append(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
+fn append(out: &mut String, value: &str) -> bool {
+    if out.len().checked_add(value.len()).map_or(true, |size| size > crate::rihs01::MAX_HASH_BYTES) { return false; }
+    out.try_push_str(value).is_ok()
+}
 
 fn json_type(ty: &crate::ast::FieldType) -> &'static str {
     match ty.name.as_str() {
@@ -55,7 +58,7 @@ fn append_schema_object_inner(message: &Message, references: &Vec<Message>, out:
                 Shape::Sequence | Shape::Scalar => {}
             }
         } else if !append_schema_atom(&field.ty, references, out) { return false; }
-        if !append(out, "}") { return false; }
+    if !append(out, "}") { return false; }
     }
     append(out, "},\"additionalProperties\":false")
 }
@@ -90,7 +93,7 @@ pub fn json_schema_with_references(message: &Message, references: &Vec<Message>)
         if !append(&mut out, "}") { return String::new(); }
     }
     if !append(&mut out, "}") { return String::new(); }
-    out
+    if out.len() > crate::rihs01::MAX_HASH_BYTES { String::new() } else { out }
 }
 pub fn json_schema_text(type_name: &str, input: &str) -> String {
     match crate::ast::parse_msg(type_name, input) { Ok(value) => json_schema(&value), Err(_) => String::new() }

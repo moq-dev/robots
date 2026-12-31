@@ -21,8 +21,6 @@ allowances = [
   ("descriptor::read_field_type", fallible_allocations),
   ("descriptor::read_message", fallible_allocations),
   ("descriptor::decode", fallible_allocations),
-  ("descriptor::local_field_valid", fallible_allocations),
-  ("descriptor::local_message_valid", fallible_allocations),
   ("descriptor::validate", fallible_allocations),
   ("ast::normalize_nested", fallible_allocations),
   ("ast::copy_string", fallible_allocations),
