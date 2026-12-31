@@ -30,10 +30,6 @@ Implementation guidance:
    - End-to-end tests over a local `moq-relay` covering: Service request/response, timeout and unknown-service errors, replay rejection of stale dials, mandatory robot-side fence rejection (missing fence, `STALE_FENCE`, `ESTOP_ACTIVE`, `LEASE_HELD`, `ROBOT_RESTARTED`) returning the fresh lease snapshot, `.ros/pub` deny-by-default rejection (`TOPIC_NOT_PUBLISHABLE`) vs. allowlisted `OK`, Action goal → multi-step feedback → succeeded result, automatic robot-side Action cancellation on E-stop or higher-rank human takeover, and mid-flight client disconnect / `Ctrl-C` cancelling the server-side ROS 2 Action.
    - Containerized ROS 2 integration test calling Turtlesim `/reset` + `/spawn` services and `/turtle1/rotate_absolute` Action across a MoQ relay.
 
-## Required
-
-- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - provides DDS discovery, `ros/catalog`, and the `moq-ros` CLI
-
 ## Related
 
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - implements the matching browser Service/Action client over `moq-socket`
