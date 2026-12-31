@@ -5,21 +5,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.ros_bridge.crate.given as given
 abbrev pub paths-scan-size {𝓁} : given.paths-scan-size-type {𝓁}
 paths-scan-size bytes segments length segment_len dots other escaped fuel = fuel
-
-abbrev pub paths-escaped_topic-size {𝓁} : given.paths-escaped_topic-size-type {𝓁}
-paths-escaped_topic-size bytes length fuel = fuel
-
-abbrev pub paths-escaped_name_byte-size {𝓁} : given.paths-escaped_name_byte-size-type {𝓁}
-paths-escaped_name_byte-size bytes offset fuel = fuel
-
 abbrev pub paths-canonical_topic-size {𝓁} : given.paths-canonical_topic-size-type {𝓁}
 paths-canonical_topic-size bytes length fuel = fuel
-
-abbrev pub paths-rank_prefix-size {𝓁} : given.paths-rank_prefix-size-type {𝓁}
-paths-rank_prefix-size bytes step = 5 - step
-
 abbrev pub paths-skip-size {𝓁} : given.paths-skip-size-type {𝓁}
 paths-skip-size bytes count = count
-
 abbrev pub paths-parse_rank-size {𝓁} : given.paths-parse_rank-size-type {𝓁}
 paths-parse_rank-size bytes rank digits leading_zero fuel = fuel

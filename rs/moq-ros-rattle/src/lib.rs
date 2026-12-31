@@ -2,6 +2,7 @@
 pub mod ros_schema {
     #![allow(
         clippy::all,
+        unreachable_patterns,
         dead_code,
         improper_ctypes_definitions,
         rustdoc::all,
@@ -17,6 +18,7 @@ pub mod ros_schema {
 pub mod ros_bridge {
     #![allow(
         clippy::all,
+        unreachable_patterns,
         dead_code,
         improper_ctypes_definitions,
         rustdoc::all,

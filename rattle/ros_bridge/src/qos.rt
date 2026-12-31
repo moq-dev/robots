@@ -49,14 +49,6 @@ pub fn prefix_matches(topic: &[u8], prefix: &[u8]) -> bool {
     topic == prefix || (prefix.len() > 0 && prefix[prefix.len().saturating_sub(1)] == b'/' && topic.starts_with(prefix)) || (topic.starts_with(prefix) && topic.len() > prefix.len() && topic[prefix.len()] == b'/')
 }
 
-pub fn topic_allowed(topic: &[u8], allow_prefix: &[u8], deny_prefix: &[u8]) -> bool {
-    (deny_prefix.len() == 0 || !prefix_matches(topic, deny_prefix)) && (allow_prefix.len() == 0 || prefix_matches(topic, allow_prefix))
-}
-
-pub fn policy_for_topic(base: TrackPolicy, topic: &[u8], allow_prefix: &[u8], deny_prefix: &[u8], override_policy: PolicyOverride) -> TrackPolicy {
-    policy_with_override(base, PolicyOverride { allowed: override_policy.allowed && topic_allowed(topic, allow_prefix, deny_prefix), ..override_policy })
-}
-
 pub fn policy_with_override(base: TrackPolicy, override_policy: PolicyOverride) -> TrackPolicy
     ensures { override_policy.allowed ≡ false → result.allowed ≡ false }
     ensures { (result.allowed ≡ true) × (base.priority ≡ 127) → result.priority ≡ 127 }

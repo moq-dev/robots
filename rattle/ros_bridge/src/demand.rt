@@ -69,5 +69,3 @@ pub fn demand_step(state: Demand, remote_subscribers: u64, local_readers: u64) -
     let next_remote = state.origin == DemandOrigin::Remote && local_readers > 0;
     (Demand { remote_subscribers, local_readers, local_attached: next_local, remote_attached: next_remote, latched: state.latched, ring: state.ring, origin: state.origin, local_pub_advertised: state.local_pub_advertised || actions.advertise_local_pub }, actions)
 }
-
-pub fn loop_allowed(origin: u64, bridge: u64) -> bool { origin != bridge }

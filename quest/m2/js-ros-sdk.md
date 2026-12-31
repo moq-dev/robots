@@ -30,5 +30,4 @@ Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-coc
 
 ## Related
 
-- [Clean up ros_bridge path, lease, and policy APIs](/quest/m0/ros-bridge-api-cleanup.md) - provides the cleaned-up `ros_bridge` WASM path and lease bindings
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - builds the UI layer on top of `@moq/ros`
