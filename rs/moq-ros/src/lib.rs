@@ -1055,6 +1055,7 @@ struct PublishWriter {
 }
 
 const MAX_DDS_RPC_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_DDS_ACTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 fn wait_for_writer_match(writer: &RawCdrWriter, deadline: Instant) -> bool {
     loop {
@@ -1087,6 +1088,33 @@ struct DdsActionEndpoint {
     _cancel_goal_reader: RawCdrReader,
     feedback: RawCdrReader,
     matched: bool,
+    get_result_matched: bool,
+    cancel_goal_matched: bool,
+}
+
+enum ActionEvent {
+    Accepted,
+    Feedback(Vec<u8>),
+}
+
+struct ActionCallContext<'a> {
+    cancelled: &'a std::sync::atomic::AtomicBool,
+    gate: &'a rpc::FenceGate,
+    dialer: &'a str,
+    fence: &'a rpc::CausalFence,
+    event_sink: &'a mut dyn FnMut(ActionEvent) -> Result<(), rpc::RpcError>,
+}
+
+fn send_rpc_frames(
+    sender: &rpc::RpcResponseSender,
+    frames: Vec<rpc::RpcFrame>,
+) -> Result<(), rpc::RpcError> {
+    for frame in frames {
+        sender
+            .blocking_send(frame)
+            .map_err(|_| rpc::RpcError::Closed)?;
+    }
+    Ok(())
 }
 
 /// Synchronous DDS edges used by the MoQ callback. RustDDS owns the RTPS
@@ -1219,7 +1247,7 @@ impl DdsRpcRuntime {
                 && sample
                     .sample_info()
                     .related_sample_identity()
-                    .is_none_or(|identity| identity == request_id)
+                    .is_some_and(|identity| identity == request_id)
             {
                 return Ok(sample.into_value());
             }
@@ -1390,6 +1418,8 @@ impl DdsRpcRuntime {
                     _cancel_goal_reader: cancel_goal.1,
                     feedback,
                     matched: false,
+                    get_result_matched: false,
+                    cancel_goal_matched: false,
                 },
             );
         }
@@ -1402,11 +1432,8 @@ impl DdsRpcRuntime {
         &mut self,
         definition: &moq_ros_dds::CatalogAction,
         payload: &[u8],
-        cancelled: &std::sync::atomic::AtomicBool,
-        gate: &rpc::FenceGate,
-        dialer: &str,
-        fence: &rpc::CausalFence,
-    ) -> Result<(Vec<Vec<u8>>, Vec<u8>), RpcDispatchError> {
+        context: ActionCallContext<'_>,
+    ) -> Result<Vec<u8>, RpcDispatchError> {
         let endpoint = self.ensure_action(definition)?;
         let uuid = action_uuid();
         let request = action_payload_with_uuid(payload, &uuid)?;
@@ -1419,19 +1446,30 @@ impl DdsRpcRuntime {
             return Err(RpcDispatchError::Timeout);
         }
         endpoint.matched = true;
-        if cancelled.load(Ordering::Acquire) {
+        if !endpoint.cancel_goal_matched
+            && !wait_for_writer_match(
+                &endpoint.cancel_goal_writer,
+                Instant::now() + MAX_DDS_RPC_WAIT,
+            )
+        {
+            return Err(RpcDispatchError::Timeout);
+        }
+        endpoint.cancel_goal_matched = true;
+        if context.cancelled.load(Ordering::Acquire) {
             return Err(RpcDispatchError::Cancelled);
         }
-        gate.check(dialer, Some(fence))
+        context
+            .gate
+            .check(context.dialer, Some(context.fence))
             .map_err(|rejection| RpcDispatchError::Fence(rejection.code))?;
-        endpoint
+        let goal_request_id = endpoint
             .send_goal_writer
-            .write(request, None)
+            .write_with_options(request, rustdds::WriteOptions::default())
             .map_err(|error| RpcDispatchError::Dds(error.to_string()))?;
-        let deadline = Instant::now() + MAX_DDS_RPC_WAIT;
+        let acceptance_deadline = Instant::now() + MAX_DDS_RPC_WAIT;
         let mut accepted = false;
-        while Instant::now() < deadline {
-            if cancelled.load(Ordering::Acquire) {
+        while Instant::now() < acceptance_deadline {
+            if context.cancelled.load(Ordering::Acquire) {
                 let _ = endpoint
                     .cancel_goal_writer
                     .write(action_cancel_request(&uuid), None);
@@ -1442,6 +1480,13 @@ impl DdsRpcRuntime {
                 .take_next_sample()
                 .map_err(|error| RpcDispatchError::Dds(error.to_string()))?
             {
+                if sample
+                    .sample_info()
+                    .related_sample_identity()
+                    .is_none_or(|identity| identity != goal_request_id)
+                {
+                    continue;
+                }
                 let value = sample.into_value();
                 accepted = value.get(4).copied().unwrap_or_default() != 0;
                 break;
@@ -1449,16 +1494,25 @@ impl DdsRpcRuntime {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if !accepted {
+            let _ = endpoint
+                .cancel_goal_writer
+                .write(action_cancel_request(&uuid), None);
             return Err(RpcDispatchError::Unavailable);
         }
-        let mut feedback = Vec::new();
+        if (context.event_sink)(ActionEvent::Accepted).is_err() {
+            let _ = endpoint
+                .cancel_goal_writer
+                .write(action_cancel_request(&uuid), None);
+            return Err(RpcDispatchError::Cancelled);
+        }
         let mut result_request_id = None;
+        let deadline = Instant::now() + MAX_DDS_ACTION_WAIT;
         // Feedback is drained while the action server executes. The final
         // result is requested through the standard GetResult service, which
         // gives this bridge a bounded completion point even when a server
         // emits no feedback samples.
         while Instant::now() < deadline {
-            if cancelled.load(Ordering::Acquire) {
+            if context.cancelled.load(Ordering::Acquire) {
                 let _ = endpoint
                     .cancel_goal_writer
                     .write(action_cancel_request(&uuid), None);
@@ -1469,17 +1523,28 @@ impl DdsRpcRuntime {
                 .take_next_sample()
                 .map_err(|error| RpcDispatchError::Dds(error.to_string()))?
             {
-                if let Some(payload) = action_feedback_for_uuid(&sample.into_value(), &uuid) {
-                    feedback.push(payload);
+                if let Some(payload) = action_feedback_for_uuid(&sample.into_value(), &uuid)
+                    && (context.event_sink)(ActionEvent::Feedback(payload)).is_err()
+                {
+                    let _ = endpoint
+                        .cancel_goal_writer
+                        .write(action_cancel_request(&uuid), None);
+                    return Err(RpcDispatchError::Cancelled);
                 }
             }
             if result_request_id.is_none() {
-                if !wait_for_writer_match(
-                    &endpoint.get_result_writer,
-                    Instant::now() + MAX_DDS_RPC_WAIT,
-                ) {
+                if !endpoint.get_result_matched
+                    && !wait_for_writer_match(
+                        &endpoint.get_result_writer,
+                        Instant::now() + MAX_DDS_RPC_WAIT,
+                    )
+                {
+                    let _ = endpoint
+                        .cancel_goal_writer
+                        .write(action_cancel_request(&uuid), None);
                     return Err(RpcDispatchError::Timeout);
                 }
+                endpoint.get_result_matched = true;
                 result_request_id = Some(
                     endpoint
                         .get_result_writer
@@ -1499,14 +1564,14 @@ impl DdsRpcRuntime {
                     .related_sample_identity()
                     .is_some_and(|identity| Some(identity) == result_request_id)
             {
-                let result = strip_action_result_status(&sample.into_value());
-                if result.is_empty() {
-                    return Err(RpcDispatchError::Unavailable);
-                }
-                return Ok((feedback, result));
+                let result = strip_action_result_status(&sample.into_value())?;
+                return Ok(result);
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        let _ = endpoint
+            .cancel_goal_writer
+            .write(action_cancel_request(&uuid), None);
         Err(RpcDispatchError::Timeout)
     }
 }
@@ -1561,17 +1626,17 @@ fn action_feedback_for_uuid(payload: &[u8], uuid: &[u8; 16]) -> Option<Vec<u8>> 
     Some(strip_action_goal_id(payload))
 }
 
-fn strip_action_result_status(payload: &[u8]) -> Vec<u8> {
+fn strip_action_result_status(payload: &[u8]) -> Result<Vec<u8>, RpcDispatchError> {
     if payload.len() < 8 {
-        return Vec::new();
+        return Err(RpcDispatchError::Dds("truncated ROS action result".into()));
     }
     if payload[4] != 4 {
-        return Vec::new();
+        return Err(RpcDispatchError::Cancelled);
     }
     let mut result = Vec::with_capacity(payload.len() - 4);
     result.extend_from_slice(&payload[..4]);
     result.extend_from_slice(&payload[8..]);
-    result
+    Ok(result)
 }
 
 #[derive(Debug)]
@@ -2254,6 +2319,10 @@ fn action_accepted_response() -> Vec<u8> {
     vec![0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
+fn action_rejected_response() -> Vec<u8> {
+    vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
 fn action_result_response(payload: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(payload.len() + 8);
     result.extend_from_slice(&[0, 1, 0, 0, 4, 0, 0, 0]);
@@ -2288,11 +2357,12 @@ async fn forward_local_action_proxy(
             let mut goal_payload = Vec::with_capacity(request.len() - 16);
             goal_payload.extend_from_slice(&request[..4]);
             goal_payload.extend_from_slice(&request[20..]);
-            let Some(lease) = lease.lock().ok().and_then(|value| value.clone()) else {
+            let Some(current_lease) = lease.lock().ok().and_then(|value| value.clone()) else {
                 continue;
             };
-            let fence = rpc::CausalFence::new(lease.broadcast_identity, lease.lease_epoch)
-                .map_err(session_error)?;
+            let fence =
+                rpc::CausalFence::new(current_lease.broadcast_identity, current_lease.lease_epoch)
+                    .map_err(session_error)?;
             let frame = rpc::RpcFrame::new(
                 rpc::RpcKind::ActionGoal,
                 definition.goal_hash.clone(),
@@ -2300,45 +2370,91 @@ async fn forward_local_action_proxy(
                 goal_payload,
             )
             .map_err(session_error)?;
-            proxy
-                .send_goal_writer
-                .write_with_options(
-                    action_accepted_response(),
-                    rustdds::WriteOptionsBuilder::new()
-                        .related_sample_identity(goal_request_identity)
-                        .build(),
-                )
-                .map_err(session_error)?;
             let path = rpc::action_track_path("", &definition.name).map_err(session_error)?;
             let dialer = rpc_cli_dialer()?;
-            let frames = rpc::relay_call(
-                &remote_origin,
-                &remote_consumer,
-                &path,
-                &dialer,
-                now_millis(),
-                frame,
-            )
-            .await
-            .map_err(session_error)?;
+            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+            let call_origin = remote_origin.clone();
+            let call_consumer = remote_consumer.clone();
+            let call_path = path.clone();
+            let call_dialer = dialer.clone();
+            let call = tokio::spawn(async move {
+                rpc::relay_call_stream(
+                    &call_origin,
+                    &call_consumer,
+                    &call_path,
+                    &call_dialer,
+                    now_millis(),
+                    frame,
+                    move |frame| frame_tx.send(frame).map_err(|_| rpc::RpcError::Closed),
+                )
+                .await
+            });
+            tokio::pin!(call);
             let mut result_payload = None;
-            for frame in frames {
-                match frame.kind {
-                    rpc::RpcKind::ActionAccepted => {}
-                    rpc::RpcKind::ActionFeedback => {
-                        let mut feedback = Vec::with_capacity(frame.payload.len() + 20);
-                        feedback.extend_from_slice(&[0, 1, 0, 0]);
-                        feedback.extend_from_slice(&uuid);
-                        feedback.extend_from_slice(frame.payload.get(4..).unwrap_or_default());
-                        proxy
-                            .feedback_writer
-                            .write(feedback, None)
+            let mut accepted = false;
+            let mut call_finished = false;
+            while !call_finished || result_payload.is_none() {
+                tokio::select! {
+                    Some(frame) = frame_rx.recv() => {
+                        if let Some(status) = frame.status {
+                            if status.code != rpc::RpcStatusCode::Ok {
+                                proxy.send_goal_writer.write_with_options(
+                                    action_rejected_response(),
+                                    rustdds::WriteOptionsBuilder::new().related_sample_identity(goal_request_identity).build(),
+                                ).map_err(session_error)?;
+                                result_payload = None;
+                                break;
+                            }
+                            continue;
+                        }
+                        match frame.kind {
+                            rpc::RpcKind::ActionAccepted => {
+                                accepted = true;
+                                proxy.send_goal_writer.write_with_options(
+                                    action_accepted_response(),
+                                    rustdds::WriteOptionsBuilder::new().related_sample_identity(goal_request_identity).build(),
+                                ).map_err(session_error)?;
+                            }
+                            rpc::RpcKind::ActionFeedback if accepted => {
+                                let mut feedback = Vec::with_capacity(frame.payload.len() + 20);
+                                feedback.extend_from_slice(&[0, 1, 0, 0]);
+                                feedback.extend_from_slice(&uuid);
+                                feedback.extend_from_slice(frame.payload.get(4..).unwrap_or_default());
+                                proxy.feedback_writer.write(feedback, None).map_err(session_error)?;
+                            }
+                            rpc::RpcKind::ActionResult if accepted => {
+                                result_payload = Some(action_result_response(&frame.payload));
+                            }
+                            _ => {}
+                        }
+                    }
+                    result = &mut call => {
+                        result
+                            .map_err(|_| CliError::Session("action proxy task stopped".into()))?
                             .map_err(session_error)?;
+                        call_finished = true;
+                        if result_payload.is_none() {
+                            break;
+                        }
                     }
-                    rpc::RpcKind::ActionResult => {
-                        result_payload = Some(action_result_response(&frame.payload));
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {
+                        while let Some(cancel) = proxy.cancel_reader.take_next_sample().map_err(session_error)? {
+                            let Some(current_lease) = lease.lock().ok().and_then(|value| value.clone()) else { continue };
+                            let cancel_frame = rpc::RpcFrame::new(
+                                rpc::RpcKind::ActionCancel,
+                                definition.goal_hash.clone(),
+                                rpc::CausalFence::new(current_lease.broadcast_identity, current_lease.lease_epoch).map_err(session_error)?,
+                                cancel.into_value(),
+                            ).map_err(session_error)?;
+                            let cancel_origin = remote_origin.clone();
+                            let cancel_consumer = remote_consumer.clone();
+                            let cancel_path = path.clone();
+                            let cancel_dialer = rpc_cli_dialer()?;
+                            tokio::spawn(async move {
+                                let _ = rpc::relay_call(&cancel_origin, &cancel_consumer, &cancel_path, &cancel_dialer, now_millis(), cancel_frame).await;
+                            });
+                        }
                     }
-                    _ => {}
                 }
             }
             if let Some(result_payload) = result_payload {
@@ -2889,239 +3005,292 @@ async fn run_up(
     let rpc_runtime_for_handler = rpc_runtime.clone();
     let rpc_config = config_file.clone();
     tokio::spawn(async move {
-        let handler = Arc::new(move |request: rpc::RpcRequest| {
-            let frame = request.frame;
-            if let Err(rejection) =
-                rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
-            {
-                return Ok(vec![rejection.frame(
-                    rpc::RpcKind::Status,
-                    frame.type_hash,
-                    frame.fence,
-                )]);
-            }
-            let (services, actions, topics) = rpc_catalog_for_handler
-                .lock()
-                .map_err(|_| rpc::RpcError::Closed)?
-                .clone();
-            if frame.kind == rpc::RpcKind::ActionCancel {
-                rpc_gate_for_handler.cancel_actions_for(&request.context.operator_id);
-                return Ok(vec![rpc::RpcFrame::status_with_hash(
-                    rpc::RpcKind::Status,
-                    frame.type_hash,
-                    frame.fence,
-                    rpc::RpcStatus::error(
-                        rpc::RpcStatusCode::Cancelled,
-                        "action cancellation requested",
-                        Some(rpc_gate_for_handler.snapshot()),
-                    ),
-                )]);
-            }
-            let mut runtime = rpc_runtime_for_handler
-                .lock()
-                .map_err(|_| rpc::RpcError::Closed)?;
-            if frame.kind != rpc::RpcKind::ActionCancel
-                && let Err(rejection) =
+        let handler: Arc<
+            dyn Fn(rpc::RpcRequest, rpc::RpcResponseSender) -> Result<(), rpc::RpcError>
+                + Send
+                + Sync,
+        > = Arc::new(
+            move |request: rpc::RpcRequest, sender: rpc::RpcResponseSender| {
+                let frame = request.frame;
+                if let Err(rejection) =
                     rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
-            {
-                return Ok(vec![rejection.frame(
-                    rpc::RpcKind::Status,
-                    frame.type_hash,
-                    frame.fence,
-                )]);
-            }
-            let responses = match frame.kind {
-                rpc::RpcKind::ServiceRequest => {
-                    if let Err(rejection) =
-                        rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
-                    {
-                        return Ok(vec![rejection.frame(
-                            rpc::RpcKind::Status,
-                            frame.type_hash,
-                            frame.fence,
-                        )]);
-                    }
-                    let Some(definition) = services.iter().find(|value| {
-                        value.request_hash == frame.type_hash
-                            && rpc::service_track_path("", &value.name).ok().as_deref()
-                                == Some(request.context.server_path.trim_end_matches("/.server"))
-                    }) else {
-                        return Ok(vec![rpc::RpcFrame::status_with_hash(
-                            rpc::RpcKind::Status,
-                            frame.type_hash,
-                            frame.fence,
-                            rpc::RpcStatus::error(
-                                rpc::RpcStatusCode::UnknownService,
-                                "unknown service",
-                                Some(rpc_gate_for_handler.snapshot()),
-                            ),
-                        )]);
-                    };
-                    match runtime.call_service(
-                        definition,
-                        &frame.payload,
-                        &rpc_gate_for_handler,
-                        &request.context.operator_id,
-                        &frame.fence,
-                    ) {
-                        Ok(payload) => Ok(vec![rpc::RpcFrame::new(
-                            rpc::RpcKind::ServiceResponse,
-                            definition.response_hash.clone(),
-                            frame.fence,
-                            payload,
-                        )?]),
-                        Err(error) => Ok(vec![rpc_dispatch_status(
-                            &error,
-                            definition.response_hash.clone(),
-                            frame.fence,
-                            rpc_gate_for_handler.snapshot(),
-                        )]),
-                    }
-                }
-                rpc::RpcKind::TopicPublish => {
-                    if let Err(rejection) =
-                        rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
-                    {
-                        return Ok(vec![rejection.frame(
-                            rpc::RpcKind::Status,
-                            frame.type_hash,
-                            frame.fence,
-                        )]);
-                    }
-                    let Some(topic) = topics.iter().find(|value| {
-                        value.type_hash == frame.type_hash
-                            && rpc::publish_track_path("", &value.name).ok().as_deref()
-                                == Some(request.context.server_path.trim_end_matches("/.server"))
-                    }) else {
-                        return Ok(vec![rpc::RpcFrame::status_with_hash(
-                            rpc::RpcKind::Status,
-                            frame.type_hash,
-                            frame.fence,
-                            rpc::RpcStatus::error(
-                                rpc::RpcStatusCode::TopicNotPublishable,
-                                "unknown or non-publishable topic",
-                                Some(rpc_gate_for_handler.snapshot()),
-                            ),
-                        )]);
-                    };
-                    if !topic.publishable
-                        || rpc_config
-                            .as_ref()
-                            .is_some_and(|file| !file.allows_publish(&topic.name))
-                    {
-                        return Ok(vec![rpc::RpcFrame::status_with_hash(
-                            rpc::RpcKind::Status,
-                            frame.type_hash,
-                            frame.fence,
-                            rpc::RpcStatus::error(
-                                rpc::RpcStatusCode::TopicNotPublishable,
-                                "topic is not publishable",
-                                Some(rpc_gate_for_handler.snapshot()),
-                            ),
-                        )]);
-                    }
-                    match runtime.publish(
-                        &topic.name,
-                        &topic.type_name,
-                        &frame.payload,
-                        &rpc_gate_for_handler,
-                        &request.context.operator_id,
-                        &frame.fence,
-                    ) {
-                        Ok(()) => Ok(vec![rpc::RpcFrame::status_with_hash(
-                            rpc::RpcKind::Status,
-                            frame.type_hash,
-                            frame.fence,
-                            rpc::RpcStatus::ok(),
-                        )]),
-                        Err(error) => Ok(vec![rpc_dispatch_status(
-                            &error,
-                            frame.type_hash,
-                            frame.fence,
-                            rpc_gate_for_handler.snapshot(),
-                        )]),
-                    }
-                }
-                rpc::RpcKind::ActionGoal => {
-                    let Some(definition) = actions.iter().find(|value| {
-                        value.goal_hash == frame.type_hash
-                            && rpc::action_track_path("", &value.name).ok().as_deref()
-                                == Some(request.context.server_path.trim_end_matches("/.server"))
-                    }) else {
-                        return Ok(vec![rpc::RpcFrame::status_with_hash(
-                            rpc::RpcKind::Status,
-                            frame.type_hash,
-                            frame.fence,
-                            rpc::RpcStatus::error(
-                                rpc::RpcStatusCode::UnknownAction,
-                                "unknown action",
-                                Some(rpc_gate_for_handler.snapshot()),
-                            ),
-                        )]);
-                    };
-                    let (action_id, cancelled) = match rpc_gate_for_handler
-                        .check_and_register_action(&request.context.operator_id, Some(&frame.fence))
-                    {
-                        Ok(value) => value,
-                        Err(rejection) => {
-                            return Ok(vec![rejection.frame(
-                                rpc::RpcKind::Status,
-                                definition.result_hash.clone(),
-                                frame.fence,
-                            )]);
-                        }
-                    };
-                    let result = runtime.call_action(
-                        definition,
-                        &frame.payload,
-                        &cancelled,
-                        &rpc_gate_for_handler,
-                        &request.context.operator_id,
-                        &frame.fence,
+                {
+                    return send_rpc_frames(
+                        &sender,
+                        vec![rejection.frame(rpc::RpcKind::Status, frame.type_hash, frame.fence)],
                     );
-                    rpc_gate_for_handler.finish_action(action_id);
-                    match result {
-                        Ok((feedback, result)) => {
-                            let mut output = vec![rpc::RpcFrame::new(
-                                rpc::RpcKind::ActionAccepted,
-                                definition.result_hash.clone(),
-                                frame.fence.clone(),
-                                Vec::new(),
-                            )?];
-                            output.extend(
-                                feedback
-                                    .into_iter()
-                                    .map(|payload| {
-                                        rpc::RpcFrame::new(
-                                            rpc::RpcKind::ActionFeedback,
-                                            definition.feedback_hash.clone(),
-                                            frame.fence.clone(),
-                                            payload,
-                                        )
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()?,
-                            );
-                            output.push(rpc::RpcFrame::new(
-                                rpc::RpcKind::ActionResult,
-                                definition.result_hash.clone(),
-                                frame.fence,
-                                result,
-                            )?);
-                            Ok(output)
-                        }
-                        Err(error) => Ok(vec![rpc_dispatch_status(
-                            &error,
-                            definition.result_hash.clone(),
-                            frame.fence,
-                            rpc_gate_for_handler.snapshot(),
-                        )]),
-                    }
                 }
-                _ => Err(rpc::RpcError::InvalidFrame("malformed RPC frame")),
-            }?;
-            Ok(responses)
-        });
-        let _ = rpc::serve_moq_socket(rpc_origin, rpc_consumer, handler).await;
+                let (services, actions, topics) = rpc_catalog_for_handler
+                    .lock()
+                    .map_err(|_| rpc::RpcError::Closed)?
+                    .clone();
+                if frame.kind == rpc::RpcKind::ActionCancel {
+                    rpc_gate_for_handler.cancel_actions_for(&request.context.operator_id);
+                    return send_rpc_frames(
+                        &sender,
+                        vec![rpc::RpcFrame::status_with_hash(
+                            rpc::RpcKind::Status,
+                            frame.type_hash,
+                            frame.fence,
+                            rpc::RpcStatus::error(
+                                rpc::RpcStatusCode::Cancelled,
+                                "action cancellation requested",
+                                Some(rpc_gate_for_handler.snapshot()),
+                            ),
+                        )],
+                    );
+                }
+                let mut runtime = rpc_runtime_for_handler
+                    .lock()
+                    .map_err(|_| rpc::RpcError::Closed)?;
+                if frame.kind != rpc::RpcKind::ActionCancel
+                    && let Err(rejection) =
+                        rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
+                {
+                    return send_rpc_frames(
+                        &sender,
+                        vec![rejection.frame(rpc::RpcKind::Status, frame.type_hash, frame.fence)],
+                    );
+                }
+                match frame.kind {
+                    rpc::RpcKind::ServiceRequest => {
+                        if let Err(rejection) = rpc_gate_for_handler
+                            .check(&request.context.operator_id, Some(&frame.fence))
+                        {
+                            return send_rpc_frames(
+                                &sender,
+                                vec![rejection.frame(
+                                    rpc::RpcKind::Status,
+                                    frame.type_hash,
+                                    frame.fence,
+                                )],
+                            );
+                        }
+                        let Some(definition) = services.iter().find(|value| {
+                            value.request_hash == frame.type_hash
+                                && rpc::service_track_path("", &value.name).ok().as_deref()
+                                    == Some(
+                                        request.context.server_path.trim_end_matches("/.server"),
+                                    )
+                        }) else {
+                            return send_rpc_frames(
+                                &sender,
+                                vec![rpc::RpcFrame::status_with_hash(
+                                    rpc::RpcKind::Status,
+                                    frame.type_hash,
+                                    frame.fence,
+                                    rpc::RpcStatus::error(
+                                        rpc::RpcStatusCode::UnknownService,
+                                        "unknown service",
+                                        Some(rpc_gate_for_handler.snapshot()),
+                                    ),
+                                )],
+                            );
+                        };
+                        let response = match runtime.call_service(
+                            definition,
+                            &frame.payload,
+                            &rpc_gate_for_handler,
+                            &request.context.operator_id,
+                            &frame.fence,
+                        ) {
+                            Ok(payload) => rpc::RpcFrame::new(
+                                rpc::RpcKind::ServiceResponse,
+                                definition.response_hash.clone(),
+                                frame.fence,
+                                payload,
+                            ),
+                            Err(error) => Ok(rpc_dispatch_status(
+                                &error,
+                                definition.response_hash.clone(),
+                                frame.fence,
+                                rpc_gate_for_handler.snapshot(),
+                            )),
+                        }?;
+                        send_rpc_frames(&sender, vec![response])
+                    }
+                    rpc::RpcKind::TopicPublish => {
+                        if let Err(rejection) = rpc_gate_for_handler
+                            .check(&request.context.operator_id, Some(&frame.fence))
+                        {
+                            return send_rpc_frames(
+                                &sender,
+                                vec![rejection.frame(
+                                    rpc::RpcKind::Status,
+                                    frame.type_hash,
+                                    frame.fence,
+                                )],
+                            );
+                        }
+                        let Some(topic) = topics.iter().find(|value| {
+                            value.type_hash == frame.type_hash
+                                && rpc::publish_track_path("", &value.name).ok().as_deref()
+                                    == Some(
+                                        request.context.server_path.trim_end_matches("/.server"),
+                                    )
+                        }) else {
+                            return send_rpc_frames(
+                                &sender,
+                                vec![rpc::RpcFrame::status_with_hash(
+                                    rpc::RpcKind::Status,
+                                    frame.type_hash,
+                                    frame.fence,
+                                    rpc::RpcStatus::error(
+                                        rpc::RpcStatusCode::TopicNotPublishable,
+                                        "unknown or non-publishable topic",
+                                        Some(rpc_gate_for_handler.snapshot()),
+                                    ),
+                                )],
+                            );
+                        };
+                        if !topic.publishable
+                            || rpc_config
+                                .as_ref()
+                                .is_some_and(|file| !file.allows_publish(&topic.name))
+                        {
+                            return send_rpc_frames(
+                                &sender,
+                                vec![rpc::RpcFrame::status_with_hash(
+                                    rpc::RpcKind::Status,
+                                    frame.type_hash,
+                                    frame.fence,
+                                    rpc::RpcStatus::error(
+                                        rpc::RpcStatusCode::TopicNotPublishable,
+                                        "topic is not publishable",
+                                        Some(rpc_gate_for_handler.snapshot()),
+                                    ),
+                                )],
+                            );
+                        }
+                        let response = match runtime.publish(
+                            &topic.name,
+                            &topic.type_name,
+                            &frame.payload,
+                            &rpc_gate_for_handler,
+                            &request.context.operator_id,
+                            &frame.fence,
+                        ) {
+                            Ok(()) => rpc::RpcFrame::status_with_hash(
+                                rpc::RpcKind::Status,
+                                frame.type_hash,
+                                frame.fence,
+                                rpc::RpcStatus::ok(),
+                            ),
+                            Err(error) => rpc_dispatch_status(
+                                &error,
+                                frame.type_hash,
+                                frame.fence,
+                                rpc_gate_for_handler.snapshot(),
+                            ),
+                        };
+                        send_rpc_frames(&sender, vec![response])
+                    }
+                    rpc::RpcKind::ActionGoal => {
+                        let Some(definition) = actions.iter().find(|value| {
+                            value.goal_hash == frame.type_hash
+                                && rpc::action_track_path("", &value.name).ok().as_deref()
+                                    == Some(
+                                        request.context.server_path.trim_end_matches("/.server"),
+                                    )
+                        }) else {
+                            return send_rpc_frames(
+                                &sender,
+                                vec![rpc::RpcFrame::status_with_hash(
+                                    rpc::RpcKind::Status,
+                                    frame.type_hash,
+                                    frame.fence,
+                                    rpc::RpcStatus::error(
+                                        rpc::RpcStatusCode::UnknownAction,
+                                        "unknown action",
+                                        Some(rpc_gate_for_handler.snapshot()),
+                                    ),
+                                )],
+                            );
+                        };
+                        let (action_id, cancelled) = match rpc_gate_for_handler
+                            .check_and_register_action(
+                                &request.context.operator_id,
+                                Some(&frame.fence),
+                            ) {
+                            Ok(value) => value,
+                            Err(rejection) => {
+                                return send_rpc_frames(
+                                    &sender,
+                                    vec![rejection.frame(
+                                        rpc::RpcKind::Status,
+                                        definition.result_hash.clone(),
+                                        frame.fence,
+                                    )],
+                                );
+                            }
+                        };
+                        let action_fence = frame.fence.clone();
+                        let event_sender = sender.clone();
+                        let feedback_hash = definition.feedback_hash.clone();
+                        let event_fence = action_fence.clone();
+                        let result = runtime.call_action(
+                            definition,
+                            &frame.payload,
+                            ActionCallContext {
+                                cancelled: &cancelled,
+                                gate: &rpc_gate_for_handler,
+                                dialer: &request.context.operator_id,
+                                fence: &frame.fence,
+                                event_sink: &mut move |event| {
+                                    let (kind, hash, payload) = match event {
+                                        ActionEvent::Accepted => (
+                                            rpc::RpcKind::ActionAccepted,
+                                            definition.result_hash.clone(),
+                                            Vec::new(),
+                                        ),
+                                        ActionEvent::Feedback(payload) => (
+                                            rpc::RpcKind::ActionFeedback,
+                                            feedback_hash.clone(),
+                                            payload,
+                                        ),
+                                    };
+                                    let frame = rpc::RpcFrame::new(
+                                        kind,
+                                        hash,
+                                        event_fence.clone(),
+                                        payload,
+                                    )
+                                    .map_err(|_| {
+                                        rpc::RpcError::InvalidFrame("action event frame")
+                                    })?;
+                                    event_sender
+                                        .blocking_send(frame)
+                                        .map_err(|_| rpc::RpcError::Closed)
+                                },
+                            },
+                        );
+                        rpc_gate_for_handler.finish_action(action_id);
+                        match result {
+                            Ok(result) => send_rpc_frames(
+                                &sender,
+                                vec![rpc::RpcFrame::new(
+                                    rpc::RpcKind::ActionResult,
+                                    definition.result_hash.clone(),
+                                    frame.fence,
+                                    result,
+                                )?],
+                            ),
+                            Err(error) => send_rpc_frames(
+                                &sender,
+                                vec![rpc_dispatch_status(
+                                    &error,
+                                    definition.result_hash.clone(),
+                                    frame.fence,
+                                    rpc_gate_for_handler.snapshot(),
+                                )],
+                            ),
+                        }
+                    }
+                    _ => Err(rpc::RpcError::InvalidFrame("malformed RPC frame")),
+                }
+            },
+        );
+        let _ = rpc::serve_moq_socket_stream(rpc_origin, rpc_consumer, handler).await;
     });
     publish_lease_snapshot(
         &mut lease_producer,

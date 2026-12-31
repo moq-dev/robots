@@ -466,19 +466,19 @@ impl RpcDialContext {
     pub fn new(path: &str, dialer: &str, incarnation: u64) -> Result<Self, RpcError> {
         let server_path = server_namespace(path)?;
         let callback_path = client_namespace(path, dialer)?;
-        let operator_id = callback_path
+        let operator_component = callback_path
             .strip_prefix(path)
             .and_then(|suffix| suffix.strip_prefix("/.client/"))
             .ok_or(RpcError::InvalidPath)?
             .split('/')
             .next()
             .filter(|value| !value.is_empty())
-            .ok_or(RpcError::InvalidPath)?
-            .to_owned();
-        if !dialer.starts_with(&operator_id)
-            || (dialer.len() > operator_id.len()
-                && dialer.as_bytes().get(operator_id.len()) != Some(&b'/'))
-        {
+            .ok_or(RpcError::InvalidPath)?;
+        let operator_id = moq_ros_dds::ros_bridge::unescape_topic(operator_component.as_bytes());
+        if operator_id.is_empty() {
+            return Err(RpcError::InvalidPath);
+        }
+        if dialer.split('/').next() != Some(operator_component) {
             return Err(RpcError::InvalidPath);
         }
         Ok(Self {
@@ -499,6 +499,9 @@ pub struct RpcRequest {
 }
 
 type ContextRpcHandler = Arc<dyn Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync>;
+pub type RpcResponseSender = tokio::sync::mpsc::Sender<RpcFrame>;
+type ContextRpcStreamHandler =
+    dyn Fn(RpcRequest, RpcResponseSender) -> Result<(), RpcError> + Send + Sync;
 
 #[derive(Default)]
 struct MoqSocketState {
@@ -1082,6 +1085,15 @@ fn socket_track_info() -> moq_net::track::Info {
         .with_compression(moq_net::track::Compression::Deflate)
 }
 
+fn is_rpc_track_path(path: &str) -> bool {
+    let ros = path
+        .strip_prefix(".ros/")
+        .or_else(|| path.split_once("/.ros/").map(|(_, suffix)| suffix));
+    ros.is_some_and(|suffix| {
+        suffix.starts_with("srv/") || suffix.starts_with("act/") || suffix.starts_with("pub/")
+    })
+}
+
 const SOCKET_INCARNATION_MAGIC: &[u8; 8] = b"MRPCINC1";
 
 fn encode_socket_payload(incarnation: u64, frame: RpcFrame) -> Result<Bytes, RpcError> {
@@ -1314,6 +1326,25 @@ pub async fn serve_moq_socket<F>(
 where
     F: Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync + 'static,
 {
+    let stream_handler: Arc<ContextRpcStreamHandler> =
+        Arc::new(move |request: RpcRequest, sender: RpcResponseSender| {
+            for frame in handler(request)? {
+                sender.blocking_send(frame).map_err(|_| RpcError::Closed)?;
+            }
+            Ok(())
+        });
+    serve_moq_socket_stream(origin, consumer, stream_handler).await
+}
+
+/// Serve callback routes while allowing a handler to publish response frames
+/// incrementally. The handler runs in a blocking worker because DDS callbacks
+/// are synchronous, while the response stream remains asynchronous and
+/// bounded by the channel capacity.
+pub async fn serve_moq_socket_stream(
+    origin: moq_net::origin::Producer,
+    consumer: moq_net::origin::Consumer,
+    handler: Arc<ContextRpcStreamHandler>,
+) -> Result<(), RpcError> {
     let mut announced = consumer.clone().with_hidden(true).announced();
     let replay = Arc::new(Mutex::new(ReplayGuard::default()));
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_RPC_CONCURRENCY));
@@ -1328,12 +1359,7 @@ where
         let Some((path, dialer)) = callback.rsplit_once("/.client/") else {
             continue;
         };
-        if path.is_empty()
-            || dialer.is_empty()
-            || !(path.starts_with(".ros/srv/")
-                || path.starts_with(".ros/act/")
-                || path.starts_with(".ros/pub/"))
-        {
+        if path.is_empty() || dialer.is_empty() || !is_rpc_track_path(path) {
             continue;
         }
         let path = path.to_owned();
@@ -1359,18 +1385,15 @@ where
     }
 }
 
-async fn serve_one_moq_socket_callback<F>(
+async fn serve_one_moq_socket_callback(
     origin: &moq_net::origin::Producer,
     consumer: &moq_net::origin::Consumer,
     callback: String,
     path: &str,
     dialer: &str,
-    handler: &Arc<F>,
+    handler: &Arc<ContextRpcStreamHandler>,
     replay: Arc<Mutex<ReplayGuard>>,
-) -> Result<(), RpcError>
-where
-    F: Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync + 'static,
-{
+) -> Result<(), RpcError> {
     let callback_consumer = consumer
         .request(callback.clone(), None)
         .await
@@ -1390,12 +1413,6 @@ where
         return Err(RpcError::Replay);
     }
     let context = RpcDialContext::new(path, dialer, incarnation)?;
-    let responses = tokio::task::spawn_blocking({
-        let handler = handler.clone();
-        move || handler(RpcRequest { context, frame })
-    })
-    .await
-    .map_err(|_| RpcError::Closed)??;
     let route = origin
         .route(
             format!("{callback}/.server"),
@@ -1409,22 +1426,32 @@ where
     route
         .announce()
         .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+    let worker = tokio::task::spawn_blocking({
+        let handler = handler.clone();
+        move || handler(RpcRequest { context, frame }, sender)
+    });
+    let Some(first) = receiver.recv().await else {
+        return Err(RpcError::Closed);
+    };
     let mut group = track
         .append_group(moq_net::frame::Frame::new(
             moq_net::Timestamp::from_micros(0)
                 .map_err(|error| RpcError::Transport(error.to_string()))?,
-            Bytes::from(responses.first().ok_or(RpcError::Closed)?.encode()?),
+            Bytes::from(first.encode()?),
         ))
         .map_err(|error| RpcError::Transport(error.to_string()))?;
-    for response in responses.iter().skip(1) {
+    while let Some(response) = receiver.recv().await {
+        let encoded = Bytes::from(response.encode()?);
         group
             .write_frame(moq_net::frame::Frame::new(
                 moq_net::Timestamp::from_micros(0)
                     .map_err(|error| RpcError::Transport(error.to_string()))?,
-                Bytes::from(response.encode()?),
+                encoded,
             ))
             .map_err(|error| RpcError::Transport(error.to_string()))?;
     }
+    worker.await.map_err(|_| RpcError::Closed)??;
     group
         .finish()
         .map_err(|error| RpcError::Transport(error.to_string()))?;
@@ -1629,8 +1656,8 @@ fn operator_hash(operator: &str) -> u64 {
 }
 
 fn verified_operator(dialer: &str) -> String {
-    let dialer = moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes());
-    dialer.split('/').next().unwrap_or_default().to_owned()
+    let component = dialer.split('/').next().unwrap_or_default();
+    moq_ros_dds::ros_bridge::unescape_topic(component.as_bytes())
 }
 impl FenceGate {
     pub fn new(snapshot: LeaseSnapshot) -> Self {
@@ -2065,6 +2092,14 @@ mod tests {
         assert_eq!(context.server_path, format!("{path}/.server"));
         assert_eq!(context.callback_path, format!("{path}/.client/operator-a"));
         assert_eq!(context.operator_id, "operator-a");
+    }
+
+    #[test]
+    fn callback_identity_keeps_escaped_slashes_in_operator_id() {
+        let path = service_track_path("", "/reset").unwrap();
+        let dialer = "team%2Falice/nonce";
+        let context = RpcDialContext::new(&path, dialer, 9).unwrap();
+        assert_eq!(context.operator_id, "team/alice");
     }
 
     #[tokio::test]
