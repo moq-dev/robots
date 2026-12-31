@@ -491,6 +491,12 @@ fn catalog_round_trip_is_canonical() {
     assert!(!ros_schema::catalog_decode_text(
         "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\":{\"type_name\":\"x\",\"fields\":[oops]},\"referenced_type_descriptions\":[]}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
     ));
+    assert!(!ros_schema::catalog_decode_text(
+        "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\":{\"type_name\":\"x\",\"fields\":[{\"name\":\"a\",\"type\":{\"type_id\":oops,\"capacity\":0,\"string_capacity\":0,\"nested_type_name\":\"\"}}]},\"referenced_type_descriptions\":[]}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
+    ));
+    assert!(!ros_schema::catalog_decode_text(
+        "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\":{\"type_name\":\"x\",\"fields\":[{\"name\":\"a\",\"type\":{\"type_id\":1 0,\"capacity\":0,\"string_capacity\":0,\"nested_type_name\":\"\"}}]},\"referenced_type_descriptions\":[]}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
+    ));
     let compact_definition = canonical_json_msg("std_msgs/msg/String", "string data\n")
         .replace(": ", ":")
         .replace(", ", ",");
@@ -582,6 +588,14 @@ fn service_and_action_dividers_are_structural() {
     assert!(parse_idl_text(
         "example/msg/IdlExtra",
         "/* leading */ module example { typedef double Covariance[9]; @verbatim(language=\"comment;with:semicolon\") struct IdlExtra { @key boolean enabled; sequence<boolean> flags; Covariance covariance; // trailing\n }; };"
+    ));
+    assert!(parse_idl_text(
+        "example/msg/Commented",
+        "module example { @verbatim(language=\"comment\", text=\"Mirrors struct Foo { int x; }\") struct Commented { int32 value; }; };"
+    ));
+    assert!(parse_idl_text(
+        "example/msg/CommentedAlias",
+        "module example { @verbatim(language=\"comment\", text=\"construct a four-element alias\") typedef geometry_msgs::msg::Point geometry_msgs__msg__Point__4[4]; struct CommentedAlias { geometry_msgs__msg__Point__4 points; }; };"
     ));
     assert!(ros_schema::hash_idl_text(
         "example/msg/IdlExtra",

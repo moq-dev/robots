@@ -160,30 +160,49 @@ fn compact_json(value: &str) -> Option<String> {
     let mut out = String::new();
     let mut quoted = false;
     let mut escaped = false;
+    let mut last_digit = false;
+    let mut whitespace_after_digit = false;
     for character in value.chars() {
         if quoted {
             out.try_push(character).ok()?;
             if escaped { escaped = false; }
             else if character == '\\' { escaped = true; }
-            else if character == '"' { quoted = false; }
+            else if character == '"' { quoted = false; last_digit = false; }
         } else if character == '"' {
             quoted = true;
+            last_digit = false;
+            whitespace_after_digit = false;
             out.try_push(character).ok()?;
         } else if character != ' ' && character != '\n' && character != '\r' && character != '\t' {
+            let digit = character >= '0' && character <= '9';
+            if whitespace_after_digit && digit { return None; }
+            whitespace_after_digit = false;
+            last_digit = digit;
             out.try_push(character).ok()?;
+        } else if last_digit {
+            whitespace_after_digit = true;
         }
     }
     if quoted || escaped { return None; }
     Some(out)
 }
 
+fn valid_field(value: &str) -> bool {
+    if !value.starts_with("{\"name\":\"") || !value.contains("\",\"type\":{\"type_id\":") { return false; }
+    let (_, rest) = match value.split_once("\",\"type\":{\"type_id\":") { Some(value) => value, None => return false };
+    let (type_id, rest) = match rest.split_once(",\"capacity\":") { Some(value) => value, None => return false };
+    let (capacity, rest) = match rest.split_once(",\"string_capacity\":") { Some(value) => value, None => return false };
+    let (string_capacity, rest) = match rest.split_once(",\"nested_type_name\":\"") { Some(value) => value, None => return false };
+    if parse_usize(type_id).is_none() || parse_usize(capacity).is_none() || parse_usize(string_capacity).is_none() { return false; }
+    let nested = match rest.strip_suffix("\"}}") { Some(value) => value, None => return false };
+    json_unescape(nested).is_some()
+}
+
 fn valid_description(value: &str) -> bool {
     if !value.starts_with("{\"type_name\":\"") || !value.contains("\",\"fields\":[") || !value.ends_with("]}") { return false; }
     let fields_text = match value.split_once(",\"fields\":[") { Some((_, rest)) => match rest.strip_suffix("]}") { Some(fields) => fields, None => return false }, None => return false };
     let fields = match split_objects(fields_text) { Some(value) => value, None => return false };
-    for field in fields.iter() {
-        if !field.starts_with("{\"name\":\"") || !field.contains("\",\"type\":{\"type_id\":") || !field.contains(",\"capacity\":") || !field.contains(",\"string_capacity\":") || !field.contains(",\"nested_type_name\":\"") || !field.ends_with("}}") { return false; }
-    }
+    for field in fields.iter() { if !valid_field(field) { return false; } }
     true
 }
 

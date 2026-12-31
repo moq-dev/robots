@@ -516,6 +516,34 @@ pub fn parse_srv_text(type_name: &str, input: &str) -> bool { parse_srv(type_nam
 
 pub fn parse_action_text(type_name: &str, input: &str) -> bool { parse_action(type_name, input).is_ok() }
 
+fn split_idl_struct(value: &str) -> Option<(String, String)> {
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut found = false;
+    for character in value.chars() {
+        if found {
+            if suffix.try_push(character).is_err() { return None; }
+            continue;
+        }
+        if prefix.try_push(character).is_err() { return None; }
+        if quoted {
+            if escaped { escaped = false; }
+            else if character == '\\' { escaped = true; }
+            else if character == '"' { quoted = false; }
+            continue;
+        }
+        if character == '"' { quoted = true; continue; }
+        if character == ' ' && prefix.ends_with("struct ") {
+            for _ in 0..7 { prefix.pop(); }
+            found = true;
+        }
+    }
+    if quoted || !found { return None; }
+    Some((prefix, suffix))
+}
+
 /// Parse the bounded ROS IDL struct subset used by generated interfaces.
 /// Comments, module wrappers, and annotations are ignored at this boundary.
 pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
@@ -526,9 +554,9 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
     let mut found = false;
     for statement in statements.iter() {
         if !found {
-            if let Some((before, after_struct)) = statement.split_once("struct ") {
+            if let Some((before, after_struct)) = split_idl_struct(statement) {
                 let after_open = after_struct.split_once('{').ok_or(ParseError::InvalidType)?.1;
-                if prefix.try_push_str(before).is_err() || body.try_push_str(after_open).is_err() { return Err(ParseError::OutOfMemory); }
+                if prefix.try_push_str(&before).is_err() || body.try_push_str(after_open).is_err() { return Err(ParseError::OutOfMemory); }
                 found = true;
             } else if prefix.try_push_str(statement).is_err() || prefix.try_push(';').is_err() {
                 return Err(ParseError::OutOfMemory);
