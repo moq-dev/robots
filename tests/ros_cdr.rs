@@ -40,6 +40,97 @@ fn official_little_endian_string_and_empty() {
         cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000000000"),
         "{}"
     );
+    assert_eq!(
+        json_to_cdr_text("std_msgs/msg/Empty", "", "{}"),
+        "0001000000"
+    );
+    assert_eq!(
+        cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000"),
+        "{}"
+    );
+}
+
+#[test]
+fn delimited_xcdr2_frame_is_bounded() {
+    assert_eq!(
+        cdr_to_json_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            "000900000a0000000600000068656c6c6f00",
+        ),
+        r#"{"data":"hello"}"#
+    );
+    assert!(
+        cdr_to_json_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            "000900000b0000000600000068656c6c6f00"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn strict_scalars_unicode_and_json_boundaries() {
+    assert_eq!(
+        json_to_cdr_text(
+            "example/msg/Numbers",
+            "int64 signed\nuint64 unsigned\n",
+            r#"{"signed":"-9223372036854775808","unsigned":"18446744073709551615"}"#
+        ),
+        "000100000000000000000080ffffffffffffffff"
+    );
+    assert_eq!(
+        cdr_to_json_text(
+            "example/msg/Numbers",
+            "int64 signed\nuint64 unsigned\n",
+            "000100000000000000000080ffffffffffffffff",
+        ),
+        r#"{"signed":"-9223372036854775808","unsigned":"18446744073709551615"}"#
+    );
+    assert_eq!(
+        json_to_cdr_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            r#"{"data":"héllo 😀"}"#,
+        ),
+        "000100000c00000068c3a96c6c6f20f09f988000"
+    );
+    assert_eq!(
+        json_to_cdr_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            r#"{"data":"\uD83D\uDE00"}"#,
+        ),
+        "0001000005000000f09f988000"
+    );
+    assert!(
+        json_to_cdr_text("std_msgs/msg/String", "string data\n", r#"{"data":"x",}"#).is_empty()
+    );
+    assert!(
+        json_to_cdr_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            r#"{"data":"x"} trailing"#
+        )
+        .is_empty()
+    );
+    assert!(
+        json_to_cdr_text("std_msgs/msg/String", "string data\n", "{\"data\":\"\n\"}").is_empty()
+    );
+    assert!(json_to_cdr_text("example/msg/Wide", "wstring data\n", r#"{"data":"x"}"#).is_empty());
+}
+
+#[test]
+fn special_float_json_is_valid_and_explicit() {
+    assert_eq!(
+        cdr_to_json_text("example/msg/Floats", "float32 value\n", "000100000000c07f"),
+        r#"{"value":null}"#
+    );
+    assert_eq!(
+        json_to_cdr_text("example/msg/Floats", "float32 value\n", r#"{"value":null}"#),
+        "000100000000c07f"
+    );
 }
 
 #[test]

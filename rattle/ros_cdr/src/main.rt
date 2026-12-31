@@ -4,6 +4,7 @@ pub mod cdr;
 pub mod json;
 
 pub use cdr::{cdr_to_json, cdr_to_json_bytes, cdr_to_json_text, cdr_to_json_with_references_text,
-    json_to_cdr, json_to_cdr_bytes, json_to_cdr_text, json_to_cdr_with_references_text};
+    cdr_to_json_bytes_with_references_text, json_to_cdr, json_to_cdr_bytes, json_to_cdr_text,
+    json_to_cdr_with_references_text, json_to_cdr_bytes_with_references_text};
 
 fn main() {}

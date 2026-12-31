@@ -1,20 +1,25 @@
 # Proven ROS 2 CDR/XCDR codec
 
-`ros_cdr` is the bounded, sans-IO codec for ROS 2 CDR and XCDR encapsulated
-payloads. It shares `ros_schema`'s parsed message model and emits the same
+`ros_cdr` is the bounded, sans-IO codec for ROS 2 CDR and the plain or
+delimited XCDR2 encapsulated payloads. It shares `ros_schema`'s parsed message model and emits the same
 implementation to Rust and browser WASM through `snek`.
 
 The text bindings accept a hexadecimal encapsulated frame and return JSON or a
 hexadecimal frame. The byte bindings are used by native Rust callers. Invalid
 headers, truncation, malformed UTF-8/JSON, unsupported types, length bombs,
-and over-depth nesting fail closed with an empty result.
+parameter-list/mutable encodings, and over-depth nesting fail closed with an
+empty result. Mutable parameter-list decoding remains intentionally disabled
+until `ros_schema` carries the DDS-XTypes member IDs needed to map reordered or
+unknown members without guessing.
 
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
 | Every exported codec path is total and panic-free. | **Proven** by Rattle MIR once the crate proof cache is generated. |
 | Encapsulation, endian, alignment, sequence, string, and nesting bounds are checked before reads or allocations. | **Tested** by mutation/truncation and budget tests. |
+| Plain CDR and delimited XCDR2 frames honor their encapsulation and delimiter bounds. | **Tested** with little-endian and delimited-string fixtures. Parameter-list/mutable frames are rejected before payload decoding. |
 | Rust and browser bindings share one codec implementation. | **Tested** through the `snek.toml` exports and parity tests. |
-| CDR and JSON round-trip preserves supported finite scalar, string, array, and nested values. | **Tested** with official ROS 2 captures and generated encode/decode cases. |
-| NaN and infinity never produce invalid JSON. | **Tested** by IEEE special-value fixtures. |
+| CDR and JSON round-trip preserves supported finite scalar, string, array, and nested values. | **Tested** with official ROS 2 captures and generated encode/decode cases, including UTF-8 and surrogate-pair strings. |
+| 64-bit integers retain exact values across the JavaScript boundary. | **Tested** with quoted JSON representations of the full signed and unsigned ranges. |
+| NaN and infinity never produce invalid JSON. | **Tested** by IEEE special-value fixtures. `null` decodes as NaN on encode. |
 <!-- /proven -->
