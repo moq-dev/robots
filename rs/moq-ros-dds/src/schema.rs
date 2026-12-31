@@ -138,6 +138,38 @@ impl SchemaCatalog {
             // workspace overlay supply the exact definition it requested.
             self.entries.insert(name, entry);
         }
+        // Re-hash message roots against the merged graph.  An overlay often
+        // supplies only a nested type, so retaining the parent's old hash
+        // would advertise a definition that no longer matches its RIHS01
+        // identity.  Service and action hashes use their own reference rules
+        // and are intentionally left untouched here.
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for entry in self.entries.values_mut() {
+            if entry.source.extension().and_then(|value| value.to_str()) != Some("msg") {
+                continue;
+            }
+            let references = references_for(&entry.type_name, &entry.definition, &definitions);
+            let hash = ros_schema::hash_msg_with_references_text(
+                &entry.type_name,
+                &entry.definition,
+                &references,
+            );
+            if !valid_type_hash(&hash) {
+                return Err(SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                });
+            }
+            entry.type_hash = hash;
+        }
         Ok(())
     }
 

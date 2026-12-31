@@ -789,7 +789,7 @@ fn schema_for_topic(
     // override when it contains this root.  It is still checked against the
     // catalog hash before it can reach the codec.  An unrelated AMENT tree is
     // allowed to fall back to the self-describing catalog.
-    if !paths.is_empty() || std::env::var_os("AMENT_PREFIX_PATH").is_some() {
+    if !paths.is_empty() {
         let local = local_schemas(paths)?;
         if local.get(&topic.type_name).is_some() {
             return compiled(&local, &topic.type_name, &topic.type_hash);
@@ -853,21 +853,27 @@ async fn run_echo(
         .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
         .await
         .map_err(session_error)?;
-    let track = broadcast
+    let mut track = broadcast
         .track(&topic_track_name(&topic))
         .map_err(session_error)?;
-    let live_max = if once && max_delay.is_none() && !entry.qos_profile.contains("transient_local")
-    {
-        Some(Duration::ZERO)
+    // Read the already-published edge before creating demand.  This is
+    // deliberately a non-blocking probe.  A source with no retained group
+    // reports no baseline, so the first group delivered after subscription is
+    // still valid for a one-shot read.
+    let stale_group = if once && !entry.qos_profile.contains("transient_local") {
+        match track.poll_largest(&kio::Waiter::noop()) {
+            std::task::Poll::Ready(position) => position.map(|position| position.group),
+            std::task::Poll::Pending => None,
+        }
     } else {
-        max_delay
+        None
     };
     let mut ordered = track
         .subscribe(
             moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
                 moq_net::track::Start::Live {
                     min: Some(Duration::ZERO),
-                    max: live_max,
+                    max: max_delay,
                 },
             )
             .with_order(moq_net::track::Order::Ascending)]),
@@ -882,6 +888,9 @@ async fn run_echo(
             Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
             Err(error) => return Err(session_error(error)),
         };
+        if stale_group.is_some_and(|start| group.start <= start) {
+            continue;
+        }
         loop {
             let Some(frame) = (match group.read_frame().await {
                 Ok(frame) => frame,
