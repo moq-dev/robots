@@ -2814,16 +2814,15 @@ async fn run_up(
             let mut runtime = rpc_runtime_for_handler
                 .lock()
                 .map_err(|_| rpc::RpcError::Closed)?;
-            if frame.kind != rpc::RpcKind::ActionCancel {
-                if let Err(rejection) =
+            if frame.kind != rpc::RpcKind::ActionCancel
+                && let Err(rejection) =
                     rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
-                {
-                    return Ok(vec![rejection.frame(
-                        rpc::RpcKind::Status,
-                        frame.type_hash,
-                        frame.fence,
-                    )]);
-                }
+            {
+                return Ok(vec![rejection.frame(
+                    rpc::RpcKind::Status,
+                    frame.type_hash,
+                    frame.fence,
+                )]);
             }
             let responses = match frame.kind {
                 rpc::RpcKind::ServiceRequest => {
