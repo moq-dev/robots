@@ -8,6 +8,9 @@ use core::slice::copy_chunk_at;
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SEQUENCE: usize = 1_048_576;
+// One shared counter covers every finite float rendered in a frame, including
+// floats reached through nested messages and collections. Each decimal digit
+// operation consumes one unit, so entering another message cannot reset it.
 pub const MAX_FLOAT_WORK: usize = 96 * 1024 * 1024;
 pub const MAX_NESTING: usize = 64;
 pub const MAX_REFERENCES: usize = 512;
@@ -382,7 +385,7 @@ fn append_message(message: &Message, root: &Message, references: &[Message], byt
     if depth >= MAX_NESTING || out.len() >= MAX_JSON_BYTES { return false; }
     if !out.try_push('{').is_ok() { return false; }
     if message.fields.len() == 1 && message.fields[0].name == "structure_needs_at_least_one_member" {
-        if *offset < bytes.len() && take(bytes, offset, 1).is_none() { return false; }
+        if take(bytes, offset, 4).is_none() { return false; }
         return out.try_push('}').is_ok();
     }
     for (index, field) in message.fields.iter().enumerate() {
@@ -497,8 +500,20 @@ pub fn cdr_to_json_bytes_base64_with_references_text(type_name: &str, definition
     cdr_to_json_base64_text(type_name, definition, frame_hex, references_text)
 }
 
+/// Decode raw CDR bytes with base64 JSON for byte sequences.
+pub fn cdr_to_json_bytes_base64_with_references(type_name: &str, definition: &str, bytes: &[u8], references_text: &str) -> String {
+    let references = match parse_references(references_text) { Some(value) => value, None => return String::new() };
+    cdr_to_json_bytes_base64(type_name, definition, bytes, &references)
+}
+
 pub fn cdr_to_json_bytes_metadata_with_references_text(type_name: &str, definition: &str, frame_hex: &str, references_text: &str) -> String {
     cdr_to_json_metadata_text(type_name, definition, frame_hex, references_text)
+}
+
+/// Decode raw CDR bytes with `{offset,length}` metadata for byte sequences.
+pub fn cdr_to_json_bytes_metadata_with_references(type_name: &str, definition: &str, bytes: &[u8], references_text: &str) -> String {
+    let references = match parse_references(references_text) { Some(value) => value, None => return String::new() };
+    cdr_to_json_bytes_metadata(type_name, definition, bytes, &references)
 }
 
 pub fn cdr_to_json_with_references_text(type_name: &str, definition: &str, frame_hex: &str, references_text: &str) -> String {
@@ -762,7 +777,7 @@ fn encode_message(message: &Message, root: &Message, references: &[Message], val
     if object.len() < 2 || !object.starts_with('{') || !object.ends_with('}') { return false; }
     if json_value_end(object.as_bytes(), 0) != Some(object.len()) { return false; }
     if message.fields.len() == 1 && message.fields[0].name == "structure_needs_at_least_one_member" {
-        return append_bytes(out, &[0]);
+        return append_bytes(out, &[0, 0, 0, 0]);
     }
     for field in message.fields.iter() { let field_value = match json_field(value, &field.name) { Some(v) => v, None => return false }; if !encode_value(&field.ty, root, references, field_value, out, little, max_align, depth + 1, binary_mode) { return false; } }
     true
@@ -807,3 +822,6 @@ pub fn json_to_cdr_with_references_text(type_name: &str, definition: &str, value
 pub fn json_to_cdr_bytes_with_references_text(type_name: &str, definition: &str, value: &str, references_text: &str) -> Vec<u8> { let references = match parse_references(references_text) { Some(value) => value, None => return Vec::new() }; json_to_cdr_bytes(type_name, definition, value, &references) }
 pub fn json_to_cdr_base64_text(type_name: &str, definition: &str, value: &str, references_text: &str) -> String { let references = match parse_references(references_text) { Some(value) => value, None => return String::new() }; let bytes = json_to_cdr_bytes_base64(type_name, definition, value, &references); if bytes.is_empty() { return String::new(); } let mut out = String::new(); if !append_hex(&mut out, &bytes) { String::new() } else { out } }
 pub fn json_to_cdr_bytes_base64_with_references_text(type_name: &str, definition: &str, value: &str, references_text: &str) -> Vec<u8> { let references = match parse_references(references_text) { Some(value) => value, None => return Vec::new() }; json_to_cdr_bytes_base64(type_name, definition, value, &references) }
+
+/// Encode base64 JSON to raw CDR bytes using referenced schemas.
+pub fn json_to_cdr_bytes_base64_with_references(type_name: &str, definition: &str, value: &str, references_text: &str) -> Vec<u8> { let references = match parse_references(references_text) { Some(value) => value, None => return Vec::new() }; json_to_cdr_bytes_base64(type_name, definition, value, &references) }

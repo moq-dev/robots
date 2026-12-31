@@ -5,6 +5,38 @@ use ros_cdr::{
     json_to_cdr_compiled, json_to_cdr_compiled_base64, json_to_cdr_text,
     json_to_cdr_with_references_text,
 };
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ptr;
+
+struct FailAlloc;
+
+thread_local! {
+    static FAIL_AT: Cell<usize> = const { Cell::new(usize::MAX) };
+    static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for FailAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let attempt = ATTEMPTS.with(|count| {
+            let value = count.get();
+            count.set(value.saturating_add(1));
+            value
+        });
+        if attempt == FAIL_AT.with(Cell::get) {
+            ptr::null_mut()
+        } else {
+            unsafe { System.alloc(layout) }
+        }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: FailAlloc = FailAlloc;
 
 fn references(records: &[(&str, &str)]) -> String {
     records
@@ -64,12 +96,13 @@ fn official_little_endian_string_and_empty() {
     );
     assert_eq!(
         json_to_cdr_text("std_msgs/msg/Empty", "", "{}"),
-        "0001000000"
+        "0001000000000000"
     );
     assert_eq!(
-        cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000"),
+        cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000000000"),
         "{}"
     );
+    assert!(cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000").is_empty());
 }
 
 #[test]
@@ -103,6 +136,15 @@ fn delimited_xcdr2_frame_is_bounded() {
             "example/msg/Points",
             "geometry_msgs/msg/Point[2] points\n",
             "00070000",
+        )
+        .is_empty()
+    );
+    assert!(
+        cdr_to_json_with_references_text(
+            "example/msg/Points",
+            "geometry_msgs/msg/Point[2] points\n",
+            "000700000c000000000000000000000000000000000000000000000000000000",
+            "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n",
         )
         .is_empty()
     );
@@ -210,6 +252,10 @@ fn special_float_json_is_valid_and_explicit() {
         ),
         r#"{"value":null}"#
     );
+    assert_eq!(
+        cdr_to_json_text("example/msg/Floats", "float32 value\n", "000100000000807f"),
+        r#"{"value":null}"#
+    );
 }
 
 #[test]
@@ -299,7 +345,12 @@ fn large_float_array_round_trips_with_work_budget() {
     let value = format!("{{\"data\":[{values}]}}");
     let frame = json_to_cdr_text("example/msg/Floats", "float64[] data\n", &value);
     assert!(!frame.is_empty());
-    assert!(cdr_to_json_text("example/msg/Floats", "float64[] data\n", &frame).contains("0.5"));
+    let decoded = cdr_to_json_text("example/msg/Floats", "float64[] data\n", &frame);
+    assert!(decoded.contains("0.5"));
+    assert_eq!(
+        json_to_cdr_text("example/msg/Floats", "float64[] data\n", &decoded),
+        frame
+    );
 
     let ordinary_values = std::iter::repeat("0.5")
         .take(40_000)
@@ -320,6 +371,30 @@ fn large_float_array_round_trips_with_work_budget() {
     let hostile_frame = json_to_cdr_text("example/msg/Floats", "float64[] data\n", &hostile);
     assert!(!hostile_frame.is_empty());
     assert!(cdr_to_json_text("example/msg/Floats", "float64[] data\n", &hostile_frame).is_empty());
+
+    let points = std::iter::repeat("{\"x\":5e-324,\"y\":5e-324,\"z\":5e-324}")
+        .take(300)
+        .collect::<Vec<_>>()
+        .join(",");
+    let nested = format!("{{\"points\":[{points}]}}");
+    let point_definition = "geometry_msgs/msg/Point[] points\n";
+    let point_reference = "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n";
+    let nested_frame = json_to_cdr_with_references_text(
+        "example/msg/Points",
+        point_definition,
+        &nested,
+        point_reference,
+    );
+    assert!(!nested_frame.is_empty());
+    assert!(
+        cdr_to_json_with_references_text(
+            "example/msg/Points",
+            point_definition,
+            &nested_frame,
+            point_reference,
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -512,4 +587,30 @@ fn byte_mutation_truncation_and_budget_fail_closed() {
     assert!(
         cdr_to_json_text("std_msgs/msg/String", "string data\n", "00010000ffffffff").is_empty()
     );
+}
+
+#[test]
+fn allocation_failures_fail_closed() {
+    FAIL_AT.with(|value| value.set(usize::MAX));
+    ATTEMPTS.with(|value| value.set(0));
+    let baseline = cdr_to_json_text(
+        "std_msgs/msg/String",
+        "string data\n",
+        "000100000600000068656c6c6f00",
+    );
+    let attempts = ATTEMPTS.with(Cell::get);
+    assert!(!baseline.is_empty());
+    assert!(attempts > 0);
+
+    for fail_at in 0..attempts {
+        FAIL_AT.with(|value| value.set(fail_at));
+        ATTEMPTS.with(|value| value.set(0));
+        let result = cdr_to_json_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            "000100000600000068656c6c6f00",
+        );
+        FAIL_AT.with(|value| value.set(usize::MAX));
+        assert!(result.is_empty());
+    }
 }
