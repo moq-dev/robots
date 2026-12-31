@@ -70,11 +70,16 @@ fn take_value<I: Iterator<Item = String>>(
     args.next().ok_or(CliError::MissingValue(option))
 }
 fn parse_url<I: Iterator<Item = String>>(args: &mut I) -> Result<RelayUrl, CliError> {
-    if let Some(value) = args.next().or_else(|| std::env::var("MOQ_URL").ok()) {
-        RelayUrl::parse(&value)
-    } else {
-        Err(CliError::MissingValue("<url>"))
+    if let Some(value) = args.next() {
+        if value.contains("://") {
+            return RelayUrl::parse(&value);
+        }
+        let url = std::env::var("MOQ_URL").map_err(|_| CliError::InvalidUrl)?;
+        return RelayUrl::parse(&url);
     }
+    std::env::var("MOQ_URL")
+        .map(|value| RelayUrl::parse(&value))
+        .unwrap_or(Err(CliError::MissingValue("<url>")))
 }
 fn parse_common<I: Iterator<Item = String>>(
     args: &mut I,
@@ -94,9 +99,9 @@ fn parse_common<I: Iterator<Item = String>>(
     Ok(())
 }
 fn parse_duration(value: &str) -> Result<Duration, CliError> {
-    let (n, unit) = value.trim().split_at(
+    let value = value.trim();
+    let (n, unit) = value.split_at(
         value
-            .trim()
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(value.len()),
     );
@@ -379,7 +384,10 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 println!("{v}");
             } else {
                 for t in &doc.topics {
-                    print!("{} {}", t.name, t.type_name);
+                    print!("{}", t.name);
+                    if types {
+                        print!(" {}", t.type_name);
+                    }
                     if qos {
                         print!(" {}", t.qos_profile);
                     }
@@ -640,6 +648,11 @@ async fn run_pub(
     if cdr.is_empty() {
         return Err(CliError::Session("JSON could not be encoded as CDR".into()));
     }
+    if cdr.len() > 64 * 1024 {
+        return Err(CliError::Session(
+            "encoded CDR exceeds the 64 KiB command limit".into(),
+        ));
+    }
     let (_catalog_connection, _catalog_consumer, doc) = catalog(&url, token.clone()).await?;
     let target = doc
         .topics
@@ -651,14 +664,20 @@ async fn run_pub(
     }
     let path = command_path
         .ok_or_else(|| CliError::Session("--command-path is required for topic pub".into()))?;
-    if !path.starts_with('/') || path.contains("..") {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains("..")
+        || !path.contains("/.ros/cmd/") && !path.starts_with(".ros/cmd/")
+    {
         return Err(CliError::Session("invalid command path".into()));
     }
     let producer = moq_tokio::origin::spawn();
     let route = producer
-        .route(path, moq_net::origin::RouteOptions::default())
+        .route(path.clone(), moq_net::origin::RouteOptions::default())
         .map_err(session_error)?;
-    let mut info = moq_net::track::Info::default().with_priority(127);
+    let mut info = moq_net::track::Info::default()
+        .with_priority(127)
+        .with_max_age(None);
     info = info.with_timescale(moq_net::Timescale::MICRO);
     let mut track = route
         .broadcast()
@@ -668,13 +687,19 @@ async fn run_pub(
         Some(
             route
                 .broadcast()
-                .create_datagrams("cmd_vel", moq_net::datagram::Info::default())
+                .create_datagrams(
+                    "cmd_vel",
+                    moq_net::datagram::Info::default()
+                        .with_timescale(moq_net::Timescale::MICRO)
+                        .with_priority(120),
+                )
                 .ok_or_else(|| CliError::Session("cmd_vel datagram track already exists".into()))?,
         )
     } else {
         None
     };
     let subscriber_origin = moq_tokio::origin::spawn();
+    let command_consumer = subscriber_origin.clone().consume();
     let mut config = moq_tokio::connect::Config::default()
         .init(Default::default())
         .map_err(session_error)?;
@@ -687,15 +712,30 @@ async fn run_pub(
         .connect(Url::parse(url.as_str()).map_err(session_error)?)
         .await
         .map_err(session_error)?;
+    let command_broadcast = command_consumer
+        .request(path.clone(), None)
+        .await
+        .map_err(session_error)?;
+    let lease_track = command_broadcast.track("lease").map_err(session_error)?;
+    let mut lease_reader =
+        moq_json::snapshot::Consumer::<serde_json::Value>::new(lease_track, Default::default());
+    let lease_epoch = lease_reader
+        .next()
+        .await
+        .map_err(session_error)?
+        .and_then(|snapshot| snapshot.value.get("lease_epoch").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
     let mut clock = crate::MonotonicTimestamp::default();
     let mut send = |kind: &str| -> Result<(), CliError> {
-        let payload = serde_json::json!({
-            "kind": kind, "topic": topic, "type": type_name,
-            "type_hash": target.type_hash,
-            "payload": cdr,
-        });
-        if let Some(datagrams) = cmd_vel.as_mut() {
-            let frame = CmdVelFrame::new(0, cdr.clone())
+        let payload = if kind == "publish" {
+            serde_json::json!({"kind": kind, "topic": topic, "type": type_name, "type_hash": target.type_hash, "payload": cdr})
+        } else {
+            serde_json::json!({"kind": kind, "expected_lease_epoch": lease_epoch})
+        };
+        if kind == "publish"
+            && let Some(datagrams) = cmd_vel.as_mut()
+        {
+            let frame = CmdVelFrame::new(lease_epoch, cdr.clone())
                 .map_err(|error| CliError::Session(error.to_string()))?
                 .encode()
                 .map_err(|error| CliError::Session(error.to_string()))?;
@@ -703,12 +743,10 @@ async fn run_pub(
                 .write(moq_net::datagram::Datagram::new(clock.next()?, frame))
                 .map_err(session_error)?;
         }
-        if topic != "/cmd_vel" {
-            let bytes = serde_json::to_vec(&payload).map_err(session_error)?;
-            track
-                .write_frame(moq_net::frame::Frame::new(clock.next()?, bytes))
-                .map_err(session_error)?;
-        }
+        let bytes = serde_json::to_vec(&payload).map_err(session_error)?;
+        track
+            .write_frame(moq_net::frame::Frame::new(clock.next()?, bytes))
+            .map_err(session_error)?;
         Ok(())
     };
     if lease {
