@@ -1,24 +1,20 @@
-use std::{env, process::ExitCode};
+use std::env;
+use std::process::ExitCode;
 
-const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
-
-Usage: moq-ros [--help | --version]
-
-  --help       Show this help
-  --version    Print the version";
-
-fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
-    match (args.next().as_deref(), args.next()) {
-        (None, _) => println!("{HELP}"),
-        (Some(flag), None) if flag == "--help" => println!("{HELP}"),
-        (Some(flag), None) if flag == "--version" => {
-            println!("moq-ros {}", env!("CARGO_PKG_VERSION"))
-        }
-        _ => {
-            eprintln!("Unexpected arguments. Try moq-ros --help.");
-            return ExitCode::from(2);
+#[tokio::main]
+async fn main() -> ExitCode {
+    match moq_ros::parse_args(env::args().skip(1)) {
+        Ok(command) => match moq_ros::run(command).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("moq-ros: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Err(error) => {
+            eprintln!("moq-ros: {error}");
+            eprintln!("Try moq-ros --help.");
+            ExitCode::from(2)
         }
     }
-    ExitCode::SUCCESS
 }

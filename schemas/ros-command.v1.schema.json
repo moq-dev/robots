@@ -1,0 +1,52 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://moq.dev/schemas/ros-command.v1.schema.json",
+	"title": "ROS command v1",
+	"description": "JSON is the canonical payload for the reliable ordered lease track. It carries claim, heartbeat, release, takeover, estop, clear_estop, and non-motion publish commands. Motion is deliberately absent from this schema. The separate cmd_vel track uses a binary frame consisting of an 8-byte little-endian unsigned lease_epoch followed directly by bounded raw CDR geometry_msgs/msg/Twist bytes, with no JSON wrapper. cmd_vel frames use newest-first datagram semantics and max_age=0.",
+	"type": "object",
+	"additionalProperties": false,
+	"required": ["kind"],
+	"properties": {
+		"kind": {
+			"type": "string",
+			"enum": ["claim", "heartbeat", "release", "takeover", "estop", "clear_estop", "publish"]
+		},
+		"expected_lease_epoch": {
+			"type": ["integer", "null"],
+			"minimum": 0
+		},
+		"payload": {
+			"type": "array",
+			"maxItems": 65536,
+			"items": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 255
+			}
+		},
+		"payload_base64": {
+			"type": "string",
+			"contentEncoding": "base64",
+			"maxLength": 87384
+		},
+		"topic": {
+			"type": "string",
+			"pattern": "^/[^.].{0,4094}$"
+		},
+		"type": {
+			"type": "string",
+			"pattern": "^[A-Za-z][A-Za-z0-9_]*\\/msg\\/[A-Za-z][A-Za-z0-9_]*$"
+		},
+		"type_hash": {
+			"type": "string",
+			"pattern": "^RIHS01_[0-9a-fA-F]{64}$"
+		}
+	},
+	"allOf": [{
+		"if": {"properties": {"kind": {"const": "publish"}}},
+		"then": {
+			"required": ["topic", "type", "type_hash"],
+			"anyOf": [{"required": ["payload"]}, {"required": ["payload_base64"]}]
+		}
+	}]
+}
