@@ -12,6 +12,47 @@ api.arena(() => {
 	assert.equal(escapedTopic.valid, true);
 	assert.equal(escapedTopic.segments, 1n);
 	assert.equal(
+		r.PathCheck.split(r.unescape_topic(api.copy(new TextEncoder().encode("%2fcamera")))).fields.valid,
+		false,
+	);
+	assert.equal(
+		r.PathCheck.split(
+			r.unranked_command_path(
+				api.copy(new TextEncoder().encode("fleet/bot-42")),
+				api.copy(new TextEncoder().encode("rank-255")),
+			),
+		).fields.valid,
+		false,
+	);
+	for (let value = 0x20; value <= 0xff; value += 1) {
+		const width = r.escaped_byte_len(value);
+		if (width === 1) {
+			assert.equal(r.escape_byte_at(value, 0), value);
+		} else {
+			const decoded = r.DecodedByte.split(
+				r.decode_escape(r.escape_byte_at(value, 0), r.escape_byte_at(value, 1), r.escape_byte_at(value, 2)),
+			).fields;
+			assert.equal(decoded.valid, true);
+			assert.equal(decoded.byte, value);
+		}
+	}
+	const track = r.PathCheck.split(
+		r.track_path(api.copy(new TextEncoder().encode("fleet/bot-42")), api.copy(new TextEncoder().encode("/scan"))),
+	).fields;
+	const trackBytes = [];
+	for (let offset = 0n; offset < track.bytes; offset += 1n) {
+		trackBytes.push(
+			r.path_byte_at(
+				api.copy(new TextEncoder().encode("fleet/bot-42")),
+				1,
+				0,
+				api.copy(new TextEncoder().encode("/scan")),
+				offset,
+			),
+		);
+	}
+	assert.equal(new TextDecoder().decode(Uint8Array.from(trackBytes)), "fleet/bot-42/ros/t/%2Fscan");
+	assert.equal(
 		r.CommandPath.split(r.parse_command_path(api.copy(new TextEncoder().encode("rank-7/operator")))).fields.rank,
 		7,
 	);
@@ -50,19 +91,46 @@ api.arena(() => {
 	const reliability = r.Reliability.make("Reliable", {});
 	const durability = r.Durability.make("Volatile", {});
 	const cls = r.TopicClass.make("Lease", {});
-	const qos = r.policy(reliability, durability, cls, 1n);
-	const qosFields = r.TrackPolicy.split(qos).fields;
+	const qos = r.policy(reliability, durability, cls, 1n, 10n);
+	const qosFields = r.TrackPolicy.split(api.duplicate(qos)).fields;
 	assert.equal(qosFields.priority, 127);
 	assert.equal(r.TrackKind.split(qosFields.kind).tag, "LatchedSnapshot");
+	const override = r.PolicyOverride.make({
+		allowed: true,
+		max_age_ms: api.types.Option_u64.make("None", {}),
+		max_rate_hz: api.types.Option_u64.make("None", {}),
+		priority: api.types.Option_u8.make("Some", { _0: 1 }),
+		force_datagram: true,
+		force_reliable: false,
+	});
+	const overridden = r.TrackPolicy.split(r.policy_with_override(qos, override)).fields;
+	assert.equal(overridden.priority, 127);
+	assert.equal(overridden.reliable, true);
+	assert.equal(overridden.latched, true);
 	const staticTf = r.policy(
 		r.Reliability.make("Reliable", {}),
 		r.Durability.make("TransientLocal", {}),
 		r.TopicClass.make("Transform", {}),
 		1n,
+		10n,
 	);
 	assert.equal(r.TrackPolicy.split(staticTf).fields.latched, true);
-	const added = r.snapshot_add(r.SnapshotBounds.make({ writers: 1n, frames: 1n, bytes: 10n }), 2n, 20n, 2n, 4n, 100n);
+	const added = r.snapshot_add(
+		r.SnapshotBounds.make({ writers: 1n, frames: 1n, bytes: 10n }),
+		2n,
+		20n,
+		2n,
+		2n,
+		4n,
+		100n,
+	);
 	assert.equal(r.SnapshotResult.split(added).fields.accepted, true);
+	const removed = r.SnapshotBounds.split(
+		r.snapshot_remove(r.SnapshotBounds.make({ writers: 2n, frames: 3n, bytes: 30n }), 1n, 10n),
+	).fields;
+	assert.equal(removed.writers, 1n);
+	assert.equal(removed.frames, 2n);
+	assert.equal(removed.bytes, 20n);
 
 	const lease = r.empty_lease(100n);
 	let result = r.claim(lease, 7n, 5, 9, api.types.Option_u64.make("Some", { _0: 0n }), 10n);
@@ -91,5 +159,60 @@ api.arena(() => {
 	const clearedInfo = r.Lease.split(clearedState);
 	assert.equal(clearedInfo.fields.owner, 0n);
 	assert.equal(clearedInfo.fields.estop_rank, 0);
+
+	let sequenceState = r.empty_lease(17n);
+	let seed = 0x123456789abcdef0n;
+	for (let now = 0n; now < 128n; now += 1n) {
+		seed = BigInt.asUintN(64, seed * 6364136223846793005n + 1n);
+		const operator = Number((seed % 4n) + 1n);
+		const rank = Number((seed >> 8n) & 0xffn);
+		const current = api.duplicate(sequenceState);
+		let sequenceResult;
+		switch (Number(seed % 6n)) {
+			case 0:
+				sequenceResult = r.claim(
+					current,
+					BigInt(operator),
+					rank,
+					rank,
+					api.types.Option_u64.make("Some", { _0: r.Lease.split(api.duplicate(sequenceState)).fields.lease_epoch }),
+					now,
+				);
+				break;
+			case 1:
+				sequenceResult = r.heartbeat(current, BigInt(operator), now);
+				break;
+			case 2:
+				sequenceResult = r.estop(current, BigInt(operator), rank, now);
+				break;
+			case 3:
+				sequenceResult = r.timeout(current, now);
+				break;
+			case 4: {
+				const currentInfo = r.Lease.split(api.duplicate(sequenceState)).fields;
+				sequenceResult = currentInfo.estop
+					? r.clear_estop(
+							current,
+							BigInt(operator),
+							currentInfo.estop_rank,
+							api.types.Option_u64.make("Some", { _0: currentInfo.lease_epoch }),
+							now,
+						)
+					: r.release(current, BigInt(operator), now);
+				break;
+			}
+			default:
+				sequenceResult = r.disconnect(current, BigInt(operator), now);
+		}
+		const sequenceFields = r.LeaseResult.split(sequenceResult).fields;
+		if (sequenceFields.accepted) sequenceState = sequenceFields.state;
+		const sequenceInfo = r.Lease.split(api.duplicate(sequenceState)).fields;
+		if (sequenceInfo.estop) {
+			assert.equal(
+				r.admit_cmd_at(api.duplicate(sequenceState), BigInt(operator), sequenceInfo.lease_epoch, now),
+				false,
+			);
+		}
+	}
 });
 console.log("ros_bridge wasm32 parity passed");

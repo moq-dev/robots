@@ -36,6 +36,9 @@ fn paths_are_bounded_and_fail_closed() {
     let escaped = escape_topic(b"/camera/image");
     assert!(escaped.valid && escaped.segments == 1 && escaped.bytes > 13);
     assert!(unescape_topic(b"%2Fcamera%2Fimage").valid);
+    assert!(!unescape_topic(b"%2fcamera%2Fimage").valid);
+    assert!(!unescape_topic(b"%2Fcamera%2Fimage%00").valid);
+    assert!(!unescape_topic(b"/camera").valid);
     assert_eq!(parse_command_path(b"rank-7/operator").rank, 7);
     assert!(parse_command_path(b"rank-300/operator").valid == false);
     assert!(broadcast_path(b"fleet/bot-42").valid);
@@ -43,6 +46,7 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(command_path(b"fleet/bot-42", 7, b"operator").valid);
     assert!(command_path(b"fleet/bot-42", 0, b"operator").valid);
     assert!(unranked_command_path(b"fleet/bot-42", b"operator").valid);
+    assert!(!unranked_command_path(b"fleet/bot-42", b"rank-255").valid);
     assert!(publish_path(b"fleet/bot-42", b"/scan").valid);
     assert!(camera_path(b"fleet/bot-42", b"front").valid);
     assert!(!parse_command_path(b"rank-7/a/b").valid);
@@ -55,6 +59,21 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(!check_path_contract(2, 1, false, true, false).valid);
     assert!(!check_path_contract(2, 1, false, false, true).valid);
     assert!(check_segments(7, 2).valid);
+    let track = track_path(b"fleet/bot-42", b"/scan");
+    let track_wire: Vec<u8> = (0..track.bytes)
+        .map(|offset| path_byte_at(b"fleet/bot-42", 1, 0, b"/scan", offset))
+        .collect();
+    assert_eq!(track_wire, b"fleet/bot-42/ros/t/%2Fscan");
+    let camera = camera_path(b"fleet/bot-42", b"front");
+    let camera_wire: Vec<u8> = (0..camera.bytes)
+        .map(|offset| path_byte_at(b"fleet/bot-42", 5, 0, b"front", offset))
+        .collect();
+    assert_eq!(camera_wire, b"fleet/bot-42/cam/front.hang");
+    let command = command_path(b"fleet/bot-42", 7, b"operator");
+    let command_wire: Vec<u8> = (0..command.bytes)
+        .map(|offset| path_byte_at(b"fleet/bot-42", 6, 7, b"operator", offset))
+        .collect();
+    assert_eq!(command_wire, b"fleet/bot-42/.ros/cmd/rank-7/operator");
 }
 
 #[test]
@@ -118,6 +137,7 @@ fn qos_preserves_control_priority_and_latching() {
         Durability::Volatile,
         TopicClass::Lease,
         10,
+        10,
     );
     assert_eq!(lease.priority, 127);
     assert!(lease.reliable && lease.latched && lease.kind == TrackKind::LatchedSnapshot);
@@ -126,6 +146,7 @@ fn qos_preserves_control_priority_and_latching() {
         Durability::Volatile,
         TopicClass::CmdVel,
         1201,
+        0,
     );
     assert_eq!(cmd.priority, 120);
     assert_eq!(cmd.kind, TrackKind::Descending);
@@ -134,6 +155,7 @@ fn qos_preserves_control_priority_and_latching() {
         Durability::Volatile,
         TopicClass::Transform,
         1,
+        1,
     );
     assert_eq!(tf.kind, TrackKind::Ascending);
     let static_tf = policy(
@@ -141,6 +163,7 @@ fn qos_preserves_control_priority_and_latching() {
         Durability::TransientLocal,
         TopicClass::Transform,
         1,
+        10,
     );
     assert_eq!(static_tf.kind, TrackKind::LatchedSnapshot);
     assert!(static_tf.latched);
@@ -173,11 +196,12 @@ fn qos_preserves_control_priority_and_latching() {
         2,
         20,
         2,
+        2,
         4,
         100,
     );
     assert!(kept.accepted);
-    let rejected = snapshot_add(kept.snapshot, 2, 20, 2, 4, 100);
+    let rejected = snapshot_add(kept.snapshot, 2, 20, 2, 2, 4, 100);
     assert!(!rejected.accepted && rejected.snapshot == kept.snapshot);
     let override_policy = PolicyOverride {
         allowed: true,
@@ -190,7 +214,7 @@ fn qos_preserves_control_priority_and_latching() {
     let overridden = policy_with_override(lease, override_policy);
     assert_eq!(overridden.kind, TrackKind::LatchedSnapshot);
     assert!(overridden.reliable && overridden.latched);
-    assert_eq!(overridden.priority, 42);
+    assert_eq!(overridden.priority, 127);
     assert_eq!(overridden.max_rate_hz, 20);
     assert!(
         !policy_with_override(
@@ -208,6 +232,9 @@ fn qos_preserves_control_priority_and_latching() {
     );
     assert!(prefix_matches(b"/scan/raw", b"/scan"));
     assert!(!prefix_matches(b"/scanner", b"/scan"));
+    assert!(prefix_matches(b"/camera/image", b"/camera/"));
+    assert!(prefix_matches(b"/camera/image", b"/"));
+    assert!(!topic_allowed(b"/camera/image", b"", b"/camera/"));
     assert!(!topic_allowed(b"/scan/raw", b"/scan", b"/scan/raw"));
     assert!(topic_allowed(b"/scan/raw", b"", b""));
     assert!(topic_allowed(b"/scan/raw", b"/scan", b""));
@@ -220,6 +247,7 @@ fn qos_preserves_control_priority_and_latching() {
         },
         5,
         101,
+        2,
         2,
         4,
         100,
@@ -235,11 +263,12 @@ fn qos_preserves_control_priority_and_latching() {
         10,
         5,
         101,
+        2,
         4,
         100,
     );
     assert!(!oversize_replace.accepted);
-    let replaced = snapshot_replace(kept.snapshot, 2, 20, 3, 30, 4, 100);
+    let replaced = snapshot_replace(kept.snapshot, 2, 20, 3, 30, 4, 4, 100);
     assert!(replaced.accepted && replaced.snapshot.frames == 4 && replaced.snapshot.bytes == 40);
     let slot = WriterSlot {
         gid: 7,
@@ -247,7 +276,7 @@ fn qos_preserves_control_priority_and_latching() {
         bytes: 40,
         live: true,
     };
-    let updated = writer_update(replaced.snapshot, slot, 7, 1, 10, 2, 4, 100);
+    let updated = writer_update(replaced.snapshot, slot, 7, 1, 10, 4, 2, 4, 100);
     assert!(updated.accepted && updated.snapshot.frames == 1 && updated.snapshot.bytes == 10);
     assert_eq!(
         snapshot_remove(kept.snapshot, 2, 20),
@@ -269,6 +298,16 @@ fn lease_fences_rank_epoch_and_dead_man() {
     let lowered = claim(empty_lease(100), 8, 5, 2, None, 10);
     assert!(lowered.accepted);
     assert_eq!(lowered.state.owner_rank, 2);
+    let fenced_again = claim(first.state, 7, 5, 1, Some(first.state.lease_epoch), 20);
+    assert!(fenced_again.accepted && fenced_again.emit_zero_twist);
+    assert_eq!(fenced_again.event, LeaseEvent::Claim);
+    assert_eq!(fenced_again.state.lease_epoch, first.state.lease_epoch + 1);
+    let expired_takeover = claim(first.state, 8, 9, 9, Some(first.state.lease_epoch), 111);
+    assert!(expired_takeover.accepted && expired_takeover.state.estop);
+    assert_eq!(expired_takeover.event, LeaseEvent::Timeout);
+    let low_payload = claim(empty_lease(100), 11, 9, 2, Some(0), 1);
+    let low_payload_timeout = timeout(low_payload.state, 102);
+    assert_eq!(low_payload_timeout.state.estop_rank, 9);
     assert!(!claim(first.state, 8, 4, 4, Some(0), 11).accepted);
     assert!(!claim(first.state, 8, 9, 9, Some(0), 11).accepted);
     assert!(!claim(first.state, 8, 9, 9, Some(first.state.lease_epoch + 1), 11).accepted);
@@ -282,6 +321,9 @@ fn lease_fences_rank_epoch_and_dead_man() {
         supervisor.state.lease_epoch,
         21
     ));
+    let repeated = estop(supervisor.state, 99, 10, 22);
+    assert!(repeated.accepted && repeated.emit_zero_twist);
+    assert_eq!(repeated.state.lease_epoch, supervisor.state.lease_epoch + 1);
     let stopped = timeout(beat.state, 121);
     assert!(stopped.accepted && stopped.state.estop && stopped.emit_zero_twist);
     assert_eq!(stopped.state.estop_rank, 5);
