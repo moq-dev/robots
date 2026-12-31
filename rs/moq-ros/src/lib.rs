@@ -463,12 +463,17 @@ fn discovered_qos(qos: &rustdds::QosPolicies) -> rustdds::QosPolicies {
     } else {
         builder = builder.best_effort();
     }
+    let depth = match qos.history() {
+        Some(rustdds::dds::qos::policy::History::KeepLast { depth }) => depth.clamp(1, 4096),
+        Some(rustdds::dds::qos::policy::History::KeepAll) => 256,
+        None => 1,
+    };
     builder
-        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 256 })
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth })
         .resource_limits(rustdds::dds::qos::policy::ResourceLimits {
             max_samples: 16_384,
             max_instances: 1024,
-            max_samples_per_instance: 256,
+            max_samples_per_instance: depth,
         })
         .build()
 }
@@ -515,6 +520,23 @@ fn parse_qos_profile(profile: &str) -> (Option<&str>, Option<&str>, Option<u64>)
     (durability, reliability, history_depth)
 }
 
+fn retained_limit(qos: &rustdds::QosPolicies) -> usize {
+    match qos.history() {
+        Some(rustdds::dds::qos::policy::History::KeepLast { depth }) => {
+            usize::try_from(depth.max(1)).unwrap_or(MAX_RETAINED_PER_WRITER)
+        }
+        Some(rustdds::dds::qos::policy::History::KeepAll) => MAX_RETAINED_PER_WRITER,
+        None => 1,
+    }
+    .min(MAX_RETAINED_PER_WRITER)
+}
+
+fn history_subscription() -> moq_net::track::Subscription {
+    moq_net::track::Subscription::default()
+        .with_ranges([moq_net::track::Range::from(moq_net::track::Start::Oldest)
+            .with_order(moq_net::track::Order::Ascending)])
+}
+
 type RawCdrReader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
 type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
@@ -527,6 +549,12 @@ struct LiveTopic {
     timestamp: MonotonicTimestamp,
     retained: BTreeMap<rustdds::GUID, VecDeque<(i64, Bytes)>>,
     last_emit_micros: Option<u64>,
+}
+
+struct MarkerTrack {
+    _route: moq_net::origin::Route,
+    producer: moq_net::track::Producer,
+    timestamp: MonotonicTimestamp,
 }
 
 const MAX_RETAINED_PER_WRITER: usize = 256;
@@ -624,6 +652,7 @@ fn observe_fastdds_transport(
     for writer in participant.discovered_writers() {
         let mut locators = Vec::new();
         let mut has_shared_memory = false;
+        let mut has_udp = false;
         for locator in writer
             .writer_proxy
             .unicast_locator_list
@@ -631,6 +660,7 @@ fn observe_fastdds_transport(
             .chain(writer.writer_proxy.multicast_locator_list.iter())
         {
             let (kind, local) = if locator.is_udp() {
+                has_udp = true;
                 (LocatorKind::Udpv4, locator.is_loopback())
             } else {
                 has_shared_memory = true;
@@ -638,7 +668,7 @@ fn observe_fastdds_transport(
             };
             locators.push(EndpointLocator { kind, local });
         }
-        if !has_shared_memory {
+        if !has_shared_memory || has_udp {
             continue;
         }
         let observation = DiscoveryObservation {
@@ -693,7 +723,7 @@ async fn forward_remote_topic(
     dds_type: String,
     qos: rustdds::QosPolicies,
     track: moq_net::track::Consumer,
-    marker: Arc<tokio::sync::Mutex<(moq_net::track::Producer, MonotonicTimestamp)>>,
+    marker: Arc<tokio::sync::Mutex<MarkerTrack>>,
 ) -> Result<(), CliError> {
     loop {
         while !has_local_reader(&participant, &dds_name) {
@@ -717,9 +747,9 @@ async fn forward_remote_topic(
         .map_err(session_error)?;
         {
             let mut marker = marker.lock().await;
-            let timestamp = marker.1.next()?;
+            let timestamp = marker.timestamp.next()?;
             marker
-                .0
+                .producer
                 .write_frame(moq_net::frame::Frame::new(
                     timestamp,
                     Bytes::from(marker_value),
@@ -755,7 +785,7 @@ async fn consume_command_track(
     sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
     trusted_path: String,
 ) {
-    let Ok(subscription) = track.subscribe(None).await else {
+    let Ok(subscription) = track.subscribe(history_subscription()).await else {
         return;
     };
     let mut ordered = subscription.ordered();
@@ -783,11 +813,33 @@ async fn consume_command_track(
     }
 }
 
+async fn consume_command_path(
+    consumer: moq_net::origin::Consumer,
+    path: String,
+    sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+) -> String {
+    let trusted_path = path.clone();
+    let Ok(mut following) = consumer.follow(path, None) else {
+        return trusted_path;
+    };
+    loop {
+        let broadcast = match following.available().await {
+            Ok(Some(broadcast)) => broadcast,
+            Ok(None) => continue,
+            Err(_) => return trusted_path,
+        };
+        let Ok(track) = broadcast.track("commands") else {
+            continue;
+        };
+        consume_command_track(track, sender.clone(), trusted_path.clone()).await;
+    }
+}
+
 async fn consume_bridge_origin_track(
     track: moq_net::track::Consumer,
     sender: tokio::sync::mpsc::Sender<(String, rustdds::GUID)>,
 ) {
-    let Ok(subscription) = track.subscribe(None).await else {
+    let Ok(subscription) = track.subscribe(history_subscription()).await else {
         return;
     };
     let mut ordered = subscription.ordered();
@@ -810,6 +862,27 @@ async fn consume_bridge_origin_track(
                 Err(_) => return,
             }
         }
+    }
+}
+
+async fn consume_bridge_origin_path(
+    consumer: moq_net::origin::Consumer,
+    path: String,
+    sender: tokio::sync::mpsc::Sender<(String, rustdds::GUID)>,
+) -> String {
+    let Ok(mut following) = consumer.follow(path.clone(), None) else {
+        return path;
+    };
+    loop {
+        let broadcast = match following.available().await {
+            Ok(Some(broadcast)) => broadcast,
+            Ok(None) => continue,
+            Err(_) => return path,
+        };
+        let Ok(track) = broadcast.track("bridge-origin") else {
+            continue;
+        };
+        consume_bridge_origin_track(track, sender.clone()).await;
     }
 }
 
@@ -899,6 +972,8 @@ async fn run_up(
 
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
     let (marker_tx, mut marker_rx) = tokio::sync::mpsc::channel(256);
+    let (command_done_tx, mut command_done_rx) = tokio::sync::mpsc::channel(64);
+    let (marker_done_tx, mut marker_done_rx) = tokio::sync::mpsc::channel(64);
     let mut announcements = remote_consumer.clone().with_hidden(true).announced();
     let mut command_paths = BTreeSet::<String>::new();
     let mut marker_paths = BTreeSet::<String>::new();
@@ -925,26 +1000,39 @@ async fn run_up(
 
     loop {
         observe_fastdds_transport(&rtps, &mut discovery_monitor);
+        while let Ok(path) = command_done_rx.try_recv() {
+            command_paths.remove(&path);
+        }
+        while let Ok(path) = marker_done_rx.try_recv() {
+            marker_paths.remove(&path);
+        }
         while let Some(event) = announcements.try_next() {
-            let moq_net::announce::Event::Present(announce) = event else {
-                continue;
+            let prefix = match &event {
+                moq_net::announce::Event::Present(announce)
+                | moq_net::announce::Event::Absent(announce) => announce.prefix.as_str().to_owned(),
+                _ => continue,
             };
-            let prefix = announce.prefix.as_str().to_owned();
-            let identity = announce.route.identity().clone();
-            if command_route(&prefix) && command_paths.insert(prefix.clone()) {
-                if let Ok(remote) = remote_consumer
-                    .request(prefix.clone(), Some(identity.clone()))
-                    .await
-                    && let Ok(track) = remote.track("commands")
-                {
-                    tokio::spawn(consume_command_track(track, command_tx.clone(), prefix));
+            if command_route(&prefix) && matches!(event, moq_net::announce::Event::Present(_)) {
+                if command_paths.insert(prefix.clone()) {
+                    let done = command_done_tx.clone();
+                    let consumer = remote_consumer.clone();
+                    let sender = command_tx.clone();
+                    tokio::spawn(async move {
+                        let path = consume_command_path(consumer, prefix, sender).await;
+                        let _ = done.send(path).await;
+                    });
                 }
             } else if marker_route(&prefix)
+                && matches!(event, moq_net::announce::Event::Present(_))
                 && marker_paths.insert(prefix.clone())
-                && let Ok(remote) = remote_consumer.request(prefix, Some(identity)).await
-                && let Ok(track) = remote.track("bridge-origin")
             {
-                tokio::spawn(consume_bridge_origin_track(track, marker_tx.clone()));
+                let done = marker_done_tx.clone();
+                let consumer = remote_consumer.clone();
+                let sender = marker_tx.clone();
+                tokio::spawn(async move {
+                    let path = consume_bridge_origin_path(consumer, prefix, sender).await;
+                    let _ = done.send(path).await;
+                });
             }
         }
         while let Ok((_, writer)) = marker_rx.try_recv() {
@@ -1087,10 +1175,8 @@ async fn run_up(
                     .filter(|writer| writer.publication_topic_data.topic_name == live.dds_name)
                     .map(|writer| writer.publication_topic_data.key)
                     .collect::<BTreeSet<_>>();
-                if !discovered_writers.is_empty() {
-                    live.retained
-                        .retain(|writer_guid, _| discovered_writers.contains(writer_guid));
-                }
+                live.retained
+                    .retain(|writer_guid, _| discovered_writers.contains(writer_guid));
             }
             let mut changed = false;
             while let Some(sample) = reader.take_next_sample().map_err(session_error)? {
@@ -1106,7 +1192,7 @@ async fn run_up(
                 if transient_local {
                     let writer_samples = live.retained.entry(writer_guid).or_default();
                     writer_samples.push_back((sequence, payload));
-                    while writer_samples.len() > MAX_RETAINED_PER_WRITER {
+                    while writer_samples.len() > retained_limit(&live.qos) {
                         writer_samples.pop_front();
                     }
                     while live.retained.values().map(VecDeque::len).sum::<usize>()
@@ -1241,9 +1327,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 catalog_track,
                 catalog_config,
             );
-            let mut marker: Option<
-                Arc<tokio::sync::Mutex<(moq_net::track::Producer, MonotonicTimestamp)>>,
-            > = None;
+            let mut marker: Option<Arc<tokio::sync::Mutex<MarkerTrack>>> = None;
             println!(
                 "moq-ros join connected {} prefix={} domain={} schemas={}",
                 url.redacted(),
@@ -1281,10 +1365,11 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                                 .ok_or_else(|| {
                                     CliError::Session("bridge-origin track already exists".into())
                                 })?;
-                            marker = Some(Arc::new(tokio::sync::Mutex::new((
-                                marker_track,
-                                MonotonicTimestamp::default(),
-                            ))));
+                            marker = Some(Arc::new(tokio::sync::Mutex::new(MarkerTrack {
+                                _route: marker_route,
+                                producer: marker_track,
+                                timestamp: MonotonicTimestamp::default(),
+                            })));
                         }
                         let marker = marker.as_ref().expect("marker route initialized");
                         for entry in remote.topics {

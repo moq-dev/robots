@@ -9,6 +9,11 @@ The `MockRelay` is a deterministic producer/consumer model for tests. Production
 sessions use the published `moq-net` and `moq-tokio` crates with the same catalog,
 track, group, and demand contracts.
 
+The command track under an authorized `.ros/cmd` path carries bounded JSON objects
+defined by [`schemas/ros-command.v1.schema.json`](../../schemas/ros-command.v1.schema.json).
+The bridge validates the command kind, optional lease epoch, and byte-array payload
+before applying the shared lease reducer.
+
 <!-- proven -->
 | Invariant | MIR proves | Tests cover |
 | --- | --- | --- |
