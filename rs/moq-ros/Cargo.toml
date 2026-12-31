@@ -7,3 +7,6 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+moq-ros-dds = { path = "../moq-ros-dds" }

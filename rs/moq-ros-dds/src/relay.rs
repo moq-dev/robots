@@ -1,0 +1,425 @@
+//! A deterministic MoQ track model used by both bridge directions and tests.
+//!
+//! The public shape mirrors `moq-net`'s producer/consumer hierarchy.  Replacing
+//! `MockRelay` with a `moq-tokio` session does not change the bridge reducer.
+
+use crate::ros_bridge::{self as proven, Lease};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+const MAX_TOPICS: usize = 4096;
+const MAX_FRAMES_PER_TOPIC: usize = 4096;
+const MAX_CATALOG_ENTRIES: usize = 16_384;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogEntry {
+    pub topic: String,
+    pub type_name: String,
+    pub type_hash: String,
+    pub reliability: crate::dds::Reliability,
+    pub durability: crate::dds::Durability,
+    pub history_depth: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopicFrame {
+    pub group_id: u64,
+    pub frame_id: u64,
+    pub topic: String,
+    pub type_hash: String,
+    pub writer_gid: u64,
+    pub sequence: u64,
+    pub payload: Vec<u8>,
+    pub reliable: bool,
+    pub source_bridge: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseSnapshot {
+    pub lease_epoch: u64,
+    pub owner: u64,
+    pub rank: u8,
+    pub estop: bool,
+    pub estop_rank: u8,
+    pub changed_at: u64,
+    pub ttl_ms: u64,
+}
+
+impl From<Lease> for LeaseSnapshot {
+    fn from(value: Lease) -> Self {
+        Self {
+            lease_epoch: value.lease_epoch,
+            owner: value.owner,
+            rank: value.owner_rank,
+            estop: value.estop,
+            estop_rank: value.estop_rank,
+            changed_at: value.changed_at,
+            ttl_ms: value.ttl_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandKind {
+    Claim,
+    Heartbeat,
+    Release,
+    Takeover,
+    Estop,
+    ClearEstop,
+    Twist,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandMessage {
+    pub path: String,
+    pub operator: String,
+    pub rank: u8,
+    pub kind: CommandKind,
+    pub expected_lease_epoch: Option<u64>,
+    pub payload: Vec<u8>,
+    /// Set only by the relay after it authenticates the publish prefix.
+    pub relay_authorized: bool,
+}
+
+impl CommandMessage {
+    pub fn new(
+        path: impl Into<String>,
+        kind: CommandKind,
+        payload: impl Into<Vec<u8>>,
+    ) -> Result<Self, RelayError> {
+        let path = path.into();
+        let suffix = path
+            .strip_prefix(".ros/cmd/")
+            .or_else(|| path.split_once("/.ros/cmd/").map(|(_, suffix)| suffix))
+            .ok_or(RelayError::UnauthorizedPath)?;
+        let parsed = proven::parse_command_path(suffix.as_bytes());
+        if !parsed.valid {
+            return Err(RelayError::UnauthorizedPath);
+        }
+        let operator = suffix
+            .rsplit('/')
+            .next()
+            .ok_or(RelayError::UnauthorizedPath)?
+            .to_owned();
+        if operator.is_empty() || operator.len() > 256 {
+            return Err(RelayError::UnauthorizedPath);
+        }
+        Ok(Self {
+            path,
+            operator,
+            rank: parsed.rank,
+            kind,
+            expected_lease_epoch: None,
+            payload: payload.into(),
+            relay_authorized: false,
+        })
+    }
+
+    pub fn with_expected_epoch(mut self, epoch: u64) -> Self {
+        self.expected_lease_epoch = Some(epoch);
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RelayStats {
+    pub catalog_bytes: u64,
+    pub topic_bytes: u64,
+    pub lease_bytes: u64,
+    pub commands_dropped: u64,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum RelayError {
+    UnauthorizedPath,
+    UnknownTopic,
+    TypeMismatch,
+    TooManyTopics,
+    TooManyCatalogEntries,
+    QueueFull,
+    Poisoned,
+}
+impl fmt::Display for RelayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UnauthorizedPath => "relay path is not authorized",
+            Self::UnknownTopic => "unknown relay topic",
+            Self::TypeMismatch => "track type hash differs from catalog",
+            Self::TooManyTopics => "relay topic limit exceeded",
+            Self::TooManyCatalogEntries => "relay catalog limit exceeded",
+            Self::QueueFull => "relay track queue is full",
+            Self::Poisoned => "relay state lock is poisoned",
+        })
+    }
+}
+impl std::error::Error for RelayError {}
+
+#[derive(Default)]
+struct RelayState {
+    catalog: BTreeMap<String, CatalogEntry>,
+    tracks: BTreeMap<String, VecDeque<TopicFrame>>,
+    subscribers: BTreeMap<String, usize>,
+    lease: Option<LeaseSnapshot>,
+    commands: VecDeque<CommandMessage>,
+    stats: RelayStats,
+    datagram_loss: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct MockRelay {
+    state: Arc<Mutex<RelayState>>,
+}
+
+impl fmt::Debug for MockRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockRelay").finish_non_exhaustive()
+    }
+}
+
+impl MockRelay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn publish_catalog(
+        &self,
+        entries: impl IntoIterator<Item = CatalogEntry>,
+    ) -> Result<(), RelayError> {
+        let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
+        for entry in entries {
+            if state.catalog.len() >= MAX_CATALOG_ENTRIES
+                && !state.catalog.contains_key(&entry.topic)
+            {
+                return Err(RelayError::TooManyCatalogEntries);
+            }
+            if state.catalog.len() >= MAX_TOPICS && !state.catalog.contains_key(&entry.topic) {
+                return Err(RelayError::TooManyTopics);
+            }
+            state.tracks.entry(entry.topic.clone()).or_default();
+            state.subscribers.entry(entry.topic.clone()).or_default();
+            state.catalog.insert(entry.topic.clone(), entry);
+        }
+        state.stats.catalog_bytes = state
+            .catalog
+            .values()
+            .map(|entry| (entry.topic.len() + entry.type_name.len() + entry.type_hash.len()) as u64)
+            .sum();
+        Ok(())
+    }
+
+    pub fn catalog(&self) -> Result<Vec<CatalogEntry>, RelayError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| RelayError::Poisoned)?
+            .catalog
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    pub fn subscriber_count(&self, topic: &str) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.subscribers.get(topic).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn subscribe(&self, topic: &str) -> Result<RelaySubscription, RelayError> {
+        let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
+        if !state.catalog.contains_key(topic) {
+            return Err(RelayError::UnknownTopic);
+        }
+        *state.subscribers.entry(topic.to_owned()).or_default() = state
+            .subscribers
+            .get(topic)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        Ok(RelaySubscription {
+            relay: self.clone(),
+            topic: topic.to_owned(),
+            cursor: 0,
+            closed: false,
+        })
+    }
+
+    fn unsubscribe(&self, topic: &str) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(value) = state.subscribers.get_mut(topic)
+        {
+            *value = value.saturating_sub(1);
+        }
+    }
+
+    pub fn publish_frame(&self, mut frame: TopicFrame) -> Result<bool, RelayError> {
+        let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
+        let entry = state
+            .catalog
+            .get(&frame.topic)
+            .ok_or(RelayError::UnknownTopic)?;
+        if entry.type_hash != frame.type_hash {
+            return Err(RelayError::TypeMismatch);
+        }
+        let retained = entry.durability == crate::dds::Durability::TransientLocal;
+        if state.subscribers.get(&frame.topic).copied().unwrap_or(0) == 0 && !retained {
+            return Ok(false);
+        }
+        if !frame.reliable && state.datagram_loss {
+            state.stats.commands_dropped = state.stats.commands_dropped.saturating_add(1);
+            return Ok(false);
+        }
+        let bytes = frame.payload.len() as u64;
+        let queue = state
+            .tracks
+            .get_mut(&frame.topic)
+            .ok_or(RelayError::UnknownTopic)?;
+        if queue.len() >= MAX_FRAMES_PER_TOPIC {
+            queue.pop_front();
+        }
+        frame.source_bridge = frame.source_bridge.max(1);
+        queue.push_back(frame);
+        state.stats.topic_bytes = state.stats.topic_bytes.saturating_add(bytes);
+        Ok(true)
+    }
+
+    pub fn publish_lease(&self, snapshot: LeaseSnapshot) -> Result<(), RelayError> {
+        let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
+        state.lease = Some(snapshot);
+        state.stats.lease_bytes = state.stats.lease_bytes.saturating_add(64);
+        Ok(())
+    }
+
+    pub fn lease(&self) -> Result<Option<LeaseSnapshot>, RelayError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| RelayError::Poisoned)?
+            .lease
+            .clone())
+    }
+
+    pub fn publish_command(&self, command: CommandMessage) -> Result<(), RelayError> {
+        let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
+        if state.commands.len() >= MAX_FRAMES_PER_TOPIC {
+            state.commands.pop_front();
+        }
+        state.commands.push_back(command);
+        Ok(())
+    }
+
+    pub fn take_commands(&self) -> Result<Vec<CommandMessage>, RelayError> {
+        let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
+        Ok(state.commands.drain(..).collect())
+    }
+
+    pub fn set_datagram_loss(&self, loss: bool) -> Result<(), RelayError> {
+        self.state
+            .lock()
+            .map(|mut state| state.datagram_loss = loss)
+            .map_err(|_| RelayError::Poisoned)
+    }
+    pub fn stats(&self) -> Result<RelayStats, RelayError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| RelayError::Poisoned)?
+            .stats
+            .clone())
+    }
+}
+
+pub struct RelaySubscription {
+    relay: MockRelay,
+    topic: String,
+    cursor: usize,
+    closed: bool,
+}
+
+impl fmt::Debug for RelaySubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelaySubscription")
+            .field("topic", &self.topic)
+            .field("cursor", &self.cursor)
+            .finish()
+    }
+}
+
+impl RelaySubscription {
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+    pub fn poll(&mut self) -> Result<Option<TopicFrame>, RelayError> {
+        if self.closed {
+            return Ok(None);
+        }
+        let state = self.relay.state.lock().map_err(|_| RelayError::Poisoned)?;
+        let queue = state
+            .tracks
+            .get(&self.topic)
+            .ok_or(RelayError::UnknownTopic)?;
+        if self.cursor >= queue.len() {
+            self.cursor = queue.len();
+            return Ok(None);
+        }
+        let frame = queue.get(self.cursor).cloned();
+        self.cursor = self.cursor.saturating_add(1);
+        Ok(frame)
+    }
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.relay.unsubscribe(&self.topic);
+            self.closed = true;
+        }
+    }
+}
+impl Drop for RelaySubscription {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dds::{Durability, Reliability};
+
+    fn relay() -> MockRelay {
+        let relay = MockRelay::new();
+        relay
+            .publish_catalog([CatalogEntry {
+                topic: "/scan".into(),
+                type_name: "sensor_msgs/msg/LaserScan".into(),
+                type_hash: "a".repeat(64),
+                reliability: Reliability::BestEffort,
+                durability: Durability::Volatile,
+                history_depth: 1,
+            }])
+            .unwrap();
+        relay
+    }
+
+    #[test]
+    fn demand_controls_upload_bytes() {
+        let relay = relay();
+        let frame = TopicFrame {
+            group_id: 1,
+            frame_id: 1,
+            topic: "/scan".into(),
+            type_hash: "a".repeat(64),
+            writer_gid: 1,
+            sequence: 1,
+            payload: vec![1],
+            reliable: false,
+            source_bridge: 1,
+        };
+        assert!(!relay.publish_frame(frame.clone()).unwrap());
+        assert_eq!(relay.stats().unwrap().topic_bytes, 0);
+        let mut subscription = relay.subscribe("/scan").unwrap();
+        assert!(relay.publish_frame(frame).unwrap());
+        assert!(subscription.poll().unwrap().is_some());
+    }
+}

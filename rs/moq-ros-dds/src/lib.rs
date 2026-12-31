@@ -1,0 +1,30 @@
+#![doc = "ROS 2 RTPS/DDS bridge primitives shared by the moq-ros binary."]
+#![allow(unexpected_cfgs, dead_code, unused_imports)]
+
+// The generated modules are the only Rust representation of the proven Rattle
+// state machines.  They are regenerated with `snek rs emit` when the `.rt`
+// source changes.
+#[path = "generated/ros_bridge/lib.rs"]
+pub mod ros_bridge;
+#[path = "generated/ros_schema/lib.rs"]
+pub mod ros_schema;
+
+pub mod bridge;
+pub mod dds;
+pub mod discovery;
+pub mod relay;
+pub mod schema;
+pub mod wire;
+
+pub use bridge::{
+    BridgeConfig, BridgeError, CommandBridge, CommandResult, JoinBridge, LocalMirror, UpBridge,
+};
+pub use dds::{
+    DdsConfig, DdsError, DdsParticipant, DdsQos, DdsReader, DdsSample, DdsTopic, DdsWriter,
+    Durability, Reliability,
+};
+pub use relay::{
+    CatalogEntry, CommandKind, CommandMessage, LeaseSnapshot, MockRelay, RelayError, RelayStats,
+    RelaySubscription, TopicFrame,
+};
+pub use schema::{SchemaCatalog, SchemaEntry, SchemaError};

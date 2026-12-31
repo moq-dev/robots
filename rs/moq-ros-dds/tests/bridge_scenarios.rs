@@ -1,0 +1,173 @@
+use moq_ros_dds::bridge::CommandBridge;
+use moq_ros_dds::ros_bridge::TopicClass;
+use moq_ros_dds::{
+    BridgeConfig, CommandKind, CommandMessage, DdsConfig, DdsParticipant, DdsQos, DdsTopic,
+    Durability, JoinBridge, MockRelay, Reliability, UpBridge,
+};
+
+fn topic(name: &str, durability: Durability) -> DdsTopic {
+    DdsTopic::new(
+        name,
+        "example_msgs/msg/Bytes",
+        "a".repeat(64),
+        DdsQos {
+            reliability: Reliability::Reliable,
+            durability,
+            history_depth: 16,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn volatile_topics_are_lazy_and_detach_immediately() {
+    let relay = MockRelay::new();
+    let mut up = UpBridge::new(
+        DdsParticipant::new(DdsConfig::default()),
+        relay.clone(),
+        BridgeConfig::default(),
+        11,
+    );
+    up.register_topic(topic("/cmd_vel", Durability::Volatile), TopicClass::CmdVel)
+        .unwrap();
+    let mut writer = up.create_writer("/cmd_vel").unwrap();
+    let sample = writer.publish(vec![1, 2, 3]).unwrap();
+    assert!(!up.forward_sample(sample).unwrap());
+    assert_eq!(relay.stats().unwrap().topic_bytes, 0);
+
+    let mut join = JoinBridge::new(
+        DdsParticipant::new(DdsConfig::default()),
+        relay.clone(),
+        BridgeConfig::default(),
+        22,
+    );
+    join.import_catalog().unwrap();
+    let mut mirror = join.attach_local_reader("/cmd_vel").unwrap();
+    assert_eq!(relay.subscriber_count("/cmd_vel"), 1);
+    let sample = writer.publish(vec![4, 5]).unwrap();
+    assert!(up.forward_sample(sample).unwrap());
+    assert_eq!(mirror.poll().unwrap().unwrap().payload, vec![4, 5]);
+    mirror.close();
+    assert_eq!(relay.subscriber_count("/cmd_vel"), 0);
+}
+
+#[test]
+fn multi_megabyte_latched_group_reaches_late_joiner_from_two_writers() {
+    let relay = MockRelay::new();
+    let participant = DdsParticipant::new(DdsConfig::default());
+    let mut up = UpBridge::new(
+        participant.clone(),
+        relay.clone(),
+        BridgeConfig::default(),
+        1,
+    );
+    up.register_topic(
+        topic("/tf_static", Durability::TransientLocal),
+        TopicClass::Transform,
+    )
+    .unwrap();
+    let mut first = up.create_writer("/tf_static").unwrap();
+    let mut second = up.create_writer("/tf_static").unwrap();
+    let a = first.publish(vec![7; 2 * 1024 * 1024]).unwrap();
+    let b = second.publish(vec![8; 2 * 1024 * 1024]).unwrap();
+    assert_eq!(up.forward_latched_group("/tf_static", &[a, b]).unwrap(), 2);
+
+    let mut join = JoinBridge::new(
+        DdsParticipant::new(DdsConfig::default()),
+        relay,
+        BridgeConfig::default(),
+        2,
+    );
+    join.import_catalog().unwrap();
+    let mut mirror = join.attach_local_reader("/tf_static").unwrap();
+    let one = mirror.poll().unwrap().unwrap();
+    let two = mirror.poll().unwrap().unwrap();
+    assert_eq!(one.payload.len(), 2 * 1024 * 1024);
+    assert_eq!(two.payload.len(), 2 * 1024 * 1024);
+    assert_ne!(one.writer_gid, two.writer_gid);
+}
+
+#[test]
+fn lease_is_reliable_when_datagrams_are_lost_and_zero_twist_is_emitted() {
+    let relay = MockRelay::new();
+    relay.set_datagram_loss(true).unwrap();
+    let participant = DdsParticipant::new(DdsConfig::default());
+    let mut bridge = CommandBridge::new(
+        participant,
+        relay.clone(),
+        BridgeConfig::default().authorize_operator("operator", 4),
+    );
+    bridge
+        .register_cmd_vel(topic("/cmd_vel", Durability::Volatile))
+        .unwrap();
+    let claim =
+        CommandMessage::new("robot/.ros/cmd/rank-4/operator", CommandKind::Claim, []).unwrap();
+    assert!(bridge.apply(claim, 10).unwrap().accepted);
+    let epoch = bridge.lease().lease_epoch;
+    let twist = CommandMessage::new(
+        "robot/.ros/cmd/rank-4/operator",
+        CommandKind::Twist,
+        vec![1],
+    )
+    .unwrap()
+    .with_expected_epoch(epoch);
+    assert!(bridge.apply(twist, 11).unwrap().accepted);
+    let release =
+        CommandMessage::new("robot/.ros/cmd/rank-4/operator", CommandKind::Release, []).unwrap();
+    let result = bridge.apply(release, 12).unwrap();
+    assert!(result.emitted_zero_twist);
+    assert_eq!(bridge.zero_twist_count(), 1);
+    assert!(relay.lease().unwrap().is_some());
+}
+
+#[test]
+fn epoch_and_rank_fences_reject_stale_or_escalated_commands() {
+    let relay = MockRelay::new();
+    let participant = DdsParticipant::new(DdsConfig::default());
+    let mut bridge = CommandBridge::new(
+        participant,
+        relay,
+        BridgeConfig::default()
+            .authorize_operator("low", 2)
+            .authorize_operator("high", 7),
+    );
+    let escalated =
+        CommandMessage::new("robot/.ros/cmd/rank-7/low", CommandKind::Claim, []).unwrap();
+    assert!(bridge.apply(escalated, 1).is_err());
+    let claim = CommandMessage::new("robot/.ros/cmd/rank-2/low", CommandKind::Claim, []).unwrap();
+    let first = bridge.apply(claim, 2).unwrap();
+    let stale = CommandMessage::new("robot/.ros/cmd/rank-2/low", CommandKind::Claim, [])
+        .unwrap()
+        .with_expected_epoch(first.state.lease_epoch - 1);
+    assert!(!bridge.apply(stale, 3).unwrap().accepted);
+}
+
+#[test]
+fn dead_man_timeout_gates_twist_and_emits_zero() {
+    let relay = MockRelay::new();
+    let participant = DdsParticipant::new(DdsConfig::default());
+    let mut bridge = CommandBridge::new(
+        participant,
+        relay,
+        BridgeConfig {
+            lease_ttl_ms: 10,
+            ..BridgeConfig::default()
+        }
+        .authorize_operator("operator", 3),
+    );
+    bridge
+        .register_cmd_vel(topic("/cmd_vel", Durability::Volatile))
+        .unwrap();
+    let claim =
+        CommandMessage::new("robot/.ros/cmd/rank-3/operator", CommandKind::Claim, []).unwrap();
+    bridge.apply(claim, 10).unwrap();
+    let timeout = bridge.tick(21).unwrap();
+    assert!(timeout.accepted && timeout.emitted_zero_twist);
+    let twist = CommandMessage::new(
+        "robot/.ros/cmd/rank-3/operator",
+        CommandKind::Twist,
+        vec![1],
+    )
+    .unwrap();
+    assert!(bridge.apply(twist, 22).is_err());
+}
