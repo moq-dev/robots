@@ -1,7 +1,25 @@
 mod Allows {𝓁} where
 from Prim.Native.String use String
-from RattleDescriptions.Mode {𝓁} use Allowance, no_more
+from RattleDescriptions.Mode {𝓁} use Allowance, no_more, fallible_allocations
 from std.List use List, [], ◌∷◌
 
 abbrev pub allowances : List (String × Allowance)
-allowances = [("", no_more)]
+allowances = [
+    ("paths::text_from_bytes", fallible_allocations),
+    ("paths::escape_topic", fallible_allocations),
+    ("paths::unescape_topic", fallible_allocations),
+    ("paths::broadcast_path", fallible_allocations),
+    ("paths::track_path", fallible_allocations),
+    ("paths::service_path", fallible_allocations),
+    ("paths::action_path", fallible_allocations),
+    ("paths::publish_path", fallible_allocations),
+    ("paths::camera_path", fallible_allocations),
+    ("paths::command_path", fallible_allocations),
+    ("paths::unranked_command_path", fallible_allocations),
+    ("paths::start_path", fallible_allocations),
+    ("paths::finish_path", fallible_allocations),
+    ("paths::bounded_path", fallible_allocations),
+    ("paths::push_bytes", fallible_allocations),
+    ("paths::append_rank", fallible_allocations),
+    ("", no_more)
+]

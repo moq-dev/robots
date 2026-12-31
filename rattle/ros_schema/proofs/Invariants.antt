@@ -1,13 +1,28 @@
-from RattleGenerated.Prelude use ThisTarget, ◌≡◌, ◌≤◌, ◌<◌, ◌^◌, ◌-◌
+from RattleGenerated.Prelude use ThisTarget, ℕ, ◌<◌
 mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.ros_schema.crate.given use rihs01-has_nested-given, rihs01-check_topo_ranks-given
+from Rattle.ros_schema.specs use HasNested, Edge
+from native.List use length, get_or
 
-from Rattle.ros_schema.crate.given use rihs01-reachable-given
+abbrev pub rihs01-has_nested {𝓁} : rihs01-has_nested-given {𝓁, _}
+rihs01-has_nested = record {
+  loop-rest = λ now.
+    (HasNested now.rest.now now.target.now → HasNested now.fields.now now.target.now) ×
+    (HasNested now.fields.now now.target.now → HasNested now.rest.now now.target.now);
+  loop-rest-measure = λ now. length now.rest;
+}
 
-abbrev pub rihs01-reachable {𝓁} : rihs01-reachable-given {𝓁, _}
-rihs01-reachable = record {
-  loop-budget = λ now. now.budget ≡ now.budget;
-  loop-budget-measure = λ now. now.budget;
-  loop-field = λ now. now.index ≡ now.index;
-  loop-candidate = λ now. now.index ≡ now.index;
-  loop-field-else-index-eq0 = λ now. now.candidate ≡ now.candidate;
+abbrev pub rihs01-check_topo_ranks {𝓁} : rihs01-check_topo_ranks-given {𝓁, _}
+rihs01-check_topo_ranks = record {
+  loop-u = λ now.
+    (source target : ℕ) → source < now.u → target < now.node_count →
+      Edge now.root.now now.references.now source target →
+      get_or now.ranks.now source 0 < get_or now.ranks.now target 0;
+  loop-v = λ now.
+    ((source target : ℕ) → source < now.u → target < now.node_count →
+      Edge now.root.now now.references.now source target →
+      get_or now.ranks.now source 0 < get_or now.ranks.now target 0) ×
+    ((target : ℕ) → target < now.v →
+      Edge now.root.now now.references.now now.u target →
+      get_or now.ranks.now now.u 0 < get_or now.ranks.now target 0);
 }

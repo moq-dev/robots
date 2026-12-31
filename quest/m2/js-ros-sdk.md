@@ -10,7 +10,7 @@ Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-coc
 
 - **WASM core integration:**
   - Bundle `snek js` outputs for `ros_schema`, `ros_cdr`, and `ros_bridge` behind clean, ergonomic TypeScript handles with explicit `.close()` cleanup and reactive signals (`@moq/signals`).
-  - Zero duplicate codec logic in TypeScript: all RIHS01 validation, JSON Schema lookup, CDR ↔ JSON transcoding, and path escaping delegate to the proven WASM core.
+  - Zero duplicate codec logic in TypeScript: all RIHS01 validation, JSON Schema lookup, CDR ↔ JSON transcoding, and path escaping delegate to the proven WASM core. Validate peer-controlled `ros/catalog` JSON against `schemas/ros-catalog.v1.schema.json` and `tests/fixtures/ros_catalog/`, enforcing `MAX_CATALOG_BYTES = 1 MiB` before `JSON.parse` and `MAX_CATALOG_ENTRIES = 4096` per collection so Rust and TypeScript cannot diverge or exhaust memory on hostile catalogs.
 - **High-level API (`js/ros/src/`):**
   - `Robot.connect({ url, connection?, token? })`: borrows an existing `Moq.Connection` (never mutating caller lifecycle) or manages its own; follows `<prefix>/ros` `catalog` and `lease` live snapshot updates (exposing reactive `catalog` and `lease` signals carrying `{ lease_epoch, owner, rank, estop, estop_rank, changed_at, ttl_ms }` for cockpits and teleop) and discovers sibling `.hang` camera broadcasts.
   - `robot.subscribe(topic, { maxDelay?, rawBytes?, fromTime? })`: async iterable / reactive signal yielding `{ stamp, value, raw? }` decoded directly from compact CDR (plus zero-copy `Uint8Array` views for binary fields like `PointCloud2.data` / `OccupancyGrid.data`), supporting `Start::Time` rewind into robot RAM `max_age` buffers or `moq-archive` URLs.

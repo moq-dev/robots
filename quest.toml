@@ -89,7 +89,14 @@ run = "just test-crate ros_bridge"
 [tests.rust]
 tier = "gate"
 tags = ["test"]
-paths = ["Cargo.toml", "Cargo.lock", "rs/**"]
+paths = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "rs/**",
+  "snek.toml",
+  "rattle/*/snek.toml",
+  "rattle/*/mir/**",
+]
 run = '''
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
@@ -101,10 +108,10 @@ tier = "gate"
 tags = ["test"]
 paths = [
   "rattle/ros_schema/**",
+  "rattle/sha256/**",
   "tests/ros_schema.*",
+  "tests/fixtures/ros_schema/**",
   "snek.toml",
-  "quest.toml",
-  "justfile",
 ]
 run = "just test-crate ros_schema"
 

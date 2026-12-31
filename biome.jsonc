@@ -1,5 +1,18 @@
 {
-	"vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-	"formatter": { "enabled": true, "indentStyle": "tab", "lineWidth": 120 },
-	"linter": { "enabled": true }
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true
+	},
+	"formatter": {
+		"enabled": true,
+		"indentStyle": "tab",
+		"lineWidth": 120
+	},
+	"linter": {
+		"enabled": true
+	},
+	"files": {
+		"includes": ["**", "!tests/fixtures/ros_schema"]
+	}
 }
