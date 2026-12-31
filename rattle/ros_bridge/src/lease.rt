@@ -65,7 +65,8 @@ pub fn claim_eligible(state: Lease, operator: u64, verified_rank: u8, payload_ra
     else if state.owner != 0 && now.saturating_sub(state.last_heartbeat) > state.ttl_ms {
         let rank = max_rank(state.estop_rank, max_rank(state.owner_rank, state.verified_owner_rank));
         let expired_rank = max_rank(state.expired_owner_rank, max_rank(state.owner_rank, state.verified_owner_rank));
-        transition(state, 0, 0, 0, true, rank, expired_rank, now, LeaseEvent::Timeout, true)
+        let timed_out = transition(state, 0, 0, 0, true, rank, expired_rank, now, LeaseEvent::Timeout, true);
+        LeaseResult { accepted: false, ..timed_out }
     }
     else if state.owner == operator {
         if state.owner_rank > verified_rank || state.verified_owner_rank > verified_rank { rejected(state) }

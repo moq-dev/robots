@@ -8,55 +8,14 @@ api.arena(() => {
 	const checked = r.PathCheck.split(check);
 	assert.equal(checked.fields.valid, true);
 	assert.equal(checked.fields.segments, 2n);
-	const escapedTopic = r.PathCheck.split(r.escape_topic(api.copy(new TextEncoder().encode("/camera/image")))).fields;
-	assert.equal(escapedTopic.valid, true);
-	assert.equal(escapedTopic.segments, 1n);
-	assert.equal(
-		r.PathCheck.split(r.unescape_topic(api.copy(new TextEncoder().encode("%2fcamera")))).fields.valid,
-		false,
-	);
-	assert.equal(
-		r.PathCheck.split(
-			r.unranked_command_path(
-				api.copy(new TextEncoder().encode("fleet/bot-42")),
-				api.copy(new TextEncoder().encode("rank-255")),
-			),
-		).fields.valid,
-		false,
-	);
-	for (let value = 0x20; value <= 0xff; value += 1) {
-		const width = r.escaped_byte_len(value);
-		if (width === 1) {
-			assert.equal(r.escape_byte_at(value, 0), value);
-		} else {
-			const decoded = r.DecodedByte.split(
-				r.decode_escape(r.escape_byte_at(value, 0), r.escape_byte_at(value, 1), r.escape_byte_at(value, 2)),
-			).fields;
-			assert.equal(decoded.valid, true);
-			assert.equal(decoded.byte, value);
-		}
-	}
-	const track = r.PathCheck.split(
-		r.track_path(api.copy(new TextEncoder().encode("fleet/bot-42")), api.copy(new TextEncoder().encode("/scan"))),
-	).fields;
-	const trackBytes = [];
-	for (let offset = 0n; offset < track.bytes; offset += 1n) {
-		trackBytes.push(
-			r.path_byte_at(
-				api.copy(new TextEncoder().encode("fleet/bot-42")),
-				1,
-				0,
-				api.copy(new TextEncoder().encode("/scan")),
-				offset,
-			),
-		);
-	}
-	assert.equal(new TextDecoder().decode(Uint8Array.from(trackBytes)), "fleet/bot-42/ros/t/%2Fscan");
-	assert.equal(
-		r.CommandPath.split(r.parse_command_path(api.copy(new TextEncoder().encode("rank-7/operator")))).fields.rank,
-		7,
-	);
-
+	const escapedTopic = r.escape_topic(api.copy(new TextEncoder().encode("/camera/image")));
+	assert.equal(api.copyText(escapedTopic), "%2Fcamera%2Fimage");
+	assert.equal(api.copyText(r.unescape_topic(api.copy(new TextEncoder().encode("%2Fcamera")))), "/camera");
+	assert.equal(api.copyText(r.unranked_command_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("rank-255")))), "");
+	assert.equal(api.copyText(r.track_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("/scan")))), "ros/t/%2Fscan");
+	assert.equal(api.copyText(r.camera_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("front")))), "cam/front.hang");
+	assert.equal(api.copyText(r.command_path(api.copy(new TextEncoder().encode("")), 7, api.copy(new TextEncoder().encode("operator")))), ".ros/cmd/rank-7/operator");
+	assert.equal(r.CommandPath.split(r.parse_command_path(api.copy(new TextEncoder().encode("rank-7/operator")))).fields.rank, 7);
 	const demand = r.Demand.make({
 		remote_subscribers: 0n,
 		local_readers: 0n,

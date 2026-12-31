@@ -4,8 +4,7 @@
 
 All transitions are deterministic and accept caller-provided clocks. The bridge never performs network or filesystem I/O.
 
-Topic names use a zero-allocation byte-stepping percent encoder and decoder. The current `mir2rs` and `snek js` boundary exports borrowed slices and scalar records, so a fallible `Vec<u8>` result is deliberately not exposed. `escape_byte_at`, `decode_escape`, and `path_byte_at` are the shared Rust/WASM contract, and parity tests cover every non-control byte value and each canonical wire path. The core therefore has no allocating path that can fail under OOM injection.
-
+Path builders use bounded, single-pass percent encoding and fallible `String` allocation. Invalid names, prefixes, and OOM return an empty string. Empty prefixes emit paths directly at the relay root. Rust and WASM parity tests cover canonical topic escaping, root paths, invalid prefixes, command ranks, and lease transitions.
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
@@ -21,6 +20,6 @@ Topic names use a zero-allocation byte-stepping percent encoder and decoder. The
 | Dead-man and latched E-stop admission gates reject unsafe commands. | **Proven** by MIR postconditions and **tested** by randomized Rust/WASM transition sequences. |
 | Transition helpers preserve lease target fields and accepted claims clamp rank to the verified ceiling. | **Proven** by MIR postconditions. |
 | Path parsing recursion and all public state transitions remain bounded and panic-free. | **Proven** by MIR termination and panic-freedom checks, with safety behavior **tested** using Rust/WASM parity and randomized host-side sequences. |
-| Topic escaping is reversible at the byte level without allocation. | **Tested** across all non-control byte values in generated Rust/WASM parity tests. |
+| Topic escaping and path construction are bounded and fail closed on invalid input or OOM. | **Proven** with fallible allocation allowances and **tested** by generated Rust/WASM parity tests. |
 | Canonical publish, camera, command, and track paths share one byte-level wire emitter and reject non-canonical peer escapes. | **Tested** by generated Rust/WASM path parity tests. |
 <!-- /proven -->
