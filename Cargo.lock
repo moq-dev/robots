@@ -1620,6 +1620,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "moq-ros-rattle"
+version = "0.1.0"
+
+[[package]]
 name = "moq-tokio"
 version = "0.22.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

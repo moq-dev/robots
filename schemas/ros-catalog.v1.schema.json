@@ -1,0 +1,249 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://moq.dev/schemas/ros-catalog.v1.schema.json",
+	"title": "ROS catalog v1",
+	"type": "object",
+	"additionalProperties": false,
+	"required": ["version", "types", "topics", "services", "actions", "cameras", "qos_profiles"],
+	"properties": {
+		"version": {
+			"const": 1
+		},
+		"types": {
+			"type": "array",
+			"maxItems": 4096,
+			"items": {
+				"$ref": "#/$defs/type"
+			}
+		},
+		"topics": {
+			"type": "array",
+			"maxItems": 4096,
+			"items": {
+				"$ref": "#/$defs/topic"
+			}
+		},
+		"services": {
+			"type": "array",
+			"maxItems": 4096,
+			"items": {
+				"$ref": "#/$defs/service"
+			}
+		},
+		"actions": {
+			"type": "array",
+			"maxItems": 4096,
+			"items": {
+				"$ref": "#/$defs/action"
+			}
+		},
+		"cameras": {
+			"type": "array",
+			"maxItems": 4096,
+			"items": {
+				"$ref": "#/$defs/camera"
+			}
+		},
+		"qos_profiles": {
+			"type": "array",
+			"maxItems": 4096,
+			"items": {
+				"type": "string",
+				"maxLength": 4096
+			}
+		}
+	},
+	"$defs": {
+		"hash": {
+			"type": "string",
+			"pattern": "^RIHS01_[0-9a-fA-F]{64}$"
+		},
+		"name": {
+			"type": "string",
+			"minLength": 1,
+			"maxLength": 4096
+		},
+		"type": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["type_name", "type_hash", "definition"],
+			"properties": {
+				"type_name": {
+					"$ref": "#/$defs/name"
+				},
+				"type_hash": {
+					"$ref": "#/$defs/hash"
+				},
+				"definition": {
+					"$ref": "#/$defs/definition"
+				}
+			}
+		},
+		"topic": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["name", "type_name", "type_hash", "qos_profile"],
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/name"
+				},
+				"type_name": {
+					"$ref": "#/$defs/name"
+				},
+				"type_hash": {
+					"$ref": "#/$defs/hash"
+				},
+				"qos_profile": {
+					"$ref": "#/$defs/name"
+				}
+			}
+		},
+		"service": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["name", "request_type", "response_type", "request_hash", "response_hash"],
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/name"
+				},
+				"request_type": {
+					"$ref": "#/$defs/name"
+				},
+				"response_type": {
+					"$ref": "#/$defs/name"
+				},
+				"request_hash": {
+					"$ref": "#/$defs/hash"
+				},
+				"response_hash": {
+					"$ref": "#/$defs/hash"
+				}
+			}
+		},
+		"action": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["name", "goal_type", "result_type", "feedback_type", "goal_hash", "result_hash", "feedback_hash"],
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/name"
+				},
+				"goal_type": {
+					"$ref": "#/$defs/name"
+				},
+				"result_type": {
+					"$ref": "#/$defs/name"
+				},
+				"feedback_type": {
+					"$ref": "#/$defs/name"
+				},
+				"goal_hash": {
+					"$ref": "#/$defs/hash"
+				},
+				"result_hash": {
+					"$ref": "#/$defs/hash"
+				},
+				"feedback_hash": {
+					"$ref": "#/$defs/hash"
+				}
+			}
+		},
+		"camera": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["name", "track", "codec", "width", "height"],
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/name"
+				},
+				"track": {
+					"$ref": "#/$defs/name"
+				},
+				"codec": {
+					"$ref": "#/$defs/name"
+				},
+				"width": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 4294967295
+				},
+				"height": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 4294967295
+				}
+			}
+		},
+		"field_type": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["type_id", "capacity", "string_capacity", "nested_type_name"],
+			"properties": {
+				"type_id": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 65535
+				},
+				"capacity": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"string_capacity": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"nested_type_name": {
+					"type": "string",
+					"maxLength": 4096
+				}
+			}
+		},
+		"field": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["name", "type"],
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/name"
+				},
+				"type": {
+					"$ref": "#/$defs/field_type"
+				}
+			}
+		},
+		"description": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["type_name", "fields"],
+			"properties": {
+				"type_name": {
+					"$ref": "#/$defs/name"
+				},
+				"fields": {
+					"type": "array",
+					"maxItems": 512,
+					"items": {
+						"$ref": "#/$defs/field"
+					}
+				}
+			}
+		},
+		"definition": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["type_description", "referenced_type_descriptions"],
+			"properties": {
+				"type_description": {
+					"$ref": "#/$defs/description"
+				},
+				"referenced_type_descriptions": {
+					"type": "array",
+					"maxItems": 512,
+					"items": {
+						"$ref": "#/$defs/description"
+					}
+				}
+			}
+		}
+	}
+}

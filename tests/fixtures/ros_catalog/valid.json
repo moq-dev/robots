@@ -1,0 +1,64 @@
+{
+	"version": 1,
+	"types": [
+		{
+			"type_name": "std_msgs/msg/String",
+			"type_hash": "RIHS01_0000000000000000000000000000000000000000000000000000000000000000",
+			"definition": {
+				"type_description": {
+					"type_name": "std_msgs/msg/String",
+					"fields": [
+						{
+							"name": "data",
+							"type": {
+								"type_id": 17,
+								"capacity": 0,
+								"string_capacity": 0,
+								"nested_type_name": ""
+							}
+						}
+					]
+				},
+				"referenced_type_descriptions": []
+			}
+		}
+	],
+	"topics": [
+		{
+			"name": "/chatter",
+			"type_name": "std_msgs/msg/String",
+			"type_hash": "RIHS01_0000000000000000000000000000000000000000000000000000000000000000",
+			"qos_profile": "reliable"
+		}
+	],
+	"services": [
+		{
+			"name": "/set",
+			"request_type": "std_srvs/srv/SetBool_Request",
+			"response_type": "std_srvs/srv/SetBool_Response",
+			"request_hash": "RIHS01_0000000000000000000000000000000000000000000000000000000000000000",
+			"response_hash": "RIHS01_0000000000000000000000000000000000000000000000000000000000000000"
+		}
+	],
+	"actions": [
+		{
+			"name": "/move",
+			"goal_type": "example/action/Move_Goal",
+			"result_type": "example/action/Move_Result",
+			"feedback_type": "example/action/Move_Feedback",
+			"goal_hash": "RIHS01_0000000000000000000000000000000000000000000000000000000000000000",
+			"result_hash": "RIHS01_0000000000000000000000000000000000000000000000000000000000000000",
+			"feedback_hash": "RIHS01_0000000000000000000000000000000000000000000000000000000000000000"
+		}
+	],
+	"cameras": [
+		{
+			"name": "front",
+			"track": "/camera.hang",
+			"codec": "h264",
+			"width": 1920,
+			"height": 1080
+		}
+	],
+	"qos_profiles": ["reliable"]
+}

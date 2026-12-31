@@ -4,8 +4,7 @@
 
 All transitions are deterministic and accept caller-provided clocks. The bridge never performs network or filesystem I/O.
 
-Topic names use a zero-allocation byte-stepping percent encoder and decoder. The current `mir2rs` and `snek js` boundary exports borrowed slices and scalar records, so a fallible `Vec<u8>` result is deliberately not exposed. `escape_byte_at`, `decode_escape`, and `path_byte_at` are the shared Rust/WASM contract, and parity tests cover every non-control byte value and each canonical wire path. The core therefore has no allocating path that can fail under OOM injection.
-
+Path builders use bounded, single-pass percent encoding and fallible `String` allocation. Invalid names, prefixes, OOM, or paths over the wire bounds return an empty string. Empty prefixes emit paths directly at the relay root. Rust and WASM parity tests cover canonical topic escaping, root paths, invalid prefixes, command ranks, and lease transitions.
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
@@ -17,10 +16,10 @@ Topic names use a zero-allocation byte-stepping percent encoder and decoder. The
 | QoS classes preserve control priorities and latched reliability. | **Tested** by generated Rust and WASM policy tests. |
 | Policy overrides preserve the latched-snapshot safety boundary, reliable forcing, and deny behavior. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM policy tests. |
 | Removing a writer is monotonically non-increasing in writer, frame, and byte counts. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM snapshot tests. |
-| Lease epoch, rank ceiling, verified-rank dead-man fencing, optional epoch fences, E-stop clear gate, timeout fencing, and zero-twist ownership-loss signals are deterministic. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM transition tests. |
+| Lease epoch, rank ceiling, verified-rank dead-man fencing, optional epoch fences, E-stop clear gate, timeout fencing, and zero-twist ownership-loss signals are deterministic. Callers retain the returned state whenever `state_changed` is true, including rejected timeout claims. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM transition tests. |
 | Dead-man and latched E-stop admission gates reject unsafe commands. | **Proven** by MIR postconditions and **tested** by randomized Rust/WASM transition sequences. |
 | Transition helpers preserve lease target fields and accepted claims clamp rank to the verified ceiling. | **Proven** by MIR postconditions. |
 | Path parsing recursion and all public state transitions remain bounded and panic-free. | **Proven** by MIR termination and panic-freedom checks, with safety behavior **tested** using Rust/WASM parity and randomized host-side sequences. |
-| Topic escaping is reversible at the byte level without allocation. | **Tested** across all non-control byte values in generated Rust/WASM parity tests. |
-| Canonical publish, camera, command, and track paths share one byte-level wire emitter and reject non-canonical peer escapes. | **Tested** by generated Rust/WASM path parity tests. |
+| Topic escaping and path construction are bounded and fail closed on invalid input or OOM. | **Proven** with fallible allocation allowances and **tested** by generated Rust/WASM parity tests. |
+| Canonical publish, camera, command, and track paths share bounded single-pass String builders and reject non-canonical peer escapes. | **Tested** by generated Rust/WASM path parity tests. |
 <!-- /proven -->

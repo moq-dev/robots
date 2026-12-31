@@ -18,4 +18,5 @@ result
 .direnv
 node_modules
 dist
+**/src/generated/
 __pycache__/
