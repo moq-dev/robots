@@ -18,6 +18,7 @@ pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_RPC_PATH_BYTES: usize = 4096;
 pub const MAX_RPC_ACCEPTED_INCARNATIONS: usize = 1024;
 pub const MAX_RPC_CONCURRENCY: usize = 64;
+pub const MAX_RPC_FRAMES_PER_CALL: usize = 4096;
 const MAGIC: &[u8; 4] = b"MRPC";
 const VERSION: u8 = 1;
 
@@ -1054,7 +1055,46 @@ fn socket_track_info() -> moq_net::track::Info {
         .with_compression(moq_net::track::Compression::Deflate)
 }
 
+const SOCKET_INCARNATION_MAGIC: &[u8; 8] = b"MRPCINC1";
+
+fn encode_socket_payload(incarnation: u64, frame: RpcFrame) -> Result<Bytes, RpcError> {
+    let encoded = frame.encode()?;
+    let mut payload = Vec::with_capacity(16 + encoded.len());
+    payload.extend_from_slice(SOCKET_INCARNATION_MAGIC);
+    payload.extend_from_slice(&incarnation.to_be_bytes());
+    payload.extend_from_slice(&encoded);
+    if payload.len() > MAX_RPC_FRAME_BYTES + 16 {
+        return Err(RpcError::TooLarge);
+    }
+    Ok(Bytes::from(payload))
+}
+
+fn decode_socket_payload(payload: &[u8]) -> Result<(u64, RpcFrame), RpcError> {
+    if payload.len() < SOCKET_INCARNATION_MAGIC.len() + 8
+        || &payload[..SOCKET_INCARNATION_MAGIC.len()] != SOCKET_INCARNATION_MAGIC
+    {
+        return Err(RpcError::InvalidFrame("missing moq-socket incarnation"));
+    }
+    let offset = SOCKET_INCARNATION_MAGIC.len();
+    let incarnation = u64::from_be_bytes(
+        payload[offset..offset + 8]
+            .try_into()
+            .map_err(|_| RpcError::Truncated)?,
+    );
+    Ok((incarnation, RpcFrame::decode(&payload[offset + 8..])?))
+}
+
 async fn read_socket_frames(track: moq_net::track::Consumer) -> Result<Vec<RpcFrame>, RpcError> {
+    Ok(read_socket_frames_with_incarnation(track)
+        .await?
+        .into_iter()
+        .map(|(_, frame)| frame)
+        .collect())
+}
+
+async fn read_socket_frames_with_incarnation(
+    track: moq_net::track::Consumer,
+) -> Result<Vec<(u64, RpcFrame)>, RpcError> {
     let subscription = track
         .subscribe(moq_net::track::Subscription::default())
         .await
@@ -1071,8 +1111,10 @@ async fn read_socket_frames(track: moq_net::track::Consumer) -> Result<Vec<RpcFr
             .await
             .map_err(|error| RpcError::Transport(error.to_string()))?
         {
-            frames.push(RpcFrame::decode(&frame.payload)?);
-            if frames.len() >= MAX_RPC_CONCURRENCY {
+            let value = decode_socket_payload(&frame.payload)
+                .or_else(|_| RpcFrame::decode(&frame.payload).map(|frame| (0, frame)))?;
+            frames.push(value);
+            if frames.len() >= MAX_RPC_FRAMES_PER_CALL {
                 return Err(RpcError::TooLarge);
             }
         }
@@ -1106,22 +1148,26 @@ pub async fn relay_call(
     callback
         .announce()
         .map_err(|error| RpcError::Transport(error.to_string()))?;
-    let encoded = frame.encode()?;
+    let encoded = encode_socket_payload(incarnation, frame)?;
     request
         .write_frame(moq_net::frame::Frame::new(
             moq_net::Timestamp::from_micros(0)
                 .map_err(|error| RpcError::Transport(error.to_string()))?,
-            Bytes::from(encoded),
+            encoded,
         ))
         .map_err(|error| RpcError::Transport(error.to_string()))?;
     let _ = request
         .finish()
         .map_err(|error| RpcError::Transport(error.to_string()))?;
     let response_path = format!("{}/.server", context.callback_path);
-    let response = consumer
-        .request(response_path, None)
-        .await
+    let mut following = consumer
+        .follow(response_path, None)
         .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let response = following
+        .available()
+        .await
+        .map_err(|error| RpcError::Transport(error.to_string()))?
+        .ok_or(RpcError::Closed)?;
     read_socket_frames(
         response
             .track("response")
@@ -1142,6 +1188,7 @@ where
     F: Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync + 'static,
 {
     let mut announced = consumer.clone().with_hidden(true).announced();
+    let mut replay = ReplayGuard::default();
     loop {
         let Some(event) = announced.next().await else {
             return Ok(());
@@ -1156,54 +1203,93 @@ where
         if path.is_empty() || dialer.is_empty() || dialer.contains('/') {
             continue;
         }
-        let context = RpcDialContext::new(path, dialer, 0)?;
-        let callback_consumer = consumer
-            .request(callback.clone(), None)
-            .await
-            .map_err(|error| RpcError::Transport(error.to_string()))?;
-        let frames = read_socket_frames(
-            callback_consumer
-                .track("request")
-                .map_err(|error| RpcError::Transport(error.to_string()))?,
+        let path = path.to_owned();
+        let dialer = dialer.to_owned();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            serve_one_moq_socket_callback(
+                &origin,
+                &consumer,
+                callback,
+                &path,
+                &dialer,
+                &handler,
+                &mut replay,
+            ),
         )
-        .await?;
-        let Some(frame) = frames.into_iter().next() else {
+        .await;
+        if result.is_err() || result.ok().is_some_and(|value| value.is_err()) {
             continue;
-        };
-        let responses = handler(RpcRequest { context, frame })?;
-        let route = origin
-            .route(
-                format!("{callback}/.server"),
-                moq_net::origin::RouteOptions::default(),
-            )
-            .map_err(|error| RpcError::Transport(error.to_string()))?;
-        let track = route
-            .broadcast()
-            .create_track("response", socket_track_info())
-            .ok_or(RpcError::Busy)?;
-        route
-            .announce()
-            .map_err(|error| RpcError::Transport(error.to_string()))?;
-        let mut group = track
-            .append_group(moq_net::frame::Frame::new(
+        }
+    }
+}
+
+async fn serve_one_moq_socket_callback<F>(
+    origin: &moq_net::origin::Producer,
+    consumer: &moq_net::origin::Consumer,
+    callback: String,
+    path: &str,
+    dialer: &str,
+    handler: &Arc<F>,
+    replay: &mut ReplayGuard,
+) -> Result<(), RpcError>
+where
+    F: Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync + 'static,
+{
+    let callback_consumer = consumer
+        .request(callback.clone(), None)
+        .await
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let frames = read_socket_frames_with_incarnation(
+        callback_consumer
+            .track("request")
+            .map_err(|error| RpcError::Transport(error.to_string()))?,
+    )
+    .await?;
+    let Some((incarnation, frame)) = frames.into_iter().next() else {
+        return Err(RpcError::Closed);
+    };
+    if replay.accept(&callback, incarnation).is_err() {
+        return Err(RpcError::Replay);
+    }
+    let context = RpcDialContext::new(path, dialer, incarnation)?;
+    let responses = handler(RpcRequest { context, frame })?;
+    let route = origin
+        .route(
+            format!("{callback}/.server"),
+            moq_net::origin::RouteOptions::default(),
+        )
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let track = route
+        .broadcast()
+        .create_track("response", socket_track_info())
+        .ok_or(RpcError::Busy)?;
+    route
+        .announce()
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let mut group = track
+        .append_group(moq_net::frame::Frame::new(
+            moq_net::Timestamp::from_micros(0)
+                .map_err(|error| RpcError::Transport(error.to_string()))?,
+            Bytes::from(responses.first().ok_or(RpcError::Closed)?.encode()?),
+        ))
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    for response in responses.iter().skip(1) {
+        group
+            .write_frame(moq_net::frame::Frame::new(
                 moq_net::Timestamp::from_micros(0)
                     .map_err(|error| RpcError::Transport(error.to_string()))?,
-                Bytes::from(responses.first().ok_or(RpcError::Closed)?.encode()?),
+                Bytes::from(response.encode()?),
             ))
             .map_err(|error| RpcError::Transport(error.to_string()))?;
-        for response in responses.iter().skip(1) {
-            group
-                .write_frame(moq_net::frame::Frame::new(
-                    moq_net::Timestamp::from_micros(0)
-                        .map_err(|error| RpcError::Transport(error.to_string()))?,
-                    Bytes::from(response.encode()?),
-                ))
-                .map_err(|error| RpcError::Transport(error.to_string()))?;
-        }
-        group
-            .finish()
-            .map_err(|error| RpcError::Transport(error.to_string()))?;
     }
+    group
+        .finish()
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let _ = track
+        .finish()
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    Ok(())
 }
 
 /// Lazily materialized proxy metadata for `moq-ros join`. No remote endpoint
@@ -1362,7 +1448,7 @@ fn fence_check(
     if snapshot
         .owner
         .as_deref()
-        .is_some_and(|owner| owner != dialer)
+        .is_some_and(|owner| owner != dialer && owner != &operator_hash(dialer).to_string())
     {
         return Err(FenceRejection {
             code: RpcStatusCode::LeaseHeld,
@@ -1382,6 +1468,15 @@ fn fence_check(
         });
     }
     Ok(())
+}
+
+fn operator_hash(operator: &str) -> u64 {
+    let mut hash = 1469598103934665603u64;
+    for byte in operator.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash.max(1)
 }
 impl FenceGate {
     pub fn new(snapshot: LeaseSnapshot) -> Self {

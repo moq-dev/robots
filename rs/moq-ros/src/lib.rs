@@ -1682,10 +1682,7 @@ async fn run_service_call(
         payload,
     )
     .map_err(session_error)?;
-    let path = format!(
-        "ros/{}",
-        rpc::service_track_path("", &service).map_err(session_error)?
-    );
+    let path = rpc::service_track_path("", &service).map_err(session_error)?;
     let frames = rpc::relay_call(&origin, &consumer, &path, "cli", now_millis(), frame)
         .await
         .map_err(session_error)?;
@@ -1744,10 +1741,7 @@ async fn run_action_send_goal(
         payload,
     )
     .map_err(session_error)?;
-    let path = format!(
-        "ros/{}",
-        rpc::action_track_path("", &action).map_err(session_error)?
-    );
+    let path = rpc::action_track_path("", &action).map_err(session_error)?;
     let frames = rpc::relay_call(&origin, &consumer, &path, "cli", now_millis(), frame)
         .await
         .map_err(session_error)?;
@@ -1992,6 +1986,7 @@ async fn run_up(
                     continue;
                 }
             };
+            rpc_gate.update(rpc_lease_snapshot(result.state.clone()));
             if result.accepted
                 && command.kind == CommandKind::Twist
                 && let Some(writer) = cmd_writer.as_mut()
@@ -2131,7 +2126,9 @@ async fn run_up(
                     .write(moq_ros_dds::zero_twist_payload(), None)
                     .map_err(session_error)?;
             }
-            publish_lease_snapshot(&mut lease_producer, &mut lease_clock, timeout.state)?;
+            let timeout_state = timeout.state.clone();
+            publish_lease_snapshot(&mut lease_producer, &mut lease_clock, timeout_state.clone())?;
+            rpc_gate.update(rpc_lease_snapshot(timeout_state));
         }
 
         for discovered in rtps.discovered_topics() {

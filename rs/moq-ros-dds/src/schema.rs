@@ -105,16 +105,16 @@ impl SchemaCatalog {
         for (type_name, (source, definition)) in files {
             let references = references_for(&type_name, &definition, &definitions);
             let hash = hash_definition(&type_name, &source, &definition, &references);
-            if !valid_type_hash(&hash) {
-                let valid_service_or_action =
-                    match source.extension().and_then(|value| value.to_str()) {
-                        Some("srv") => ros_schema::parse_srv_text(&type_name, &definition),
-                        Some("action") => ros_schema::parse_action_text(&type_name, &definition),
-                        _ => false,
-                    };
-                if valid_service_or_action {
-                    continue;
-                }
+            let interface_without_whole_hash =
+                matches!(
+                    source.extension().and_then(|value| value.to_str()),
+                    Some("srv" | "action")
+                ) && match source.extension().and_then(|value| value.to_str()) {
+                    Some("srv") => ros_schema::parse_srv_text(&type_name, &definition),
+                    Some("action") => ros_schema::parse_action_text(&type_name, &definition),
+                    _ => false,
+                };
+            if !valid_type_hash(&hash) && !interface_without_whole_hash {
                 return Err(SchemaError::InvalidDefinition { path: source });
             }
             catalog.entries.insert(
@@ -738,5 +738,33 @@ mod tests {
             "std_srvs/srv/SetBool",
             "bool data # e.g. for hardware enabling / disabling\n---\nbool success\nstring message\n",
         ));
+    }
+
+    #[test]
+    fn keeps_srv_and_action_interfaces_when_whole_hash_is_unavailable() {
+        let root = std::env::temp_dir().join(format!("moq-ros-schema-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("demo/srv")).unwrap();
+        fs::create_dir_all(root.join("demo/action")).unwrap();
+        fs::write(root.join("demo/srv/Reset.srv"), "---\n").unwrap();
+        fs::write(
+            root.join("demo/action/Spin.action"),
+            "float32 turns\n---\n---\n",
+        )
+        .unwrap();
+        let catalog = SchemaCatalog::from_prefixes([&root]).unwrap();
+        assert!(
+            catalog
+                .services()
+                .iter()
+                .any(|service| service.name == "demo/Reset")
+        );
+        assert!(
+            catalog
+                .actions()
+                .iter()
+                .any(|action| action.name == "demo/Spin")
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }
