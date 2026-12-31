@@ -58,6 +58,14 @@ fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool
         for field in reference.fields.iter() {
             if !field.ty.nested_type_name.is_empty() && field.ty.nested_type_name == reference.type_name { return false; }
             if !field.ty.nested_type_name.is_empty() && !has_reference_name(&field.ty.nested_type_name, references) && field.ty.nested_type_name != message.type_name { return false; }
+            for other in references.iter() {
+                if other.type_name == reference.type_name { continue; }
+                if field.ty.nested_type_name == other.type_name {
+                    for reverse in other.fields.iter() {
+                        if reverse.ty.nested_type_name == reference.type_name { return false; }
+                    }
+                }
+            }
         }
     }
     true
