@@ -42,7 +42,6 @@ Implementation guidance:
 ## Related
 
 - [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - consumes `ros_schema`'s AST directly inside Rattle
-- [Shared build-time Rust bindings for Rattle crates (moq-ros-rattle)](/quest/m0/rust-rattle-bindings.md) - compiles and exposes `ros_schema` to the Rust workspace
 - [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - produces and validates `ros/catalog` JSON against `schemas/ros-catalog.v1.schema.json` using `ros_schema` RIHS01 hashes and definitions
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - consumes and validates `ros/catalog` JSON against `schemas/ros-catalog.v1.schema.json` and `tests/fixtures/ros_catalog/`
 

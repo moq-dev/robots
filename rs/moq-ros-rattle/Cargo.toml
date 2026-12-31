@@ -1,0 +1,14 @@
+[package]
+name = "moq-ros-rattle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[lints]
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_code = "allow"
+[lints.clippy]
+all = "warn"

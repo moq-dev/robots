@@ -30,7 +30,6 @@ Decided 2026-12-30 with the maintainer (`/quest-plan` after 24h audit):
 
 ## Related
 
-- [Shared build-time Rust bindings for Rattle crates (moq-ros-rattle)](/quest/m0/rust-rattle-bindings.md) - exposes `ros_cdr` to Rust workspace crates without committing generated `mir.rs` (wire `ros_cdr` into `moq-ros-rattle` here if it already exists on `main`, or in `rust-rattle-bindings.md` otherwise)
 - [Zero-ROS remote CLI (topic list, echo, pub, hz)](/quest/m1/remote-cli.md) - first Rust consumer decoding live CDR tracks to JSON
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - first browser consumer decoding live CDR tracks via `snek js`
 
