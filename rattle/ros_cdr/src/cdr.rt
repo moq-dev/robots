@@ -385,7 +385,8 @@ fn append_message(message: &Message, root: &Message, references: &[Message], byt
     if depth >= MAX_NESTING || out.len() >= MAX_JSON_BYTES { return false; }
     if !out.try_push('{').is_ok() { return false; }
     if message.fields.len() == 1 && message.fields[0].name == "structure_needs_at_least_one_member" {
-        if take(bytes, offset, 4).is_none() { return false; }
+        let placeholder = if depth == 0 { 4 } else { 1 };
+        if take(bytes, offset, placeholder).is_none() { return false; }
         return out.try_push('}').is_ok();
     }
     for (index, field) in message.fields.iter().enumerate() {
@@ -777,7 +778,11 @@ fn encode_message(message: &Message, root: &Message, references: &[Message], val
     if object.len() < 2 || !object.starts_with('{') || !object.ends_with('}') { return false; }
     if json_value_end(object.as_bytes(), 0) != Some(object.len()) { return false; }
     if message.fields.len() == 1 && message.fields[0].name == "structure_needs_at_least_one_member" {
-        return append_bytes(out, &[0, 0, 0, 0]);
+        return if depth == 0 {
+            append_bytes(out, &[0, 0, 0, 0])
+        } else {
+            append_bytes(out, &[0])
+        };
     }
     for field in message.fields.iter() { let field_value = match json_field(value, &field.name) { Some(v) => v, None => return false }; if !encode_value(&field.ty, root, references, field_value, out, little, max_align, depth + 1, binary_mode) { return false; } }
     true

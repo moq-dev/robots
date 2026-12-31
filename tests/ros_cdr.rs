@@ -103,6 +103,28 @@ fn official_little_endian_string_and_empty() {
         "{}"
     );
     assert!(cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000").is_empty());
+
+    let nested_definition = "std_msgs/msg/Empty trigger\nuint8 mode\n";
+    let nested_frame = "000100000005";
+    let empty_reference = "std_msgs/msg/Empty\n";
+    assert_eq!(
+        cdr_to_json_with_references_text(
+            "example/msg/NestedEmpty",
+            nested_definition,
+            nested_frame,
+            empty_reference,
+        ),
+        r#"{"trigger":{},"mode":5}"#
+    );
+    assert_eq!(
+        json_to_cdr_with_references_text(
+            "example/msg/NestedEmpty",
+            nested_definition,
+            r#"{"trigger":{},"mode":5}"#,
+            empty_reference,
+        ),
+        nested_frame
+    );
 }
 
 #[test]
