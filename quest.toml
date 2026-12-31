@@ -80,6 +80,12 @@ bun run check
 bun test js
 '''
 
+[tests.ros_bridge]
+tier = "gate"
+tags = ["test"]
+paths = ["rattle/ros_bridge/**", "tests/ros_bridge.*", "snek.toml", "justfile"]
+run = "just test-crate ros_bridge"
+
 [tests.rust]
 tier = "gate"
 tags = ["test"]

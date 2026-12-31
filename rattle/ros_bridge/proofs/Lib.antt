@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.ros_bridge.crate.needs use paths-rank_prefix-rank_prefix-smaller-goal
+pub paths-rank_prefix-rank_prefix-smaller {𝓁} : paths-rank_prefix-rank_prefix-smaller-goal {𝓁}
+paths-rank_prefix-rank_prefix-smaller known = grind_qf
