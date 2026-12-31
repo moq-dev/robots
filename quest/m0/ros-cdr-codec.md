@@ -20,10 +20,6 @@ Non-goals: RTPS packet framing or network transport (owned by `/quest/m1/dds-rtp
   - Differential-test against official ROS 2 CDR byte captures from `rclcpp` (`Twist`, `Imu`, `LaserScan`, `Odometry`, `TFMessage`, `PointCloud2`, `OccupancyGrid`, `Empty`, nested arrays/strings, big-endian + little-endian).
   - Run Rust (`mir2rs`) ↔ browser WASM (`snek js`) parity, byte-mutation/truncation fuzzing, and OOM-injection tests.
 
-## Required
-
-- [Proven Rattle ROS schema parser and RIHS01 hasher (ros_schema)](/quest/m0/ros-schema-and-rihs01.md) - supplies the canonical type AST driving CDR layout and JSON field names
-
 ## Related
 
 - [Zero-ROS remote CLI (topic list, echo, pub, hz)](/quest/m1/remote-cli.md) - first Rust consumer decoding live CDR tracks to JSON

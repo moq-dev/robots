@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, take, ◌-◌, ◌++◌, ◌≡◌, ◌≤◌, ◌∷◌, []
+from Rattle.sha256.crate.given use compress-given, schedule-given, sha256_borrowed-given
+from Rattle.sha256.specs use blocks, loaded, rounds, schedule as scheduled
+from native.List use replicate
+
+abbrev pub compress {𝓁} : compress-given {𝓁, _}
+compress = record {
+  rounds = λ now. (now.now ≡ rounds now.t now.words now.state) × (now.t ≤ 64);
+  rounds-measure = λ now. 64 - now.t;
+}
+
+abbrev pub schedule {𝓁} : schedule-given {𝓁, _}
+schedule = record {
+  load = λ now. (take now.i now.words ≡ loaded now.i now.block.now) × (now.i ≤ 16) × (length now.words ≡ 64);
+  load-measure = λ now. 16 - now.i;
+  extend = λ now. (take now.i now.words ≡ scheduled (now.i - 16) now.block.now) × (16 ≤ now.i) × (now.i ≤ 64) × (length now.words ≡ 64);
+  extend-measure = λ now. 64 - now.i;
+}
+
+abbrev pub sha256_borrowed {𝓁} : sha256_borrowed-given {𝓁, _}
+sha256_borrowed = record {
+  blocks = λ now. now.block_number ≤ now.count;
+  blocks-measure = λ now. now.count - now.block_number;
+  copy = λ now. (length now.block ≡ 64) × (now.index ≤ 64);
+  copy-measure = λ now. 64 - now.index;
+}

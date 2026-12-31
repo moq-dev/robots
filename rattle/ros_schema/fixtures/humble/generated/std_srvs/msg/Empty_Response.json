@@ -1,0 +1,26 @@
+{
+  "type_description_msg": {
+    "type_description": {
+      "type_name": "std_srvs/msg/Empty_Response",
+      "fields": [
+        {
+          "name": "structure_needs_at_least_one_member",
+          "type": {
+            "type_id": 3,
+            "capacity": 0,
+            "string_capacity": 0,
+            "nested_type_name": ""
+          },
+          "default_value": ""
+        }
+      ]
+    },
+    "referenced_type_descriptions": []
+  },
+  "type_hashes": [
+    {
+      "type_name": "std_srvs/msg/Empty_Response",
+      "hash_string": "RIHS01_8d07f7c1b20832e5c9ac4cbe57c64a93f8f21c1121ee92e2638a78b2dba43f1d"
+    }
+  ]
+}

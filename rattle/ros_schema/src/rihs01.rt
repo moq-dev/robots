@@ -1,0 +1,309 @@
+//! REP-2011 RIHS01 canonical JSON and SHA-256.
+
+use crate::ast::{FieldType, Message};
+ghost { from native.List use length };
+
+pub const MAX_HASH_BYTES: usize = 1024 * 1024;
+pub const MAX_REFERENCES: usize = 512;
+
+fn append(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
+
+fn id_text(value: u16) -> &'static str { match value { 0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", 9 => "9", 10 => "10", 11 => "11", 12 => "12", 13 => "13", 14 => "14", 15 => "15", 16 => "16", 17 => "17", 18 => "18", 19 => "19", 20 => "20", 21 => "21", 22 => "22", 49 => "49", 50 => "50", 51 => "51", 52 => "52", 53 => "53", 54 => "54", 55 => "55", 56 => "56", 57 => "57", 58 => "58", 59 => "59", 60 => "60", 61 => "61", 62 => "62", 63 => "63", 64 => "64", 65 => "65", 66 => "66", 67 => "67", 68 => "68", 69 => "69", 70 => "70", 97 => "97", 98 => "98", 99 => "99", 100 => "100", 101 => "101", 102 => "102", 103 => "103", 104 => "104", 105 => "105", 106 => "106", 107 => "107", 108 => "108", 109 => "109", 110 => "110", 111 => "111", 112 => "112", 113 => "113", 114 => "114", 115 => "115", 116 => "116", 117 => "117", 118 => "118", 145 => "145", 146 => "146", 147 => "147", 148 => "148", 149 => "149", 150 => "150", 151 => "151", 152 => "152", 153 => "153", 154 => "154", 155 => "155", 156 => "156", 157 => "157", 158 => "158", 159 => "159", 160 => "160", 161 => "161", 162 => "162", 163 => "163", 164 => "164", 165 => "165", 166 => "166", _ => "0" } }
+
+fn append_number(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
+
+fn bounded_digest(text: &str) -> Option<[u8; 32]> {
+    if text.len() > MAX_HASH_BYTES { return None; }
+    Some(sha256::sha256_borrowed(text.as_bytes()))
+}
+
+/// Append a JSON string. The caller has a bounded reserve and receives false on OOM.
+pub fn json_escape(value: &str, out: &mut String) -> bool {
+    if !append(out, "\"") { return false; }
+    for character in value.chars() {
+        let ok = match character {
+            '"' => append(out, "\\\""), '\\' => append(out, "\\\\"),
+            '\n' => append(out, "\\n"), '\r' => append(out, "\\r"), '\t' => append(out, "\\t"),
+            character if (character as u32) < 32 => append_control(character, out),
+            character => out.try_push(character).is_ok(),
+        };
+        if !ok { return false; }
+    }
+    append(out, "\"")
+}
+
+fn append_control(character: char, out: &mut String) -> bool {
+    match character as u32 {
+        0 => append(out, "\\u0000"), 1 => append(out, "\\u0001"), 2 => append(out, "\\u0002"),
+        3 => append(out, "\\u0003"), 4 => append(out, "\\u0004"), 5 => append(out, "\\u0005"),
+        6 => append(out, "\\u0006"), 7 => append(out, "\\u0007"), 8 => append(out, "\\u0008"),
+        9 => append(out, "\\u0009"), 10 => append(out, "\\u000a"), 11 => append(out, "\\u000b"),
+        12 => append(out, "\\u000c"), 13 => append(out, "\\u000d"), 14 => append(out, "\\u000e"),
+        15 => append(out, "\\u000f"), 16 => append(out, "\\u0010"), 17 => append(out, "\\u0011"),
+        18 => append(out, "\\u0012"), 19 => append(out, "\\u0013"), 20 => append(out, "\\u0014"),
+        21 => append(out, "\\u0015"), 22 => append(out, "\\u0016"), 23 => append(out, "\\u0017"),
+        24 => append(out, "\\u0018"), 25 => append(out, "\\u0019"), 26 => append(out, "\\u001a"),
+        27 => append(out, "\\u001b"), 28 => append(out, "\\u001c"), 29 => append(out, "\\u001d"),
+        30 => append(out, "\\u001e"), 31 => append(out, "\\u001f"), _ => false,
+    }
+}
+
+/// Append the ROS TypeDescription field-type object.
+pub fn append_type(ty: &FieldType, out: &mut String) -> bool {
+    if !append(out, "{\"type_id\": ") || !append(out, id_text(ty.type_id)) { return false; }
+    if !append(out, ", \"capacity\": ") || !append_number(out, &ty.capacity_text) { return false; }
+    if !append(out, ", \"string_capacity\": ") || !append_number(out, &ty.string_capacity_text) { return false; }
+    if !append(out, ", \"nested_type_name\": ") || !json_escape(&ty.nested_type_name, out) { return false; }
+    append(out, "}")
+}
+
+/// The exact hashable JSON form emitted by rosidl_generator_type_description.
+pub fn canonical_json(message: &Message) -> String {
+    if !references_are_resolved(message, &Vec::new()) { return String::new(); }
+    let mut out = String::new();
+    if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": []}") { return String::new(); }
+    out
+}
+
+fn has_reference_name(name: &str, references: &Vec<Message>) -> bool {
+    for reference in references.iter() { if reference.type_name == name { return true; } }
+    false
+}
+
+fn fields_reach(message: &Message, target: &str) -> bool {
+    for field in message.fields.iter() { if field.ty.nested_type_name == target { return true; } }
+    false
+}
+
+fn node_index(name: &str, root: &Message, references: &Vec<Message>) -> Option<usize> {
+    if name == root.type_name { return Some(0); }
+    for (index, reference) in references.iter().enumerate() {
+        let index = index.checked_add(1)?;
+        if name == reference.type_name { return Some(index); }
+    }
+    None
+}
+
+fn node_name<'a>(index: usize, root: &'a Message, references: &'a Vec<Message>) -> &'a str {
+    if index == 0 { return &root.type_name; }
+    for (candidate, reference) in references.iter().enumerate() {
+        if candidate.checked_add(1) == Some(index) { return &reference.type_name; }
+    }
+    ""
+}
+
+fn node_fields_reach(index: usize, target: &str, root: &Message, references: &Vec<Message>) -> bool {
+    if index == 0 { return fields_reach(root, target); }
+    for (candidate, reference) in references.iter().enumerate() {
+        if candidate.checked_add(1) == Some(index) { return fields_reach(reference, target); }
+    }
+    false
+}
+
+/// Consume one unit of a bounded graph-work budget.  The postcondition is the
+/// loop measure used by `reachable`, so every iteration is mechanically shown
+/// to make progress without underflow.
+fn consume_budget(budget: usize) -> usize
+    ensures {
+        (budget ≡ 0 → result ≡ 0) ×
+        (budget ≢ 0 → result + 1 ≡ budget)
+    }
+{
+    if budget == 0 { 0 } else { budget - 1 }
+}
+
+fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Message>) -> bool {
+    let start_index = match node_index(&start.type_name, root, references) { Some(value) => value, None => return false };
+    let mut work = Vec::new();
+    let mut seen = Vec::new();
+    let mut budget = match references.len().checked_add(1) { Some(value) => value, None => return false };
+    if work.try_push(start_index).is_err() { return false; }
+    while budget != 0 {
+        budget = consume_budget(budget);
+        let index = match work.pop() { Some(value) => value, None => break };
+        let name = node_name(index, root, references);
+        if name.is_empty() { return false; }
+        if seen.iter().any(|previous| *previous == index) { continue; }
+        if seen.try_push(index).is_err() { return false; }
+        if node_fields_reach(index, target, root, references) { return true; }
+        if seen.len() > MAX_REFERENCES { return false; }
+        if index == 0 {
+            for field in root.fields.iter() {
+                if let Some(next) = node_index(&field.ty.nested_type_name, root, references) {
+                    if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return false; }
+                }
+            }
+        } else {
+            for (candidate, reference) in references.iter().enumerate() {
+                if candidate.checked_add(1) != Some(index) { continue; }
+                for field in reference.fields.iter() {
+                    if let Some(next) = node_index(&field.ty.nested_type_name, root, references) {
+                        if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return false; }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Return whether the root's bounded reference graph has no path back to the
+/// root. Keeping this guard separate makes the cycle check explicit in the
+/// resolver and gives the MIR a single bounded call site to discharge.
+fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool {
+    if message.fields.len() > 512 { return false; }
+    !reachable(message, &message.type_name, message, references)
+}
+
+fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool {
+    if references.len() > MAX_REFERENCES { return false; }
+    let mut previous = "";
+    for reference in references.iter() {
+        if !previous.is_empty() && previous >= reference.type_name.as_str() { return false; }
+        previous = &reference.type_name;
+    }
+    for field in message.fields.iter() {
+        if !field.ty.nested_type_name.is_empty() && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
+    }
+    for reference in references.iter() {
+        for field in reference.fields.iter() {
+            if !field.ty.nested_type_name.is_empty() && field.ty.nested_type_name != message.type_name && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
+        }
+        if reachable(reference, &reference.type_name, message, references) { return false; }
+        if !reachable(message, &reference.type_name, message, references) { return false; }
+    }
+    references_are_acyclic(message, references)
+}
+
+fn append_description(message: &Message, out: &mut String) -> bool {
+    if !append(out, "{\"type_name\": ") || !json_escape(&message.type_name, out) || !append(out, ", \"fields\": [") { return false; }
+    for (index, field) in message.fields.iter().enumerate() {
+        if index != 0 && !append(out, ", ") { return false; }
+        if !append(out, "{\"name\": ") || !json_escape(&field.name, out) || !append(out, ", \"type\": ") || !append_type(&field.ty, out) || !append(out, "}") { return false; }
+    }
+    append(out, "]}")
+}
+
+/// Emit the hashable TypeDescription document with a caller-supplied, already
+/// resolved reference set. The set is bounded by the caller's input budget and
+/// every nested name must resolve to one of its entries or the root.
+pub fn canonical_json_with_references(message: &Message, references: &Vec<Message>) -> String {
+    if !references_are_resolved(message, references) { return String::new(); }
+    let mut out = String::new();
+    if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": [") { return String::new(); }
+    for (index, reference) in references.iter().enumerate() {
+        if index != 0 && !append(&mut out, ", ") { return String::new(); }
+        if !append_description(reference, &mut out) { return String::new(); }
+    }
+    if !append(&mut out, "]}") { return String::new(); }
+    out
+}
+
+fn nibble(value: u8) -> char { match value { 0 => '0', 1 => '1', 2 => '2', 3 => '3', 4 => '4', 5 => '5', 6 => '6', 7 => '7', 8 => '8', 9 => '9', 10 => 'a', 11 => 'b', 12 => 'c', 13 => 'd', 14 => 'e', _ => 'f' } }
+
+/// Return `RIHS01_` followed by the SHA-256 digest of hashable canonical JSON.
+pub fn hash(message: &Message) -> String {
+    let text = canonical_json(message);
+    if text.is_empty() || text.len() > MAX_HASH_BYTES { return String::new(); }
+    let digest = match bounded_digest(&text) { Some(value) => value, None => return String::new() };
+    let mut result = String::new();
+    if !append(&mut result, "RIHS01_") { return result; }
+    for byte in digest { if result.try_push(nibble(byte >> 4)).is_err() || result.try_push(nibble(byte & 15)).is_err() { return String::new(); } }
+    result
+}
+
+/// Hash a root definition after resolving its bounded reference set. Callers
+/// must pass references in canonical lexicographic type-name order.
+pub fn hash_with_references(message: &Message, references: &Vec<Message>) -> String {
+    let mut previous = "";
+    for reference in references.iter() {
+        if !previous.is_empty() && previous >= reference.type_name.as_str() { return String::new(); }
+        previous = &reference.type_name;
+    }
+    let text = canonical_json_with_references(message, references);
+    if text.is_empty() || text.len() > MAX_HASH_BYTES { return String::new(); }
+    let digest = match bounded_digest(&text) { Some(value) => value, None => return String::new() };
+    let mut result = String::new();
+    if !append(&mut result, "RIHS01_") { return result; }
+    for byte in digest { if result.try_push(nibble(byte >> 4)).is_err() || result.try_push(nibble(byte & 15)).is_err() { return String::new(); } }
+    result
+}
+
+fn insert_sorted_message(messages: &mut Vec<Message>, message: Message) -> bool {
+    let mut index = 0usize;
+    for current in messages.iter() {
+        if message.type_name.as_str() < current.type_name.as_str() { break; }
+        index = match index.checked_add(1) { Some(value) => value, None => return false };
+    }
+    if index > messages.len() { return false; }
+    messages.try_insert(index, message).is_ok()
+}
+
+pub fn hash_with_owned_references(message: &Message, references: Vec<Message>) -> String {
+    let mut sorted = Vec::new();
+    for reference in references { if !insert_sorted_message(&mut sorted, reference) { return String::new(); } }
+    hash_with_references(message, &sorted)
+}
+
+/// Parse a root definition and newline-delimited reference definitions. Each
+/// reference record is `pkg/msg/Type\n<msg text>`, separated by `\n===\n`,
+/// and records must already be lexicographically ordered by type name.
+pub fn hash_msg_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
+    if references_text.len() > MAX_HASH_BYTES { return String::new(); }
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    let mut references = Vec::new();
+    if !references_text.is_empty() {
+        for record in references_text.split("\n===\n") {
+            if references.len() >= MAX_REFERENCES { return String::new(); }
+            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
+            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
+            if references.try_push(reference).is_err() { return String::new(); }
+        }
+    }
+    hash_with_references(&message, &references)
+}
+
+/// Emit the canonical RIHS01 document for a root and newline-delimited
+/// reference set. This is the differential boundary used by official ROS
+/// TypeDescription fixtures.
+pub fn canonical_json_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
+    if references_text.len() > MAX_HASH_BYTES { return String::new(); }
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    let mut references = Vec::new();
+    if !references_text.is_empty() {
+        for record in references_text.split("\n===\n") {
+            if references.len() >= MAX_REFERENCES { return String::new(); }
+            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
+            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
+            if references.try_push(reference).is_err() { return String::new(); }
+        }
+    }
+    canonical_json_with_references(&message, &references)
+}
+
+/// Hash an already canonical REP-2011 TypeDescription document. This is the
+/// narrow differential boundary used when an official ROS generator supplies
+/// the resolved reference graph.
+pub fn hash_canonical_text(text: &str) -> String {
+    if text.len() > MAX_HASH_BYTES { return String::new(); }
+    let digest = match bounded_digest(text) { Some(value) => value, None => return String::new() };
+    let mut result = String::new();
+    if !append(&mut result, "RIHS01_") { return result; }
+    for byte in digest { if result.try_push(nibble(byte >> 4)).is_err() || result.try_push(nibble(byte & 15)).is_err() { return String::new(); } }
+    result
+}
+
+pub fn hash_msg(type_name: &str, input: &str) -> Result<String, crate::ast::ParseError> {
+    let message = crate::ast::parse_msg(type_name, input)?; Ok(hash(&message))
+}
+
+/// Fallible-free binding for Rust and WASM callers. Invalid or over-budget
+/// definitions return the empty string instead of crossing an error ABI.
+pub fn hash_msg_text(type_name: &str, input: &str) -> String {
+    match hash_msg(type_name, input) { Ok(value) => value, Err(_) => String::new() }
+}
+
+/// Canonical JSON binding for Rust and WASM callers.
+pub fn canonical_json_msg(type_name: &str, input: &str) -> String {
+    match crate::ast::parse_msg(type_name, input) { Ok(message) => canonical_json(&message), Err(_) => String::new() }
+}

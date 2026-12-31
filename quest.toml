@@ -94,3 +94,16 @@ run = '''
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 '''
+
+[tests.ros_schema]
+dev_shell = "default"
+tier = "gate"
+tags = ["test"]
+paths = [
+  "rattle/ros_schema/**",
+  "tests/ros_schema.*",
+  "snek.toml",
+  "quest.toml",
+  "justfile",
+]
+run = "just test-crate ros_schema"
