@@ -46,6 +46,50 @@ fn shape_tag(shape: &Shape) -> Option<(u8, usize)> {
     }
 }
 
+fn valid_identifier(value: &str) -> bool {
+    if value.is_empty() { return false; }
+    for (index, byte) in value.as_bytes().iter().enumerate() {
+        let alpha = (*byte >= b'a' && *byte <= b'z') || (*byte >= b'A' && *byte <= b'Z') || *byte == b'_';
+        let digit = *byte >= b'0' && *byte <= b'9';
+        if (index == 0 && !alpha) || (index != 0 && !alpha && !digit) { return false; }
+    }
+    true
+}
+
+fn local_field_valid(field: &Field) -> bool {
+    if field.name.len() > crate::ast::MAX_TEXT_BYTES || !valid_identifier(&field.name) || field.default_value.len() > crate::ast::MAX_TEXT_BYTES { return false; }
+    if field.ty.name.len() > crate::ast::MAX_TEXT_BYTES || field.ty.nested_type_name.len() > crate::ast::MAX_TEXT_BYTES { return false; }
+    let (tag, capacity) = match &field.ty.shape {
+        Shape::Scalar => (0, 0), Shape::Array(value) => (1, *value),
+        Shape::BoundedSequence(value) => (2, *value), Shape::Sequence => (3, 0),
+    };
+    if capacity != field.ty.capacity { return false; }
+    if field.ty.capacity_text.parse::<usize>().ok() != Some(field.ty.capacity) && !(tag == 3 && field.ty.capacity_text == "0") { return false; }
+    if field.ty.string_capacity_text.parse::<usize>().ok() != Some(field.ty.string_capacity) { return false; }
+    if tag == 0 && field.ty.capacity != 0 { return false; }
+    if !field.ty.nested_type_name.is_empty() && field.ty.type_id != 1 && field.ty.type_id < 49 { return false; }
+    true
+}
+
+fn local_message_valid(message: &Message) -> bool {
+    if message.type_name.len() > crate::ast::MAX_TEXT_BYTES || message.fields.len() > crate::ast::MAX_FIELDS || message.type_name.is_empty() { return false; }
+    for (index, field) in message.fields.iter().enumerate() {
+        if !local_field_valid(field) { return false; }
+        let mut matches = 0usize;
+        for prior in message.fields.iter() { if prior.name == field.name { matches = match matches.checked_add(1) { Some(value) => value, None => return false }; } }
+        if matches > 1 { return false; }
+    }
+    true
+}
+
+/// Validate a descriptor at schema setup time. This includes local invariants
+/// and the complete resolved, unique, acyclic reference graph.
+pub fn validate(root: &Message, references: &[Message]) -> bool {
+    if references.len() >= MAX_DESCRIPTOR_MESSAGES || !local_message_valid(root) { return false; }
+    for reference in references.iter() { if !local_message_valid(reference) { return false; } }
+    crate::rihs01::references_are_resolved(root, references)
+}
+
 fn push_field_type(out: &mut Vec<u8>, ty: &FieldType) -> bool {
     let (tag, capacity) = match shape_tag(&ty.shape) {
         Some(value) => value,
@@ -86,7 +130,7 @@ fn push_message(out: &mut Vec<u8>, message: &Message) -> bool {
 /// Encode a parsed root message and its parsed references into a bounded ABI.
 /// An empty result means that the descriptor would exceed the resource cap.
 pub fn encode(root: &Message, references: &[Message]) -> Vec<u8> {
-    if references.len() >= MAX_DESCRIPTOR_MESSAGES {
+    if references.len() >= MAX_DESCRIPTOR_MESSAGES || !validate(root, references) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -188,6 +232,7 @@ pub fn decode(bytes: &[u8]) -> Option<(Message, Vec<Message>)> {
     for _ in 1..count {
         references.try_push(read_message(bytes, &mut offset)?).ok()?;
     }
-    if offset != bytes.len() { return None; }
+    if offset != bytes.len() || !local_message_valid(&root) { return None; }
+    for reference in references.iter() { if !local_message_valid(reference) { return None; } }
     Some((root, references))
 }

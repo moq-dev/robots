@@ -11,6 +11,7 @@ fn json_type(ty: &crate::ast::FieldType) -> &'static str {
         "int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "byte" | "char" => "integer",
         "int64" | "uint64" => "string",
         "string" | "wstring" => "string",
+        "wchar" => "integer",
         _ => "object",
     }
 }
@@ -34,7 +35,11 @@ fn append_schema_atom(ty: &crate::ast::FieldType, references: &Vec<Message>, out
         }
         return append(out, "\"$ref\":") && json_escape(&reference, out);
     }
-    append(out, "\"type\":\"") && append(out, json_type(ty)) && append(out, "\"")
+    if !append(out, "\"type\":\"") || !append(out, json_type(ty)) || !append(out, "\"") { return false; }
+    if (ty.name == "string" || ty.name == "wstring") && ty.string_capacity > 0 {
+        return append(out, ",\"maxLength\":") && append(out, &ty.string_capacity_text);
+    }
+    true
 }
 
 fn append_schema_object_inner(message: &Message, references: &Vec<Message>, out: &mut String) -> bool {
@@ -67,6 +72,13 @@ pub fn json_schema(message: &Message) -> String {
 
 pub fn json_schema_with_references(message: &Message, references: &Vec<Message>) -> String {
     if references.len() > crate::rihs01::MAX_REFERENCES { return String::new(); }
+    for reference in references.iter() {
+        if reference.type_name == message.type_name { return String::new(); }
+        let mut matches = 0usize;
+        for candidate in references.iter() { if candidate.type_name == reference.type_name { matches = match matches.checked_add(1) { Some(value) => value, None => return String::new() }; } }
+        if matches > 1 { return String::new(); }
+    }
+    if !crate::rihs01::references_are_resolved(message, references) { return String::new(); }
     let mut out = String::new();
     if !append(&mut out, "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":") || !json_escape(&message.type_name, &mut out) || !append(&mut out, ",") || !append_schema_object_inner(message, references, &mut out) { return String::new(); }
     if !references.is_empty() {

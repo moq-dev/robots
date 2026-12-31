@@ -6,11 +6,14 @@ ghost { from native.List use length, get_or };
 pub const MAX_HASH_BYTES: usize = 1024 * 1024;
 pub const MAX_REFERENCES: usize = 512;
 
-fn append(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
+fn append(out: &mut String, value: &str) -> bool {
+    if out.len().checked_add(value.len()).map_or(true, |size| size > MAX_HASH_BYTES) { return false; }
+    out.try_push_str(value).is_ok()
+}
 
 fn id_text(value: u16) -> &'static str { match value { 0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", 9 => "9", 10 => "10", 11 => "11", 12 => "12", 13 => "13", 14 => "14", 15 => "15", 16 => "16", 17 => "17", 18 => "18", 19 => "19", 20 => "20", 21 => "21", 22 => "22", 49 => "49", 50 => "50", 51 => "51", 52 => "52", 53 => "53", 54 => "54", 55 => "55", 56 => "56", 57 => "57", 58 => "58", 59 => "59", 60 => "60", 61 => "61", 62 => "62", 63 => "63", 64 => "64", 65 => "65", 66 => "66", 67 => "67", 68 => "68", 69 => "69", 70 => "70", 97 => "97", 98 => "98", 99 => "99", 100 => "100", 101 => "101", 102 => "102", 103 => "103", 104 => "104", 105 => "105", 106 => "106", 107 => "107", 108 => "108", 109 => "109", 110 => "110", 111 => "111", 112 => "112", 113 => "113", 114 => "114", 115 => "115", 116 => "116", 117 => "117", 118 => "118", 145 => "145", 146 => "146", 147 => "147", 148 => "148", 149 => "149", 150 => "150", 151 => "151", 152 => "152", 153 => "153", 154 => "154", 155 => "155", 156 => "156", 157 => "157", 158 => "158", 159 => "159", 160 => "160", 161 => "161", 162 => "162", 163 => "163", 164 => "164", 165 => "165", 166 => "166", _ => "0" } }
 
-fn append_number(out: &mut String, value: &str) -> bool { out.try_push_str(value).is_ok() }
+fn append_number(out: &mut String, value: &str) -> bool { append(out, value) }
 
 fn bounded_digest(text: &str) -> Option<[u8; 32]> {
     if text.len() > MAX_HASH_BYTES { return None; }
@@ -25,7 +28,7 @@ pub fn json_escape(value: &str, out: &mut String) -> bool {
             '"' => append(out, "\\\""), '\\' => append(out, "\\\\"),
             '\n' => append(out, "\\n"), '\r' => append(out, "\\r"), '\t' => append(out, "\\t"),
             character if (character as u32) < 32 => append_control(character, out),
-            character => out.try_push(character).is_ok(),
+            character => out.len().checked_add(character.len_utf8()).map_or(false, |size| size <= MAX_HASH_BYTES) && out.try_push(character).is_ok(),
         };
         if !ok { return false; }
     }
@@ -65,7 +68,7 @@ pub fn canonical_json(message: &Message) -> String {
     out
 }
 
-fn has_reference_name(name: &str, references: &Vec<Message>) -> bool {
+fn has_reference_name(name: &str, references: &[Message]) -> bool {
     for reference in references.iter() { if reference.type_name == name { return true; } }
     false
 }
@@ -86,7 +89,7 @@ fn has_nested(fields: &[Field], target: &String) -> bool
     false
 }
 
-fn node_name<'a>(index: usize, root: &'a Message, references: &'a Vec<Message>) -> &'a String
+fn node_name<'a>(index: usize, root: &'a Message, references: &'a [Message]) -> &'a String
     ensures { index ≤ length references.now → result.now ≡ (specs.node root.now references.now index).type_name }
 {
     if index == 0 { return &root.type_name; }
@@ -94,7 +97,7 @@ fn node_name<'a>(index: usize, root: &'a Message, references: &'a Vec<Message>) 
     match references.get(candidate) { Some(reference) => &reference.type_name, None => &root.type_name }
 }
 
-fn node_has_edge(index: usize, target: usize, root: &Message, references: &Vec<Message>) -> bool
+fn node_has_edge(index: usize, target: usize, root: &Message, references: &[Message]) -> bool
     ensures { ((index ≤ length references.now) × (target ≤ length references.now)) → result ≡ true → specs.Edge root.now references.now index target }
     ensures { ((index ≤ length references.now) × (target ≤ length references.now)) → result ≡ false → ¬ (specs.Edge root.now references.now index target) }
 {
@@ -110,7 +113,7 @@ fn node_has_edge(index: usize, target: usize, root: &Message, references: &Vec<M
 
 /// Build a certifying rank assignment by bounded relaxation. A cycle keeps
 /// increasing some rank on every pass, so the bounded pass limit rejects it.
-fn compute_topo_ranks(root: &Message, references: &Vec<Message>) -> Option<Vec<usize>> {
+fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<Vec<usize>> {
     if references.len() > MAX_REFERENCES { return None; }
     let node_count = references.len().checked_add(1)?;
     let mut ranks: Vec<usize> = Vec::new();
@@ -135,7 +138,7 @@ fn compute_topo_ranks(root: &Message, references: &Vec<Message>) -> Option<Vec<u
 
 /// Verify a rank assignment without allocating. Every graph edge must point
 /// to a strictly larger rank, which is a certificate of acyclicity.
-fn check_topo_ranks(root: &Message, references: &Vec<Message>, ranks: &Vec<usize>) -> bool
+fn check_topo_ranks(root: &Message, references: &[Message], ranks: &Vec<usize>) -> bool
         ensures {
         result ≡ true → (u v : ℕ) → specs.Edge root.now references.now u v → get_or ranks.now u 0 < get_or ranks.now v 0
     }
@@ -157,7 +160,7 @@ fn check_topo_ranks(root: &Message, references: &Vec<Message>, ranks: &Vec<usize
 /// resolver and gives the MIR a single bounded call site to discharge.
 /// The formal cycle-freedom relation. A graph is safe exactly when bounded
 /// reachability from the root cannot return to the root type name.
-pub fn no_cycle_relation(message: &Message, references: &Vec<Message>) -> bool
+pub fn no_cycle_relation(message: &Message, references: &[Message]) -> bool
     ensures { result ≡ true → specs.NoCycle message.now references.now }
 {
     if message.fields.len() > 512 || references.len() > MAX_REFERENCES { return false; }
@@ -166,21 +169,23 @@ pub fn no_cycle_relation(message: &Message, references: &Vec<Message>) -> bool
     check_topo_ranks(message, references, &ranks)
 }
 
-fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool
+fn references_are_acyclic(message: &Message, references: &[Message]) -> bool
     ensures { result ≡ true → specs.NoCycle message.now references.now }
 {
     no_cycle_relation(message, references)
 }
 
-fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool
+pub fn references_are_resolved(message: &Message, references: &[Message]) -> bool
     ensures { result ≡ true → specs.NoCycle message.now references.now }
 {
     if references.len() > MAX_REFERENCES { return false; }
-    let mut previous = "";
     for reference in references.iter() {
-        if !previous.is_empty() && previous >= reference.type_name.as_str() { return false; }
+        let mut matches = 0usize;
+        for prior in references.iter() {
+            if prior.type_name == reference.type_name { matches = match matches.checked_add(1) { Some(value) => value, None => return false }; }
+        }
+        if matches > 1 { return false; }
         if reference.type_name == message.type_name { return false; }
-        previous = &reference.type_name;
     }
     for field in message.fields.iter() {
         if !field.ty.nested_type_name.is_empty() && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
@@ -212,7 +217,7 @@ fn append_description(message: &Message, out: &mut String) -> bool {
 /// Emit the hashable TypeDescription document with a caller-supplied, already
 /// resolved reference set. The set is bounded by the caller's input budget and
 /// every nested name must resolve to one of its entries or the root.
-pub fn canonical_json_with_references(message: &Message, references: &Vec<Message>) -> String {
+pub fn canonical_json_with_references(message: &Message, references: &[Message]) -> String {
     if !references_are_resolved(message, references) { return String::new(); }
     let mut out = String::new();
     if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": [") { return String::new(); }
@@ -239,7 +244,7 @@ pub fn hash(message: &Message) -> String {
 
 /// Hash a root definition after resolving its bounded reference set. Callers
 /// must pass references in canonical lexicographic type-name order.
-pub fn hash_with_references(message: &Message, references: &Vec<Message>) -> String {
+pub fn hash_with_references(message: &Message, references: &[Message]) -> String {
     let mut previous = "";
     for reference in references.iter() {
         if !previous.is_empty() && previous >= reference.type_name.as_str() { return String::new(); }

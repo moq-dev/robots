@@ -15,5 +15,8 @@ The parser refuses oversized input, malformed identifiers and types, duplicate s
 | RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
 | Nested references are resolved and emitted in canonical type-name order, with cycle rejection. | **Tested** by the Pose reference corpus, long-chain and allocation-failure cycle tests. |
 | Draft 2020-12 object schemas are generated from the AST. | **Tested** by the generated schema binding and bounded field mapping. |
+| Bounds are canonical, positive decimal values and message fields are unique and text-bounded. | **Tested** by zero, leading-zero, duplicate-field, and oversized-text cases in the Rust/WASM parity suite. |
+| IDL primitive and annotation lowering preserves ROS distinctions, including `char`, wide strings, empty structs, and sequence bounds. | **Tested** by the IDL subset corpus in the Rust/WASM parity suite. |
+| Descriptor encoding validates local invariants and the complete resolved reference graph before setup. | **Proven** by the bounded validator and **tested** through tamper, duplicate, dependency-order, and cycle fixtures. |
 | Rust and browser bindings share one implementation. | **Tested** through `snek.toml` exports for both generated targets. |
 <!-- /proven -->

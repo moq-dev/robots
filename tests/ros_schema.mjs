@@ -17,6 +17,10 @@ api.arena(() => {
 	assert.equal(text(ros.hash_msg_text(encode(name), encode(source))), expected);
 	assert.equal(text(ros.hash_msg_text(encode(name), encode("# comment\n string   data # trailing\n"))), expected);
 	assert.equal(ros.parse_msg_text(encode(name), encode('string COLOR="#ff0000"\nstring data "a#b"\n')), true);
+	for (const invalid of ["uint8[0] value\n", "uint8[005] value\n", "uint8[<=0] value\n", "string<=0 value\n"]) {
+		assert.equal(ros.parse_msg_text(encode(name), encode(invalid)), false);
+	}
+	assert.equal(ros.parse_msg_text(encode(name), encode("uint8 value\nuint16 value\n")), false);
 	assert.equal(
 		ros.parse_srv_text(encode("std_srvs/srv/SetBool"), encode("bool data\n---\nbool success\nstring message\n")),
 		true,
@@ -32,6 +36,14 @@ api.arena(() => {
 		ros.parse_idl_text(
 			encode("example/msg/Idl"),
 			encode("module example { struct Idl { sequence<unsigned long> values; }; };"),
+		),
+		true,
+	);
+	assert.equal(ros.parse_idl_text(encode("example/msg/Empty"), encode("struct Empty {};")), true);
+	assert.equal(
+		ros.parse_idl_text(
+			encode("example/msg/Wide"),
+			encode("struct Wide { sequence<char> c; sequence<wchar> w; sequence<string<8>, 4> s; };"),
 		),
 		true,
 	);

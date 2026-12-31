@@ -113,6 +113,57 @@ fn official_hashes_and_comment_whitespace_normalization() {
 }
 
 #[test]
+fn hardened_bounds_and_field_text() {
+    for source in [
+        "uint8[0] value\n",
+        "uint8[005] value\n",
+        "uint8[<=0] value\n",
+        "string<=0 value\n",
+        "wstring<=005 value\n",
+    ] {
+        assert!(
+            !parse_msg_text("example/msg/Bad", source),
+            "accepted {source:?}"
+        );
+    }
+    assert!(!parse_msg_text(
+        "example/msg/Duplicate",
+        "uint8 value\nuint16 value\n"
+    ));
+    assert!(!parse_msg_text(
+        "example/msg/Long",
+        &format!("uint8 {}\n", "x".repeat(4097))
+    ));
+    assert!(!parse_msg_text(
+        "example/msg/LongDefault",
+        &format!("string value {}\n", "x".repeat(4097))
+    ));
+}
+
+#[test]
+fn idl_subset_and_json_schema_hardening() {
+    assert!(parse_idl_text(
+        "example/msg/Idl",
+        "struct Idl { sequence<char> c; sequence<wchar> w; sequence<wstring> s; sequence<string<8>, 4> bounded; }"
+    ));
+    assert!(parse_idl_text(
+        "example/msg/Empty",
+        "module example { struct Empty {}; };"
+    ));
+    assert!(parse_idl_text(
+        "example/msg/Annotated",
+        "@verbatim(\")\") @key struct Annotated { uint32 value; };"
+    ));
+    let schema = ros_schema::json_schema_text(
+        "example/msg/Wide",
+        "wchar value\nstring<=8 text\nwstring<=4 wide\n",
+    );
+    assert!(schema.contains("\"value\":{\"type\":\"integer\"}"));
+    assert!(schema.contains("\"maxLength\":8"));
+    assert!(schema.contains("\"maxLength\":4"));
+}
+
+#[test]
 fn sha256_padding_covers_second_block_without_allocation() {
     let input = "x".repeat(56);
     assert_eq!(
