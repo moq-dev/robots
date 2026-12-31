@@ -4,10 +4,7 @@
 use super::*;
 use bytes::Bytes;
 use moq_net::{Prefixes, StreamError, Timestamp, announce, broadcast, frame, group, origin, track};
-use std::sync::{
-    Weak,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
@@ -34,6 +31,8 @@ impl From<moq_net::Error> for RpcError {
     fn from(e: moq_net::Error) -> Self {
         match e {
             moq_net::Error::Stream(StreamError::Unroutable) => Self::Unroutable,
+            moq_net::Error::Stream(StreamError::App(1)) => Self::Busy,
+            moq_net::Error::Stream(StreamError::App(2)) => Self::Replay,
             _ => Self::Transport(e.to_string()),
         }
     }
@@ -69,6 +68,11 @@ fn name(dialer: &str, incarnation: &str) -> Result<String, RpcError> {
     ))
 }
 
+fn callback_identity(track: &str) -> Result<moq_net::Identity, RpcError> {
+    let (_, nonce) = track.rsplit_once('-').ok_or(RpcError::InvalidPath)?;
+    nonce.parse().map_err(|_| RpcError::InvalidPath)
+}
+
 #[derive(Default)]
 struct Admissions {
     accepted: BTreeMap<String, u64>,
@@ -78,12 +82,12 @@ struct Admissions {
 impl Admissions {
     // A failed callback still consumes its session. Never evict a live entry to
     // make room, and never make an evicted one fresh again on a clock rollback.
-    fn admit<'a>(
+    fn eligible<'a>(
         &mut self,
         track: &'a str,
         incarnation: &str,
         now: u64,
-    ) -> Result<&'a str, RpcError> {
+    ) -> Result<(&'a str, u64), RpcError> {
         if track.len() > MAX_RPC_PATH_BYTES {
             return Err(RpcError::InvalidPath);
         }
@@ -122,6 +126,15 @@ impl Admissions {
         if self.accepted.len() >= MAX_RPC_ACCEPTED_INCARNATIONS {
             return Err(RpcError::Busy);
         }
+        Ok((dialer, time))
+    }
+    fn admit<'a>(
+        &mut self,
+        track: &'a str,
+        incarnation: &str,
+        now: u64,
+    ) -> Result<&'a str, RpcError> {
+        let (dialer, time) = self.eligible(track, incarnation, now)?;
         self.accepted.insert(track.into(), time);
         Ok(dialer)
     }
@@ -201,7 +214,7 @@ pub struct MoqSocketTransport {
     origin: origin::Producer,
     remote: origin::Consumer,
     dialer: String,
-    callbacks: Arc<Mutex<BTreeMap<String, Weak<origin::Route>>>>,
+    calls: Arc<Semaphore>,
 }
 
 impl MoqSocketTransport {
@@ -216,25 +229,8 @@ impl MoqSocketTransport {
             origin,
             remote,
             dialer,
-            callbacks: Default::default(),
+            calls: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
         })
-    }
-
-    fn callback(&self, path: &str) -> Result<Arc<origin::Route>, RpcError> {
-        let mut callbacks = self.callbacks.lock().map_err(|_| RpcError::Closed)?;
-        callbacks.retain(|_, route| route.strong_count() > 0);
-        if let Some(route) = callbacks.get(path).and_then(Weak::upgrade) {
-            return Ok(route);
-        }
-        if callbacks.len() >= MAX_RPC_CONCURRENCY {
-            return Err(RpcError::Busy);
-        }
-        let route = Arc::new(self.origin.route(
-            format!("{path}/.client/{}", self.dialer),
-            origin::RouteOptions::hidden(),
-        )?);
-        callbacks.insert(path.into(), Arc::downgrade(&route));
-        Ok(route)
     }
 
     async fn exchange(
@@ -259,7 +255,13 @@ impl MoqSocketTransport {
             };
             let server = scope.request(incarnation.as_str(), None).await?;
             let name = name(&self.dialer, &incarnation)?;
-            let route = self.callback(&path)?;
+            // Lite-07 carries named identities end-to-end. Use the session
+            // nonce to address the right callback when several authorized
+            // processes publish under the same operator grant.
+            let route = self.origin.route(
+                format!("{path}/.client/{}", self.dialer),
+                origin::RouteOptions::hidden().with_identity(callback_identity(&name)?, 0),
+            )?;
             let track = route
                 .broadcast()
                 .reserve_unlisted_track(name.as_str())
@@ -280,7 +282,6 @@ impl MoqSocketTransport {
         .map_err(|_| RpcError::Transport("RPC handshake timed out".into()))??;
         let mut accepted = false;
         let mut terminal = false;
-        let mut count = 0;
         loop {
             let read = input.next();
             tokio::pin!(read);
@@ -302,7 +303,6 @@ impl MoqSocketTransport {
                 }
                 return Ok(());
             };
-            count += 1;
             // There is no valid request fence to echo on a missing-fence error.
             let fresh = frame.status.as_ref().is_some_and(|status| {
                 status.code == RpcStatusCode::MissingFence
@@ -311,10 +311,7 @@ impl MoqSocketTransport {
                             && frame.fence.expected_lease_epoch == lease.lease_epoch
                     })
             });
-            if count > MAX_RPC_FRAMES_PER_CALL
-                || terminal
-                || (!fresh && frame.fence != request.fence)
-            {
+            if terminal || (!fresh && frame.fence != request.fence) {
                 return Err(RpcError::InvalidFrame(
                     "invalid RPC response sequence or fence",
                 ));
@@ -331,7 +328,8 @@ impl MoqSocketTransport {
                     accepted = true
                 }
                 (RpcKind::ActionGoal, RpcKind::ActionFeedback, None) if accepted => {}
-                (RpcKind::ActionGoal, RpcKind::ActionResult, None) if accepted => terminal = true,
+                (RpcKind::ActionGoal, RpcKind::ActionCancel, Some(_)) if accepted => {}
+                (RpcKind::ActionGoal, RpcKind::ActionResult, _) if accepted => terminal = true,
                 _ => return Err(RpcError::InvalidFrame("unexpected RPC response")),
             }
             frames.send(frame).await.map_err(|_| RpcError::Closed)?;
@@ -342,6 +340,11 @@ impl MoqSocketTransport {
 impl RpcTransport for MoqSocketTransport {
     fn dial(&self, path: &str, request: RpcFrame) -> Result<RpcCall, RpcError> {
         validate_path(path)?;
+        let permit = self
+            .calls
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RpcError::Busy)?;
         let this = self.clone();
         let path = path.to_owned();
         let limit = if request.kind == RpcKind::ActionGoal {
@@ -350,6 +353,7 @@ impl RpcTransport for MoqSocketTransport {
             HANDSHAKE + super::super::MAX_DDS_RPC_WAIT
         };
         Ok(RpcCall::spawn(move |tx, rx| async move {
+            let _permit = permit;
             timeout(limit, this.exchange(path, request, tx, rx))
                 .await
                 .map_err(|_| RpcError::Transport("RPC timed out".into()))?
@@ -398,6 +402,8 @@ struct ServerState {
     handler: Arc<Handler>,
     gate: FenceGate,
     permits: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+    pending: Mutex<BTreeMap<String, std::sync::Weak<Semaphore>>>,
     admissions: Mutex<Admissions>,
     incarnation: String,
 }
@@ -417,6 +423,8 @@ impl RpcServer {
                 gate,
                 permits: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
                 admissions: Default::default(),
+                handshakes: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
+                pending: Default::default(),
                 incarnation: format!("{:016x}", u64::from_be_bytes(random()?)),
             }),
             listeners: BTreeMap::new(),
@@ -424,7 +432,7 @@ impl RpcServer {
     }
 
     pub fn update(&mut self, paths: BTreeSet<String>) -> Result<(), RpcError> {
-        if paths.len() > super::super::MAX_LOCAL_TOPICS {
+        if paths.len() > 3 * moq_ros_dds::MAX_CATALOG_ENTRIES {
             return Err(RpcError::TooLarge);
         }
         self.listeners.retain(|path, _| paths.contains(path));
@@ -467,24 +475,61 @@ impl Drop for Disconnect {
 
 impl ServerState {
     fn accept(self: &Arc<Self>, path: &str, request: track::Request) {
-        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+        let Ok(permit) = self.handshakes.clone().try_acquire_owned() else {
             request.reject(StreamError::App(1).into());
             return;
         };
-        let Ok(dialer) = self
+        let Some(dialer) = request
+            .name()
+            .split('/')
+            .nth(1)
+            .filter(|d| operator(d).is_ok())
+        else {
+            request.reject(StreamError::NotFound.into());
+            return;
+        };
+        let quota = {
+            let mut pending = self.pending.lock().expect("handshake quotas");
+            pending.retain(|_, weak| weak.strong_count() > 0);
+            // Reserve room for at least four independent operators.
+            let slot = pending.entry(dialer.to_owned()).or_default();
+            let quota = slot
+                .upgrade()
+                .unwrap_or_else(|| Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY / 4)));
+            *slot = Arc::downgrade(&quota);
+            quota
+        };
+        let Ok(operator_permit) = quota.try_acquire_owned() else {
+            request.reject(StreamError::App(1).into());
+            return;
+        };
+        let admission = self
             .admissions
             .lock()
             .map_err(|_| RpcError::Closed)
-            .and_then(|mut a| a.admit(request.name(), &self.incarnation, now()))
-        else {
-            request.reject(StreamError::App(2).into());
-            return;
+            .and_then(|mut a| a.eligible(request.name(), &self.incarnation, now()));
+        let dialer = match admission {
+            Ok((id, _)) => id.to_owned(),
+            Err(e) => {
+                eprintln!("moq-ros: RPC admission refused: {e}");
+                request.reject(
+                    match e {
+                        RpcError::Replay => StreamError::App(2),
+                        RpcError::Busy => StreamError::App(1),
+                        _ => StreamError::NotFound,
+                    }
+                    .into(),
+                );
+                return;
+            }
         };
-        let dialer = dialer.to_owned();
         let state = self.clone();
         let path = path.to_owned();
         tokio::spawn(async move {
-            if let Err(error) = state.serve(path, dialer, request, permit).await {
+            if let Err(error) = state
+                .serve(path, dialer, request, (permit, operator_permit))
+                .await
+            {
                 eprintln!("moq-ros: RPC failed: {error}");
             }
         });
@@ -495,21 +540,34 @@ impl ServerState {
         path: String,
         dialer: String,
         request: track::Request,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        handshake_permits: (
+            tokio::sync::OwnedSemaphorePermit,
+            tokio::sync::OwnedSemaphorePermit,
+        ),
     ) -> Result<(), RpcError> {
         let callback = format!("{path}/.client/{dialer}");
-        let mut following = self.remote.follow(&callback, None)?;
+        let mut following = self
+            .remote
+            .follow(&callback, callback_identity(request.name())?)?;
         let mut demand = request.demand();
         let handshake = async {
-            // A previous process using the same authorized id can be in the
-            // process of withdrawing its callback. Follow routing changes until
-            // this exact track is served. Never repeat admission or dispatch.
+            // A subscriber without a matching publish grant cannot occupy a
+            // replay slot. Admit atomically before the callback SUBSCRIBE,
+            // after the pinned client announcement resolves.
+            let mut admitted = false;
             let mut input = loop {
                 let peer = match following.available().await {
                     Ok(Some(peer)) => peer,
                     Ok(None) | Err(moq_net::Error::Stream(StreamError::Unroutable)) => continue,
                     Err(error) => return Err(error.into()),
                 };
+                if !admitted {
+                    self.admissions
+                        .lock()
+                        .map_err(|_| RpcError::Closed)?
+                        .admit(request.name(), &self.incarnation, now())?;
+                    admitted = true;
+                }
                 match Reader::subscribe(&peer, request.name()).await {
                     Ok(input) => break input,
                     Err(RpcError::Unroutable) => continue,
@@ -534,6 +592,11 @@ impl ServerState {
                 request.reject(StreamError::App(3).into());
                 return Err(e);
             }
+        };
+        drop(handshake_permits);
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            request.reject(StreamError::App(1).into());
+            return Ok(());
         };
         let mut output = Writer::new(request.accept(info()));
         let frame = match frame {
@@ -581,13 +644,8 @@ impl ServerState {
                 flag,
             )
         });
-        let mut count = 0;
         let responses = async {
             while let Some(response) = receiver.recv().await {
-                count += 1;
-                if count > MAX_RPC_FRAMES_PER_CALL {
-                    return Err(RpcError::TooLarge);
-                }
                 output.send(&response)?;
             }
             worker.await.map_err(|_| RpcError::Closed)??;

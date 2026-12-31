@@ -62,8 +62,8 @@ def start(cmd, ready, **overrides):
 def cli(kind, op, *args):
     return subprocess.check_output([bridge,kind,op,url,*args], env=env, text=True, timeout=40).strip()
 
-def ros(*args):
-    response = subprocess.run([engine, "exec", "-e", f"ROS_DOMAIN_ID={joined}", container,
+def ros(*args, graph=joined):
+    response = subprocess.run([engine, "exec", "-e", f"ROS_DOMAIN_ID={graph}", container,
         "bash", "-ec", f'source /opt/ros/{distro}/setup.bash; exec timeout 25 ros2 "$@"',
         "ros2", *args], capture_output=True, text=True, timeout=30)
     assert response.returncode == 0, response
@@ -99,6 +99,33 @@ with contextlib.ExitStack() as stack:
     result = ros("action","send_goal","/proxy"+action,"turtlesim/action/RotateAbsolute","{theta: 0.6}","--feedback")
     assert "remaining:" in result and "status: SUCCEEDED" in result, result
     print("/proxy"+action, result.strip().splitlines()[-1])
+    # The second request must reach Turtlesim while it is still executing
+    # the first goal. A serialized proxy would report two successes.
+    preempt = """
+import rclpy
+from rclpy.action import ActionClient
+from turtlesim.action import RotateAbsolute
+rclpy.init()
+node = rclpy.create_node("check_rpc_preemption")
+client = ActionClient(node, RotateAbsolute, "/proxy/turtle1/rotate_absolute")
+assert client.wait_for_server(timeout_sec=10)
+def wait(future):
+    rclpy.spin_until_future_complete(node, future, timeout_sec=10)
+    assert future.done()
+    return future.result()
+def send(theta):
+    goal = wait(client.send_goal_async(RotateAbsolute.Goal(theta=theta)))
+    assert goal.accepted
+    return goal.get_result_async()
+first = send(-2.4)
+second = send(0.6)
+statuses = (wait(first).status, wait(second).status)
+assert statuses == (6, 4), statuses
+print("Concurrent proxy goals ABORTED then SUCCEEDED")
+"""
+    subprocess.run([engine,"exec","-e",f"ROS_DOMAIN_ID={joined}",container,"bash","-ec",
+        f'source /opt/ros/{distro}/setup.bash; exec timeout 30 python3 -c "$1"',
+        "preempt",preempt], check=True, timeout=35)
     # Subscribe before starting the goal so we observe the transition even
     # when the action server evicts its completed goals immediately.
     observer = """
@@ -133,4 +160,11 @@ rclpy.spin(node)
         status,_ = monitor.communicate(timeout=30)
         assert monitor.returncode == 0 and "5" in status.splitlines(), status
     print("Ctrl-C CANCELLED, Turtlesim status 5")
+    stack.enter_context(start([bridge,"join",url,"--prefix","/loop"],"join connected",ROS_DOMAIN_ID=domain))
+    response = ros("service","call","/loop/reset","std_srvs/srv/Empty","{}",graph=domain)
+    assert "Empty_Response()" in response, response
+    for kind in ("service","action"):
+        entries = json.loads(cli(kind,"list"))
+        assert entries and not any(e["name"].startswith("/loop/") for e in entries), entries
+    print("Same-domain /loop/reset succeeded without re-advertising proxy endpoints")
 PY

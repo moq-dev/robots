@@ -220,18 +220,46 @@ pub(crate) async fn run_action_send_goal(
                 cancelled = true;
             }
             response = call.next() => {
-                let Some(frame) = response.map_err(session_error)? else { break; };
-                if let Some(status) = frame.status {
-                    return Err(session_error(serde_json::to_string(&status).map_err(session_error)?));
+                let Some(frame) = response.map_err(session_error)? else {
+                    break;
+                };
+                if frame.kind == rpc::RpcKind::ActionCancel {
+                    if let Some(status) = frame.status
+                        && status.code != rpc::RpcStatusCode::Ok
+                    {
+                        eprintln!(
+                            "moq-ros: cancellation refused, awaiting goal result: {}",
+                            status.message
+                        );
+                    }
+                    continue;
+                }
+                if frame.kind == rpc::RpcKind::Status {
+                    return Err(session_error(
+                        serde_json::to_string(&frame.status).map_err(session_error)?,
+                    ));
                 }
                 let json = match frame.kind {
-                    rpc::RpcKind::ActionAccepted if frame.type_hash == definition.result_hash => continue,
-                    rpc::RpcKind::ActionFeedback if frame.type_hash == definition.feedback_hash => feedback_schema.decode(&frame.payload),
-                    rpc::RpcKind::ActionResult if frame.type_hash == definition.result_hash => result_schema.decode(&frame.payload),
+                    rpc::RpcKind::ActionAccepted if frame.type_hash == definition.result_hash => {
+                        continue;
+                    }
+                    rpc::RpcKind::ActionFeedback if frame.type_hash == definition.feedback_hash => {
+                        feedback_schema.decode(&frame.payload)
+                    }
+                    rpc::RpcKind::ActionResult if frame.type_hash == definition.result_hash => {
+                        result_schema.decode(&frame.payload)
+                    }
                     _ => return Err(session_error("action response RIHS01 mismatch")),
                 };
-                if json.is_empty() { return Err(session_error("invalid action CDR")); }
+                if json.is_empty() {
+                    return Err(session_error("invalid action CDR"));
+                }
                 println!("{json}");
+                if let Some(status) = frame.status {
+                    return Err(session_error(
+                        serde_json::to_string(&status).map_err(session_error)?,
+                    ));
+                }
             }
         }
     }

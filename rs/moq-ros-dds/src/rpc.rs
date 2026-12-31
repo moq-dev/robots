@@ -60,3 +60,10 @@ impl SerializerAdapter<Vec<u8>> for RpcCdr {
         })
     }
 }
+
+/// CycloneDDS (OMG vendor 01:10) uses an in-band request header in its
+/// ROS RMW. It cannot be mixed with the RTPS related-sample-identity mapping.
+/// This checks the vendor portion of its generated GUID, never a node id.
+pub fn supports_identity_mapping(endpoint: rustdds::GUID) -> bool {
+    !endpoint.to_bytes().starts_with(&[0x01, 0x10])
+}

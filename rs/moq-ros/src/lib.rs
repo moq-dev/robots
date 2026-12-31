@@ -340,6 +340,9 @@ impl fmt::Display for CliError {
                 f.write_str("URL must use http://, https://, quic://, moq://, tcp://, or tls://")
             }
             Self::MissingValue(option) => write!(f, "missing value for {option}"),
+            Self::UnknownArgument(value) if value.contains("--token=") => {
+                f.write_str("invalid --token syntax")
+            }
             Self::UnknownArgument(value) => write!(f, "unexpected argument {value}"),
             Self::Config { path, source } => write!(f, "{}: {source}", path.display()),
             Self::ConfigText { path, message } => write!(f, "{}: {message}", path.display()),
@@ -910,24 +913,90 @@ fn catalog_value(
     serde_json::from_slice(&bytes).map_err(session_error)
 }
 
+// The wire document is capped at 1 MiB. Keep the discovered set separate
+// from the published subset so an oversized graph does not churn every tick.
+fn fit_rpc_catalog(
+    document: &mut CatalogDocument,
+    schemas: &SchemaCatalog,
+) -> Result<(), CliError> {
+    use moq_ros_dds::CatalogError;
+    let topic_types = document.types.len();
+    let mut omitted_parameters = false;
+    loop {
+        let roots = document
+            .services
+            .iter()
+            .flat_map(|s| [&s.request_type, &s.response_type])
+            .chain(
+                document
+                    .actions
+                    .iter()
+                    .flat_map(|a| [&a.goal_type, &a.result_type, &a.feedback_type]),
+            )
+            .cloned()
+            .collect::<Vec<_>>();
+        document.types.truncate(topic_types);
+        document
+            .types
+            .extend(schemas.catalog_rpc_types_for(&roots)?);
+        match document.to_json_bytes() {
+            Ok(_) => return Ok(()),
+            Err(CatalogError::TooLarge | CatalogError::TooManyEntries) if !roots.is_empty() => {
+                if !omitted_parameters {
+                    omitted_parameters = true;
+                    let before = document.services.len();
+                    document
+                        .services
+                        .retain(|s| !s.request_type.starts_with("rcl_interfaces/srv/"));
+                    if before != document.services.len() {
+                        eprintln!("moq-ros: catalog full, omitting parameter services");
+                        continue;
+                    }
+                }
+                eprintln!(
+                    "moq-ros: catalog full, withholding RPCs to preserve topics and commands"
+                );
+                document.services.clear();
+                document.actions.clear();
+            }
+            Err(error) => return Err(session_error(error)),
+        }
+    }
+}
+
 fn merge_discovered_rpc_catalog(
     rtps: &rustdds::DomainParticipant,
+    ignored: &BTreeSet<rustdds::GUID>,
     service_defs: &[moq_ros_dds::CatalogService],
     action_defs: &[moq_ros_dds::CatalogAction],
     services: &mut Vec<moq_ros_dds::CatalogService>,
     actions: &mut Vec<moq_ros_dds::CatalogAction>,
 ) {
+    let publications = rtps.discovered_writers();
+    // Exclude every bridge participant, even if SEDP arrived before its
+    // transient-local marker sample. A joined server is never a native RPC.
+    let bridges: BTreeSet<_> = publications
+        .iter()
+        .filter(|w| w.publication_topic_data.topic_name == BRIDGE_MARKER_DDS_TOPIC)
+        .map(|w| w.publication_topic_data.key.prefix)
+        .collect();
+    let native = |guid: rustdds::GUID| {
+        !bridges.contains(&guid.prefix)
+            && !ignored.contains(&guid)
+            && moq_ros_dds::rpc::supports_identity_mapping(guid)
+    };
     let readers = rtps
         .discovered_readers()
         .into_iter()
+        .filter(|r| native(r.subscription_topic_data.key()))
         .map(|r| {
             let d = r.subscription_topic_data;
             (d.topic_name().clone(), d.type_name().clone())
         })
         .collect::<BTreeMap<_, _>>();
-    let writers = rtps
-        .discovered_writers()
+    let writers = publications
         .into_iter()
+        .filter(|w| native(w.publication_topic_data.key))
         .map(|w| {
             let d = w.publication_topic_data;
             (d.topic_name, d.type_name)
@@ -1560,7 +1629,8 @@ async fn run_up(
     let mut catalog_actions = Vec::<moq_ros_dds::CatalogAction>::new();
     let service_defs = schemas.services();
     let action_defs = schemas.actions();
-    let dispatch = Dispatch::default();
+    let marker_writer = Arc::new(std::sync::Mutex::new(marker_writer));
+    let dispatch = Dispatch::new(marker_writer.clone());
     let mut qos_profiles = BTreeSet::<String>::new();
     let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
     let mut lease_producer = moq_json::snapshot::Producer::new(lease_track, Default::default());
@@ -1739,6 +1809,8 @@ async fn run_up(
                             .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
                             .map_err(session_error)?;
                         marker_writer
+                            .lock()
+                            .map_err(session_error)?
                             .write(writer_guid_bytes(writer.guid()), None)
                             .map_err(session_error)?;
                         publish_writers.insert(
@@ -1914,6 +1986,7 @@ async fn run_up(
         let previous_actions = catalog_actions.clone();
         merge_discovered_rpc_catalog(
             &rtps,
+            &ignored_bridge_writers,
             &service_defs,
             &action_defs,
             &mut catalog_services,
@@ -1922,35 +1995,26 @@ async fn run_up(
         catalog_dirty |=
             previous_services != catalog_services || previous_actions != catalog_actions;
         if catalog_dirty {
-            let mut catalog_types = schemas
+            let topic_types = schemas
                 .catalog_types_for(catalog_topics.iter().map(|topic| topic.type_name.as_str()))?;
-            let rpc_roots = catalog_services
-                .iter()
-                .flat_map(|service| [&service.request_type, &service.response_type])
-                .chain(catalog_actions.iter().flat_map(|action| {
-                    [
-                        &action.goal_type,
-                        &action.result_type,
-                        &action.feedback_type,
-                    ]
-                }))
-                .cloned()
-                .collect::<Vec<_>>();
-            catalog_types.extend(schemas.catalog_rpc_types_for(&rpc_roots)?);
+            let mut document = CatalogDocument {
+                version: 1,
+                types: topic_types,
+                topics: catalog_topics.clone(),
+                services: catalog_services.clone(),
+                actions: catalog_actions.clone(),
+                cameras: Vec::new(),
+                qos_profiles: qos_profiles.iter().cloned().collect(),
+            };
+            fit_rpc_catalog(&mut document, &schemas)?;
             let paths = dispatch.replace(
-                &catalog_services,
-                &catalog_actions,
-                &catalog_topics,
-                &catalog_types,
+                &document.services,
+                &document.actions,
+                &document.topics,
+                &document.types,
             )?;
             rpc_server.update(paths).map_err(session_error)?;
-            let catalog_document = catalog_value(
-                &catalog_types,
-                &catalog_topics,
-                &catalog_services,
-                &catalog_actions,
-                &qos_profiles,
-            )?;
+            let catalog_document = serde_json::to_value(document).map_err(session_error)?;
             catalog
                 .update(&catalog_document, catalog_clock.next()?)
                 .map_err(session_error)?;
@@ -2173,7 +2237,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             ));
             let mut tasks = Vec::new();
             let mut seen_tracks = BTreeSet::new();
-            let mut proxies = Proxies::new(rtps.clone(), transport, prefix.clone());
+            let mut proxies = Proxies::new(rtps.clone(), transport, prefix.clone(), marker.clone());
             let initial = lease_reader
                 .next()
                 .await

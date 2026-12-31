@@ -5,11 +5,25 @@ use super::{
 use crate::*;
 use moq_ros_dds::rpc::{Reader as RpcReader, RpcCdr, Writer as RpcWriter};
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
+type Marker = Arc<tokio::sync::Mutex<RawCdrWriter>>;
 type Lease = Arc<std::sync::Mutex<Option<rpc::LeaseSnapshot>>>;
 
 struct Proxy<T> {
     definition: T,
-    task: tokio::task::JoinHandle<Result<(), CliError>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn spawn_proxy(
+    name: &str,
+    work: impl Future<Output = Result<(), CliError>> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let name = name.to_owned();
+    tokio::spawn(async move {
+        if let Err(error) = work.await {
+            eprintln!("moq-ros: DDS proxy {name} stopped: {error}");
+        }
+    })
 }
 
 impl<T> Drop for Proxy<T> {
@@ -23,6 +37,7 @@ pub(crate) struct Proxies {
     transport: rpc::MoqSocketTransport,
     prefix: String,
     lease: Lease,
+    marker: Marker,
     services: BTreeMap<String, Proxy<moq_ros_dds::CatalogService>>,
     actions: BTreeMap<String, Proxy<moq_ros_dds::CatalogAction>>,
 }
@@ -32,12 +47,14 @@ impl Proxies {
         participant: rustdds::DomainParticipant,
         transport: rpc::MoqSocketTransport,
         prefix: String,
+        marker: Marker,
     ) -> Self {
         Self {
             participant,
             transport,
             prefix,
             lease: Default::default(),
+            marker,
             services: Default::default(),
             actions: Default::default(),
         }
@@ -61,13 +78,17 @@ impl Proxies {
             if self.services.contains_key(name) {
                 continue;
             }
-            let task = tokio::spawn(forward_local_service_proxy(
-                self.participant.clone(),
-                self.transport.clone(),
-                self.prefix.clone(),
-                service.clone(),
-                self.lease.clone(),
-            ));
+            let task = spawn_proxy(
+                name,
+                forward_local_service_proxy(
+                    self.participant.clone(),
+                    self.transport.clone(),
+                    self.prefix.clone(),
+                    service.clone(),
+                    self.lease.clone(),
+                    self.marker.clone(),
+                ),
+            );
             self.services.insert(
                 name.clone(),
                 Proxy {
@@ -80,19 +101,33 @@ impl Proxies {
             if self.actions.contains_key(name) {
                 continue;
             }
-            let codec = action_result_codec(&catalog.types, action)?;
-            let default_payload = action_result_default_payload(&catalog.types, action, &codec)?;
-            let task = tokio::spawn(forward_local_action_proxy(
-                self.participant.clone(),
-                self.transport.clone(),
-                self.prefix.clone(),
-                action.clone(),
-                ActionResultSpec {
+            let spec = action_result_codec(&catalog.types, action).and_then(|codec| {
+                let default_payload =
+                    action_result_default_payload(&catalog.types, action, &codec)?;
+                Ok(ActionResultSpec {
                     codec,
                     default_payload,
-                },
-                self.lease.clone(),
-            ));
+                })
+            });
+            let spec = match spec {
+                Ok(spec) => spec,
+                Err(error) => {
+                    eprintln!("moq-ros: skipping unsupported action {name}: {error}");
+                    continue;
+                }
+            };
+            let task = spawn_proxy(
+                name,
+                forward_local_action_proxy(
+                    self.participant.clone(),
+                    self.transport.clone(),
+                    self.prefix.clone(),
+                    action.clone(),
+                    spec,
+                    self.lease.clone(),
+                    self.marker.clone(),
+                ),
+            );
             self.actions.insert(
                 name.clone(),
                 Proxy {
@@ -224,19 +259,6 @@ fn create_action_proxy(
     })
 }
 
-impl LocalActionProxy {
-    fn status(&self, uuid: &[u8; 16], status: u8) -> Result<(), CliError> {
-        // action_msgs/GoalStatusArray containing one GoalInfo and status.
-        let mut payload = vec![0, 1, 0, 0, 1, 0, 0, 0];
-        payload.extend_from_slice(uuid);
-        payload.extend_from_slice(&[0; 8]);
-        payload.push(status);
-        self.status_writer
-            .write(payload, None)
-            .map_err(session_error)
-    }
-}
-
 fn action_accepted_response() -> Vec<u8> {
     vec![0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
@@ -247,7 +269,7 @@ fn action_rejected_response() -> Vec<u8> {
 
 fn action_cancel_response(uuid: Option<&[u8; 16]>) -> Vec<u8> {
     let Some(uuid) = uuid else {
-        return vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        return vec![0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
     };
     let mut response = vec![0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
     response.extend_from_slice(uuid);
@@ -267,6 +289,116 @@ fn action_result_response(payload: &[u8], codec: &ActionResultCodec, status: i8)
     codec.full.encode(&response.to_string())
 }
 
+type Uuid = [u8; 16];
+
+struct Goal {
+    request: rustdds::SampleIdentity,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    status: u8,
+    waiting: BTreeSet<rustdds::SampleIdentity>,
+    result: Option<(Vec<u8>, tokio::time::Instant)>,
+}
+
+#[derive(Default)]
+struct Cancellation {
+    pending: BTreeSet<Uuid>,
+    accepted: Vec<Uuid>,
+}
+
+fn publish_status(writer: &RpcWriter, goals: &BTreeMap<Uuid, Goal>) {
+    let mut data = vec![0, 1, 0, 0, 0, 0, 0, 0];
+    let mut count = 0u32;
+    for (uuid, goal) in goals {
+        if goal.status == 0 {
+            continue;
+        }
+        data.extend_from_slice(uuid);
+        data.resize(data.len().next_multiple_of(4) + 8, 0);
+        data.push(goal.status);
+        count += 1;
+    }
+    data[4..8].copy_from_slice(&count.to_le_bytes());
+    if let Err(error) = writer.write(data, None) {
+        eprintln!("moq-ros: DDS status publish failed: {error}");
+    }
+}
+
+fn reply(writer: &RpcWriter, id: rustdds::SampleIdentity, value: Vec<u8>) {
+    let options = rustdds::WriteOptionsBuilder::new()
+        .related_sample_identity(id)
+        .build();
+    if let Err(error) = writer.write_with_options(value, options) {
+        eprintln!("moq-ros: DDS RPC reply failed: {error}");
+    }
+}
+
+fn finish_cancellation(
+    writer: &RpcWriter,
+    requests: &mut BTreeMap<rustdds::SampleIdentity, Cancellation>,
+    uuid: Uuid,
+    accepted: bool,
+) {
+    for (id, request) in requests.iter_mut() {
+        if request.pending.remove(&uuid) && accepted {
+            request.accepted.push(uuid);
+        }
+        if request.pending.is_empty() {
+            let mut data = vec![0, 1, 0, 0, u8::from(request.accepted.is_empty()), 0, 0, 0];
+            data.extend_from_slice(&(request.accepted.len() as u32).to_le_bytes());
+            for target in &request.accepted {
+                data.extend_from_slice(target);
+                data.extend_from_slice(&[0; 8]);
+            }
+            reply(writer, *id, data);
+        }
+    }
+    requests.retain(|_, request| !request.pending.is_empty());
+}
+
+fn request_frame(
+    lease: &Lease,
+    kind: rpc::RpcKind,
+    hash: &str,
+    payload: Vec<u8>,
+) -> Result<rpc::RpcFrame, CliError> {
+    let current = lease.lock().map_err(session_error)?;
+    let lease = current
+        .as_ref()
+        .ok_or_else(|| session_error("missing lease"))?;
+    let fence = rpc::CausalFence::new(&lease.broadcast_identity, lease.lease_epoch)
+        .map_err(session_error)?;
+    rpc::RpcFrame::new(kind, hash, fence, payload).map_err(session_error)
+}
+
+async fn advance(
+    uuid: Uuid,
+    mut call: rpc::RpcCall,
+) -> (
+    Uuid,
+    rpc::RpcCall,
+    Result<Option<rpc::RpcFrame>, rpc::RpcError>,
+) {
+    let event = call.next().await;
+    (uuid, call, event)
+}
+
+// Only process requests originating in a native ROS node. Every up/join
+// participant also owns the bridge marker writer, regardless of its namespace.
+fn bridge_request(
+    participant: &rustdds::DomainParticipant,
+    id: rustdds::SampleIdentity,
+    local_reply: &str,
+) -> bool {
+    !moq_ros_dds::rpc::supports_identity_mapping(id.writer_guid)
+        || participant.discovered_writers().iter().any(|w| {
+            let topic = &w.publication_topic_data;
+            (topic.topic_name == BRIDGE_MARKER_DDS_TOPIC
+                && topic.key.prefix == id.writer_guid.prefix)
+                || (topic.topic_name == local_reply
+                    && topic.key.prefix != participant.guid().prefix)
+        })
+}
+
 async fn forward_local_action_proxy(
     participant: rustdds::DomainParticipant,
     transport: rpc::MoqSocketTransport,
@@ -274,147 +406,242 @@ async fn forward_local_action_proxy(
     definition: moq_ros_dds::CatalogAction,
     result_spec: ActionResultSpec,
     lease: Lease,
+    marker: Marker,
 ) -> Result<(), CliError> {
     let local = local_topic_name(&prefix, &definition.name)
         .ok_or_else(|| CliError::Session("remote action has an invalid local name".into()))?;
-    let mut proxy = create_action_proxy(&participant, &definition, &local)?;
-    loop {
-        while let Some(sample) = proxy
-            .send_goal_reader
-            .take_next_sample()
-            .map_err(session_error)?
-        {
-            let goal_request_identity = sample.sample_info().sample_identity();
-            let request = sample.into_value();
-            if request.len() < 20 {
-                continue;
-            }
-            let mut uuid = [0u8; 16];
-            uuid.copy_from_slice(&request[4..20]);
-            let mut goal_payload = Vec::with_capacity(request.len() - 16);
-            goal_payload.extend_from_slice(&request[..4]);
-            goal_payload.extend_from_slice(&request[20..]);
-            let Some(current_lease) = lease.lock().ok().and_then(|value| value.clone()) else {
-                continue;
-            };
-            let fence =
-                rpc::CausalFence::new(current_lease.broadcast_identity, current_lease.lease_epoch)
-                    .map_err(session_error)?;
-            let frame = rpc::RpcFrame::new(
-                rpc::RpcKind::ActionGoal,
-                definition.goal_hash.clone(),
-                fence,
-                goal_payload,
-            )
+    let path = rpc::action_track_path("", &definition.name).map_err(session_error)?;
+    let proxy = create_action_proxy(&participant, &definition, &local)?;
+    for writer in [
+        &proxy.send_goal_writer,
+        &proxy.get_result_writer,
+        &proxy.cancel_writer,
+        &proxy.feedback_writer,
+        &proxy.status_writer,
+    ] {
+        marker
+            .lock()
+            .await
+            .write(writer_guid_bytes(writer.guid()), None)
             .map_err(session_error)?;
-            let path = rpc::action_track_path("", &definition.name).map_err(session_error)?;
-            let mut call = transport.dial(&path, frame).map_err(session_error)?;
-            let mut accepted = false;
-            let mut result = None;
-            let mut poll = tokio::time::interval(std::time::Duration::from_millis(2));
-            loop {
-                tokio::select! {
-                    response = call.next() => {
-                        let frame = match response {
-                            Ok(Some(frame)) => frame,
-                            Ok(None) => break,
-                            Err(error) => {
-                                eprintln!("moq-ros: joined action failed: {error}");
-                                break;
-                            }
-                        };
-                        match frame.kind {
-                            rpc::RpcKind::ActionAccepted if frame.type_hash == definition.result_hash => {
-                                accepted = true;
-                                proxy.status(&uuid, 2)?;
-                                proxy.send_goal_writer.write_with_options(
-                                    action_accepted_response(),
-                                    rustdds::WriteOptionsBuilder::new().related_sample_identity(goal_request_identity).build(),
-                                ).map_err(session_error)?;
-                            }
-                            rpc::RpcKind::ActionFeedback if accepted && frame.type_hash == definition.feedback_hash => {
-                                let feedback = action_payload_with_uuid(&frame.payload, &uuid).map_err(session_error)?;
-                                proxy.feedback_writer.write(feedback, None).map_err(session_error)?;
-                            }
-                            rpc::RpcKind::ActionResult if accepted && frame.type_hash == definition.result_hash => {
-                                result = Some((frame.payload, 4));
-                            }
-                            rpc::RpcKind::Status if frame.status.is_some_and(|s| s.code == rpc::RpcStatusCode::Cancelled) => {
-                                result = Some((result_spec.default_payload.clone(), 5));
-                            }
-                            _ => break,
-                        }
-                    }
-                    _ = poll.tick() => {
-                        while let Some(cancel) = proxy.cancel_reader.take_next_sample().map_err(session_error)? {
-                            let identity = cancel.sample_info().sample_identity();
-                            let data = cancel.into_value();
-                            let matches = data.get(4..20).is_some_and(|target| target == uuid || target == [0;16]);
-                            if matches { call.cancel(); }
-                            proxy.cancel_writer.write_with_options(
-                                action_cancel_response(matches.then_some(&uuid)),
-                                rustdds::WriteOptionsBuilder::new().related_sample_identity(identity).build(),
-                            ).map_err(session_error)?;
-                        }
-                    }
-                }
-            }
-            if !accepted {
-                proxy
-                    .send_goal_writer
-                    .write_with_options(
-                        action_rejected_response(),
-                        rustdds::WriteOptionsBuilder::new()
-                            .related_sample_identity(goal_request_identity)
-                            .build(),
-                    )
-                    .map_err(session_error)?;
-                continue;
-            }
-            let (payload, status) =
-                result.unwrap_or_else(|| (result_spec.default_payload.clone(), 6));
-            proxy.status(&uuid, status as u8)?;
-            let deadline = Instant::now() + MAX_DDS_RPC_WAIT;
-            while Instant::now() < deadline {
-                if let Some(request) = proxy
-                    .get_result_reader
-                    .take_next_sample()
-                    .map_err(session_error)?
-                {
-                    let identity = request.sample_info().sample_identity();
-                    if request.into_value().get(4..20) != Some(&uuid[..]) {
+    }
+    let local_reply = format!("rr{local}/_action/send_goalReply");
+    let mut send = proxy.send_goal_reader.async_sample_stream();
+    let mut cancel = proxy.cancel_reader.async_sample_stream();
+    let mut result = proxy.get_result_reader.async_sample_stream();
+    let mut goals = BTreeMap::<Uuid, Goal>::new();
+    let mut calls = FuturesUnordered::new();
+    let mut cancellations = BTreeMap::<rustdds::SampleIdentity, Cancellation>::new();
+    let default_result =
+        |status| action_result_response(&result_spec.default_payload, &result_spec.codec, status);
+    loop {
+        let expiry = goals
+            .values()
+            .filter_map(|g| g.result.as_ref().map(|r| r.1))
+            .min();
+        tokio::select! {
+            Some(request) = send.next() => {
+                let sample = match request {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("moq-ros: invalid SendGoal request: {e}");
                         continue;
                     }
-                    proxy
-                        .get_result_writer
-                        .write_with_options(
-                            action_result_response(&payload, &result_spec.codec, status),
-                            rustdds::WriteOptionsBuilder::new()
-                                .related_sample_identity(identity)
-                                .build(),
-                        )
-                        .map_err(session_error)?;
-                    break;
+                };
+                let id = sample.sample_info().sample_identity();
+                if bridge_request(&participant, id, &local_reply) {
+                    continue;
                 }
-                poll.tick().await;
+                let data = sample.into_value();
+                let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else {
+                    continue;
+                };
+                let dial = || {
+                    let frame = request_frame(
+                        &lease,
+                        rpc::RpcKind::ActionGoal,
+                        &definition.goal_hash,
+                        super::strip_action_goal_id(&data),
+                    )?;
+                    transport.dial(&path, frame).map_err(session_error)
+                };
+                if goals.contains_key(&uuid) || goals.len() >= rpc::MAX_RPC_CONCURRENCY {
+                    reply(&proxy.send_goal_writer, id, action_rejected_response());
+                    continue;
+                }
+                let mut call = match dial() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("moq-ros: could not send goal: {e}");
+                        reply(&proxy.send_goal_writer, id, action_rejected_response());
+                        continue;
+                    }
+                };
+                goals.insert(
+                    uuid,
+                    Goal {
+                        request: id,
+                        cancel: call.cancel.take(),
+                        status: 0,
+                        waiting: Default::default(),
+                        result: None,
+                    },
+                );
+                calls.push(advance(uuid, call));
+            }
+            Some(request) = cancel.next() => {
+                let sample = match request {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("moq-ros: invalid CancelGoal request: {e}");
+                        continue;
+                    }
+                };
+                let id = sample.sample_info().sample_identity();
+                if bridge_request(&participant, id, &local_reply) {
+                    continue;
+                }
+                let data = sample.into_value();
+                let mut pending = Cancellation::default();
+                if cancellations.len() < rpc::MAX_RPC_CONCURRENCY
+                    && let Some(target) = data.get(4..20)
+                {
+                    for (uuid, goal) in &mut goals {
+                        if (target == uuid || target == [0; 16])
+                            && goal.status == 2
+                            && let Some(tx) = goal.cancel.take()
+                            && tx.send(()).is_ok()
+                        {
+                            pending.pending.insert(*uuid);
+                        }
+                    }
+                }
+                if pending.pending.is_empty() {
+                    reply(&proxy.cancel_writer, id, action_cancel_response(None));
+                } else {
+                    cancellations.insert(id, pending);
+                }
+            }
+            Some(request) = result.next() => {
+                let sample = match request {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("moq-ros: invalid GetResult request: {e}");
+                        continue;
+                    }
+                };
+                let id = sample.sample_info().sample_identity();
+                if bridge_request(&participant, id, &local_reply) {
+                    continue;
+                }
+                let data = sample.into_value();
+                if let Some(uuid) = data.get(4..20)
+                    && let Some(goal) = goals.get_mut(uuid)
+                {
+                    if let Some((response, _)) = &goal.result {
+                        reply(&proxy.get_result_writer, id, response.clone());
+                        continue;
+                    }
+                    if goal.waiting.len() < rpc::MAX_RPC_CONCURRENCY {
+                        goal.waiting.insert(id);
+                        continue;
+                    }
+                }
+                reply(&proxy.get_result_writer, id, default_result(0));
+            }
+            Some((uuid, call, event)) = calls.next(), if !calls.is_empty() => {
+                let Some(goal) = goals.get_mut(&uuid) else {
+                    continue;
+                };
+                let mut terminal = None;
+                match event {
+                    Ok(Some(frame)) => match frame.kind {
+                        rpc::RpcKind::ActionAccepted if frame.type_hash == definition.result_hash => {
+                            goal.status = 2;
+                            reply(
+                                &proxy.send_goal_writer,
+                                goal.request,
+                                action_accepted_response(),
+                            );
+                        }
+                        rpc::RpcKind::ActionFeedback if frame.type_hash == definition.feedback_hash => {
+                            match action_payload_with_uuid(&frame.payload, &uuid) {
+                                Ok(feedback) => {
+                                    if let Err(error) = proxy.feedback_writer.write(feedback, None) {
+                                        eprintln!("moq-ros: DDS feedback publish failed: {error}");
+                                    }
+                                }
+                                Err(error) => eprintln!("moq-ros: invalid action feedback: {error}"),
+                            }
+                            calls.push(advance(uuid, call));
+                            continue;
+                        }
+                        rpc::RpcKind::ActionCancel => {
+                            let accepted = frame
+                                .status
+                                .is_some_and(|s| s.code == rpc::RpcStatusCode::Ok);
+                            finish_cancellation(
+                                &proxy.cancel_writer,
+                                &mut cancellations,
+                                uuid,
+                                accepted,
+                            );
+                            if accepted {
+                                goal.status = 3;
+                            }
+                        }
+                        rpc::RpcKind::ActionResult if frame.type_hash == definition.result_hash => {
+                            let code = match frame.status.map(|s| s.code) {
+                                Some(rpc::RpcStatusCode::Cancelled) => 5,
+                                Some(_) => 6,
+                                None => 4,
+                            };
+                            let value =
+                                action_result_response(&frame.payload, &result_spec.codec, code);
+                            if !value.is_empty() {
+                                terminal = Some((code as u8, value));
+                            } else {
+                                terminal = Some((6, default_result(6)));
+                            }
+                        }
+                        _ => terminal = Some((6, default_result(6))),
+                    },
+                    Ok(None) | Err(_) => terminal = Some((6, default_result(6))),
+                }
+                if let Some((status, value)) = terminal {
+                    finish_cancellation(&proxy.cancel_writer, &mut cancellations, uuid, false);
+                    if goal.status == 0 {
+                        reply(
+                            &proxy.send_goal_writer,
+                            goal.request,
+                            action_rejected_response(),
+                        );
+                        goals.remove(&uuid);
+                    } else {
+                        goal.status = status;
+                        for id in std::mem::take(&mut goal.waiting) {
+                            reply(&proxy.get_result_writer, id, value.clone());
+                        }
+                        goal.result = Some((value, tokio::time::Instant::now() + MAX_DDS_RPC_WAIT));
+                    }
+                } else {
+                    calls.push(advance(uuid, call));
+                }
+                publish_status(&proxy.status_writer, &goals);
+            }
+            _ = async {
+                if let Some(deadline) = expiry {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if expiry.is_some() => {
+                goals.retain(|_, g| {
+                    g.result
+                        .as_ref()
+                        .is_none_or(|r| r.1 > tokio::time::Instant::now())
+                });
+                publish_status(&proxy.status_writer, &goals);
             }
         }
-        while let Some(sample) = proxy
-            .cancel_reader
-            .take_next_sample()
-            .map_err(session_error)?
-        {
-            proxy
-                .cancel_writer
-                .write_with_options(
-                    action_cancel_response(None),
-                    rustdds::WriteOptionsBuilder::new()
-                        .related_sample_identity(sample.sample_info().sample_identity())
-                        .build(),
-                )
-                .map_err(session_error)?;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
 }
 
@@ -424,6 +651,7 @@ async fn forward_local_service_proxy(
     prefix: String,
     definition: moq_ros_dds::CatalogService,
     lease: Lease,
+    marker: Marker,
 ) -> Result<(), CliError> {
     let local = local_topic_name(&prefix, &definition.name)
         .ok_or_else(|| CliError::Session("remote service has an invalid local name".into()))?;
@@ -451,120 +679,62 @@ async fn forward_local_service_proxy(
     let publisher = participant
         .create_publisher(&topic_qos())
         .map_err(session_error)?;
-    let mut reader = subscriber
+    let reader = subscriber
         .create_datareader_no_key::<Vec<u8>, RpcCdr>(&request_topic, Some(qos.clone()))
         .map_err(session_error)?;
     let writer = publisher
         .create_datawriter_no_key::<Vec<u8>, RpcCdr>(&response_topic, Some(qos))
         .map_err(session_error)?;
+    marker
+        .lock()
+        .await
+        .write(writer_guid_bytes(writer.guid()), None)
+        .map_err(session_error)?;
+    let path = rpc::service_track_path("", &definition.name).map_err(session_error)?;
+    let local_reply = format!("rr{local}Reply");
+    let mut requests = reader.async_sample_stream();
+    let mut calls = FuturesUnordered::new();
     loop {
-        while let Some(sample) = reader.take_next_sample().map_err(session_error)? {
-            let request_identity = sample.sample_info().sample_identity();
-            let payload = sample.into_value();
-            let Some(lease) = lease.lock().ok().and_then(|value| value.clone()) else {
-                continue;
-            };
-            let fence = rpc::CausalFence::new(lease.broadcast_identity, lease.lease_epoch)
-                .map_err(session_error)?;
-            let frame = rpc::RpcFrame::new(
-                rpc::RpcKind::ServiceRequest,
-                definition.request_hash.clone(),
-                fence,
-                payload,
-            )
-            .map_err(session_error)?;
-            let path = rpc::service_track_path("", &definition.name).map_err(session_error)?;
-            let response = match transport
-                .dial(&path, frame)
-                .map_err(session_error)?
-                .single()
-                .await
-            {
-                Ok(frame)
-                    if frame.kind == rpc::RpcKind::ServiceResponse
-                        && frame.type_hash == definition.response_hash =>
-                {
-                    frame
-                }
-                Ok(_) => continue,
-                Err(error) => {
-                    eprintln!("moq-ros: service proxy call failed: {error}");
+        tokio::select! {
+            Some(request) = requests.next(), if calls.len() < rpc::MAX_RPC_CONCURRENCY => {
+                let sample = match request {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("moq-ros: invalid service request: {e}");
+                        continue;
+                    }
+                };
+                let id = sample.sample_info().sample_identity();
+                if bridge_request(&participant, id, &local_reply) {
                     continue;
                 }
-            };
-            writer
-                .write_with_options(
-                    response.payload,
-                    rustdds::WriteOptionsBuilder::new()
-                        .related_sample_identity(request_identity)
-                        .build(),
-                )
-                .map_err(session_error)?;
+                let frame = request_frame(
+                    &lease,
+                    rpc::RpcKind::ServiceRequest,
+                    &definition.request_hash,
+                    sample.into_value(),
+                );
+                match frame.and_then(|f| transport.dial(&path, f).map_err(session_error)) {
+                    Ok(call) => calls.push(async move { (id, call.single().await) }),
+                    Err(e) => eprintln!("moq-ros: cannot dial service: {e}"),
+                }
+            }
+            Some((id, response)) = calls.next(), if !calls.is_empty() => {
+                match response {
+                    Ok(frame)
+                        if frame.kind == rpc::RpcKind::ServiceResponse
+                            && frame.type_hash == definition.response_hash =>
+                    {
+                        reply(&writer, id, frame.payload);
+                    }
+                    Ok(frame) => eprintln!("moq-ros: service refused: {:?}", frame.status),
+                    Err(e) => eprintln!("moq-ros: service proxy call failed: {e}"),
+                }
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
 }
 
 #[cfg(test)]
-pub(super) mod test {
-    use super::*;
-    use moq_ros_rattle::CompiledSchema;
-    // A ROS-compatible node in a second participant. Observe each cancellation
-    // by UUID on the actual DDS CancelGoal request reader before answering it.
-    pub(in crate::rpc) async fn accept_and_check_cancellation(
-        node: &rustdds::DomainParticipant,
-        action: &moq_ros_dds::CatalogAction,
-    ) -> RpcWriter {
-        async fn receive(reader: &mut RpcReader) -> (rustdds::WriteOptions, Vec<u8>) {
-            let mut poll = tokio::time::interval(std::time::Duration::from_millis(2));
-            loop {
-                if let Some(sample) = reader.take_next_sample().unwrap() {
-                    let options = rustdds::WriteOptionsBuilder::new()
-                        .related_sample_identity(sample.sample_info().sample_identity())
-                        .build();
-                    return (options, sample.into_value());
-                }
-                poll.tick().await;
-            }
-        }
-        let mut proxy = create_action_proxy(node, action, &action.name).unwrap();
-        for i in 0..4 {
-            let (reply, goal) = receive(&mut proxy.send_goal_reader).await;
-            assert_eq!(goal[20], i);
-            let uuid: [u8; 16] = goal[4..20].try_into().unwrap();
-            assert_ne!(uuid, [0; 16]);
-            proxy
-                .send_goal_writer
-                .write_with_options(action_accepted_response(), reply)
-                .unwrap();
-            let (reply, cancel) = receive(&mut proxy.cancel_reader).await;
-            assert_eq!(cancel[4..20], uuid);
-            assert_eq!(&cancel[20..], &[0; 8]);
-            proxy
-                .cancel_writer
-                .write_with_options(action_cancel_response(Some(&uuid)), reply)
-                .unwrap();
-        }
-        // Keep the responder online until the client receives the last reply.
-        proxy.cancel_writer
-    }
-
-    #[test]
-    fn action_result_response_round_trips_through_full_schema() {
-        let codec = ActionResultCodec {
-            result: CompiledSchema::new("demo/action/Test_Result", "uint8 value\n", "").unwrap(),
-            full: CompiledSchema::new(
-                "demo/action/Test_GetResult_Response",
-                "int8 status\ndemo/action/Test_Result result\n",
-                "demo/action/Test_Result\nuint8 value\n",
-            )
-            .unwrap(),
-        };
-        let payload = codec.result.encode("{\"value\":7}");
-        let response = action_result_response(&payload, &codec, 4);
-        assert_eq!(
-            codec.full.decode(&response),
-            "{\"status\":4,\"result\":{\"value\":7}}"
-        );
-    }
-}
+#[path = "proxy_test.rs"]
+pub(super) mod test;

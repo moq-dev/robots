@@ -22,7 +22,6 @@ pub const MAX_RPC_FRAME_BYTES: usize = moq_ros_dds::rpc::MAX_RPC_BYTES;
 pub const MAX_RPC_PATH_BYTES: usize = 4096;
 pub const MAX_RPC_ACCEPTED_INCARNATIONS: usize = 1024;
 pub const MAX_RPC_CONCURRENCY: usize = 64;
-pub const MAX_RPC_FRAMES_PER_CALL: usize = 4096;
 const MAGIC: &[u8; 4] = b"MRPC";
 const VERSION: u8 = 1;
 
@@ -173,8 +172,8 @@ impl fmt::Display for RpcError {
             Self::InvalidFrame(message) => f.write_str(message),
             Self::Truncated => f.write_str("truncated RPC frame"),
             Self::TooLarge => f.write_str("RPC frame exceeds the configured bound"),
-            Self::Replay => f.write_str("RPC incarnation was already accepted"),
-            Self::Busy => f.write_str("RPC accepted-incarnation set is full"),
+            Self::Replay => f.write_str("replayed or stale RPC dial (check clock skew)"),
+            Self::Busy => f.write_str("RPC admission capacity reached"),
             Self::Unroutable => f.write_str("RPC route went offline"),
             Self::Closed => f.write_str("RPC stream is closed"),
             Self::Transport(message) => f.write_str(message),
@@ -310,7 +309,8 @@ impl RpcFrame {
             return Err(RpcError::InvalidFrame("unsupported RPC frame"));
         }
         let kind = RpcKind::decode(take(&mut body, 1)?[0])?;
-        if take(&mut body, 2)? != [u8::from(kind == RpcKind::Status), 0] {
+        let flags = take(&mut body, 2)?;
+        if flags[0] > 1 || flags[1] != 0 {
             return Err(RpcError::InvalidFrame("invalid RPC flags"));
         }
         let hash_len = take_u16(&mut body)?;
@@ -329,9 +329,17 @@ impl RpcFrame {
         }
         let status: Option<RpcStatus> = serde_json::from_slice(status_bytes)
             .map_err(|_| RpcError::InvalidFrame("invalid RPC status"))?;
-        if status.is_some() != (kind == RpcKind::Status)
-            || (status.is_some() && !payload.is_empty())
-        {
+        let valid = match (kind, status.as_ref().map(|s| s.code)) {
+            (RpcKind::Status, Some(_)) => payload.is_empty(),
+            (RpcKind::Status, None) => false,
+            (RpcKind::ActionCancel, _) => payload.is_empty(),
+            (RpcKind::ActionResult, Some(RpcStatusCode::Cancelled | RpcStatusCode::Aborted)) => {
+                true
+            }
+            (_, None) => true,
+            _ => false,
+        };
+        if flags[0] != u8::from(status.is_some()) || !valid {
             return Err(RpcError::InvalidFrame("inconsistent RPC status"));
         }
         Self::new(kind, hash, CausalFence::new(identity, epoch)?, payload).map(|mut frame| {

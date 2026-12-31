@@ -13,6 +13,7 @@ use moq_ros_dds::{
     CatalogAction, CatalogService, CatalogTopic, CatalogType,
     rpc::{Reader, RpcCdr, Writer},
 };
+use rustdds::RTPSEntity;
 use rustdds::dds::statusevents::{DataReaderStatus, DataWriterStatus, StatusEvented};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -20,13 +21,38 @@ use std::time::{Duration, Instant};
 enum Endpoint {
     Service(CatalogService),
     Action(CatalogAction, ActionResultCodec),
-    Topic(CatalogTopic, Mutex<Option<Box<Writer>>>),
+    Topic(CatalogTopic, Mutex<Option<Box<Publication>>>),
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Dispatch(Arc<Mutex<BTreeMap<String, Arc<Endpoint>>>>);
+pub(crate) struct Dispatch {
+    endpoints: Arc<Mutex<BTreeMap<String, Arc<Endpoint>>>>,
+    marker: Option<Arc<Mutex<crate::RawCdrWriter>>>,
+}
+
+struct Publication {
+    writer: Writer,
+    matched: i32,
+}
+
+impl Publication {
+    fn connected(&mut self) -> bool {
+        while let Some(event) = self.writer.try_recv_status() {
+            if let DataWriterStatus::PublicationMatched { current, .. } = event {
+                self.matched = current.count();
+            }
+        }
+        self.matched > 0
+    }
+}
 
 impl Dispatch {
+    pub(crate) fn new(marker: Arc<Mutex<crate::RawCdrWriter>>) -> Self {
+        Self {
+            marker: Some(marker),
+            ..Default::default()
+        }
+    }
     pub(crate) fn replace(
         &self,
         services: &[CatalogService],
@@ -58,7 +84,7 @@ impl Dispatch {
             );
         }
         let paths = next.keys().cloned().collect();
-        *self.0.lock().map_err(session_error)? = next;
+        *self.endpoints.lock().map_err(session_error)? = next;
         Ok(paths)
     }
 
@@ -70,13 +96,14 @@ impl Dispatch {
         let endpoints = self.clone();
         Arc::new(move |request, tx, disconnected| {
             let endpoint = endpoints
-                .0
+                .endpoints
                 .lock()
                 .map_err(|_| RpcError::Closed)?
                 .get(&request.path)
                 .cloned();
             let call = Call {
                 participant: &participant,
+                marker: endpoints.marker.as_deref(),
                 request,
                 gate: &gate,
                 tx,
@@ -99,6 +126,7 @@ impl Dispatch {
 
 struct Call<'a> {
     participant: &'a rustdds::DomainParticipant,
+    marker: Option<&'a Mutex<crate::RawCdrWriter>>,
     request: RpcRequest,
     gate: &'a FenceGate,
     tx: RpcResponseSender,
@@ -249,18 +277,47 @@ impl Call<'_> {
                 // writer also withdraws its keyed history from late readers.
                 let mut slot = slot.try_lock().map_err(|_| Code::Busy)?;
                 if slot.is_none() {
-                    let writer = self.writer(
-                        format!("rt{}", t.name),
-                        dds_type_name(&t.type_name).ok_or(Code::TypeMismatch)?,
-                    )?;
-                    wait_match(&writer, deadline)?;
-                    *slot = Some(Box::new(writer));
+                    // The catalog profile already includes configured topic
+                    // overrides. Use the same effective policy for injection.
+                    let (durability, reliability, depth) = crate::parse_qos_profile(&t.qos_profile);
+                    let qos = remote_topic_qos(durability, reliability, depth);
+                    let topic = self
+                        .participant
+                        .create_topic(
+                            format!("rt{}", t.name),
+                            dds_type_name(&t.type_name).ok_or(Code::TypeMismatch)?,
+                            &qos,
+                            rustdds::TopicKind::NoKey,
+                        )
+                        .map_err(dds_error)?;
+                    let writer = self
+                        .participant
+                        .create_publisher(&topic_qos())
+                        .map_err(dds_error)?
+                        .create_datawriter_no_key::<Vec<u8>, RpcCdr>(&topic, Some(qos))
+                        .map_err(dds_error)?;
+                    if let Some(marker) = self.marker {
+                        marker
+                            .lock()
+                            .map_err(dds_error)?
+                            .write(crate::writer_guid_bytes(writer.guid()), None)
+                            .map_err(dds_error)?;
+                    }
+                    *slot = Some(Box::new(Publication { writer, matched: 0 }));
                 }
-                let writer = slot.as_ref().ok_or(Code::Timeout)?;
-                self.write(writer, frame.payload.clone())?;
-                if !writer
-                    .wait_for_acknowledgments(MAX_DDS_RPC_WAIT)
+                let publication = slot.as_mut().ok_or(Code::Timeout)?;
+                while !publication.connected() {
+                    if Instant::now() >= deadline {
+                        return Err(Code::Timeout);
+                    }
+                    std::thread::park_timeout(Duration::from_millis(2));
+                }
+                self.write(&publication.writer, frame.payload.clone())?;
+                if !publication
+                    .writer
+                    .wait_for_acknowledgments(deadline.saturating_duration_since(Instant::now()))
                     .map_err(dds_error)?
+                    || !publication.connected()
                 {
                     return Err(Code::Timeout);
                 }
@@ -325,32 +382,72 @@ impl Call<'_> {
         let goal_id = self.write(&send.writer, goal)?;
         // An early reset must not race ahead of SendGoal on the other DDS
         // writer. Await acceptance first, then cancel even if the socket is gone.
+        let cancel_goal = |service: &mut Service| -> Result<bool, Code> {
+            let id = service
+                .writer
+                .write_with_options(
+                    action_cancel_request(&uuid),
+                    rustdds::WriteOptions::default(),
+                )
+                .map_err(dds_error)?;
+            let reply = response(&mut service.reader, id, Instant::now() + MAX_DDS_RPC_WAIT)?;
+            // CancelGoal_Response is int8 return_code, alignment, then
+            // sequence<GoalInfo>. A zero code alone need not cancel our UUID.
+            let count = u32::from_le_bytes(
+                reply
+                    .get(8..12)
+                    .ok_or(Code::Malformed)?
+                    .try_into()
+                    .map_err(dds_error)?,
+            ) as usize;
+            let list = reply.get(12..).ok_or(Code::Malformed)?;
+            if count != list.len() / 24 || !list.len().is_multiple_of(24) {
+                return Err(Code::Malformed);
+            }
+            Ok(reply[4] == 0
+                && list
+                    .as_chunks::<24>()
+                    .0
+                    .iter()
+                    .any(|goal| goal[..16] == uuid))
+        };
+        let mut cancellation_sent = false;
         let mut run = || -> Result<Vec<u8>, Code> {
             let answer = response(&mut send.reader, goal_id, Instant::now() + MAX_DDS_RPC_WAIT)?;
             if answer.get(4) != Some(&1) {
                 return Err(Code::Rejected);
             }
-            if stopped() {
-                return Err(Code::Cancelled);
-            }
             let accepted = self.frame(RpcKind::ActionAccepted, &action.result_hash, vec![])?;
-            self.tx
-                .blocking_send(accepted)
-                .map_err(|_| Code::Cancelled)?;
+            let _ = self.tx.blocking_send(accepted);
             let id = result
                 .writer
                 .write_with_options(action_uuid_request(&uuid), rustdds::WriteOptions::default())
                 .map_err(dds_error)?;
             let deadline = Instant::now() + MAX_DDS_ACTION_WAIT;
             while Instant::now() < deadline {
-                if stopped() {
-                    return Err(Code::Cancelled);
+                if !cancellation_sent && (stopped() || self.tx.is_closed()) {
+                    cancellation_sent = true;
+                    let code = match cancel_goal(&mut cancel) {
+                        Ok(true) => Code::Ok,
+                        Ok(false) => Code::Rejected,
+                        Err(e) => e,
+                    };
+                    let ack = RpcFrame::status_with_hash(
+                        RpcKind::ActionCancel,
+                        action.goal_hash.clone(),
+                        self.request.frame.fence.clone(),
+                        RpcStatus::error(code, status_message(code), Some(self.gate.snapshot())),
+                    );
+                    let _ = self.tx.blocking_send(ack);
+                    // DDS acceptance of cancellation is not a terminal status.
+                    // Preserve the actual outcome even on a lost cancellation race.
                 }
                 if let Some(sample) = feedback.take_next_sample().map_err(dds_error)?
+                    && !self.tx.is_closed()
                     && let Some(data) = action_feedback_for_uuid(&sample.into_value(), &uuid)
                 {
                     let f = self.frame(RpcKind::ActionFeedback, &action.feedback_hash, data)?;
-                    self.tx.blocking_send(f).map_err(|_| Code::Cancelled)?;
+                    let _ = self.tx.blocking_send(f);
                 }
                 if let Some(sample) = result.reader.take_next_sample().map_err(dds_error)?
                     && sample.sample_info().related_sample_identity() == Some(id)
@@ -365,34 +462,27 @@ impl Call<'_> {
             Ok(data) => data,
             Err(Code::Rejected) => return Err(Code::Rejected),
             Err(reason) => {
-                // Cancellation is a safety operation. It must remain possible
-                // after lease loss, and its writer must outlive delivery.
-                let id = cancel
-                    .writer
-                    .write_with_options(
-                        action_cancel_request(&uuid),
-                        rustdds::WriteOptions::default(),
-                    )
-                    .map_err(dds_error)?;
-                let reply = response(&mut cancel.reader, id, Instant::now() + MAX_DDS_RPC_WAIT)?;
-                if reply.get(4) != Some(&0) {
-                    return Err(Code::Rejected);
+                if !cancellation_sent {
+                    cancel_goal(&mut cancel)?;
                 }
                 return Err(reason);
             }
         };
         let value: serde_json::Value =
             serde_json::from_str(&codec.full.decode(&data)).map_err(dds_error)?;
-        match value["status"].as_i64() {
-            Some(4) => {}
-            Some(5) => return Err(Code::Cancelled),
-            Some(6) => return Err(Code::Aborted),
+        let outcome = match value["status"].as_i64() {
+            Some(4) => None,
+            Some(5) => Some(Code::Cancelled),
+            Some(6) => Some(Code::Aborted),
             _ => return Err(Code::Malformed),
-        }
+        };
         let payload = codec.result.encode(&value["result"].to_string());
         if payload.is_empty() {
             return Err(Code::Malformed);
         }
-        self.frame(RpcKind::ActionResult, &action.result_hash, payload)
+        let mut frame = self.frame(RpcKind::ActionResult, &action.result_hash, payload)?;
+        frame.status = outcome
+            .map(|code| RpcStatus::error(code, status_message(code), Some(self.gate.snapshot())));
+        Ok(frame)
     }
 }

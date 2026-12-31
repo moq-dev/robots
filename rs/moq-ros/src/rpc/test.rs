@@ -45,6 +45,7 @@ struct Peer {
     remote: moq_net::origin::Consumer,
     _connection: moq_tokio::Connection,
     _session: moq_net::Session,
+    relay: origin::Producer,
 }
 async fn connect(server: &mut moq_tokio::Listener, relay: &moq_net::origin::Producer) -> Peer {
     let url: url::Url = format!("tcp://{}", server.tcp_local_addr().unwrap())
@@ -75,6 +76,7 @@ async fn connect(server: &mut moq_tokio::Listener, relay: &moq_net::origin::Prod
         remote,
         _connection: connection.unwrap(),
         _session: session,
+        relay: relay.clone(),
     }
 }
 
@@ -97,7 +99,10 @@ async fn peers() -> (Peer, Peer, moq_tokio::Listener) {
 
 #[tokio::test]
 async fn relay_service_and_action_round_trip() {
-    let (robot, client, _server) = peers().await;
+    let (robot, client, mut relay) = peers().await;
+    let other = connect(&mut relay, &robot.relay).await;
+    let other_transport =
+        MoqSocketTransport::new(other.local, other.remote, "team/operator").unwrap();
     let srv = service_track_path("", "/reset").unwrap();
     let act = action_track_path("", "/rotate").unwrap();
     let mut server = RpcServer::new(
@@ -114,8 +119,9 @@ async fn relay_service_and_action_round_trip() {
                 return send(RpcKind::ServiceResponse, req.frame.payload[0]);
             }
             send(RpcKind::ActionAccepted, 0)?;
-            send(RpcKind::ActionFeedback, 1)?;
-            send(RpcKind::ActionFeedback, 2)?;
+            for sequence in 0..4100 {
+                send(RpcKind::ActionFeedback, sequence as u8)?;
+            }
             send(RpcKind::ActionResult, 3)
         }),
     )
@@ -130,21 +136,28 @@ async fn relay_service_and_action_round_trip() {
     let second = transport
         .dial(&srv, frame(RpcKind::ServiceRequest, 8))
         .unwrap();
-    let (a, b) = tokio::join!(first.single(), second.single());
+    let third = other_transport
+        .dial(&srv, frame(RpcKind::ServiceRequest, 9))
+        .unwrap();
+    let (a, b, c) = tokio::join!(first.single(), second.single(), third.single());
+    assert_eq!(c.unwrap(), frame(RpcKind::ServiceResponse, 9));
     assert_eq!(a.unwrap(), frame(RpcKind::ServiceResponse, 7));
     assert_eq!(b.unwrap(), frame(RpcKind::ServiceResponse, 8));
     let mut call = transport.dial(&act, frame(RpcKind::ActionGoal, 1)).unwrap();
-    for (i, kind) in [
-        RpcKind::ActionAccepted,
-        RpcKind::ActionFeedback,
-        RpcKind::ActionFeedback,
-        RpcKind::ActionResult,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(call.next().await.unwrap(), Some(frame(kind, i as u8)));
+    assert_eq!(
+        call.next().await.unwrap(),
+        Some(frame(RpcKind::ActionAccepted, 0))
+    );
+    for i in 0..4100 {
+        assert_eq!(
+            call.next().await.unwrap(),
+            Some(frame(RpcKind::ActionFeedback, i as u8))
+        );
     }
+    assert_eq!(
+        call.next().await.unwrap(),
+        Some(frame(RpcKind::ActionResult, 3))
+    );
     assert_eq!(call.next().await.unwrap(), None);
     assert_eq!(call.next().await.unwrap(), None);
 }
@@ -202,7 +215,7 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
     let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
     let node_task = accept_and_check_cancellation(&node, &action);
     let client_task = async {
-        for i in 0..4 {
+        for i in 0..5 {
             gate.update(lease());
             let mut goal = frame(RpcKind::ActionGoal, i);
             goal.payload = vec![0, 1, 0, 0, i];
@@ -210,7 +223,7 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
             let accepted = call.next().await.unwrap().unwrap();
             assert_eq!(accepted.kind, RpcKind::ActionAccepted, "{accepted:?}");
             match i {
-                0 => call.cancel(),
+                0 | 4 => call.cancel(),
                 1 => {
                     drop(call);
                     continue;
@@ -226,8 +239,29 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
                     ..lease()
                 }),
             }
-            let status = call.single().await.unwrap().status.unwrap();
-            assert_eq!(status.code, RpcStatusCode::Cancelled, "goal {i}");
+            let ack = call.next().await.unwrap().unwrap();
+            assert_eq!(ack.kind, RpcKind::ActionCancel);
+            assert_eq!(
+                ack.status.unwrap().code,
+                if i == 4 {
+                    RpcStatusCode::Rejected
+                } else {
+                    RpcStatusCode::Ok
+                }
+            );
+            let result = call.single().await.unwrap();
+            assert_eq!(result.kind, RpcKind::ActionResult);
+            assert_eq!(result.payload, [0, 1, 0, 0, 42]);
+            let status = result.status.unwrap();
+            assert_eq!(
+                status.code,
+                if i == 4 {
+                    RpcStatusCode::Aborted
+                } else {
+                    RpcStatusCode::Cancelled
+                },
+                "goal {i}"
+            );
             assert_eq!(status.lease, Some(gate.snapshot()));
         }
     };
@@ -377,7 +411,7 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
     };
     let dds = open_rtps_participant(&config).unwrap();
     let listener = open_rtps_participant(&config).unwrap();
-    let qos = crate::remote_topic_qos(Some("volatile"), Some("reliable"), Some(8));
+    let qos = crate::remote_topic_qos(Some("transient_local"), Some("reliable"), Some(8));
     let topic_name = format!("/rpc_test_lamp_{}", std::process::id());
     let topic = listener
         .create_topic(
@@ -395,7 +429,7 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
         name: topic_name,
         type_name: "std_msgs/msg/Bool".into(),
         type_hash: HASH.into(),
-        qos_profile: "reliable".into(),
+        qos_profile: "reliable|transient_local|8".into(),
         publishable: false,
     };
     let service = CatalogService {
@@ -465,4 +499,38 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
         vec![0, 1, 0, 0, 1, 0, 0, 0]
     );
     assert!(reader.take_next_sample().unwrap().is_none());
+}
+
+#[test]
+fn oversized_rpc_catalog_preserves_ordinary_topics() {
+    use moq_ros_dds::{CatalogDocument, CatalogService, CatalogTopic, SchemaCatalog};
+    let mut document = CatalogDocument {
+        version: 1,
+        types: vec![],
+        topics: vec![CatalogTopic {
+            name: "/lamp".into(),
+            type_name: "std_msgs/msg/Bool".into(),
+            type_hash: HASH.into(),
+            publishable: false,
+            qos_profile: "reliable".into(),
+        }],
+        services: vec![
+            CatalogService {
+                name: "/parameter".into(),
+                request_type: "rcl_interfaces/srv/SetParameters_Request".into(),
+                response_type: "rcl_interfaces/srv/SetParameters_Response".into(),
+                request_hash: HASH.into(),
+                response_hash: HASH.into()
+            };
+            4096
+        ],
+        actions: vec![],
+        cameras: vec![],
+        qos_profiles: vec![],
+    };
+    assert!(document.to_json_bytes().is_err());
+    crate::fit_rpc_catalog(&mut document, &SchemaCatalog::new()).unwrap();
+    assert!(document.services.is_empty());
+    assert_eq!(document.topics.len(), 1);
+    document.to_json_bytes().unwrap();
 }
