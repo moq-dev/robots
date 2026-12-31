@@ -1,0 +1,468 @@
+use super::*;
+use std::time::Duration;
+use tokio::time::timeout;
+
+const HASH: &str = "RIHS01_0000000000000000000000000000000000000000000000000000000000000000";
+
+fn lease() -> LeaseSnapshot {
+    LeaseSnapshot {
+        broadcast_identity: "robot-1".into(),
+        lease_epoch: 7,
+        owner: 0,
+        rank: 0,
+        estop_rank: 0,
+        changed_at: 100,
+        ttl_ms: 500,
+        estop: false,
+    }
+}
+fn frame(kind: RpcKind, value: u8) -> RpcFrame {
+    RpcFrame::new(
+        kind,
+        HASH,
+        CausalFence::new("robot-1", 7).unwrap(),
+        vec![value],
+    )
+    .unwrap()
+}
+
+#[test]
+fn framing_rejects_every_truncation_and_oversize_length() {
+    let value = frame(RpcKind::ServiceRequest, 42);
+    let mut bytes = value.encode().unwrap();
+    assert_eq!(RpcFrame::decode(&bytes).unwrap(), value);
+    for i in 0..bytes.len() {
+        assert!(RpcFrame::decode(&bytes[..i]).is_err());
+    }
+    bytes[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(RpcFrame::decode(&bytes), Err(RpcError::TooLarge));
+}
+
+// Two independent clients connected over loopback TCP/qmux to a shared relay
+// origin. Their outgoing origins cannot resolve their own incoming paths.
+struct Peer {
+    local: moq_net::origin::Producer,
+    remote: moq_net::origin::Consumer,
+    _connection: moq_tokio::Connection,
+    _session: moq_net::Session,
+}
+async fn connect(server: &mut moq_tokio::Listener, relay: &moq_net::origin::Producer) -> Peer {
+    let url: url::Url = format!("tcp://{}", server.tcp_local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let local = moq_tokio::origin::spawn();
+    let incoming = moq_tokio::origin::spawn();
+    let remote = incoming.consume();
+    let client = moq_tokio::connect::Config::default()
+        .init(Default::default())
+        .unwrap()
+        .with_publisher(local.consume().with_hidden(true))
+        .with_subscriber(incoming);
+    let accept = async {
+        server
+            .accept()
+            .await
+            .unwrap()
+            .with_publisher(relay)
+            .with_subscriber(relay.clone())
+            .ok()
+            .await
+            .unwrap()
+    };
+    let (session, connection) = tokio::join!(accept, client.connect(url));
+    Peer {
+        local,
+        remote,
+        _connection: connection.unwrap(),
+        _session: session,
+    }
+}
+
+async fn peers() -> (Peer, Peer, moq_tokio::Listener) {
+    let mut listen = moq_tokio::listen::Config::default();
+    listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+    let mut server = listen
+        .init(Default::default())
+        .unwrap()
+        .listen()
+        .await
+        .unwrap();
+    let mut config = moq_net::origin::Config::default();
+    config.proxy = true;
+    let relay = moq_tokio::origin::spawn_config(config);
+    let robot = connect(&mut server, &relay).await;
+    let client = connect(&mut server, &relay).await;
+    (robot, client, server)
+}
+
+#[tokio::test]
+async fn relay_service_and_action_round_trip() {
+    let (robot, client, _server) = peers().await;
+    let srv = service_track_path("", "/reset").unwrap();
+    let act = action_track_path("", "/rotate").unwrap();
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        FenceGate::new(lease()),
+        Arc::new(|req, tx, _| {
+            assert_eq!(req.operator_id, "team/operator");
+            let send = |kind, value| {
+                tx.blocking_send(frame(kind, value))
+                    .map_err(|_| RpcError::Closed)
+            };
+            if req.frame.kind == RpcKind::ServiceRequest {
+                return send(RpcKind::ServiceResponse, req.frame.payload[0]);
+            }
+            send(RpcKind::ActionAccepted, 0)?;
+            send(RpcKind::ActionFeedback, 1)?;
+            send(RpcKind::ActionFeedback, 2)?;
+            send(RpcKind::ActionResult, 3)
+        }),
+    )
+    .unwrap();
+    server
+        .update(BTreeSet::from([srv.clone(), act.clone()]))
+        .unwrap();
+    let transport = MoqSocketTransport::new(client.local, client.remote, "team/operator").unwrap();
+    let first = transport
+        .dial(&srv, frame(RpcKind::ServiceRequest, 7))
+        .unwrap();
+    let second = transport
+        .dial(&srv, frame(RpcKind::ServiceRequest, 8))
+        .unwrap();
+    let (a, b) = tokio::join!(first.single(), second.single());
+    assert_eq!(a.unwrap(), frame(RpcKind::ServiceResponse, 7));
+    assert_eq!(b.unwrap(), frame(RpcKind::ServiceResponse, 8));
+    let mut call = transport.dial(&act, frame(RpcKind::ActionGoal, 1)).unwrap();
+    for (i, kind) in [
+        RpcKind::ActionAccepted,
+        RpcKind::ActionFeedback,
+        RpcKind::ActionFeedback,
+        RpcKind::ActionResult,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(call.next().await.unwrap(), Some(frame(kind, i as u8)));
+    }
+    assert_eq!(call.next().await.unwrap(), None);
+    assert_eq!(call.next().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn relay_action_cancel_disconnect_estop_and_takeover() {
+    use crate::rpc::{dispatch::Dispatch, proxy::test::accept_and_check_cancellation};
+    use moq_ros_dds::{CatalogAction, CatalogType, DdsConfig, open_rtps_participant};
+    let (robot, client, _server) = peers().await;
+    let config = DdsConfig {
+        domain_id: 96,
+        localhost_only: true,
+        ..Default::default()
+    };
+    let dds = open_rtps_participant(&config).unwrap();
+    let node = open_rtps_participant(&config).unwrap();
+    let action = CatalogAction {
+        name: format!("/rotate_{}", std::process::id()),
+        goal_type: "demo/action/Rotate_Goal".into(),
+        result_type: "demo/action/Rotate_Result".into(),
+        feedback_type: "demo/action/Rotate_Feedback".into(),
+        goal_hash: HASH.into(),
+        result_hash: HASH.into(),
+        feedback_hash: HASH.into(),
+    };
+    let result = CatalogType {
+        type_name: action.result_type.clone(),
+        type_hash: HASH.into(),
+        definition: serde_json::from_str(
+            &moq_ros_dds::ros_schema::canonical_json_with_references_text(
+                &action.result_type,
+                "uint8 value\n",
+                "",
+            ),
+        )
+        .unwrap(),
+    };
+    let act = action_track_path("", &action.name).unwrap();
+    let gate = FenceGate::new(lease());
+    let dispatch = Dispatch::default();
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        gate.clone(),
+        dispatch.handler(dds, gate.clone()),
+    )
+    .unwrap();
+    server
+        .update(
+            dispatch
+                .replace(&[], std::slice::from_ref(&action), &[], &[result])
+                .unwrap(),
+        )
+        .unwrap();
+    let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
+    let node_task = accept_and_check_cancellation(&node, &action);
+    let client_task = async {
+        for i in 0..4 {
+            gate.update(lease());
+            let mut goal = frame(RpcKind::ActionGoal, i);
+            goal.payload = vec![0, 1, 0, 0, i];
+            let mut call = transport.dial(&act, goal).unwrap();
+            let accepted = call.next().await.unwrap().unwrap();
+            assert_eq!(accepted.kind, RpcKind::ActionAccepted, "{accepted:?}");
+            match i {
+                0 => call.cancel(),
+                1 => {
+                    drop(call);
+                    continue;
+                }
+                2 => gate.update(LeaseSnapshot {
+                    estop: true,
+                    ..lease()
+                }),
+                _ => gate.update(LeaseSnapshot {
+                    owner: moq_ros_dds::operator_key("human"),
+                    rank: 3,
+                    lease_epoch: 8,
+                    ..lease()
+                }),
+            }
+            let status = call.single().await.unwrap().status.unwrap();
+            assert_eq!(status.code, RpcStatusCode::Cancelled, "goal {i}");
+            assert_eq!(status.lease, Some(gate.snapshot()));
+        }
+    };
+    timeout(Duration::from_secs(30), async {
+        let (_server, ()) = tokio::join!(node_task, client_task);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn admissions_reject_duplicates_stale_sessions_rollbacks_and_overflow() {
+    let inc = "0123456789abcdef";
+    let track = |t: u64, n: usize| format!("ros-rpc/pilot/robot/{inc}/{t:x}-{n:032x}");
+    let mut set = Admissions::default();
+    let t = 1000;
+    for i in 0..MAX_RPC_ACCEPTED_INCARNATIONS {
+        assert_eq!(set.admit(&track(t, i), inc, t), Ok("pilot"));
+    }
+    assert_eq!(set.admit(&track(t, 0), inc, t), Err(RpcError::Replay));
+    assert_eq!(
+        set.admit(&track(t, usize::MAX), inc, t),
+        Err(RpcError::Busy)
+    );
+    let later = t + DIAL_AGE + 1;
+    assert_eq!(set.admit(&track(t, 0), inc, later), Err(RpcError::Replay));
+    assert_eq!(set.admit(&track(later, 0), inc, later), Ok("pilot"));
+    assert_eq!(set.admit(&track(t, 0), inc, t), Err(RpcError::Replay));
+    assert_eq!(
+        set.admit(&track(later, 1), "1111111111111111", later),
+        Err(RpcError::Replay)
+    );
+}
+
+#[tokio::test]
+async fn relay_rejects_old_incarnation_and_replayed_track_before_callback() {
+    let (robot, client, _relay) = peers().await;
+    let path = service_track_path("", "/reset").unwrap();
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        FenceGate::new(lease()),
+        Arc::new(|_, _, _| panic!("stale dial reached dispatch")),
+    )
+    .unwrap();
+    server.update(BTreeSet::from([path.clone()])).unwrap();
+    let inc = &server.shared.incarnation;
+    let scope = client
+        .remote
+        .scope(format!("{path}/.server/robot"), &Prefixes::all())
+        .unwrap();
+    let mut announcements = scope.announced();
+    assert!(matches!(
+        announcements.next().await,
+        Some(announce::Event::Present(_))
+    ));
+    let remote = scope.request(inc.as_str(), None).await.unwrap();
+    let replay = name("pilot", inc).unwrap();
+    server
+        .shared
+        .admissions
+        .lock()
+        .unwrap()
+        .admit(&replay, inc, now())
+        .unwrap();
+    for track in [name("pilot", "obsolete").unwrap(), replay] {
+        let result = timeout(Duration::from_secs(5), Reader::subscribe(&remote, &track))
+            .await
+            .unwrap();
+        assert!(result.is_err());
+    }
+}
+
+#[tokio::test]
+async fn relay_all_endpoints_enforce_the_verified_operator_and_fresh_fence() {
+    let (robot, client, _relay) = peers().await;
+    let gate = FenceGate::new(lease());
+    let endpoints = [
+        (
+            service_track_path("", "/reset").unwrap(),
+            RpcKind::ServiceRequest,
+        ),
+        (
+            action_track_path("", "/rotate").unwrap(),
+            RpcKind::ActionGoal,
+        ),
+        (
+            publish_track_path("", "/lamp").unwrap(),
+            RpcKind::TopicPublish,
+        ),
+    ];
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        gate.clone(),
+        Arc::new(|_, _, _| panic!("invalid fence reached dispatch")),
+    )
+    .unwrap();
+    server
+        .update(endpoints.iter().map(|(p, _)| p.clone()).collect())
+        .unwrap();
+    let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
+    for (path, kind) in endpoints {
+        for code in [
+            RpcStatusCode::MissingFence,
+            RpcStatusCode::StaleFence,
+            RpcStatusCode::RobotRestarted,
+            RpcStatusCode::EstopActive,
+            RpcStatusCode::LeaseHeld,
+        ] {
+            let mut current = lease();
+            let mut request = frame(kind, 1);
+            match code {
+                RpcStatusCode::MissingFence => request.fence.expected_broadcast_identity.clear(),
+                RpcStatusCode::StaleFence => current.lease_epoch += 1,
+                RpcStatusCode::RobotRestarted => current.broadcast_identity = "robot-2".into(),
+                RpcStatusCode::EstopActive => current.estop = true,
+                RpcStatusCode::LeaseHeld => current.owner = moq_ros_dds::operator_key("other"),
+                _ => unreachable!(),
+            }
+            gate.update(current.clone());
+            let status = transport
+                .dial(&path, request)
+                .unwrap()
+                .single()
+                .await
+                .unwrap()
+                .status
+                .unwrap();
+            assert_eq!(status.code, code);
+            assert_eq!(status.lease, Some(current));
+        }
+    }
+}
+
+#[tokio::test]
+async fn relay_to_rustdds_publish_policy_and_service_errors() {
+    use crate::rpc::dispatch::Dispatch;
+    use moq_ros_dds::{
+        CatalogService, CatalogTopic, DdsConfig, open_rtps_participant, rpc::RpcCdr,
+    };
+    let (robot, client, _relay) = peers().await;
+    let config = DdsConfig {
+        domain_id: 97,
+        localhost_only: true,
+        ..Default::default()
+    };
+    let dds = open_rtps_participant(&config).unwrap();
+    let listener = open_rtps_participant(&config).unwrap();
+    let qos = crate::remote_topic_qos(Some("volatile"), Some("reliable"), Some(8));
+    let topic_name = format!("/rpc_test_lamp_{}", std::process::id());
+    let topic = listener
+        .create_topic(
+            format!("rt{topic_name}"),
+            "std_msgs::msg::dds_::Bool_".into(),
+            &qos,
+            rustdds::TopicKind::NoKey,
+        )
+        .unwrap();
+    let subscriber = listener.create_subscriber(&qos).unwrap();
+    let mut reader = subscriber
+        .create_datareader_no_key::<Vec<u8>, RpcCdr>(&topic, Some(qos.clone()))
+        .unwrap();
+    let mut lamp = CatalogTopic {
+        name: topic_name,
+        type_name: "std_msgs/msg/Bool".into(),
+        type_hash: HASH.into(),
+        qos_profile: "reliable".into(),
+        publishable: false,
+    };
+    let service = CatalogService {
+        name: "/rpc_no_server".into(),
+        request_type: "std_srvs/srv/Empty_Request".into(),
+        response_type: "std_srvs/srv/Empty_Response".into(),
+        request_hash: HASH.into(),
+        response_hash: HASH.into(),
+    };
+    let missing = service_track_path("", "/removed").unwrap();
+    let unavailable = service_track_path("", &service.name).unwrap();
+    let path = publish_track_path("", &lamp.name).unwrap();
+    let gate = FenceGate::new(LeaseSnapshot {
+        owner: moq_ros_dds::operator_key("pilot"),
+        ..lease()
+    });
+    let dispatch = Dispatch::default();
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        gate.clone(),
+        dispatch.handler(dds, gate),
+    )
+    .unwrap();
+    let mut paths = dispatch
+        .replace(
+            std::slice::from_ref(&service),
+            &[],
+            std::slice::from_ref(&lamp),
+            &[],
+        )
+        .unwrap();
+    // A dial admitted before discovery withdrew this name must fail closed.
+    paths.insert(missing.clone());
+    server.update(paths).unwrap();
+    let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
+    let status = |path: &str, kind| {
+        let mut request = frame(kind, 1);
+        request.payload = vec![0, 1, 0, 0, 1];
+        let call = transport.dial(path, request).unwrap();
+        async move { call.single().await.unwrap().status.unwrap().code }
+    };
+    assert_eq!(
+        status(&missing, RpcKind::ServiceRequest).await,
+        RpcStatusCode::UnknownService
+    );
+    let pending = status(&unavailable, RpcKind::ServiceRequest);
+    assert_eq!(
+        status(&path, RpcKind::TopicPublish).await,
+        RpcStatusCode::TopicNotPublishable
+    );
+    assert!(reader.take_next_sample().unwrap().is_none());
+    lamp.publishable = true;
+    dispatch.replace(&[service], &[], &[lamp], &[]).unwrap();
+    assert_eq!(
+        status(&path, RpcKind::TopicPublish).await,
+        RpcStatusCode::Ok
+    );
+    assert_eq!(
+        status(&unavailable, RpcKind::TopicPublish).await,
+        RpcStatusCode::TopicNotPublishable
+    );
+    assert_eq!(pending.await, RpcStatusCode::Timeout);
+    assert_eq!(
+        reader.take_next_sample().unwrap().unwrap().into_value(),
+        // RTPS rounds the one-byte boolean up to a four-byte boundary.
+        vec![0, 1, 0, 0, 1, 0, 0, 0]
+    );
+    assert!(reader.take_next_sample().unwrap().is_none());
+}

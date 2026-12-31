@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod dds;
 pub mod discovery;
 pub mod relay;
+pub mod rpc;
 pub mod schema;
 pub mod wire;
 
@@ -38,3 +39,5 @@ pub use relay::{
 pub use schema::{SchemaCatalog, SchemaEntry, SchemaError};
 
 pub mod catalog;
+
+pub use bridge::operator_key;

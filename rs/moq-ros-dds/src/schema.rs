@@ -310,10 +310,6 @@ impl SchemaCatalog {
 
     /// Materialize request/response and action wrapper message definitions for
     /// catalog clients that do not have a ROS installation available.
-    pub fn catalog_rpc_types(&self) -> Result<Vec<CatalogType>, SchemaError> {
-        self.catalog_rpc_types_for(&[])
-    }
-
     pub fn catalog_rpc_types_for(&self, roots: &[String]) -> Result<Vec<CatalogType>, SchemaError> {
         let definitions = self
             .entries
