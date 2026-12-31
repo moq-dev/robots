@@ -12,7 +12,7 @@ fn append_number(out: &mut String, value: &str) -> bool { out.try_push_str(value
 
 fn bounded_digest(text: &str) -> Option<[u8; 32]> {
     if text.len() > MAX_HASH_BYTES { return None; }
-    Some(sha256::sha256(text.as_bytes().to_vec()))
+    Some(sha256::sha256_borrowed(text.as_bytes()))
 }
 
 /// Append a JSON string. The caller has a bounded reserve and receives false on OOM.
@@ -68,25 +68,47 @@ fn has_reference_name(name: &str, references: &Vec<Message>) -> bool {
     false
 }
 
+fn fields_reach(message: &Message, target: &str) -> bool {
+    for field in message.fields.iter() { if field.ty.nested_type_name == target { return true; } }
+    false
+}
+
+fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Message>) -> bool {
+    if fields_reach(start, target) { return true; }
+    if fields_reach(start, &root.type_name) && fields_reach(root, target) { return true; }
+    for first in references.iter() {
+        if fields_reach(start, &first.type_name) {
+            if fields_reach(first, target) { return true; }
+            for second in references.iter() {
+                if fields_reach(first, &second.type_name) {
+                    if fields_reach(second, target) { return true; }
+                    for third in references.iter() {
+                        if fields_reach(second, &third.type_name) {
+                            if fields_reach(third, target) { return true; }
+                            for fourth in references.iter() {
+                                if fields_reach(third, &fourth.type_name) && fields_reach(fourth, target) { return true; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool {
     for field in message.fields.iter() {
         if !field.ty.nested_type_name.is_empty() && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
     }
     for reference in references.iter() {
         for field in reference.fields.iter() {
-            if !field.ty.nested_type_name.is_empty() && field.ty.nested_type_name == reference.type_name { return false; }
-            if !field.ty.nested_type_name.is_empty() && !has_reference_name(&field.ty.nested_type_name, references) && field.ty.nested_type_name != message.type_name { return false; }
-            for other in references.iter() {
-                if other.type_name == reference.type_name { continue; }
-                if field.ty.nested_type_name == other.type_name {
-                    for reverse in other.fields.iter() {
-                        if reverse.ty.nested_type_name == reference.type_name { return false; }
-                    }
-                }
-            }
+            if !field.ty.nested_type_name.is_empty() && field.ty.nested_type_name != message.type_name && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
         }
+        if reachable(reference, &reference.type_name, message, references) { return false; }
+        if !reachable(message, &reference.type_name, message, references) { return false; }
     }
-    true
+    !reachable(message, &message.type_name, message, references)
 }
 
 fn append_description(message: &Message, out: &mut String) -> bool {
@@ -141,6 +163,23 @@ pub fn hash_with_references(message: &Message, references: &Vec<Message>) -> Str
     if !append(&mut result, "RIHS01_") { return result; }
     for byte in digest { if result.try_push(nibble(byte >> 4)).is_err() || result.try_push(nibble(byte & 15)).is_err() { return String::new(); } }
     result
+}
+
+fn insert_sorted_message(messages: &mut Vec<Message>, message: Message) -> bool {
+    let mut index = 0usize;
+    for current in messages.iter() {
+        if message.type_name.as_str() < current.type_name.as_str() { break; }
+        index = match index.checked_add(1) { Some(value) => value, None => return false };
+    }
+    if index > messages.len() { return false; }
+    messages.insert(index, message);
+    true
+}
+
+pub fn hash_with_owned_references(message: &Message, references: Vec<Message>) -> String {
+    let mut sorted = Vec::new();
+    for reference in references { if !insert_sorted_message(&mut sorted, reference) { return String::new(); } }
+    hash_with_references(message, &sorted)
 }
 
 /// Parse a root definition and newline-delimited reference definitions. Each

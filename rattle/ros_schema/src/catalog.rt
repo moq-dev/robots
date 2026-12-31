@@ -67,30 +67,61 @@ fn json_type(ty: &crate::ast::FieldType) -> &'static str {
     }
 }
 
+fn has_reference_name(name: &str, references: &Vec<Message>) -> bool {
+    for reference in references.iter() { if reference.type_name == name { return true; } }
+    false
+}
+
+fn append_schema_atom(ty: &crate::ast::FieldType, references: &Vec<Message>, out: &mut String) -> bool {
+    if !ty.nested_type_name.is_empty() {
+        if !has_reference_name(&ty.nested_type_name, references) { return false; }
+        let mut reference = String::new();
+        if reference.try_push_str("#/$defs/").is_err() || reference.try_push_str(&ty.nested_type_name).is_err() { return false; }
+        return append(out, "\"$ref\":") && json_escape(&reference, out);
+    }
+    append(out, "\"type\":\"") && append(out, json_type(ty)) && append(out, "\"")
+}
+
+fn append_schema_object_inner(message: &Message, references: &Vec<Message>, out: &mut String) -> bool {
+    if !append(out, "\"type\":\"object\",\"properties\":{") { return false; }
+    for (index, field) in message.fields.iter().enumerate() {
+        if index != 0 && !append(out, ",") { return false; }
+        if !json_escape(&field.name, out) || !append(out, ":{") { return false; }
+        if matches!(field.ty.shape, Shape::Array(_) | Shape::BoundedSequence(_) | Shape::Sequence) {
+            if !append(out, "\"type\":\"array\",\"items\":{") || !append_schema_atom(&field.ty, references, out) || !append(out, "}") { return false; }
+            match field.ty.shape {
+                Shape::Array(_) => if !append(out, ",\"minItems\":") || !append(out, &field.ty.capacity_text) || !append(out, ",\"maxItems\":") || !append(out, &field.ty.capacity_text) { return false; },
+                Shape::BoundedSequence(_) => if !append(out, ",\"minItems\":0,\"maxItems\":") || !append(out, &field.ty.capacity_text) { return false; },
+                Shape::Sequence | Shape::Scalar => {}
+            }
+        } else if !append_schema_atom(&field.ty, references, out) { return false; }
+        if !append(out, "}") { return false; }
+    }
+    append(out, "},\"additionalProperties\":false")
+}
+
+fn append_schema_object(message: &Message, references: &Vec<Message>, out: &mut String) -> bool {
+    append(out, "{") && append_schema_object_inner(message, references, out) && append(out, "}")
+}
+
 /// Generate a bounded Draft 2020-12 object schema from the canonical AST.
 pub fn json_schema(message: &Message) -> String {
+    let references = Vec::new();
+    json_schema_with_references(message, &references)
+}
+
+pub fn json_schema_with_references(message: &Message, references: &Vec<Message>) -> String {
     let mut out = String::new();
-    if !append(&mut out, "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":") || !json_escape(&message.type_name, &mut out) || !append(&mut out, ",\"type\":\"object\",\"properties\":{") { return String::new(); }
-    for (index, field) in message.fields.iter().enumerate() {
-        if index != 0 && !append(&mut out, ",") { return String::new(); }
-        if !json_escape(&field.name, &mut out) || !append(&mut out, ":{\"type\":\"") { return String::new(); }
-        if matches!(field.ty.shape, Shape::Array(_) | Shape::BoundedSequence(_) | Shape::Sequence) {
-            if !append(&mut out, "array\",\"items\":{\"type\":\"") || !append(&mut out, json_type(&field.ty)) || !append(&mut out, "\"}") { return String::new(); }
-            match field.ty.shape {
-                Shape::Array(_) => {
-                    if !append(&mut out, ",\"minItems\":") || !append(&mut out, &field.ty.capacity_text) || !append(&mut out, ",\"maxItems\":") || !append(&mut out, &field.ty.capacity_text) { return String::new(); }
-                }
-                Shape::BoundedSequence(_) => {
-                    if !append(&mut out, ",\"minItems\":0,\"maxItems\":") || !append(&mut out, &field.ty.capacity_text) { return String::new(); }
-                }
-                Shape::Sequence => {}
-                Shape::Scalar => {}
-            }
-        } else if !append(&mut out, json_type(&field.ty)) { return String::new(); }
-        if matches!(field.ty.shape, Shape::Scalar) && !append(&mut out, "\"") { return String::new(); }
+    if !append(&mut out, "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":") || !json_escape(&message.type_name, &mut out) || !append(&mut out, ",") || !append_schema_object_inner(message, references, &mut out) { return String::new(); }
+    if !references.is_empty() {
+        if !append(&mut out, ",\"$defs\":{") { return String::new(); }
+        for (index, reference) in references.iter().enumerate() {
+            if index != 0 && !append(&mut out, ",") { return String::new(); }
+            if !json_escape(&reference.type_name, &mut out) || !append(&mut out, ":") || !append_schema_object(reference, references, &mut out) { return String::new(); }
+        }
         if !append(&mut out, "}") { return String::new(); }
     }
-    if !append(&mut out, "},\"additionalProperties\":false}") { return String::new(); }
+    if !append(&mut out, "}") { return String::new(); }
     out
 }
 
@@ -112,6 +143,55 @@ fn parse_u32(value: &str) -> Option<u32> {
         result = result.checked_mul(10)?.checked_add((*byte - b'0') as u32)?;
     }
     Some(result)
+}
+
+fn hex_value(value: char) -> Option<u32> {
+    match value { '0'..='9' => Some((value as u32) - ('0' as u32)), 'a'..='f' => Some((value as u32) - ('a' as u32) + 10), 'A'..='F' => Some((value as u32) - ('A' as u32) + 10), _ => None }
+}
+
+fn json_unescape(value: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut unicode_digits = 0u8;
+    let mut unicode_value = 0u32;
+    for character in value.chars() {
+        if unicode_digits != 0 {
+            unicode_value = unicode_value.checked_mul(16)?.checked_add(hex_value(character)?)?;
+            unicode_digits -= 1;
+            if unicode_digits == 0 { out.try_push(char::from_u32(unicode_value)?) .ok()?; }
+        } else if escaped {
+            escaped = false;
+            match character { '"' => out.try_push('"').ok()?, '\\' => out.try_push('\\').ok()?, '/' => out.try_push('/').ok()?, 'b' => out.try_push('\u{8}').ok()?, 'f' => out.try_push('\u{c}').ok()?, 'n' => out.try_push('\n').ok()?, 'r' => out.try_push('\r').ok()?, 't' => out.try_push('\t').ok()?, 'u' => { unicode_digits = 4; unicode_value = 0; }, _ => return None }
+        } else if character == '\\' { escaped = true; }
+        else { out.try_push(character).ok()?; }
+    }
+    if escaped || unicode_digits != 0 { return None; }
+    Some(out)
+}
+
+fn split_json_strings(value: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    if value.is_empty() { return Some(out); }
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut need_value = true;
+    for character in value.chars() {
+        if quoted {
+            if escaped { current.try_push('\\').ok()?; current.try_push(character).ok()?; escaped = false; }
+            else if character == '\\' { escaped = true; }
+            else if character == '"' { out.try_push(json_unescape(&current)?).ok()?; current = String::new(); quoted = false; need_value = false; }
+            else { current.try_push(character).ok()?; }
+        } else if character == '"' {
+            if !need_value { return None; }
+            quoted = true;
+        } else if character == ',' {
+            if need_value { return None; }
+            need_value = true;
+        } else { return None; }
+    }
+    if quoted || need_value { return None; }
+    Some(out)
 }
 
 /// Split an array of JSON objects without treating object-looking text inside
@@ -215,7 +295,8 @@ pub fn decode(value: &str) -> Option<Catalog> {
             let (type_hash, definition) = item.split_once("\",\"definition\":")?;
             let definition = definition.strip_suffix('}')?;
             if type_name.is_empty() || type_hash.is_empty() || definition.is_empty() { return None; }
-            types.try_push(CatalogType { type_name: copy(type_name), type_hash: copy(type_hash), definition: copy(definition) }).ok()?;
+            if !definition.starts_with('{') || !definition.ends_with('}') { return None; }
+            types.try_push(CatalogType { type_name: json_unescape(type_name)?, type_hash: json_unescape(type_hash)?, definition: copy(definition) }).ok()?;
         }
     }
     let tail = tail.strip_suffix("]}")?;
@@ -230,7 +311,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
         let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
         let (type_hash, qos) = item.split_once("\",\"qos_profile\":\"")?;
         let qos = qos.strip_suffix("}").unwrap_or(qos).strip_suffix('"')?;
-        topics.try_push(CatalogTopic { name: copy(name), type_name: copy(type_name), type_hash: copy(type_hash), qos_profile: copy(qos) }).ok()?;
+        topics.try_push(CatalogTopic { name: json_unescape(name)?, type_name: json_unescape(type_name)?, type_hash: json_unescape(type_hash)?, qos_profile: json_unescape(qos)? }).ok()?;
     }
     let mut services = Vec::new();
     for item in split_objects(services_text)?.iter() {
@@ -240,7 +321,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
         let (response_type, item) = item.split_once("\",\"request_hash\":\"")?;
         let (request_hash, item) = item.split_once("\",\"response_hash\":\"")?;
         let response_hash = item.strip_suffix("}").unwrap_or(item).strip_suffix('"')?;
-        services.try_push(CatalogService { name: copy(name), request_type: copy(request_type), response_type: copy(response_type), request_hash: copy(request_hash), response_hash: copy(response_hash) }).ok()?;
+        services.try_push(CatalogService { name: json_unescape(name)?, request_type: json_unescape(request_type)?, response_type: json_unescape(response_type)?, request_hash: json_unescape(request_hash)?, response_hash: json_unescape(response_hash)? }).ok()?;
     }
     let mut actions = Vec::new();
     for item in split_objects(actions_text)?.iter() {
@@ -252,7 +333,7 @@ pub fn decode(value: &str) -> Option<Catalog> {
         let (goal_hash, item) = item.split_once("\",\"result_hash\":\"")?;
         let (result_hash, item) = item.split_once("\",\"feedback_hash\":\"")?;
         let feedback_hash = item.strip_suffix("}").unwrap_or(item).strip_suffix('"')?;
-        actions.try_push(CatalogAction { name: copy(name), goal_type: copy(goal_type), result_type: copy(result_type), feedback_type: copy(feedback_type), goal_hash: copy(goal_hash), result_hash: copy(result_hash), feedback_hash: copy(feedback_hash) }).ok()?;
+        actions.try_push(CatalogAction { name: json_unescape(name)?, goal_type: json_unescape(goal_type)?, result_type: json_unescape(result_type)?, feedback_type: json_unescape(feedback_type)?, goal_hash: json_unescape(goal_hash)?, result_hash: json_unescape(result_hash)?, feedback_hash: json_unescape(feedback_hash)? }).ok()?;
     }
     let mut cameras = Vec::new();
     for item in split_objects(cameras_text)?.iter() {
@@ -262,12 +343,12 @@ pub fn decode(value: &str) -> Option<Catalog> {
         let (codec, item) = item.split_once("\",\"width\":")?;
         let (width, item) = item.split_once(",\"height\":")?;
         let height = item.strip_suffix('}')?;
-        cameras.try_push(CatalogCamera { name: copy(name), track: copy(track), codec: copy(codec), width: parse_u32(width)?, height: parse_u32(height)? }).ok()?;
+        cameras.try_push(CatalogCamera { name: json_unescape(name)?, track: json_unescape(track)?, codec: json_unescape(codec)?, width: parse_u32(width)?, height: parse_u32(height)? }).ok()?;
     }
     let mut qos_profiles = Vec::new();
     let qos_text = qos_text.trim();
     if !qos_text.is_empty() {
-        for item in qos_text.split(',') { qos_profiles.try_push(copy(item.strip_prefix('"')?.strip_suffix('"')?)).ok()?; }
+        for item in split_json_strings(qos_text)?.iter() { qos_profiles.try_push(copy(item)).ok()?; }
     }
     Some(Catalog { version: version as u16, types, topics, services, actions, cameras, qos_profiles })
 }
@@ -279,6 +360,13 @@ pub fn catalog_round_trip_text(type_name: &str, input: &str, version: u16) -> bo
     let encoded = encode(&catalog(version, &message));
     match decode(&encoded) { Some(value) => encode(&value) == encoded, None => false }
 }
+
+pub fn catalog_encode_text(type_name: &str, input: &str, version: u16) -> String {
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    encode(&catalog(version, &message))
+}
+
+pub fn catalog_decode_text(value: &str) -> bool { decode(value).is_some() }
 
 pub fn catalog_round_trip_multi_text(type_name: &str, input: &str, second_type_name: &str, second_input: &str, version: u16) -> bool {
     let first = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
@@ -322,8 +410,33 @@ pub fn catalog_round_trip_populated_text(type_name: &str, input: &str, version: 
     match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
 }
 
+pub fn catalog_round_trip_escaped_text() -> bool {
+    let message = match crate::ast::parse_msg("std_msgs/msg/String", "string data\n") { Ok(value) => value, Err(_) => return false };
+    let mut types = Vec::new();
+    let mut topics = Vec::new();
+    let mut cameras = Vec::new();
+    let mut qos_profiles = Vec::new();
+    if types.try_push(type_entry(&message)).is_err() || topics.try_push(CatalogTopic { name: copy("front \"left\""), type_name: copy(&message.type_name), type_hash: hash(&message), qos_profile: copy("reliable,keep_last(10)") }).is_err() || cameras.try_push(CatalogCamera { name: copy("cam\\main"), track: copy("/cam\\front"), codec: copy("h264"), width: 640, height: 480 }).is_err() || qos_profiles.try_push(copy("reliable,keep_last(10)")).is_err() { return false; }
+    let value = Catalog { version: 1, types, topics, services: Vec::new(), actions: Vec::new(), cameras, qos_profiles };
+    let encoded = encode(&value);
+    match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
+}
+
 pub fn json_schema_text(type_name: &str, input: &str) -> String {
     match crate::ast::parse_msg(type_name, input) { Ok(value) => json_schema(&value), Err(_) => String::new() }
+}
+
+pub fn json_schema_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    let mut references = Vec::new();
+    if !references_text.is_empty() {
+        for record in references_text.split("\n===\n") {
+            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
+            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
+            if references.try_push(reference).is_err() { return String::new(); }
+        }
+    }
+    json_schema_with_references(&message, &references)
 }
 
 fn main() {}

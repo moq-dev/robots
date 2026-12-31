@@ -1,9 +1,39 @@
 use ros_schema::{
-    canonical_json_msg, catalog_round_trip_multi_text, catalog_round_trip_populated_text,
-    catalog_round_trip_text, catalog_round_trip_with_references_text, hash_canonical_text,
-    hash_msg_text, hash_msg_with_references_text, parse_action_text, parse_action_wrappers_text,
-    parse_idl_text, parse_srv_text, parse_srv_wrappers_text,
+    canonical_json_msg, catalog_round_trip_escaped_text, catalog_round_trip_multi_text,
+    catalog_round_trip_populated_text, catalog_round_trip_text,
+    catalog_round_trip_with_references_text, hash_action_text, hash_canonical_text, hash_msg_text,
+    hash_msg_with_references_text, hash_srv_text, json_schema_with_references_text,
+    parse_action_text, parse_action_wrappers_text, parse_idl_text, parse_srv_text,
+    parse_srv_wrappers_text,
 };
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ptr;
+
+struct FailAlloc;
+
+thread_local! {
+    static FAIL_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe impl GlobalAlloc for FailAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_ALLOCATIONS.with(Cell::get) {
+            ptr::null_mut()
+        } else {
+            unsafe { System.alloc(layout) }
+        }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe {
+            System.dealloc(pointer, layout);
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: FailAlloc = FailAlloc;
 
 fn golden() -> [(&'static str, &'static str, &'static str); 3] {
     [
@@ -43,6 +73,34 @@ fn official_hashes_and_comment_whitespace_normalization() {
         ),
     );
     assert_eq!(hash_msg_with_references_text(pose.0, pose.1, &refs), pose.2);
+    let extra_refs = format!(
+        "{}\n===\n{}\n===\nstd_msgs/msg/String\nstring data\n",
+        refs.split("\n===\n").next().unwrap(),
+        refs.split("\n===\n").nth(1).unwrap(),
+    );
+    assert!(hash_msg_with_references_text(pose.0, pose.1, &extra_refs).is_empty());
+    let cycle_refs = "example/msg/A\nexample/msg/B b\n===\nexample/msg/B\nexample/msg/C c\n===\nexample/msg/C\nexample/msg/A a\n";
+    assert!(
+        hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", cycle_refs)
+            .is_empty()
+    );
+}
+
+#[test]
+fn sha256_padding_covers_second_block_without_allocation() {
+    let input = "x".repeat(56);
+    assert_eq!(
+        hash_canonical_text(&input),
+        "RIHS01_04c26261370ee7541549d16dee320c723e3fd14671e66a099afe0a377c16888e"
+    );
+}
+
+#[test]
+fn bounded_parser_fails_closed_when_allocator_refuses_memory() {
+    FAIL_ALLOCATIONS.with(|value| value.set(true));
+    let result = hash_msg_text("example/msg/Oom", "string data\n");
+    FAIL_ALLOCATIONS.with(|value| value.set(false));
+    assert!(result.is_empty());
 }
 
 #[test]
@@ -82,6 +140,14 @@ fn canonical_json_is_stable_and_excludes_defaults() {
     let schema = ros_schema::json_schema_text("sensor_msgs/msg/Image", "uint8[] data\n");
     assert!(schema.contains("\"data\":{\"type\":\"array\""));
     assert!(schema.contains("\"items\":{\"type\":\"integer\"}"));
+    let pose_refs = "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n===\ngeometry_msgs/msg/Quaternion\nfloat64 x\nfloat64 y\nfloat64 z\nfloat64 w\n";
+    let pose_schema = json_schema_with_references_text(
+        "geometry_msgs/msg/Pose",
+        "Point position\nQuaternion orientation\n",
+        pose_refs,
+    );
+    assert!(pose_schema.contains("\"$defs\":{\"geometry_msgs/msg/Point\""));
+    assert!(pose_schema.contains("\"$ref\":\"#/$defs/geometry_msgs/msg/Point\""));
 }
 
 #[test]
@@ -213,6 +279,7 @@ fn catalog_round_trip_is_canonical() {
         "string data\n",
         3,
     ));
+    assert!(catalog_round_trip_escaped_text());
 }
 
 #[test]
@@ -229,6 +296,15 @@ fn service_and_action_dividers_are_structural() {
         "std_srvs/srv/SetBool",
         "bool data\n---\nbool success\nstring message\n"
     ));
+    let service_refs = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n===\nservice_msgs/msg/ServiceEventInfo\nuint8 event_type\nbuiltin_interfaces/msg/Time stamp\nuint8[16] client_gid\nint64 sequence_number\n";
+    assert_eq!(
+        hash_srv_text(
+            "std_srvs/srv/SetBool",
+            "bool data\n---\nbool success\nstring message\n",
+            service_refs,
+        ),
+        "RIHS01_abe9e4bb6b41b40e6789712c00ec8871923e089af3f667a79992a428cff2da0a"
+    );
     assert!(parse_action_text(
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n---\nstring feedback\n"
@@ -237,6 +313,15 @@ fn service_and_action_dividers_are_structural() {
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n---\nstring feedback\n"
     ));
+    let action_refs = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n===\nservice_msgs/msg/ServiceEventInfo\nuint8 event_type\nbuiltin_interfaces/msg/Time stamp\nuint8[16] client_gid\nint64 sequence_number\n===\nunique_identifier_msgs/msg/UUID\nuint8[16] uuid\n";
+    assert!(
+        !hash_action_text(
+            "example/action/DoThing",
+            "int32 goal\n---\nbool result\n---\nstring feedback\n",
+            action_refs,
+        )
+        .is_empty()
+    );
     assert!(!parse_action_text(
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n"
@@ -252,5 +337,9 @@ fn service_and_action_dividers_are_structural() {
     assert!(parse_idl_text(
         "example/msg/IdlBounded",
         "module example { struct IdlBounded { string<10> label; sequence<double, 4> values; geometry_msgs::msg::Point point; }; };"
+    ));
+    assert!(parse_idl_text(
+        "sensor_msgs/msg/Image",
+        "module sensor_msgs { module msg { typedef double double__36[36]; @verbatim(language=\"comment\") struct Image { sequence<uint8> data; sequence<string> labels; double__36 covariance; }; }; };"
     ));
 }

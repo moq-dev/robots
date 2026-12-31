@@ -232,6 +232,19 @@ fn compact_idl_line(value: &str) -> Option<String> {
     Some(out)
 }
 
+fn idl_scalar_type(value: &str) -> Option<&'static str> {
+    match value { "boolean" => Some("bool"), "octet" => Some("byte"), "char" => Some("char"), "wchar" => Some("wchar"), "short" => Some("int16"), "unsigned short" => Some("uint16"), "long" => Some("int32"), "unsigned long" => Some("uint32"), "long long" => Some("int64"), "unsigned long long" => Some("uint64"), "float" => Some("float32"), "double" => Some("float64"), "string" => Some("string"), "wstring" => Some("wstring"), _ => None }
+}
+
+fn idl_alias_type(value: &str) -> Option<String> {
+    let (base, bound) = value.split_once("__")?;
+    let scalar = idl_scalar_type(base)?;
+    if parse_usize(bound).is_none() { return None; }
+    let mut result = String::new();
+    if result.try_push_str(scalar).is_err() || result.try_push('[').is_err() || result.try_push_str(bound).is_err() || result.try_push(']').is_err() { return None; }
+    Some(result)
+}
+
 /// Parse a service with exactly one request/response divider.
 pub fn parse_srv(type_name: &str, input: &str) -> Result<(Message, Message), ParseError> {
     if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
@@ -283,6 +296,26 @@ pub fn parse_srv_wrappers(type_name: &str, input: &str) -> Result<Vec<Message>, 
 }
 
 pub fn parse_srv_wrappers_text(type_name: &str, input: &str) -> bool { parse_srv_wrappers(type_name, input).is_ok() }
+
+fn parse_reference_text(references_text: &str) -> Result<Vec<Message>, ParseError> {
+    let mut references = Vec::new();
+    if !references_text.is_empty() {
+        for record in references_text.split("\n===\n") {
+            let (name, source) = record.split_once('\n').ok_or(ParseError::InvalidType)?;
+            references.try_push(parse_msg(name, source)?).map_err(|_| ParseError::OutOfMemory)?;
+        }
+    }
+    Ok(references)
+}
+
+pub fn hash_srv_text(type_name: &str, input: &str, references_text: &str) -> String {
+    let mut messages = match parse_srv_wrappers(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    if messages.is_empty() { return String::new(); }
+    let root = match messages.remove(0) { value => value };
+    let mut references = match parse_reference_text(references_text) { Ok(value) => value, Err(_) => return String::new() };
+    for message in messages { if references.try_push(message).is_err() { return String::new(); } }
+    crate::rihs01::hash_with_owned_references(&root, references)
+}
 
 /// Parse an action into its Goal, Result, and Feedback message definitions.
 pub fn parse_action(type_name: &str, input: &str) -> Result<(Message, Message, Message), ParseError> {
@@ -385,6 +418,15 @@ fn format_service_source(request: &str, response: &str, event: &str) -> Result<S
 
 pub fn parse_action_wrappers_text(type_name: &str, input: &str) -> bool { parse_action_wrappers(type_name, input).is_ok() }
 
+pub fn hash_action_text(type_name: &str, input: &str, references_text: &str) -> String {
+    let mut messages = match parse_action_wrappers(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    if messages.is_empty() { return String::new(); }
+    let root = match messages.remove(0) { value => value };
+    let mut references = match parse_reference_text(references_text) { Ok(value) => value, Err(_) => return String::new() };
+    for message in messages { if references.try_push(message).is_err() { return String::new(); } }
+    crate::rihs01::hash_with_owned_references(&root, references)
+}
+
 pub fn parse_srv_text(type_name: &str, input: &str) -> bool { parse_srv(type_name, input).is_ok() }
 
 pub fn parse_action_text(type_name: &str, input: &str) -> bool { parse_action(type_name, input).is_ok() }
@@ -397,6 +439,7 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
     let mut msg = Vec::new();
     for raw in body.split(';') {
         let line = match raw.split("//").next() { Some(value) => value.trim(), None => continue };
+        let line = if line.starts_with('@') { match line.rsplit_once(')') { Some((_, value)) => value.trim(), None => continue } } else { line };
         if line.is_empty() { continue; }
         let line = compact_idl_line(line).ok_or(ParseError::OutOfMemory)?;
         let mut words = line.split_whitespace();
@@ -412,7 +455,7 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
         } else if first.starts_with("sequence<") {
             let inner = first.strip_prefix("sequence<").and_then(|value| value.strip_suffix('>')).ok_or(ParseError::InvalidType)?;
             let (inner, bound) = if let Some((inner, bound)) = inner.split_once(',') { (inner, Some(bound)) } else { (inner, None) };
-            let base = match inner { "double" => "float64", "float" => "float32", "long" => "int32", "unsigned long" => "uint32", "octet" => "byte", _ => return Err(ParseError::InvalidType) };
+            let base = match inner { "double" => "float64", "float" => "float32", "long" => "int32", "unsigned long" => "uint32", "octet" => "byte", "uint8" => "uint8", "int32" => "int32", "string" => "string", _ => { let nested = normalize_idl_name(inner).ok_or(ParseError::InvalidType)?; let mut value = String::new(); if value.try_push_str(&nested).is_err() { return Err(ParseError::OutOfMemory); } if let Some(bound) = bound { if parse_usize(bound.trim()).is_none() || value.try_push_str("[<=").is_err() || value.try_push_str(bound.trim()).is_err() || value.try_push(']').is_err() { return Err(ParseError::InvalidBound); } } else if value.try_push_str("[]").is_err() { return Err(ParseError::OutOfMemory); } let name = words.next().ok_or(ParseError::MissingName)?; if words.next().is_some() { return Err(ParseError::InvalidType); } if !valid_identifier(name) { return Err(ParseError::InvalidIdentifier); } if !push_bytes(&mut msg, value.as_bytes()) || !push_bytes(&mut msg, b" ") || !push_bytes(&mut msg, name.as_bytes()) || !push_bytes(&mut msg, b"\n") { return Err(ParseError::OutOfMemory); } continue; } };
             let ros_type = if let Some(bound) = bound {
                 if parse_usize(bound.trim()).is_none() { return Err(ParseError::InvalidBound); }
                 let mut value = String::new();
@@ -431,8 +474,7 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
             if value.try_push_str(base).is_err() || value.try_push_str("<=").is_err() || value.try_push_str(bound).is_err() { return Err(ParseError::OutOfMemory); }
             (value, words.next())
         } else {
-            let primitive = match first { "boolean" => "bool", "octet" => "byte", "short" => "int16", "float" => "float32", "double" => "float64", "string" => "string", _ => "" };
-            let value = if primitive.is_empty() { normalize_idl_name(first).ok_or(ParseError::InvalidType)? } else { copy_string(primitive).ok_or(ParseError::OutOfMemory)? };
+            let value = if let Some(alias) = idl_alias_type(first) { alias } else if let Some(primitive) = idl_scalar_type(first) { copy_string(primitive).ok_or(ParseError::OutOfMemory)? } else { normalize_idl_name(first).ok_or(ParseError::InvalidType)? };
             (value, words.next())
         };
         let name = match name { Some(value) => value, None => return Err(ParseError::MissingName) };

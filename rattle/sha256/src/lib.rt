@@ -53,6 +53,35 @@ pub fn sha256(message: Vec<u8>) -> [u8; 32]
     bytes(state)
 }
 
+/// Hash a borrowed message without allocating or growing a heap buffer.
+pub fn sha256_borrowed(message: &[u8]) -> [u8; 32] {
+    let length = message.len();
+    let extra = if length % 64 > 55 { 2 } else { 1 };
+    let count = length / 64 + extra;
+    let mut state = initial();
+    let mut block_number = 0usize;
+    'blocks: while block_number < count {
+        let mut block = [0u8; 64];
+        let start = block_number * 64;
+        let mut index = 0usize;
+        'copy: while index < 64 {
+            let source = start + index;
+            if source < length { block[index] = message[source]; }
+            else if source == length { block[index] = 0x80; }
+            index += 1;
+        }
+        if block_number + 1 == count {
+            let bits = (length as u64).wrapping_mul(8);
+            let encoded = bits.to_be_bytes();
+            block[56] = encoded[0]; block[57] = encoded[1]; block[58] = encoded[2]; block[59] = encoded[3];
+            block[60] = encoded[4]; block[61] = encoded[5]; block[62] = encoded[6]; block[63] = encoded[7];
+        }
+        state = compress(state, &block);
+        block_number += 1;
+    }
+    bytes(state)
+}
+
 /// The starting state for a run of whole blocks.
 pub fn initial() -> State
     ensures { result ≡ specs.initial }
