@@ -2,15 +2,17 @@
 
 use bytes::Bytes;
 use moq_ros_dds::{
-    DdsConfig, RawCdrAdapter, SchemaCatalog, dds_topic_name, dds_type_name, ros_topic_name,
-    ros_type_name,
+    BridgeConfig, CommandKind, CommandMessage, DdsConfig, LiveCommandBridge, RawCdrAdapter,
+    SchemaCatalog, dds_topic_name, dds_type_name, ros_topic_name, ros_type_name,
 };
+use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -83,6 +85,21 @@ pub struct BridgeConfigFile {
 }
 
 impl BridgeConfigFile {
+    fn allows_topic(&self, topic: &str) -> bool {
+        let included = self.include_prefixes.is_empty()
+            || self
+                .include_prefixes
+                .iter()
+                .any(|prefix| topic == prefix || topic.starts_with(&format!("{prefix}/")));
+        let excluded = self
+            .exclude_prefixes
+            .iter()
+            .any(|prefix| topic == prefix || topic.starts_with(&format!("{prefix}/")));
+        included && !excluded
+    }
+}
+
+impl BridgeConfigFile {
     pub fn read(path: impl AsRef<Path>) -> Result<Self, CliError> {
         let path = path.as_ref();
         let text = fs::read_to_string(path).map_err(|source| CliError::Config {
@@ -144,6 +161,7 @@ pub enum CliError {
     Session(String),
     Dds(moq_ros_dds::DdsError),
     Schema(moq_ros_dds::SchemaError),
+    Bridge(moq_ros_dds::BridgeError),
 }
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -156,6 +174,7 @@ impl fmt::Display for CliError {
             Self::Session(message) => f.write_str(message),
             Self::Dds(error) => error.fmt(f),
             Self::Schema(error) => error.fmt(f),
+            Self::Bridge(error) => error.fmt(f),
         }
     }
 }
@@ -168,6 +187,11 @@ impl From<moq_ros_dds::DdsError> for CliError {
 impl From<moq_ros_dds::SchemaError> for CliError {
     fn from(value: moq_ros_dds::SchemaError) -> Self {
         Self::Schema(value)
+    }
+}
+impl From<moq_ros_dds::BridgeError> for CliError {
+    fn from(value: moq_ros_dds::BridgeError) -> Self {
+        Self::Bridge(value)
     }
 }
 
@@ -283,23 +307,42 @@ pub fn execute(command: Command) -> Result<String, CliError> {
     }
 }
 
-fn now_millis() -> Result<moq_net::Timestamp, CliError> {
+fn now_micros() -> Result<moq_net::Timestamp, CliError> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| CliError::Session(format!("clock before UNIX_EPOCH: {error}")))?;
-    moq_net::Timestamp::from_millis(
-        elapsed.as_millis().try_into().map_err(|_| {
+    moq_net::Timestamp::from_micros(
+        elapsed.as_micros().try_into().map_err(|_| {
             CliError::Session("wall clock is outside the MoQ timestamp range".into())
         })?,
     )
     .map_err(|error| CliError::Session(format!("invalid MoQ timestamp: {error}")))
 }
 
+#[derive(Debug, Default)]
+struct MonotonicTimestamp {
+    last: Option<u64>,
+}
+
+impl MonotonicTimestamp {
+    fn next(&mut self) -> Result<moq_net::Timestamp, CliError> {
+        let now = now_micros()?.value();
+        let value = self
+            .last
+            .map_or(now, |last| now.max(last.saturating_add(1)));
+        self.last = Some(value);
+        moq_net::Timestamp::from_micros(value)
+            .map_err(|error| CliError::Session(format!("invalid MoQ timestamp: {error}")))
+    }
+}
+
 fn session_error(error: impl fmt::Display) -> CliError {
     CliError::Session(error.to_string())
 }
 
-fn load_runtime(config: Option<PathBuf>) -> Result<(DdsConfig, SchemaCatalog, bool), CliError> {
+fn load_runtime(
+    config: Option<PathBuf>,
+) -> Result<(DdsConfig, SchemaCatalog, Option<BridgeConfigFile>), CliError> {
     let config_file = config.map(BridgeConfigFile::read).transpose()?;
     let dds = DdsConfig::from_env()?;
     let schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
@@ -307,7 +350,7 @@ fn load_runtime(config: Option<PathBuf>) -> Result<(DdsConfig, SchemaCatalog, bo
     } else {
         SchemaCatalog::new()
     };
-    Ok((dds, schemas, config_file.is_some()))
+    Ok((dds, schemas, config_file))
 }
 
 fn token_credentials(token: Option<String>) -> Result<Option<Vec<moq_net::auth::Token>>, CliError> {
@@ -331,27 +374,78 @@ fn topic_track_name(topic: &str) -> String {
 }
 
 fn topic_qos() -> rustdds::QosPolicies {
-    rustdds::QosPolicyBuilder::new().build()
+    rustdds::QosPolicyBuilder::new()
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 64 })
+        .resource_limits(rustdds::dds::qos::policy::ResourceLimits {
+            max_samples: 4096,
+            max_instances: 1024,
+            max_samples_per_instance: 64,
+        })
+        .build()
 }
 
-fn remote_topic_qos(durability: Option<&str>) -> rustdds::QosPolicies {
+fn remote_topic_qos(
+    durability: Option<&str>,
+    reliability: Option<&str>,
+    history_depth: Option<u64>,
+) -> rustdds::QosPolicies {
     let mut builder = rustdds::QosPolicyBuilder::new();
     if durability == Some("transient_local") {
         builder = builder.durability(rustdds::dds::qos::policy::Durability::TransientLocal);
     }
+    if reliability == Some("reliable") {
+        builder = builder.reliable(std::time::Duration::from_millis(100).into());
+    } else {
+        builder = builder.best_effort();
+    }
+    let depth = history_depth.unwrap_or(64).clamp(1, 4096) as i32;
+    builder = builder
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth })
+        .resource_limits(rustdds::dds::qos::policy::ResourceLimits {
+            max_samples: 4096,
+            max_instances: 1024,
+            max_samples_per_instance: depth,
+        });
     builder.build()
+}
+
+fn discovered_qos(qos: &rustdds::QosPolicies) -> rustdds::QosPolicies {
+    let mut builder = rustdds::QosPolicyBuilder::new();
+    if qos.durability() == Some(rustdds::dds::qos::policy::Durability::TransientLocal) {
+        builder = builder.durability(rustdds::dds::qos::policy::Durability::TransientLocal);
+    }
+    if matches!(
+        qos.reliability(),
+        Some(rustdds::dds::qos::policy::Reliability::Reliable { .. })
+    ) {
+        builder = builder.reliable(std::time::Duration::from_millis(100).into());
+    } else {
+        builder = builder.best_effort();
+    }
+    builder
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 256 })
+        .resource_limits(rustdds::dds::qos::policy::ResourceLimits {
+            max_samples: 16_384,
+            max_instances: 1024,
+            max_samples_per_instance: 256,
+        })
+        .build()
 }
 
 const MAX_REMOTE_TOPICS: usize = 4096;
 const MAX_LOCAL_TOPICS: usize = 4096;
 
 type RawCdrReader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
+type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
 struct LiveTopic {
     qos: rustdds::QosPolicies,
     topic: rustdds::Topic,
     track: moq_net::track::Producer,
     reader: Option<RawCdrReader>,
+    timestamp: MonotonicTimestamp,
+    retained: BTreeSet<(rustdds::GUID, i64, Bytes)>,
+    last_emit_micros: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -368,6 +462,125 @@ struct RemoteTopic {
     track: String,
     #[serde(default)]
     durability: Option<String>,
+    #[serde(default)]
+    reliability: Option<String>,
+    #[serde(default)]
+    history_depth: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommandWire {
+    path: String,
+    kind: String,
+    #[serde(default)]
+    expected_lease_epoch: Option<u64>,
+    #[serde(default)]
+    payload: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeOriginWire {
+    topic: String,
+    writer_guid: Vec<u8>,
+}
+
+fn command_kind(value: &str) -> Option<CommandKind> {
+    match value {
+        "claim" => Some(CommandKind::Claim),
+        "heartbeat" => Some(CommandKind::Heartbeat),
+        "release" => Some(CommandKind::Release),
+        "takeover" => Some(CommandKind::Takeover),
+        "estop" => Some(CommandKind::Estop),
+        "clear_estop" => Some(CommandKind::ClearEstop),
+        "twist" => Some(CommandKind::Twist),
+        _ => None,
+    }
+}
+
+fn decode_command(value: &[u8]) -> Result<CommandMessage, CliError> {
+    if value.len() > 1024 * 1024 {
+        return Err(CliError::Session("command frame exceeds 1 MiB".into()));
+    }
+    let wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
+    if wire.path.len() > 4096 || wire.payload.len() > 64 * 1024 {
+        return Err(CliError::Session("command frame exceeds its bound".into()));
+    }
+    let kind =
+        command_kind(&wire.kind).ok_or_else(|| CliError::Session("unknown command kind".into()))?;
+    let mut command = CommandMessage::new(wire.path, kind, wire.payload)
+        .map_err(|error| CliError::Session(error.to_string()))?;
+    // The commands track is only exposed by the relay's authenticated command
+    // prefix. The path parser still enforces the rank/operator grammar.
+    command.relay_authorized = true;
+    command.expected_lease_epoch = wire.expected_lease_epoch;
+    Ok(command)
+}
+
+fn writer_guid_bytes(guid: rustdds::GUID) -> Vec<u8> {
+    guid.to_bytes().to_vec()
+}
+
+fn is_bridge_marker(value: &[u8]) -> Option<(String, rustdds::GUID)> {
+    let marker: BridgeOriginWire = serde_json::from_slice(value).ok()?;
+    if marker.topic.len() > 4096 || marker.writer_guid.len() != 16 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&marker.writer_guid);
+    Some((marker.topic, rustdds::GUID::from_bytes(bytes)))
+}
+
+fn publish_lease_snapshot(
+    producer: &mut moq_json::snapshot::Producer<serde_json::Value>,
+    clock: &mut MonotonicTimestamp,
+    lease: moq_ros_dds::LeaseSnapshot,
+) -> Result<(), CliError> {
+    producer
+        .update(
+            &serde_json::json!({
+                "lease_epoch": lease.lease_epoch,
+                "owner": lease.owner,
+                "rank": lease.rank,
+                "estop": lease.estop,
+                "estop_rank": lease.estop_rank,
+                "changed_at": lease.changed_at,
+                "ttl_ms": lease.ttl_ms,
+            }),
+            clock.next()?,
+        )
+        .map(|_| ())
+        .map_err(session_error)
+}
+
+fn warn_fastdds_transport() {
+    let implementation = std::env::var("RMW_IMPLEMENTATION").unwrap_or_default();
+    let transports = std::env::var("FASTDDS_BUILTIN_TRANSPORTS").unwrap_or_default();
+    let fastdds = implementation.to_ascii_lowercase().contains("fastrtps")
+        || implementation.to_ascii_lowercase().contains("fastdds")
+        || !transports.is_empty();
+    let shm_only = transports
+        .split(',')
+        .map(str::trim)
+        .any(|value| value.eq_ignore_ascii_case("shm"))
+        && !transports
+            .split(',')
+            .map(str::trim)
+            .any(|value| value.eq_ignore_ascii_case("udpv4"));
+    if fastdds && shm_only {
+        let mut monitor = moq_ros_dds::DiscoveryMonitor::default();
+        let observation = moq_ros_dds::DiscoveryObservation {
+            participant_name: "FastDDS".into(),
+            locators: vec![moq_ros_dds::EndpointLocator {
+                kind: moq_ros_dds::LocatorKind::SharedMemory,
+                local: true,
+            }],
+            udp_samples: 0,
+            local_fastdds: true,
+        };
+        if let Some(diagnostic) = monitor.observe(&observation) {
+            eprintln!("moq-ros: {diagnostic}");
+        }
+    }
 }
 
 fn decode_remote_catalog(value: serde_json::Value) -> Result<RemoteCatalog, CliError> {
@@ -409,6 +622,7 @@ async fn forward_remote_topic(
     dds_type: String,
     qos: rustdds::QosPolicies,
     track: moq_net::track::Consumer,
+    marker: Arc<tokio::sync::Mutex<(moq_net::track::Producer, MonotonicTimestamp)>>,
 ) -> Result<(), CliError> {
     loop {
         while !has_local_reader(&participant, &dds_name) {
@@ -437,6 +651,20 @@ async fn forward_remote_topic(
                         writer
                             .write(frame.payload.to_vec(), None)
                             .map_err(session_error)?;
+                        let marker_value = serde_json::to_vec(&serde_json::json!({
+                            "topic": dds_name,
+                            "writer_guid": writer_guid_bytes(writer.guid()),
+                        }))
+                        .map_err(session_error)?;
+                        let mut marker = marker.lock().await;
+                        let timestamp = marker.1.next()?;
+                        marker
+                            .0
+                            .write_frame(moq_net::frame::Frame::new(
+                                timestamp,
+                                Bytes::from(marker_value),
+                            ))
+                            .map_err(session_error)?;
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
@@ -447,6 +675,382 @@ async fn forward_remote_topic(
             }
         }
     }
+}
+
+async fn consume_command_track(
+    track: moq_net::track::Consumer,
+    sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+) {
+    let Ok(subscription) = track.subscribe(None).await else {
+        return;
+    };
+    let mut ordered = subscription.ordered();
+    loop {
+        let group = match ordered.next_group().await {
+            Ok(Some(group)) => group,
+            Ok(None) | Err(_) => return,
+        };
+        let mut group = group;
+        loop {
+            match group.read_frame().await {
+                Ok(Some(frame)) => {
+                    if sender.send(decode_command(&frame.payload)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+async fn consume_bridge_origin_track(
+    track: moq_net::track::Consumer,
+    sender: tokio::sync::mpsc::Sender<(String, rustdds::GUID)>,
+) {
+    let Ok(subscription) = track.subscribe(None).await else {
+        return;
+    };
+    let mut ordered = subscription.ordered();
+    loop {
+        let group = match ordered.next_group().await {
+            Ok(Some(group)) => group,
+            Ok(None) | Err(_) => return,
+        };
+        let mut group = group;
+        loop {
+            match group.read_frame().await {
+                Ok(Some(frame)) => {
+                    if let Some(marker) = is_bridge_marker(&frame.payload)
+                        && sender.send(marker).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+async fn run_up(
+    url: RelayUrl,
+    token: Option<String>,
+    config: Option<PathBuf>,
+) -> Result<(), CliError> {
+    warn_fastdds_transport();
+    let (dds, schemas, config_file) = load_runtime(config)?;
+    let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
+    let origin = moq_tokio::origin::spawn();
+    let route = origin
+        .route("ros", moq_net::origin::RouteOptions::default())
+        .map_err(session_error)?;
+    let track_info = || {
+        let mut info = moq_net::track::Info::default()
+            .with_timescale(moq_net::Timescale::MICRO)
+            .with_compression(moq_net::track::Compression::Deflate);
+        if let Some(priority) = config_file.as_ref().and_then(|file| file.priority) {
+            info = info.with_priority(priority.min(i8::MAX as u8) as i8);
+        }
+        info
+    };
+    let catalog_track = route
+        .broadcast()
+        .create_track("catalog", track_info())
+        .ok_or_else(|| CliError::Session("catalog track already exists".into()))?;
+    // These tracks are stable rendezvous points. The command track is fed by
+    // authenticated operator publishers, while bridge-origin is emitted by a
+    // join edge and consumed by every up edge for loop prevention.
+    let _commands_track = route
+        .broadcast()
+        .create_track("commands", track_info())
+        .ok_or_else(|| CliError::Session("commands track already exists".into()))?;
+    let _bridge_origin_track = route
+        .broadcast()
+        .create_track("bridge-origin", track_info())
+        .ok_or_else(|| CliError::Session("bridge-origin track already exists".into()))?;
+    let lease_track = route
+        .broadcast()
+        .create_track("lease", track_info())
+        .ok_or_else(|| CliError::Session("lease track already exists".into()))?;
+    let mut catalog_clock = MonotonicTimestamp::default();
+    let mut lease_clock = MonotonicTimestamp::default();
+    let mut catalog = moq_json::snapshot::Producer::new(catalog_track, Default::default());
+    let subscriber = rtps
+        .create_subscriber(&topic_qos())
+        .map_err(session_error)?;
+    let publisher = rtps.create_publisher(&topic_qos()).map_err(session_error)?;
+    let mut live_topics = BTreeMap::<String, LiveTopic>::new();
+    let mut catalog_topics = Vec::new();
+    let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
+    let mut lease_producer = moq_json::snapshot::Producer::new(lease_track, Default::default());
+    publish_lease_snapshot(
+        &mut lease_producer,
+        &mut lease_clock,
+        command_bridge.lease(),
+    )?;
+    catalog
+        .update(
+            &serde_json::json!({
+                "domain_id": dds.domain_id,
+                "schemas": schemas.len(),
+                "config": config_file.is_some(),
+            }),
+            catalog_clock.next()?,
+        )
+        .map_err(session_error)?;
+
+    let subscriber_origin = moq_tokio::origin::spawn();
+    let remote_consumer = subscriber_origin.consume();
+    let mut client = moq_tokio::connect::Config::default()
+        .init(Default::default())
+        .map_err(session_error)?;
+    if let Some(credentials) = token_credentials(token)? {
+        client = client.with_credentials(credentials);
+    }
+    let connection = client
+        .with_publisher(&origin)
+        .with_subscriber(subscriber_origin)
+        .connect(Url::parse(url.as_str()).map_err(session_error)?)
+        .await
+        .map_err(session_error)?;
+    println!(
+        "moq-ros up connected {} domain={} schemas={}",
+        url.redacted(),
+        dds.domain_id,
+        schemas.len()
+    );
+
+    let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
+    let (marker_tx, mut marker_rx) = tokio::sync::mpsc::channel(256);
+    if let Ok(remote) = remote_consumer.request("ros", None).await {
+        if let Ok(track) = remote.track("commands") {
+            tokio::spawn(consume_command_track(track, command_tx));
+        }
+        if let Ok(track) = remote.track("bridge-origin") {
+            tokio::spawn(consume_bridge_origin_track(track, marker_tx));
+        }
+    }
+    let mut ignored_bridge_writers = BTreeSet::<rustdds::GUID>::new();
+    let local_participant = rtps.guid();
+    let mut cmd_writer: Option<RawCdrWriter> = if schemas.get("geometry_msgs/msg/Twist").is_some() {
+        let qos = remote_topic_qos(Some("volatile"), Some("reliable"), Some(32));
+        let topic = rtps
+            .create_topic(
+                "rt/cmd_vel".to_owned(),
+                "geometry_msgs::msg::dds_::Twist_".to_owned(),
+                &qos,
+                rustdds::TopicKind::NoKey,
+            )
+            .map_err(session_error)?;
+        Some(
+            publisher
+                .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
+                .map_err(session_error)?,
+        )
+    } else {
+        None
+    };
+
+    loop {
+        while let Ok((_, writer)) = marker_rx.try_recv() {
+            ignored_bridge_writers.insert(writer);
+        }
+        while let Ok(command) = command_rx.try_recv() {
+            let command = command?;
+            let result = command_bridge.apply(&command, now_micros()?.value())?;
+            if result.accepted
+                && command.kind == CommandKind::Twist
+                && let Some(writer) = cmd_writer.as_mut()
+            {
+                writer.write(command.payload, None).map_err(session_error)?;
+            }
+            if result.emitted_zero_twist
+                && let Some(writer) = cmd_writer.as_mut()
+            {
+                writer
+                    .write(moq_ros_dds::zero_twist_payload(), None)
+                    .map_err(session_error)?;
+            }
+            publish_lease_snapshot(&mut lease_producer, &mut lease_clock, result.state)?;
+        }
+        let timeout = command_bridge.tick(now_micros()?.value());
+        if timeout.accepted {
+            if timeout.emitted_zero_twist
+                && let Some(writer) = cmd_writer.as_mut()
+            {
+                writer
+                    .write(moq_ros_dds::zero_twist_payload(), None)
+                    .map_err(session_error)?;
+            }
+            publish_lease_snapshot(&mut lease_producer, &mut lease_clock, timeout.state)?;
+        }
+
+        for discovered in rtps.discovered_topics() {
+            let Some(remote_name) = ros_topic_name(discovered.topic_name()) else {
+                continue;
+            };
+            if live_topics.contains_key(&remote_name)
+                || config_file
+                    .as_ref()
+                    .is_some_and(|file| !file.allows_topic(&remote_name))
+            {
+                continue;
+            }
+            let Some(type_name) = ros_type_name(discovered.type_name()) else {
+                continue;
+            };
+            let Some(schema) = schemas.get(&type_name) else {
+                continue;
+            };
+            if live_topics.len() >= MAX_LOCAL_TOPICS {
+                return Err(CliError::Session("local ROS topic limit exceeded".into()));
+            }
+            let qos = discovered_qos(&discovered.topic_data.qos());
+            let topic = rtps
+                .create_topic(
+                    discovered.topic_name().clone(),
+                    discovered.type_name().clone(),
+                    &qos,
+                    rustdds::TopicKind::NoKey,
+                )
+                .map_err(session_error)?;
+            let track_name = topic_track_name(&remote_name);
+            let track = route
+                .broadcast()
+                .create_track(track_name.clone(), track_info())
+                .ok_or_else(|| CliError::Session("DDS topic track already exists".into()))?;
+            catalog_topics.push(serde_json::json!({
+                "topic": remote_name,
+                "type_name": type_name,
+                "type_hash": schema.type_hash,
+                "track": track_name,
+                "reliability": qos.reliability().map(|value| match value {
+                    rustdds::dds::qos::policy::Reliability::Reliable { .. } => "reliable",
+                    rustdds::dds::qos::policy::Reliability::BestEffort => "best_effort",
+                }),
+                "history_depth": 256,
+                "durability": qos.durability().map(|value| match value {
+                    rustdds::dds::qos::policy::Durability::TransientLocal => "transient_local",
+                    _ => "volatile",
+                }),
+            }));
+            live_topics.insert(
+                remote_name,
+                LiveTopic {
+                    qos,
+                    topic,
+                    track,
+                    reader: None,
+                    timestamp: MonotonicTimestamp::default(),
+                    retained: BTreeSet::new(),
+                    last_emit_micros: None,
+                },
+            );
+        }
+        catalog
+            .update(
+                &serde_json::json!({
+                    "domain_id": dds.domain_id,
+                    "schemas": schemas.len(),
+                    "config": config_file.is_some(),
+                    "topics": catalog_topics,
+                }),
+                catalog_clock.next()?,
+            )
+            .map_err(session_error)?;
+
+        for live in live_topics.values_mut() {
+            let transient_local = live.qos.durability()
+                == Some(rustdds::dds::qos::policy::Durability::TransientLocal);
+            if !live.track.demand().wanted() && !transient_local {
+                live.reader = None;
+                continue;
+            }
+            if live.reader.is_none() {
+                live.reader = Some(
+                    subscriber
+                        .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(
+                            &live.topic,
+                            Some(live.qos.clone()),
+                        )
+                        .map_err(session_error)?,
+                );
+            }
+            let reader = live
+                .reader
+                .as_mut()
+                .ok_or_else(|| CliError::Session("DDS reader was not created".into()))?;
+            let mut changed = false;
+            while let Some(sample) = reader.take_next_sample().map_err(session_error)? {
+                let info = sample.sample_info();
+                let writer_guid = info.writer_guid();
+                if writer_guid.prefix == local_participant.prefix
+                    || ignored_bridge_writers.contains(&writer_guid)
+                {
+                    continue;
+                }
+                let sequence: i64 = info.sample_identity().sequence_number.into();
+                let payload = Bytes::from(sample.into_value());
+                if transient_local {
+                    live.retained.insert((writer_guid, sequence, payload));
+                    while live.retained.len() > 4096 {
+                        live.retained.pop_first();
+                    }
+                    changed = true;
+                } else {
+                    let allowed = config_file
+                        .as_ref()
+                        .and_then(|file| file.max_rate_hz)
+                        .is_none_or(|rate| {
+                            rate == 0
+                                || live.last_emit_micros.is_none_or(|last| {
+                                    now_micros().ok().is_some_and(|now| {
+                                        now.value() >= last.saturating_add(1_000_000 / rate.max(1))
+                                    })
+                                })
+                        });
+                    if allowed {
+                        live.track
+                            .write_frame(moq_net::frame::Frame::new(
+                                live.timestamp.next()?,
+                                payload,
+                            ))
+                            .map_err(session_error)?;
+                        live.last_emit_micros = Some(now_micros()?.value());
+                    }
+                }
+            }
+            if transient_local && changed {
+                let Some((_, _, first)) = live.retained.iter().next().cloned() else {
+                    continue;
+                };
+                let mut group = live
+                    .track
+                    .append_group(moq_net::frame::Frame::new(live.timestamp.next()?, first))
+                    .map_err(session_error)?;
+                for (_, _, payload) in live.retained.iter().skip(1) {
+                    group
+                        .write_frame(moq_net::frame::Frame::new(
+                            live.timestamp.next()?,
+                            payload.clone(),
+                        ))
+                        .map_err(session_error)?;
+                }
+                group.finish().map_err(session_error)?;
+            }
+        }
+        tokio::select! {
+            result = connection.closed() => {
+                result.map_err(session_error)?;
+                break;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Start the long-lived MoQ session for a parsed command.
@@ -460,176 +1064,38 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             println!("{}", execute(command)?);
             Ok(())
         }
-        Command::Up { url, token, config } => {
-            let (dds, schemas, config_loaded) = load_runtime(config)?;
-            let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
-            let origin = moq_tokio::origin::spawn();
-            let route = origin
-                .route("ros", moq_net::origin::RouteOptions::default())
-                .map_err(session_error)?;
-            let info = moq_net::track::Info::default()
-                .with_timescale(moq_net::Timescale::MILLI)
-                .with_compression(moq_net::track::Compression::Deflate);
-            let track = route
-                .broadcast()
-                .create_track("catalog", info)
-                .ok_or_else(|| CliError::Session("catalog track already exists".into()))?;
-            let timestamp = now_millis()?;
-            let mut catalog = moq_json::snapshot::Producer::new(track, Default::default());
-            let subscriber = rtps
-                .create_subscriber(&topic_qos())
-                .map_err(session_error)?;
-            let mut live_topics = std::collections::BTreeMap::<String, LiveTopic>::new();
-            let mut catalog_topics = Vec::new();
-            catalog
-                .update(
-                    &serde_json::json!({
-                        "domain_id": dds.domain_id,
-                        "schemas": schemas.len(),
-                        "config": config_loaded,
-                    }),
-                    timestamp,
-                )
-                .map_err(session_error)?;
-            let mut client = moq_tokio::connect::Config::default()
-                .init(Default::default())
-                .map_err(session_error)?;
-            if let Some(credentials) = token_credentials(token)? {
-                client = client.with_credentials(credentials);
-            }
-            let connection = client
-                .with_publisher(&origin)
-                .connect(Url::parse(url.as_str()).map_err(session_error)?)
-                .await
-                .map_err(session_error)?;
-            println!(
-                "moq-ros up connected {} domain={} schemas={}",
-                url.redacted(),
-                dds.domain_id,
-                schemas.len()
-            );
-            loop {
-                for discovered in rtps.discovered_topics() {
-                    let Some(remote_name) = ros_topic_name(discovered.topic_name()) else {
-                        continue;
-                    };
-                    if live_topics.contains_key(&remote_name) {
-                        continue;
-                    }
-                    let Some(type_name) = ros_type_name(discovered.type_name()) else {
-                        continue;
-                    };
-                    let Some(schema) = schemas.get(&type_name) else {
-                        continue;
-                    };
-                    if live_topics.len() >= MAX_LOCAL_TOPICS {
-                        return Err(CliError::Session("local ROS topic limit exceeded".into()));
-                    }
-                    let discovered_qos = discovered.topic_data.qos();
-                    let topic = rtps
-                        .create_topic(
-                            discovered.topic_name().clone(),
-                            discovered.type_name().clone(),
-                            &discovered_qos,
-                            rustdds::TopicKind::NoKey,
-                        )
-                        .map_err(session_error)?;
-                    let track = route
-                        .broadcast()
-                        .create_track(
-                            topic_track_name(&remote_name),
-                            moq_net::track::Info::default()
-                                .with_timescale(moq_net::Timescale::MILLI)
-                                .with_compression(moq_net::track::Compression::Deflate),
-                        )
-                        .ok_or_else(|| {
-                            CliError::Session("DDS topic track already exists".into())
-                        })?;
-                    catalog_topics.push(serde_json::json!({
-                        "topic": remote_name,
-                        "type_name": type_name,
-                        "type_hash": schema.type_hash,
-                        "track": topic_track_name(&remote_name),
-                        "durability": discovered_qos.durability().map(|durability| match durability {
-                            rustdds::dds::qos::policy::Durability::TransientLocal => "transient_local",
-                            _ => "volatile",
-                        }),
-                    }));
-                    live_topics.insert(
-                        remote_name,
-                        LiveTopic {
-                            qos: discovered_qos,
-                            topic,
-                            track,
-                            reader: None,
-                        },
-                    );
-                }
-                catalog
-                    .update(
-                        &serde_json::json!({
-                            "domain_id": dds.domain_id,
-                            "schemas": schemas.len(),
-                            "config": config_loaded,
-                            "topics": catalog_topics,
-                        }),
-                        now_millis()?,
-                    )
-                    .map_err(session_error)?;
-                for live in live_topics.values_mut() {
-                    let transient_local = live.qos.durability()
-                        == Some(rustdds::dds::qos::policy::Durability::TransientLocal);
-                    if !live.track.demand().wanted() && !transient_local {
-                        live.reader = None;
-                        continue;
-                    }
-                    if live.reader.is_none() {
-                        live.reader = Some(
-                            subscriber
-                                .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(
-                                    &live.topic,
-                                    Some(live.qos.clone()),
-                                )
-                                .map_err(session_error)?,
-                        );
-                    }
-                    let reader = live
-                        .reader
-                        .as_mut()
-                        .ok_or_else(|| CliError::Session("DDS reader was not created".into()))?;
-                    while let Some(sample) = reader.take_next_sample().map_err(session_error)? {
-                        live.track
-                            .write_frame(moq_net::frame::Frame::new(
-                                now_millis()?,
-                                Bytes::from(sample.into_value()),
-                            ))
-                            .map_err(session_error)?;
-                    }
-                }
-                tokio::select! {
-                    result = connection.closed() => {
-                        result.map_err(session_error)?;
-                        break;
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-                }
-            }
-            Ok(())
-        }
+        Command::Up { url, token, config } => run_up(url, token, config).await,
         Command::Join {
             url,
             prefix,
             config,
         } => {
-            let (dds, schemas, _config_loaded) = load_runtime(config)?;
+            warn_fastdds_transport();
+            let (dds, schemas, config_file) = load_runtime(config)?;
             let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
             let origin = moq_tokio::origin::spawn();
-            let consumer = origin.consume();
+            let marker_route = origin
+                .route("ros", moq_net::origin::RouteOptions::default())
+                .map_err(session_error)?;
+            let marker_info = moq_net::track::Info::default()
+                .with_timescale(moq_net::Timescale::MICRO)
+                .with_compression(moq_net::track::Compression::Deflate);
+            let marker_track = marker_route
+                .broadcast()
+                .create_track("bridge-origin", marker_info)
+                .ok_or_else(|| CliError::Session("bridge-origin track already exists".into()))?;
+            let marker = Arc::new(tokio::sync::Mutex::new((
+                marker_track,
+                MonotonicTimestamp::default(),
+            )));
+            let subscriber_origin = origin.clone();
+            let consumer = subscriber_origin.consume();
             let client = moq_tokio::connect::Config::default()
                 .init(Default::default())
                 .map_err(session_error)?;
             let connection = client
-                .with_subscriber(origin)
+                .with_publisher(&origin)
+                .with_subscriber(subscriber_origin)
                 .connect(Url::parse(url.as_str()).map_err(session_error)?)
                 .await
                 .map_err(session_error)?;
@@ -660,6 +1126,12 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                         let remote = decode_remote_catalog(snapshot.value)?;
                         for entry in remote.topics {
                             if !seen_tracks.insert(entry.track.clone()) {
+                                continue;
+                            }
+                            if config_file
+                                .as_ref()
+                                .is_some_and(|file| !file.allows_topic(&entry.topic))
+                            {
                                 continue;
                             }
                             let Some(local_name) = local_topic_name(&prefix, &entry.topic) else {
@@ -694,7 +1166,11 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                                 );
                                 continue;
                             };
-                            let remote_qos = remote_topic_qos(entry.durability.as_deref());
+                            let remote_qos = remote_topic_qos(
+                                entry.durability.as_deref(),
+                                entry.reliability.as_deref(),
+                                entry.history_depth,
+                            );
                             let track = broadcast.track(&entry.track).map_err(session_error)?;
                             tasks.push(tokio::spawn(forward_remote_topic(
                                 rtps.clone(),
@@ -703,6 +1179,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                                 dds_type,
                                 remote_qos,
                                 track,
+                                marker.clone(),
                             )));
                         }
                     }

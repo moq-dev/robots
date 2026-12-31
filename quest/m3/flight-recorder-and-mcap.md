@@ -26,6 +26,7 @@ Non-goals: cloud video transcoding/compositing (like LiveKit Egress), custom pro
 
 ## Required
 
+- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - provides timed CDR tracks and `ros/catalog`
 - [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides sibling `.hang` video tracks archived alongside CDR
 
 ## Related

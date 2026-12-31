@@ -89,6 +89,131 @@ pub struct CommandResult {
     pub state: LeaseSnapshot,
 }
 
+/// Lease and command admission state for the live RTPS edge.
+///
+/// DDS publication is deliberately kept outside this reducer.  The caller owns
+/// the RustDDS writer and only writes a Twist after `apply` has admitted it.
+/// This keeps the safety decision identical to the deterministic mock path and
+/// makes the wire/session adapter a thin, fallible boundary.
+#[derive(Debug)]
+pub struct LiveCommandBridge {
+    config: BridgeConfig,
+    lease: Lease,
+    operator_ids: BTreeMap<String, u64>,
+}
+
+impl LiveCommandBridge {
+    pub fn new(config: BridgeConfig) -> Self {
+        let lease = proven::empty_lease(config.lease_ttl_ms);
+        Self {
+            config,
+            lease,
+            operator_ids: BTreeMap::new(),
+        }
+    }
+
+    pub fn lease(&self) -> LeaseSnapshot {
+        self.lease.into()
+    }
+
+    pub fn apply(
+        &mut self,
+        command: &CommandMessage,
+        now: u64,
+    ) -> Result<CommandResult, BridgeError> {
+        let verified_rank = self.verified_rank(command)?;
+        if command.rank > verified_rank {
+            return Err(BridgeError::Unauthorized);
+        }
+        let operator = self.operator_id(&command.operator);
+        let result = match command.kind {
+            CommandKind::Claim | CommandKind::Takeover => proven::claim(
+                self.lease,
+                operator,
+                verified_rank,
+                command.rank,
+                command.expected_lease_epoch,
+                now,
+            ),
+            CommandKind::Heartbeat => proven::heartbeat(self.lease, operator, now),
+            CommandKind::Release => proven::release(self.lease, operator, now),
+            CommandKind::Estop => proven::estop(self.lease, operator, verified_rank, now),
+            CommandKind::ClearEstop => proven::clear_estop(
+                self.lease,
+                operator,
+                verified_rank,
+                command.expected_lease_epoch,
+                now,
+            ),
+            CommandKind::Twist => {
+                let expected_epoch = command
+                    .expected_lease_epoch
+                    .ok_or(BridgeError::InvalidCommand)?;
+                if !proven::admit_cmd_at(self.lease, operator, expected_epoch, now) {
+                    return Err(BridgeError::Unauthorized);
+                }
+                LeaseResult {
+                    state: self.lease,
+                    event: LeaseEvent::Noop,
+                    emit_zero_twist: false,
+                    accepted: true,
+                }
+            }
+        };
+        if result.accepted {
+            self.lease = result.state;
+        }
+        Ok(CommandResult {
+            accepted: result.accepted,
+            event: result.event,
+            emitted_zero_twist: result.emit_zero_twist,
+            state: self.lease.into(),
+        })
+    }
+
+    pub fn tick(&mut self, now: u64) -> CommandResult {
+        let result = proven::timeout(self.lease, now);
+        if result.accepted {
+            self.lease = result.state;
+        }
+        CommandResult {
+            accepted: result.accepted,
+            event: result.event,
+            emitted_zero_twist: result.emit_zero_twist,
+            state: self.lease.into(),
+        }
+    }
+
+    fn operator_id(&mut self, operator: &str) -> u64 {
+        if let Some(value) = self.operator_ids.get(operator) {
+            return *value;
+        }
+        let mut hash = 1469598103934665603u64;
+        for byte in operator.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(1099511628211);
+        }
+        let value = hash.max(1);
+        self.operator_ids.insert(operator.to_owned(), value);
+        value
+    }
+
+    fn verified_rank(&self, command: &CommandMessage) -> Result<u8, BridgeError> {
+        if let Some(rank) = self
+            .config
+            .authorized_operators
+            .get(&command.operator)
+            .copied()
+        {
+            return Ok(rank);
+        }
+        if command.relay_authorized {
+            return Ok(command.rank);
+        }
+        Err(BridgeError::Unauthorized)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BridgeTopic {
     pub topic: DdsTopic,

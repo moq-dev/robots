@@ -16,6 +16,10 @@ Non-goals: implementing QUIC multipath state machines or Linux socket striping i
 
 - moq-dev/moq: wire `kuic`'s RFC 10069 multipath API into `moq-tokio` and `moq-relay` Linux drivers with striping (check `moq-dev/moq` `quest/0.23.x/quic-multipath/` and published `moq-tokio` release)
 
+## Required
+
+- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - provides the `moq-ros up` session wiring
+
 ## Related
 
 - [Head-to-head bufferbloat and fan-out benchmark vs LiveKit and Zenoh](/quest/m3/livekit-benchmark.md) - adds the link-cutover multipath comparison axis

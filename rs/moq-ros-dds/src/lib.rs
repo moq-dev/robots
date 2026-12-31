@@ -17,8 +17,8 @@ pub mod schema;
 pub mod wire;
 
 pub use bridge::{
-    BridgeConfig, BridgeError, CommandBridge, CommandResult, JoinBridge, LocalMirror, UpBridge,
-    zero_twist_payload,
+    BridgeConfig, BridgeError, CommandBridge, CommandResult, JoinBridge, LiveCommandBridge,
+    LocalMirror, UpBridge, zero_twist_payload,
 };
 pub use dds::{
     DdsConfig, DdsError, DdsParticipant, DdsQos, DdsReader, DdsSample, DdsTopic, DdsWriter,
