@@ -1,8 +1,8 @@
 use ros_schema::{
     canonical_json_msg, catalog_round_trip_multi_text, catalog_round_trip_populated_text,
-    catalog_round_trip_text, catalog_round_trip_with_references_text,
-    hash_canonical_text, hash_msg_text, hash_msg_with_references_text, parse_action_text,
-    parse_action_wrappers_text, parse_idl_text, parse_srv_text, parse_srv_wrappers_text,
+    catalog_round_trip_text, catalog_round_trip_with_references_text, hash_canonical_text,
+    hash_msg_text, hash_msg_with_references_text, parse_action_text, parse_action_wrappers_text,
+    parse_idl_text, parse_srv_text, parse_srv_wrappers_text,
 };
 
 fn golden() -> [(&'static str, &'static str, &'static str); 3] {
