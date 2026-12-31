@@ -22,10 +22,5 @@ Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-coc
   - Live integration test (`bun test` + real `moq-relay` + `moq-ros up`) covering catalog discovery, CDR subscribe, teleop command delivery, Service call, and Action feedback + `AbortSignal` cancellation.
   - Deterministic `@moq/clock` unit tests for teleop lease heartbeats and disconnect cleanup (no raw wall-clock timers).
 
-## Required
-
-- [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - finalizes the Service/Action wire framing consumed by the browser client
-
-## Related
 
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - builds the UI layer on top of `@moq/ros`

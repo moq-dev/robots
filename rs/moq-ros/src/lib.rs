@@ -10,6 +10,7 @@ use moq_ros_dds::{
 };
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
 use moq_ros_dds::{action_endpoint, service_endpoint};
+use moq_ros_rattle::CompiledSchema;
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
@@ -1191,6 +1192,15 @@ fn broadcast_identity() -> String {
         .clone()
 }
 
+fn rpc_lease_snapshot(lease: moq_ros_dds::LeaseSnapshot) -> rpc::LeaseSnapshot {
+    rpc::LeaseSnapshot {
+        broadcast_identity: broadcast_identity(),
+        lease_epoch: lease.lease_epoch,
+        owner: (lease.owner != 0).then(|| lease.owner.to_string()),
+        estop: lease.estop,
+    }
+}
+
 fn observe_fastdds_transport(
     participant: &rustdds::DomainParticipant,
     monitor: &mut DiscoveryMonitor,
@@ -1243,6 +1253,174 @@ fn decode_remote_catalog(value: serde_json::Value) -> Result<CatalogDocument, Cl
         ));
     }
     CatalogDocument::from_json_bytes(&bytes).map_err(|error| CliError::Session(error.to_string()))
+}
+
+fn catalog_field_type(field: &moq_ros_dds::CatalogFieldType) -> Option<String> {
+    let shape = field.type_id / 48;
+    let base = field.type_id % 48;
+    let primitive = match base {
+        2 => "int8",
+        3 => "uint8",
+        4 => "int16",
+        5 => "uint16",
+        6 => "int32",
+        7 => "uint32",
+        8 => "int64",
+        9 => "uint64",
+        10 => "float32",
+        11 => "float64",
+        14 => "wchar",
+        15 => "bool",
+        16 => "byte",
+        17 | 21 => "string",
+        18 | 22 => "wstring",
+        1 => field.nested_type_name.as_str(),
+        _ => return None,
+    };
+    let mut value = primitive.to_owned();
+    if matches!(base, 21 | 22) && field.string_capacity > 0 {
+        value.push_str(&format!("<={}", field.string_capacity));
+    }
+    match shape {
+        0 => {}
+        1 => value.push_str(&format!("[{}]", field.capacity)),
+        2 => value.push_str(&format!("[<={}]", field.capacity)),
+        3 => value.push_str("[]"),
+        _ => return None,
+    }
+    Some(value)
+}
+
+fn catalog_description_text(description: &moq_ros_dds::CatalogDescription) -> Option<String> {
+    let mut text = String::new();
+    for field in &description.fields {
+        text.push_str(&catalog_field_type(&field.field_type)?);
+        text.push(' ');
+        text.push_str(&field.name);
+        text.push('\n');
+    }
+    Some(text)
+}
+
+fn catalog_compiled_schema(
+    catalog: &CatalogDocument,
+    type_name: &str,
+) -> Result<CompiledSchema, CliError> {
+    let root = catalog
+        .types
+        .iter()
+        .find(|entry| entry.type_name == type_name)
+        .ok_or_else(|| CliError::Session(format!("remote catalog has no type {type_name}")))?;
+    let definition = catalog_description_text(&root.definition.type_description)
+        .ok_or_else(|| CliError::Session(format!("remote catalog type {type_name} is invalid")))?;
+    let references = root
+        .definition
+        .referenced_type_descriptions
+        .iter()
+        .map(|description| {
+            Some(format!(
+                "{}\n{}",
+                description.type_name,
+                catalog_description_text(description)?
+            ))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| CliError::Session("remote catalog has an invalid referenced type".into()))?
+        .join("\n===\n");
+    CompiledSchema::new(type_name, &definition, &references)
+        .ok_or_else(|| CliError::Session(format!("could not compile remote schema {type_name}")))
+}
+
+async fn remote_catalog(
+    url: &RelayUrl,
+    token: Option<String>,
+) -> Result<
+    (
+        moq_tokio::Connection,
+        moq_net::origin::Producer,
+        moq_net::origin::Consumer,
+        moq_net::broadcast::Consumer,
+        CatalogDocument,
+        rpc::LeaseSnapshot,
+    ),
+    CliError,
+> {
+    let origin = moq_tokio::origin::spawn();
+    let subscriber_origin = moq_tokio::origin::spawn();
+    let consumer = subscriber_origin.consume();
+    let mut client = moq_tokio::connect::Config::default()
+        .init(Default::default())
+        .map_err(session_error)?;
+    if let Some(credentials) = token_credentials(token)? {
+        client = client.with_credentials(credentials);
+    }
+    let connection = client
+        .with_publisher(&origin)
+        .with_subscriber(subscriber_origin)
+        .connect(Url::parse(url.as_str()).map_err(session_error)?)
+        .await
+        .map_err(session_error)?;
+    let broadcast = consumer
+        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+        .await
+        .map_err(|error| CliError::Session(format!("ros broadcast request failed: {error}")))?;
+    let mut config = moq_json::snapshot::consumer::Config::default();
+    config.max_size = Some(MAX_CATALOG_BYTES);
+    let mut catalog_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
+        broadcast.track("catalog").map_err(|error| {
+            CliError::Session(format!("ros catalog track unavailable: {error}"))
+        })?,
+        config,
+    );
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), catalog_reader.next())
+        .await
+        .map_err(|_| CliError::Session("timed out waiting for ros/catalog".into()))?
+        .map_err(|error| CliError::Session(format!("ros catalog snapshot failed: {error}")))?
+        .ok_or_else(|| CliError::Session("ros/catalog ended before a snapshot".into()))?;
+    let catalog = decode_remote_catalog(snapshot.value)?;
+    let mut lease_config = moq_json::snapshot::consumer::Config::default();
+    lease_config.max_size = Some(64 * 1024);
+    let mut lease_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
+        broadcast
+            .track("lease")
+            .map_err(|error| CliError::Session(format!("ros lease track unavailable: {error}")))?,
+        lease_config,
+    );
+    let lease_value = tokio::time::timeout(std::time::Duration::from_secs(10), lease_reader.next())
+        .await
+        .map_err(|_| CliError::Session("timed out waiting for ros/lease".into()))?
+        .map_err(|error| CliError::Session(format!("ros lease snapshot failed: {error}")))?
+        .ok_or_else(|| CliError::Session("ros/lease ended before a snapshot".into()))?;
+    let lease = parse_rpc_lease(lease_value.value)?;
+    Ok((connection, origin, consumer, broadcast, catalog, lease))
+}
+
+fn parse_rpc_lease(value: serde_json::Value) -> Result<rpc::LeaseSnapshot, CliError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| CliError::Session("ros/lease is not an object".into()))?;
+    let broadcast_identity = object
+        .get("broadcast_identity")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| CliError::Session("ros/lease has no broadcast_identity".into()))?;
+    let lease_epoch = object
+        .get("lease_epoch")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| CliError::Session("ros/lease has no lease_epoch".into()))?;
+    let owner = object.get("owner").and_then(|value| match value {
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    });
+    Ok(rpc::LeaseSnapshot {
+        broadcast_identity: broadcast_identity.to_owned(),
+        lease_epoch,
+        owner,
+        estop: object
+            .get("estop")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    })
 }
 
 fn local_topic_name(prefix: &str, remote: &str) -> Option<String> {
@@ -1450,6 +1628,150 @@ async fn consume_command_path(
     }
 }
 
+async fn run_service_list(url: RelayUrl, token: Option<String>) -> Result<(), CliError> {
+    let (_connection, _origin, _consumer, _broadcast, catalog, _lease) =
+        remote_catalog(&url, token).await?;
+    println!(
+        "{}",
+        serde_json::to_string(&catalog.services).map_err(session_error)?
+    );
+    Ok(())
+}
+
+async fn run_action_list(url: RelayUrl, token: Option<String>) -> Result<(), CliError> {
+    let (_connection, _origin, _consumer, _broadcast, catalog, _lease) =
+        remote_catalog(&url, token).await?;
+    println!(
+        "{}",
+        serde_json::to_string(&catalog.actions).map_err(session_error)?
+    );
+    Ok(())
+}
+
+async fn run_service_call(
+    url: RelayUrl,
+    service: String,
+    json: Option<String>,
+    lease_epoch: Option<u64>,
+    token: Option<String>,
+) -> Result<(), CliError> {
+    let (_connection, origin, consumer, _broadcast, catalog, lease) =
+        remote_catalog(&url, token).await?;
+    let definition = catalog
+        .services
+        .iter()
+        .find(|entry| entry.name == service)
+        .ok_or_else(|| CliError::Session(format!("unknown service {service}")))?;
+    let schema = catalog_compiled_schema(&catalog, &definition.request_type)?;
+    let request_json = json.unwrap_or_else(|| "{}".into());
+    let payload = schema.encode(&request_json);
+    if payload.is_empty() {
+        return Err(CliError::Session(
+            "service request JSON does not match its schema".into(),
+        ));
+    }
+    let fence = rpc::CausalFence::new(
+        lease.broadcast_identity.clone(),
+        lease_epoch.unwrap_or(lease.lease_epoch),
+    )
+    .map_err(session_error)?;
+    let frame = rpc::RpcFrame::new(
+        rpc::RpcKind::ServiceRequest,
+        definition.request_hash.clone(),
+        fence,
+        payload,
+    )
+    .map_err(session_error)?;
+    let path = format!(
+        "ros/{}",
+        rpc::service_track_path("", &service).map_err(session_error)?
+    );
+    let frames = rpc::relay_call(&origin, &consumer, &path, "cli", now_millis(), frame)
+        .await
+        .map_err(session_error)?;
+    let response = frames
+        .first()
+        .ok_or_else(|| CliError::Session("empty service response".into()))?;
+    if let Some(status) = &response.status
+        && status.code != rpc::RpcStatusCode::Ok
+    {
+        return Err(CliError::Session(format!(
+            "{}: {}",
+            status.code as u8, status.message
+        )));
+    }
+    let schema = catalog_compiled_schema(&catalog, &definition.response_type)?;
+    let value = schema.decode(&response.payload);
+    if value.is_empty() {
+        return Err(CliError::Session(
+            "remote service returned invalid CDR".into(),
+        ));
+    }
+    println!("{value}");
+    Ok(())
+}
+
+async fn run_action_send_goal(
+    url: RelayUrl,
+    action: String,
+    json: String,
+    lease_epoch: Option<u64>,
+    token: Option<String>,
+) -> Result<(), CliError> {
+    let (_connection, origin, consumer, _broadcast, catalog, lease) =
+        remote_catalog(&url, token).await?;
+    let definition = catalog
+        .actions
+        .iter()
+        .find(|entry| entry.name == action)
+        .ok_or_else(|| CliError::Session(format!("unknown action {action}")))?;
+    let schema = catalog_compiled_schema(&catalog, &definition.goal_type)?;
+    let payload = schema.encode(&json);
+    if payload.is_empty() {
+        return Err(CliError::Session(
+            "action goal JSON does not match its schema".into(),
+        ));
+    }
+    let fence = rpc::CausalFence::new(
+        lease.broadcast_identity.clone(),
+        lease_epoch.unwrap_or(lease.lease_epoch),
+    )
+    .map_err(session_error)?;
+    let frame = rpc::RpcFrame::new(
+        rpc::RpcKind::ActionGoal,
+        definition.goal_hash.clone(),
+        fence,
+        payload,
+    )
+    .map_err(session_error)?;
+    let path = format!(
+        "ros/{}",
+        rpc::action_track_path("", &action).map_err(session_error)?
+    );
+    let frames = rpc::relay_call(&origin, &consumer, &path, "cli", now_millis(), frame)
+        .await
+        .map_err(session_error)?;
+    let feedback_schema = catalog_compiled_schema(&catalog, &definition.feedback_type)?;
+    let result_schema = catalog_compiled_schema(&catalog, &definition.result_type)?;
+    for frame in frames {
+        if let Some(status) = frame.status {
+            if status.code != rpc::RpcStatusCode::Ok {
+                return Err(CliError::Session(format!(
+                    "{}: {}",
+                    status.code as u8, status.message
+                )));
+            }
+            continue;
+        }
+        match frame.kind {
+            rpc::RpcKind::ActionFeedback => println!("{}", feedback_schema.decode(&frame.payload)),
+            rpc::RpcKind::ActionResult => println!("{}", result_schema.decode(&frame.payload)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn run_up(
     url: RelayUrl,
     token: Option<String>,
@@ -1551,6 +1873,41 @@ async fn run_up(
         .connect(Url::parse(url.as_str()).map_err(session_error)?)
         .await
         .map_err(session_error)?;
+    let rpc_gate = rpc::FenceGate::new(rpc_lease_snapshot(command_bridge.lease()));
+    let rpc_consumer = remote_consumer.clone();
+    let rpc_origin = origin.clone();
+    let rpc_gate_for_handler = rpc_gate.clone();
+    tokio::spawn(async move {
+        let handler = Arc::new(move |request: rpc::RpcRequest| {
+            let frame = request.frame;
+            if let Err(rejection) =
+                rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
+            {
+                return Ok(vec![rejection.frame(
+                    rpc::RpcKind::Status,
+                    frame.type_hash,
+                    frame.fence,
+                )]);
+            }
+            let code = match frame.kind {
+                rpc::RpcKind::ServiceRequest => rpc::RpcStatusCode::UnknownService,
+                rpc::RpcKind::ActionGoal => rpc::RpcStatusCode::UnknownAction,
+                rpc::RpcKind::TopicPublish => rpc::RpcStatusCode::TopicNotPublishable,
+                _ => rpc::RpcStatusCode::Malformed,
+            };
+            Ok(vec![rpc::RpcFrame::status_with_hash(
+                rpc::RpcKind::Status,
+                frame.type_hash.clone(),
+                frame.fence,
+                rpc::RpcStatus::error(
+                    code,
+                    "endpoint is not available",
+                    Some(rpc_gate_for_handler.snapshot()),
+                ),
+            )])
+        });
+        let _ = rpc::serve_moq_socket(rpc_origin, rpc_consumer, handler).await;
+    });
     publish_lease_snapshot(
         &mut lease_producer,
         &mut lease_clock,
@@ -1592,6 +1949,7 @@ async fn run_up(
 
     loop {
         observe_fastdds_transport(&rtps, &mut discovery_monitor);
+        rpc_gate.update(rpc_lease_snapshot(command_bridge.lease()));
         while let Ok(path) = command_done_rx.try_recv() {
             command_paths.remove(&path);
         }
@@ -2075,6 +2433,16 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 catalog_track,
                 catalog_config,
             );
+            let mut lease_config = moq_json::snapshot::consumer::Config::default();
+            lease_config.max_size = Some(64 * 1024);
+            let mut lease_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
+                broadcast.track("lease").map_err(|error| {
+                    CliError::Session(format!("ros lease track is unavailable: {error}"))
+                })?,
+                lease_config,
+            );
+            let mut proxy_catalog =
+                rpc::LazyProxyCatalog::new(prefix.clone()).map_err(session_error)?;
             println!(
                 "moq-ros join connected {} prefix={} domain={} schemas={}",
                 url.redacted(),
@@ -2111,6 +2479,17 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             break;
                         };
                         let remote = decode_remote_catalog(snapshot.value)?;
+                        proxy_catalog.update_catalog(&remote);
+                        for service in proxy_catalog.services() {
+                            if proxy_catalog.local_service_name(&service.name).is_none() {
+                                eprintln!("moq-ros: skipping invalid remote service {:?}", service.name);
+                            }
+                        }
+                        for action in proxy_catalog.actions() {
+                            if proxy_catalog.local_action_name(&action.name).is_none() {
+                                eprintln!("moq-ros: skipping invalid remote action {:?}", action.name);
+                            }
+                        }
                         for entry in remote.topics {
                             let track_name = topic_track_name(&entry.name);
                             if !seen_tracks.insert(track_name.clone()) {
@@ -2175,6 +2554,14 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             )));
                         }
                     }
+                    snapshot = lease_reader.next() => {
+                        let Some(snapshot) = snapshot.map_err(|error| {
+                            CliError::Session(format!("ros lease snapshot failed: {error}"))
+                        })? else {
+                            break;
+                        };
+                        proxy_catalog.update_lease(parse_rpc_lease(snapshot.value)?);
+                    }
                     result = connection.closed() => {
                         result.map_err(|error| {
                             CliError::Session(format!("join connection closed: {error}"))
@@ -2189,13 +2576,22 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             }
             Ok(())
         }
-        Command::ServiceList { .. }
-        | Command::ServiceCall { .. }
-        | Command::ActionList { .. }
-        | Command::ActionSendGoal { .. } => {
-            println!("{}", execute(command)?);
-            Ok(())
-        }
+        Command::ServiceList { url, token } => run_service_list(url, token).await,
+        Command::ServiceCall {
+            url,
+            service,
+            json,
+            lease_epoch,
+            token,
+        } => run_service_call(url, service, json, lease_epoch, token).await,
+        Command::ActionList { url, token } => run_action_list(url, token).await,
+        Command::ActionSendGoal {
+            url,
+            action,
+            json,
+            lease_epoch,
+            token,
+        } => run_action_send_goal(url, action, json, lease_epoch, token).await,
     }
 }
 

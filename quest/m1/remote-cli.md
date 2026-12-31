@@ -4,7 +4,7 @@
 
 Add remote inspection and publishing subcommands to the `moq-ros` binary (`topic list`, `topic info`, `topic echo`, `topic pub`, `topic hz`, and `graph`) that talk directly to a robot's MoQ broadcast—decoding live CDR tracks to JSON via `rattle/ros_cdr` and encoding JSON commands to CDR—so operators can inspect, debug, and drive remote robots from macOS, Linux, or CI with **zero ROS 2 installation**.
 
-Non-goals: Services and Actions CLI subcommands (owned by `/quest/m1/services-and-actions.md`), recording/MCAP export (owned by `/quest/m3/flight-recorder-and-mcap.md`), or replacing local `ros2` CLI inside a local ROS graph (`moq-ros join` already lets standard `ros2` commands work transparently).
+Non-goals: recording/MCAP export (owned by `/quest/m3/flight-recorder-and-mcap.md`), or replacing local `ros2` CLI inside a local ROS graph (`moq-ros join` already lets standard `ros2` commands work transparently).
 
 ## Plan
 
@@ -17,7 +17,3 @@ Non-goals: Services and Actions CLI subcommands (owned by `/quest/m1/services-an
   - `moq-ros graph <url>` — summarizes connected robot broadcasts discovered via `ANNOUNCE`/`SYNCED` under a fleet prefix (e.g. `moq-ros graph https://relay.example.com/fleet`).
 - **Agent-first ergonomics:** every command supports `--json` structured output, deterministic exit codes, and `MOQ_URL` / `MOQ_TOKEN` environment defaults.
 - **Verification:** end-to-end tests against a local `moq-relay` + `moq-ros up` verifying `topic list`, `topic info`, `topic echo`, `topic hz`, `topic pub` round-trip, and `graph` discovery without any ROS 2 binary on `PATH`.
-
-## Related
-
-- [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - adds `service list|call` and `action list|send_goal` alongside these commands
