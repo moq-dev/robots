@@ -1,0 +1,291 @@
+use ros_cdr::{cdr_to_json_text, cdr_to_json_with_references_text, json_to_cdr_text};
+
+fn references(records: &[(&str, &str)]) -> String {
+    records
+        .iter()
+        .map(|(name, source)| format!("{name}\n{source}"))
+        .collect::<Vec<_>>()
+        .join("\n===\n")
+}
+
+fn capture(line: &str) -> (&str, &str) {
+    let type_name = line
+        .split("\"type\": \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let hex = line
+        .split("\"hex\": \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    (type_name, hex)
+}
+
+#[test]
+fn official_little_endian_string_and_empty() {
+    assert_eq!(
+        cdr_to_json_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            "000100000600000068656c6c6f00",
+        ),
+        r#"{"data":"hello"}"#
+    );
+    assert_eq!(
+        cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000000000"),
+        "{}"
+    );
+}
+
+#[test]
+fn official_nested_twist() {
+    let frame = "00010000000000000000f43f00000000000004c00000000000000e4000000000000012c000000000000015400000000000001bc0";
+    let json = cdr_to_json_with_references_text(
+        "geometry_msgs/msg/Twist",
+        "Vector3 linear\nVector3 angular\n",
+        frame,
+        "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n",
+    );
+    assert!(json.contains("\"linear\":{\"x\":1.25"));
+    assert!(json.contains("\"z\":3.75"));
+    assert!(
+        !cdr_to_json_with_references_text(
+            "geometry_msgs/msg/Twist",
+            include_str!(
+                "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Twist.msg"
+            ),
+            frame,
+            &references(&[(
+                "geometry_msgs/msg/Vector3",
+                include_str!(
+                    "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Vector3.msg"
+                )
+            )]),
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        json_to_cdr_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            r#"{"data":"hello"}"#
+        ),
+        "000100000600000068656c6c6f00"
+    );
+}
+
+#[test]
+fn malformed_frames_fail_closed() {
+    for end in 0..=16 {
+        let frame = "000100000600000068656c6c6f00";
+        let _ = cdr_to_json_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            &frame[..end.min(frame.len())],
+        );
+    }
+    assert!(cdr_to_json_text("std_msgs/msg/String", "string data\n", "000500000000").is_empty());
+    assert!(json_to_cdr_text("std_msgs/msg/String", "string data\n", "{}").is_empty());
+}
+
+#[test]
+fn official_jazzy_capture_corpus_decodes() {
+    let header = (
+        "std_msgs/msg/Header",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/Header.msg"),
+    );
+    let time = (
+        "builtin_interfaces/msg/Time",
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/builtin_interfaces/msg/Time.msg"
+        ),
+    );
+    let vector3 = (
+        "geometry_msgs/msg/Vector3",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Vector3.msg"),
+    );
+    let quaternion = (
+        "geometry_msgs/msg/Quaternion",
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Quaternion.msg"
+        ),
+    );
+    let point = (
+        "geometry_msgs/msg/Point",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Point.msg"),
+    );
+    let pose = (
+        "geometry_msgs/msg/Pose",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Pose.msg"),
+    );
+    let pose_covariance = (
+        "geometry_msgs/msg/PoseWithCovariance",
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/PoseWithCovariance.msg"
+        ),
+    );
+    let twist = (
+        "geometry_msgs/msg/Twist",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Twist.msg"),
+    );
+    let twist_covariance = (
+        "geometry_msgs/msg/TwistWithCovariance",
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/TwistWithCovariance.msg"
+        ),
+    );
+    let transform = (
+        "geometry_msgs/msg/Transform",
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Transform.msg"
+        ),
+    );
+    let transform_stamped = (
+        "geometry_msgs/msg/TransformStamped",
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/TransformStamped.msg"
+        ),
+    );
+    let point_field = (
+        "sensor_msgs/msg/PointField",
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/PointField.msg"
+        ),
+    );
+    let map_meta = (
+        "nav_msgs/msg/MapMetaData",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/nav_msgs/msg/MapMetaData.msg"),
+    );
+    let cases = [
+        (
+            "std_msgs/msg/String",
+            include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/String.msg"),
+            String::new(),
+        ),
+        (
+            "std_msgs/msg/Empty",
+            include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/Empty.msg"),
+            String::new(),
+        ),
+        (
+            "geometry_msgs/msg/Twist",
+            include_str!(
+                "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Twist.msg"
+            ),
+            references(&[vector3]),
+        ),
+        (
+            "sensor_msgs/msg/Imu",
+            include_str!("../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/Imu.msg"),
+            references(&[header, time, quaternion, vector3]),
+        ),
+        (
+            "sensor_msgs/msg/LaserScan",
+            include_str!(
+                "../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/LaserScan.msg"
+            ),
+            references(&[header, time]),
+        ),
+        (
+            "nav_msgs/msg/Odometry",
+            include_str!("../rattle/ros_schema/fixtures/humble/official/nav_msgs/msg/Odometry.msg"),
+            references(&[
+                header,
+                time,
+                pose_covariance,
+                pose,
+                point,
+                quaternion,
+                twist_covariance,
+                twist,
+                vector3,
+            ]),
+        ),
+        (
+            "tf2_msgs/msg/TFMessage",
+            include_str!(
+                "../rattle/ros_schema/fixtures/humble/official/tf2_msgs/msg/TFMessage.msg"
+            ),
+            references(&[
+                transform_stamped,
+                header,
+                time,
+                transform,
+                vector3,
+                quaternion,
+            ]),
+        ),
+        (
+            "sensor_msgs/msg/PointCloud2",
+            include_str!(
+                "../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/PointCloud2.msg"
+            ),
+            references(&[header, time, point_field]),
+        ),
+        (
+            "nav_msgs/msg/OccupancyGrid",
+            include_str!(
+                "../rattle/ros_schema/fixtures/humble/official/nav_msgs/msg/OccupancyGrid.msg"
+            ),
+            references(&[header, time, map_meta, pose, point, quaternion]),
+        ),
+        (
+            "std_msgs/msg/String",
+            include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/String.msg"),
+            String::new(),
+        ),
+    ];
+    let lines = include_str!("../rattle/ros_cdr/fixtures/jazzy/official/captures.jsonl").lines();
+    for (line, (expected_type, definition, refs)) in lines.zip(cases) {
+        let (type_name, hex) = capture(line);
+        assert_eq!(type_name, expected_type);
+        let json = cdr_to_json_with_references_text(type_name, definition, hex, &refs);
+        assert!(
+            !json.is_empty(),
+            "failed to decode official {type_name} capture refs={refs:?} hex={hex} definition={definition:?}"
+        );
+    }
+}
+
+#[test]
+fn byte_mutation_truncation_and_budget_fail_closed() {
+    let frame = "00010000000000000000f43f00000000000004c00000000000000e4000000000000012c000000000000015400000000000001bc0";
+    for end in 0..=frame.len() {
+        let result = cdr_to_json_text(
+            "geometry_msgs/msg/Twist",
+            "Vector3 linear\nVector3 angular\n",
+            &frame[..end],
+        );
+        assert!(result.len() <= 16 * 1024 * 1024);
+    }
+    let bytes = frame.as_bytes();
+    for index in 0..bytes.len() {
+        for mask in [1u8, 0x80] {
+            let mut mutated = bytes.to_vec();
+            mutated[index] ^= mask;
+            if let Ok(value) = core::str::from_utf8(&mutated) {
+                let _ = cdr_to_json_text(
+                    "geometry_msgs/msg/Twist",
+                    "Vector3 linear\nVector3 angular\n",
+                    value,
+                );
+            }
+        }
+    }
+    assert!(
+        cdr_to_json_text(
+            "sensor_msgs/msg/LaserScan",
+            "float32[] ranges\n",
+            "00010000ffffffff"
+        )
+        .is_empty()
+    );
+    assert!(
+        cdr_to_json_text("std_msgs/msg/String", "string data\n", "00010000ffffffff").is_empty()
+    );
+}

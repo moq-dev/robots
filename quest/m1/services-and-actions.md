@@ -32,7 +32,6 @@ Implementation guidance:
 
 ## Required
 
-- [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - encodes/decodes Service and Action JSON ↔ CDR payloads in the CLI
 - [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - provides DDS discovery, `ros/catalog`, and the `moq-ros` CLI
 
 ## Related

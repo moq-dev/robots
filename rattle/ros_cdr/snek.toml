@@ -1,0 +1,11 @@
+deps = ["ros_schema"]
+[rs]
+exports = [
+  "ros_cdr::cdr::cdr_to_json",
+  "ros_cdr::cdr::cdr_to_json_text",
+  "ros_cdr::cdr::cdr_to_json_with_references_text",
+  "ros_cdr::cdr::json_to_cdr",
+  "ros_cdr::cdr::json_to_cdr_text",
+  "ros_cdr::cdr::json_to_cdr_with_references_text",
+]
+no-interp-reason = "The codec checks encapsulation, alignment, sequence and nesting budgets before every access. Rust and WASM share the same Rattle implementation."
