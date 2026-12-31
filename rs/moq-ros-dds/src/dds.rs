@@ -209,7 +209,9 @@ pub fn open_rtps_participant(config: &DdsConfig) -> Result<rustdds::DomainPartic
         u16::try_from(config.domain_id)
             .map_err(|_| DdsError::InvalidEnvironment("ROS_DOMAIN_ID"))?,
     )
-    .same_host_loopback(localhost);
+    // Loopback preference is safe for every discovery range. The explicit
+    // network filter below is what enforces ROS_LOCALHOST_ONLY/LOCALHOST.
+    .same_host_loopback(true);
     if localhost {
         builder = builder.with_only_networks([std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]);
     }
