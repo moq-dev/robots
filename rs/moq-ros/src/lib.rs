@@ -50,7 +50,10 @@ Options:
   --token     Bearer JWT used for the relay session. It is never logged.
   --prefix    Local ROS namespace for a joined graph (default: /)
   --config    Optional topic/QoS overrides. No config file is required.
-  --msg-path  Additional ROS schema directory. May be repeated.";
+  --msg-path  Additional ROS schema directory. May be repeated.
+
+Environment:
+  MOQ_OPERATOR_ID  Verified operator id used for service and action RPC dials.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayUrl(String);
@@ -949,8 +952,8 @@ fn merge_discovered_rpc_catalog(
     let discovered = rtps.discovered_topics();
     for topic in discovered {
         if let Some(endpoint) = action_endpoint(topic.topic_name(), topic.type_name(), "") {
-            if endpoint.kind == moq_ros_dds::ActionEndpointKind::SendGoal
-                && !has_local_reader(rtps, topic.topic_name())
+            if endpoint.kind != moq_ros_dds::ActionEndpointKind::SendGoal
+                || !has_local_reader(rtps, topic.topic_name())
             {
                 continue;
             }
@@ -968,8 +971,8 @@ fn merge_discovered_rpc_catalog(
             continue;
         }
         if let Some(endpoint) = service_endpoint(topic.topic_name(), topic.type_name(), "")
-            && (endpoint.kind != moq_ros_dds::ServiceEndpointKind::Request
-                || has_local_reader(rtps, topic.topic_name()))
+            && endpoint.kind == moq_ros_dds::ServiceEndpointKind::Request
+            && has_local_reader(rtps, topic.topic_name())
             && let Some(service_type) = ros_service_type_name(topic.type_name())
             && service_names.insert(endpoint.name.clone())
         {
@@ -1072,6 +1075,7 @@ fn wait_for_writer_match(writer: &RawCdrWriter, deadline: Instant) -> bool {
 struct DdsServiceEndpoint {
     request: RawCdrWriter,
     response: RawCdrReader,
+    matched: bool,
 }
 
 struct DdsActionEndpoint {
@@ -1082,6 +1086,7 @@ struct DdsActionEndpoint {
     cancel_goal_writer: RawCdrWriter,
     _cancel_goal_reader: RawCdrReader,
     feedback: RawCdrReader,
+    matched: bool,
 }
 
 /// Synchronous DDS edges used by the MoQ callback. RustDDS owns the RTPS
@@ -1095,6 +1100,7 @@ struct DdsRpcRuntime {
     services: BTreeMap<String, DdsServiceEndpoint>,
     actions: BTreeMap<String, DdsActionEndpoint>,
     topics: BTreeMap<String, RawCdrWriter>,
+    matched_topics: BTreeSet<String>,
 }
 
 impl DdsRpcRuntime {
@@ -1110,6 +1116,7 @@ impl DdsRpcRuntime {
             services: BTreeMap::new(),
             actions: BTreeMap::new(),
             topics: BTreeMap::new(),
+            matched_topics: BTreeSet::new(),
         })
     }
 
@@ -1175,6 +1182,7 @@ impl DdsRpcRuntime {
                 DdsServiceEndpoint {
                     request: request_writer,
                     response: response_reader,
+                    matched: false,
                 },
             );
         }
@@ -1187,12 +1195,18 @@ impl DdsRpcRuntime {
         &mut self,
         definition: &moq_ros_dds::CatalogService,
         payload: &[u8],
+        gate: &rpc::FenceGate,
+        dialer: &str,
+        fence: &rpc::CausalFence,
     ) -> Result<Vec<u8>, RpcDispatchError> {
         let endpoint = self.ensure_service(definition)?;
         let deadline = Instant::now() + MAX_DDS_RPC_WAIT;
-        if !wait_for_writer_match(&endpoint.request, deadline) {
+        if !endpoint.matched && !wait_for_writer_match(&endpoint.request, deadline) {
             return Err(RpcDispatchError::Timeout);
         }
+        endpoint.matched = true;
+        gate.check(dialer, Some(fence))
+            .map_err(|rejection| RpcDispatchError::Fence(rejection.code))?;
         let request_id = endpoint
             .request
             .write_with_options(payload.to_vec(), rustdds::WriteOptions::default())
@@ -1221,6 +1235,9 @@ impl DdsRpcRuntime {
         topic_name: &str,
         type_name: &str,
         payload: &[u8],
+        gate: &rpc::FenceGate,
+        dialer: &str,
+        fence: &rpc::CausalFence,
     ) -> Result<(), RpcDispatchError> {
         if !self.topics.contains_key(topic_name) {
             let discovered = self
@@ -1252,9 +1269,14 @@ impl DdsRpcRuntime {
             .topics
             .get(topic_name)
             .ok_or(RpcDispatchError::Unavailable)?;
-        if !wait_for_writer_match(writer, Instant::now() + MAX_DDS_RPC_WAIT) {
+        if !self.matched_topics.contains(topic_name)
+            && !wait_for_writer_match(writer, Instant::now() + MAX_DDS_RPC_WAIT)
+        {
             return Err(RpcDispatchError::Timeout);
         }
+        self.matched_topics.insert(topic_name.to_owned());
+        gate.check(dialer, Some(fence))
+            .map_err(|rejection| RpcDispatchError::Fence(rejection.code))?;
         writer
             .write(payload.to_vec(), None)
             .map_err(|error| RpcDispatchError::Dds(error.to_string()))
@@ -1367,6 +1389,7 @@ impl DdsRpcRuntime {
                     cancel_goal_writer: cancel_goal.0,
                     _cancel_goal_reader: cancel_goal.1,
                     feedback,
+                    matched: false,
                 },
             );
         }
@@ -1380,16 +1403,27 @@ impl DdsRpcRuntime {
         definition: &moq_ros_dds::CatalogAction,
         payload: &[u8],
         cancelled: &std::sync::atomic::AtomicBool,
+        gate: &rpc::FenceGate,
+        dialer: &str,
+        fence: &rpc::CausalFence,
     ) -> Result<(Vec<Vec<u8>>, Vec<u8>), RpcDispatchError> {
         let endpoint = self.ensure_action(definition)?;
         let uuid = action_uuid();
         let request = action_payload_with_uuid(payload, &uuid)?;
-        if !wait_for_writer_match(
-            &endpoint.send_goal_writer,
-            Instant::now() + MAX_DDS_RPC_WAIT,
-        ) {
+        if !endpoint.matched
+            && !wait_for_writer_match(
+                &endpoint.send_goal_writer,
+                Instant::now() + MAX_DDS_RPC_WAIT,
+            )
+        {
             return Err(RpcDispatchError::Timeout);
         }
+        endpoint.matched = true;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(RpcDispatchError::Cancelled);
+        }
+        gate.check(dialer, Some(fence))
+            .map_err(|rejection| RpcDispatchError::Fence(rejection.code))?;
         endpoint
             .send_goal_writer
             .write(request, None)
@@ -1418,6 +1452,7 @@ impl DdsRpcRuntime {
             return Err(RpcDispatchError::Unavailable);
         }
         let mut feedback = Vec::new();
+        let mut result_request_id = None;
         // Feedback is drained while the action server executes. The final
         // result is requested through the standard GetResult service, which
         // gives this bridge a bounded completion point even when a server
@@ -1434,18 +1469,41 @@ impl DdsRpcRuntime {
                 .take_next_sample()
                 .map_err(|error| RpcDispatchError::Dds(error.to_string()))?
             {
-                feedback.push(strip_action_goal_id(&sample.into_value()));
+                if let Some(payload) = action_feedback_for_uuid(&sample.into_value(), &uuid) {
+                    feedback.push(payload);
+                }
             }
-            if endpoint
-                .get_result_writer
-                .write(action_uuid_request(&uuid), None)
-                .is_ok()
-                && let Some(sample) = endpoint
-                    .get_result_reader
-                    .take_next_sample()
-                    .map_err(|error| RpcDispatchError::Dds(error.to_string()))?
+            if result_request_id.is_none() {
+                if !wait_for_writer_match(
+                    &endpoint.get_result_writer,
+                    Instant::now() + MAX_DDS_RPC_WAIT,
+                ) {
+                    return Err(RpcDispatchError::Timeout);
+                }
+                result_request_id = Some(
+                    endpoint
+                        .get_result_writer
+                        .write_with_options(
+                            action_uuid_request(&uuid),
+                            rustdds::WriteOptions::default(),
+                        )
+                        .map_err(|error| RpcDispatchError::Dds(error.to_string()))?,
+                );
+            }
+            if let Some(sample) = endpoint
+                .get_result_reader
+                .take_next_sample()
+                .map_err(|error| RpcDispatchError::Dds(error.to_string()))?
+                && sample
+                    .sample_info()
+                    .related_sample_identity()
+                    .is_some_and(|identity| Some(identity) == result_request_id)
             {
-                return Ok((feedback, strip_action_result_status(&sample.into_value())));
+                let result = strip_action_result_status(&sample.into_value());
+                if result.is_empty() {
+                    return Err(RpcDispatchError::Unavailable);
+                }
+                return Ok((feedback, result));
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1496,6 +1554,13 @@ fn strip_action_goal_id(payload: &[u8]) -> Vec<u8> {
     result
 }
 
+fn action_feedback_for_uuid(payload: &[u8], uuid: &[u8; 16]) -> Option<Vec<u8>> {
+    if payload.len() < 20 || &payload[4..20] != uuid {
+        return None;
+    }
+    Some(strip_action_goal_id(payload))
+}
+
 fn strip_action_result_status(payload: &[u8]) -> Vec<u8> {
     if payload.len() < 8 {
         return Vec::new();
@@ -1514,6 +1579,7 @@ enum RpcDispatchError {
     Unavailable,
     Timeout,
     Cancelled,
+    Fence(rpc::RpcStatusCode),
     Dds(String),
 }
 
@@ -1526,6 +1592,7 @@ fn rpc_dispatch_status(
     let code = match error {
         RpcDispatchError::Timeout => rpc::RpcStatusCode::Timeout,
         RpcDispatchError::Cancelled => rpc::RpcStatusCode::Cancelled,
+        RpcDispatchError::Fence(code) => *code,
         RpcDispatchError::Unavailable => rpc::RpcStatusCode::UnknownService,
         RpcDispatchError::Dds(_) => rpc::RpcStatusCode::Malformed,
     };
@@ -1543,6 +1610,7 @@ impl fmt::Display for RpcDispatchError {
             Self::Unavailable => f.write_str("DDS RPC endpoint is unavailable"),
             Self::Timeout => f.write_str("DDS RPC timed out"),
             Self::Cancelled => f.write_str("ROS action was cancelled"),
+            Self::Fence(code) => write!(f, "RPC fence rejected: {code:?}"),
             Self::Dds(error) => f.write_str(error),
         }
     }
@@ -1702,7 +1770,8 @@ fn rpc_cli_dialer() -> Result<String, CliError> {
         now_millis(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    rpc::escape_path_component(&format!("{operator}~{nonce}")).map_err(session_error)
+    let operator = rpc::escape_path_component(&operator).map_err(session_error)?;
+    Ok(format!("{operator}/{nonce}"))
 }
 
 fn rpc_lease_snapshot(lease: moq_ros_dds::LeaseSnapshot) -> rpc::LeaseSnapshot {
@@ -2111,7 +2180,7 @@ fn create_action_proxy(
     )?;
     let feedback = create_raw_topic(
         participant,
-        format!("{local}/_action/feedback"),
+        format!("rt{local}/_action/feedback"),
         dds_action_type_name(&definition.feedback_type, "_FeedbackMessage")
             .ok_or_else(|| CliError::Session("remote action feedback type is invalid".into()))?,
         &qos,
@@ -2146,7 +2215,7 @@ fn create_action_proxy(
     )?;
     let status = create_raw_topic(
         participant,
-        format!("{local}/_action/status"),
+        format!("rt{local}/_action/status"),
         "action_msgs::msg::dds_::GoalStatusArray_".to_owned(),
         &qos,
     )?;
@@ -2340,8 +2409,8 @@ async fn forward_local_service_proxy(
 ) -> Result<(), CliError> {
     let local = local_topic_name(&prefix, &definition.name)
         .ok_or_else(|| CliError::Session("remote service has an invalid local name".into()))?;
-    let request_name = format!("rt/rq{}Request", local);
-    let response_name = format!("rt/rr{}Reply", local);
+    let request_name = format!("rq{}Request", local);
+    let response_name = format!("rr{}Reply", local);
     let request_type = dds_service_type_name(&definition.request_type, "_Request")
         .ok_or_else(|| CliError::Session("remote service request type is invalid".into()))?;
     let response_type = dds_service_type_name(&definition.response_type, "_Response")
@@ -2388,7 +2457,7 @@ async fn forward_local_service_proxy(
             .map_err(session_error)?;
             let path = rpc::service_track_path("", &definition.name).map_err(session_error)?;
             let dialer = rpc_cli_dialer()?;
-            let responses = rpc::relay_call(
+            let responses = match rpc::relay_call(
                 &remote_origin,
                 &remote_consumer,
                 &path,
@@ -2397,7 +2466,13 @@ async fn forward_local_service_proxy(
                 frame,
             )
             .await
-            .map_err(session_error)?;
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("moq-ros: service proxy call failed: {error}");
+                    continue;
+                }
+            };
             let Some(response) = responses.into_iter().find(|value| value.status.is_none()) else {
                 continue;
             };
@@ -2637,30 +2712,61 @@ async fn run_action_send_goal(
     .map_err(session_error)?;
     let path = rpc::action_track_path("", &action).map_err(session_error)?;
     let dialer = rpc_cli_dialer()?;
-    let call = rpc::relay_call(&origin, &consumer, &path, &dialer, now_millis(), frame);
-    let frames = tokio::select! {
+    let cancel_fence = frame.fence.clone();
+    let cancel_hash = definition.goal_hash.clone();
+    let cancel_origin = origin.clone();
+    let cancel_consumer = consumer.clone();
+    let cancel_path = path.clone();
+    let feedback_schema = catalog_compiled_schema(&catalog, &definition.feedback_type)?;
+    let result_schema = catalog_compiled_schema(&catalog, &definition.result_type)?;
+    let stream_origin = origin.clone();
+    let stream_consumer = consumer.clone();
+    let stream_path = path.clone();
+    let stream_dialer = dialer.clone();
+    let call = rpc::relay_call_stream(
+        &stream_origin,
+        &stream_consumer,
+        &stream_path,
+        &stream_dialer,
+        now_millis(),
+        frame,
+        move |frame| {
+            if let Some(status) = frame.status {
+                if status.code != rpc::RpcStatusCode::Ok {
+                    return Err(rpc::RpcError::Transport(status.message));
+                }
+                return Ok(());
+            }
+            match frame.kind {
+                rpc::RpcKind::ActionFeedback => {
+                    println!("{}", feedback_schema.decode(&frame.payload))
+                }
+                rpc::RpcKind::ActionResult => println!("{}", result_schema.decode(&frame.payload)),
+                _ => {}
+            }
+            Ok(())
+        },
+    );
+    tokio::select! {
         result = call => result.map_err(session_error)?,
         signal = tokio::signal::ctrl_c() => {
             signal.map_err(session_error)?;
+            let cancel = rpc::RpcFrame::new(
+                rpc::RpcKind::ActionCancel,
+                cancel_hash,
+                cancel_fence,
+                Vec::new(),
+            ).map_err(session_error)?;
+            let cancel_dialer = rpc_cli_dialer()?;
+            let _ = rpc::relay_call(
+                &cancel_origin,
+                &cancel_consumer,
+                &cancel_path,
+                &cancel_dialer,
+                now_millis(),
+                cancel,
+            ).await;
             return Err(CliError::Session("action cancelled by Ctrl-C".into()));
-        }
-    };
-    let feedback_schema = catalog_compiled_schema(&catalog, &definition.feedback_type)?;
-    let result_schema = catalog_compiled_schema(&catalog, &definition.result_type)?;
-    for frame in frames {
-        if let Some(status) = frame.status {
-            if status.code != rpc::RpcStatusCode::Ok {
-                return Err(CliError::Session(format!(
-                    "{}: {}",
-                    status.code as u8, status.message
-                )));
-            }
-            continue;
-        }
-        match frame.kind {
-            rpc::RpcKind::ActionFeedback => println!("{}", feedback_schema.decode(&frame.payload)),
-            rpc::RpcKind::ActionResult => println!("{}", result_schema.decode(&frame.payload)),
-            _ => {}
         }
     }
     Ok(())
@@ -2851,7 +2957,13 @@ async fn run_up(
                             ),
                         )]);
                     };
-                    match runtime.call_service(definition, &frame.payload) {
+                    match runtime.call_service(
+                        definition,
+                        &frame.payload,
+                        &rpc_gate_for_handler,
+                        &request.context.operator_id,
+                        &frame.fence,
+                    ) {
                         Ok(payload) => Ok(vec![rpc::RpcFrame::new(
                             rpc::RpcKind::ServiceResponse,
                             definition.response_hash.clone(),
@@ -2908,7 +3020,14 @@ async fn run_up(
                             ),
                         )]);
                     }
-                    match runtime.publish(&topic.name, &topic.type_name, &frame.payload) {
+                    match runtime.publish(
+                        &topic.name,
+                        &topic.type_name,
+                        &frame.payload,
+                        &rpc_gate_for_handler,
+                        &request.context.operator_id,
+                        &frame.fence,
+                    ) {
                         Ok(()) => Ok(vec![rpc::RpcFrame::status_with_hash(
                             rpc::RpcKind::Status,
                             frame.type_hash,
@@ -2952,7 +3071,14 @@ async fn run_up(
                             )]);
                         }
                     };
-                    let result = runtime.call_action(definition, &frame.payload, &cancelled);
+                    let result = runtime.call_action(
+                        definition,
+                        &frame.payload,
+                        &cancelled,
+                        &rpc_gate_for_handler,
+                        &request.context.operator_id,
+                        &frame.fence,
+                    );
                     rpc_gate_for_handler.finish_action(action_id);
                     match result {
                         Ok((feedback, result)) => {

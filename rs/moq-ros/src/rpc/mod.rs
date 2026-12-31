@@ -382,7 +382,17 @@ pub fn server_namespace(path: &str) -> Result<String, RpcError> {
     Ok(format!("{path}/.server"))
 }
 pub fn client_namespace(path: &str, dialer: &str) -> Result<String, RpcError> {
-    if dialer.is_empty() || dialer.len() > 256 || dialer.contains('/') || dialer.contains("..") {
+    if dialer.is_empty() || dialer.len() > 512 || dialer.contains("..") {
+        return Err(RpcError::InvalidPath);
+    }
+    let mut components = dialer.split('/');
+    let operator = components.next().unwrap_or_default();
+    let nonce = components.next();
+    if operator.is_empty()
+        || operator.len() > 256
+        || nonce.is_some_and(|value| value.is_empty() || value.len() > 128)
+        || components.next().is_some()
+    {
         return Err(RpcError::InvalidPath);
     }
     Ok(format!("{path}/.client/{dialer}"))
@@ -460,8 +470,15 @@ impl RpcDialContext {
             .strip_prefix(path)
             .and_then(|suffix| suffix.strip_prefix("/.client/"))
             .ok_or(RpcError::InvalidPath)?
+            .split('/')
+            .next()
+            .filter(|value| !value.is_empty())
+            .ok_or(RpcError::InvalidPath)?
             .to_owned();
-        if operator_id != dialer {
+        if !dialer.starts_with(&operator_id)
+            || (dialer.len() > operator_id.len()
+                && dialer.as_bytes().get(operator_id.len()) != Some(&b'/'))
+        {
             return Err(RpcError::InvalidPath);
         }
         Ok(Self {
@@ -1212,6 +1229,80 @@ pub async fn relay_call(
     .await
 }
 
+/// Variant of [`relay_call`] that invokes a callback for each response frame
+/// as soon as it is read. The callback runs in the relay task and must stay
+/// bounded. This is used by the Action CLI so feedback is visible while a
+/// goal is running instead of being buffered until route teardown.
+pub async fn relay_call_stream<F>(
+    origin: &moq_net::origin::Producer,
+    consumer: &moq_net::origin::Consumer,
+    path: &str,
+    dialer: &str,
+    incarnation: u64,
+    frame: RpcFrame,
+    mut callback: F,
+) -> Result<(), RpcError>
+where
+    F: FnMut(RpcFrame) -> Result<(), RpcError>,
+{
+    let context = RpcDialContext::new(path, dialer, incarnation)?;
+    let callback_route = origin
+        .route(
+            context.callback_path.clone(),
+            moq_net::origin::RouteOptions::default(),
+        )
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let mut request = callback_route
+        .broadcast()
+        .create_track("request", socket_track_info())
+        .ok_or(RpcError::Busy)?;
+    callback_route
+        .announce()
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    request
+        .write_frame(moq_net::frame::Frame::new(
+            moq_net::Timestamp::from_micros(0)
+                .map_err(|error| RpcError::Transport(error.to_string()))?,
+            encode_socket_payload(incarnation, frame)?,
+        ))
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let _ = request
+        .finish()
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let response_path = format!("{}/.server", context.callback_path);
+    let mut following = consumer
+        .follow(response_path, None)
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(15), following.available())
+        .await
+        .map_err(|_| RpcError::Transport("RPC response timed out".into()))?
+        .map_err(|error| RpcError::Transport(error.to_string()))?
+        .ok_or(RpcError::Closed)?;
+    let subscription = response
+        .track("response")
+        .map_err(|error| RpcError::Transport(error.to_string()))?
+        .subscribe(moq_net::track::Subscription::default())
+        .await
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let mut ordered = subscription.ordered();
+    while let Some(mut group) = ordered
+        .next_group()
+        .await
+        .map_err(|error| RpcError::Transport(error.to_string()))?
+    {
+        while let Some(frame) = group
+            .read_frame()
+            .await
+            .map_err(|error| RpcError::Transport(error.to_string()))?
+        {
+            let (_, response) = decode_socket_payload(&frame.payload)
+                .or_else(|_| RpcFrame::decode(&frame.payload).map(|frame| (0, frame)))?;
+            callback(response)?;
+        }
+    }
+    Ok(())
+}
+
 /// Serve hidden client callback routes. The callback path is parsed and
 /// checked before any frame is decoded, so an operator id can never be taken
 /// from hostile payload data.
@@ -1239,7 +1330,6 @@ where
         };
         if path.is_empty()
             || dialer.is_empty()
-            || dialer.contains('/')
             || !(path.starts_with(".ros/srv/")
                 || path.starts_with(".ros/act/")
                 || path.starts_with(".ros/pub/"))
@@ -1539,12 +1629,8 @@ fn operator_hash(operator: &str) -> u64 {
 }
 
 fn verified_operator(dialer: &str) -> String {
-    moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes())
-        .split_once('~')
-        .map_or_else(
-            || moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes()),
-            |(operator, _)| operator.to_owned(),
-        )
+    let dialer = moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes());
+    dialer.split('/').next().unwrap_or_default().to_owned()
 }
 impl FenceGate {
     pub fn new(snapshot: LeaseSnapshot) -> Self {
