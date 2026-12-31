@@ -69,13 +69,11 @@ fn take_value<I: Iterator<Item = String>>(
 ) -> Result<String, CliError> {
     args.next().ok_or(CliError::MissingValue(option))
 }
-fn parse_url<I: Iterator<Item = String>>(args: &mut I) -> Result<RelayUrl, CliError> {
-    if let Some(value) = args.next() {
-        if value.contains("://") {
-            return RelayUrl::parse(&value);
-        }
-        let url = std::env::var("MOQ_URL").map_err(|_| CliError::InvalidUrl)?;
-        return RelayUrl::parse(&url);
+fn parse_url<I: Iterator<Item = String>>(
+    args: &mut std::iter::Peekable<I>,
+) -> Result<RelayUrl, CliError> {
+    if args.peek().is_some_and(|value| value.contains("://")) {
+        return RelayUrl::parse(&args.next().expect("peeked URL"));
     }
     std::env::var("MOQ_URL")
         .map(|value| RelayUrl::parse(&value))
@@ -126,7 +124,7 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let mut a = input.into_iter().map(Into::into);
+    let mut a = input.into_iter().map(Into::into).peekable();
     let group = a.next().ok_or(CliError::MissingValue("topic or graph"))?;
     if group == "graph" {
         let url = parse_url(&mut a)?;
@@ -483,14 +481,17 @@ pub async fn run(command: Command) -> Result<(), CliError> {
 }
 
 fn local_schemas(paths: &[PathBuf]) -> Result<SchemaCatalog, CliError> {
-    let mut s = SchemaCatalog::new();
+    let mut s = if let Some(v) = std::env::var_os("AMENT_PREFIX_PATH") {
+        SchemaCatalog::from_prefixes(
+            v.to_string_lossy()
+                .split(':')
+                .filter(|value| !value.is_empty()),
+        )?
+    } else {
+        SchemaCatalog::new()
+    };
     for p in paths {
         s.scan_prefix(p)?;
-    }
-    if paths.is_empty()
-        && let Some(v) = std::env::var_os("AMENT_PREFIX_PATH")
-    {
-        s = SchemaCatalog::from_prefixes(v.to_string_lossy().split(':'))?;
     }
     Ok(s)
 }
@@ -500,7 +501,7 @@ fn compiled(s: &SchemaCatalog, name: &str) -> Result<CompiledSchema, CliError> {
     })?;
     let refs = s
         .iter()
-        .filter(|x| x.type_name != name)
+        .filter(|x| x.type_name != name && x.type_name.contains("/msg/"))
         .map(|x| format!("{}\n{}", x.type_name, x.definition))
         .collect::<Vec<_>>()
         .join("\n===\n");
@@ -653,7 +654,7 @@ async fn run_pub(
             "encoded CDR exceeds the 64 KiB command limit".into(),
         ));
     }
-    let (_catalog_connection, _catalog_consumer, doc) = catalog(&url, token.clone()).await?;
+    let (_catalog_connection, catalog_consumer, doc) = catalog(&url, token.clone()).await?;
     let target = doc
         .topics
         .iter()
@@ -699,7 +700,6 @@ async fn run_pub(
         None
     };
     let subscriber_origin = moq_tokio::origin::spawn();
-    let command_consumer = subscriber_origin.clone().consume();
     let mut config = moq_tokio::connect::Config::default()
         .init(Default::default())
         .map_err(session_error)?;
@@ -712,19 +712,22 @@ async fn run_pub(
         .connect(Url::parse(url.as_str()).map_err(session_error)?)
         .await
         .map_err(session_error)?;
-    let command_broadcast = command_consumer
-        .request(path.clone(), None)
-        .await
-        .map_err(session_error)?;
-    let lease_track = command_broadcast.track("lease").map_err(session_error)?;
-    let mut lease_reader =
-        moq_json::snapshot::Consumer::<serde_json::Value>::new(lease_track, Default::default());
-    let lease_epoch = lease_reader
-        .next()
-        .await
-        .map_err(session_error)?
-        .and_then(|snapshot| snapshot.value.get("lease_epoch").and_then(|v| v.as_u64()))
-        .unwrap_or(0);
+    let mut lease_epoch = 0u64;
+    if lease || topic == "/cmd_vel" {
+        let ros = catalog_consumer
+            .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+            .await
+            .map_err(session_error)?;
+        let lease_track = ros.track("lease").map_err(session_error)?;
+        let mut lease_reader =
+            moq_json::snapshot::Consumer::<serde_json::Value>::new(lease_track, Default::default());
+        lease_epoch = lease_reader
+            .next()
+            .await
+            .map_err(session_error)?
+            .and_then(|snapshot| snapshot.value.get("lease_epoch").and_then(|v| v.as_u64()))
+            .unwrap_or(0);
+    }
     let mut clock = crate::MonotonicTimestamp::default();
     let mut send = |kind: &str| -> Result<(), CliError> {
         let payload = if kind == "publish" {
