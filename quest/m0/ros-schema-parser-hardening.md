@@ -10,7 +10,7 @@ Non-goals: changing `ros_cdr`'s codec or exports (owned by `/quest/m0/ros-cdr-re
 
 Decided 2026-12-31 with the maintainer (`/quest-plan`):
 
-- **Scope as an independent parallel `m0` quest linked via `## Related`.** ✅ Hardens `ros_schema` without blocking PR #8 (`m1/dds-rtps-bridge`) or serializing behind `ros-cdr-rewrite` (rejected: deferring schema hardening or adding `## Required` gates onto `m1`).
+- **Scope as an independent parallel `m0` quest linked via `## Related`.** ✅ Hardens `ros_schema` without serializing behind `ros-cdr-rewrite` or gating `m1` (rejected: deferring schema hardening or adding `## Required` gates onto `m1`).
 
 Implementation guidance:
 
@@ -28,10 +28,10 @@ Implementation guidance:
 4. **Descriptor validation & allowances (`rattle/ros_schema/src/descriptor.rt`, `rihs01.rt`, `specs/Allows.antt`):**
    - Split descriptor validation between compile-time and per-frame paths so `ros_cdr`'s frame hot path stays O(bytes):
      - Keep `descriptor::decode` O(bytes): check structural/local field invariants per field (normalized `type_name`, valid field names, consistent `type_id`/`name`/`shape`/`capacity`/`string_capacity`/`nested_type_name`, bounded counts) without running the O(N³) topological-rank graph pass on every frame.
-     - Export `ros_schema::rihs01::references_are_resolved` (and/or a `descriptor::validate` helper) and run full reference-graph validation (sorted, unique, resolved, acyclic) plus duplicate-field checks once in `descriptor::encode` and `descriptor::validate` at schema compile/load time.
+     - Export `ros_schema::descriptor::validate` (and keep `rihs01::references_are_resolved` for strictly sorted RIHS01 inputs) and run full compile-time reference-graph validation (uniqueness, nested-type resolution, acyclicity via `no_cycle_relation`, and duplicate-field rejection) once in `descriptor::encode` and `descriptor::validate` **without requiring caller-sorted reference order** (accepting dependency-ordered inputs such as `std_msgs/msg/Header` before `builtin_interfaces/msg/Time` so existing `ros_cdr::compile_schema_text` callers work even if this quest lands before `ros-cdr-rewrite`).
    - Remove pure non-allocating helpers (`descriptor::take`, `descriptor::read_u16/32/64`, `descriptor::shape_tag`, `ast::idl_scalar_type`, `rihs01::node_name`, `rihs01::node_has_edge`, `rihs01::check_topo_ranks`, `json_schema::has_reference_name`) from `fallible_allocations` in `rattle/ros_schema/specs/Allows.antt`.
 5. **Verification:**
-   - Add Rust and WASM parity tests in `tests/ros_schema.rs` and `tests/ros_schema.mjs` covering zero/leading-zero bounds, duplicate field rejection, oversized field/default text rejection, IDL `sequence<char/wchar/wstring>`, `sequence<string<N>>`, IDL `char` (`type_id = 13`) vs `.msg` `char` (`type_id = 3`), empty IDL struct, multi-annotation IDL, `wchar` & `maxLength` in JSON Schema, duplicate/cyclic `$defs` rejection, and tampered/cyclic descriptor rejection.
+   - Add Rust and WASM parity tests in `tests/ros_schema.rs` and `tests/ros_schema.mjs` covering zero/leading-zero bounds, duplicate field rejection, oversized field/default text rejection, IDL `sequence<char/wchar/wstring>`, `sequence<string<N>>`, IDL `char` (`type_id = 13`) vs `.msg` `char` (`type_id = 3`), empty IDL struct, multi-annotation IDL, `wchar` & `maxLength` in JSON Schema, duplicate/cyclic `$defs` rejection, dependency-ordered (`std_msgs/msg/Header` before `builtin_interfaces/msg/Time`) descriptor encode/decode, and tampered/cyclic descriptor rejection.
    - Regenerate `rattle/ros_schema/mir/` on Linux with `snek prove --write --affected ros_schema` and publish with `snek upload`.
 
 ## Hosts

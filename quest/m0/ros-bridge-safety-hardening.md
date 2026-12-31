@@ -4,14 +4,14 @@
 
 Close verified path-validation, allowlist, lease, and snapshot-accounting gaps in `rattle/ros_bridge`, tighten its MIR proofs, and fix build/format coverage gaps in `rs/moq-ros-rattle` and `quest.toml`.
 
-Non-goals: changing live DDS/MoQ runtime transport in `rs/moq-ros-dds` (owned by PR #8 / `m1`) or modifying `ros_cdr` / `ros_schema` internals.
+Non-goals: redesigning live DDS/MoQ runtime transport in `rs/moq-ros-dds` (only update existing `rs/moq-ros` / `rs/moq-ros-dds` call sites for the `PolicyOverride` / `Lease` ABI changes) or modifying `ros_cdr` / `ros_schema` internals.
 
 ## Plan
 
 Decided 2026-12-31 with the maintainer (`/quest-plan`):
 
 - **Delete dead `Lease.expired_owner_rank` and replace `PolicyOverride`'s `force_datagram`/`force_reliable` booleans with a `TransportOverride` enum.** ✅ Removes write-only dead state (`estop_rank` already enforces post-timeout/disconnect/estop rank fencing) and makes contradictory transport overrides unrepresentable while `m0` is still pre-consumer (rejected: keeping legacy struct fields and only adding runtime rejection).
-- **Scope as an independent parallel `m0` quest linked via `## Related`.** ✅ Lands cleanly alongside `ros-cdr-rewrite` and `ros-schema-parser-hardening` without blocking PR #8 (rejected: deferring bridge hardening or gating `m1` via `## Required`).
+- **Scope as an independent parallel `m0` quest linked via `## Related`.** ✅ Lands cleanly alongside `ros-cdr-rewrite` and `ros-schema-parser-hardening` without gating `m1` (rejected: deferring bridge hardening or gating `m1` via `## Required`).
 
 Implementation guidance:
 
@@ -22,7 +22,7 @@ Implementation guidance:
    - Add MIR postconditions proving `check_path` rejects empty, oversized, over-deep, navigation, and control-char inputs and proving `escape_topic` / `unescape_topic` output bounds.
 2. **QoS prefix matching, override enum, and snapshot accounting (`rattle/ros_bridge/src/qos.rt`):**
    - Fix `prefix_matches` to fail closed when `prefix.is_empty()` (currently `prefix_matches(b"/cmd_vel", b"")` returns `true`, turning an accidental empty allowlist entry into a wildcard for every absolute ROS topic).
-   - Replace `PolicyOverride`'s `force_datagram: bool` + `force_reliable: bool` with a `TransportOverride` enum (`Inherit`, `Datagram`, `Reliable`), updating MIR postconditions to preserve safety-critical/latched invariants.
+   - Replace `PolicyOverride`'s `force_datagram: bool` + `force_reliable: bool` with a `TransportOverride` enum (`Inherit`, `Datagram`, `Reliable`), updating MIR postconditions to preserve safety-critical/latched invariants and updating the `PolicyOverride` construction in `rs/moq-ros/src/lib.rs`.
    - Fix `snapshot_replace` to reject `snapshot.writers == 0`, `old_frames > snapshot.frames`, `old_bytes > snapshot.bytes`, and `snapshot.writers > max_writers` (passing `max_writers`) instead of silently saturating, and prove non-underflow and `snapshot_add`/`snapshot_remove` accounting invariants in MIR.
 3. **Lease dead-state & monotonic-clock hardening (`rattle/ros_bridge/src/lease.rt`):**
    - Remove the write-only `expired_owner_rank` field from `Lease` (and its unused parameter/postconditions on `transition`, `estop`, `timeout`, `disconnect`, `release`).
