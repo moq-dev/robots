@@ -1782,6 +1782,7 @@ mod tests {
         });
         while !baseline_demand.wanted_changed().await.unwrap() {}
         while baseline_demand.wanted_changed().await.unwrap() {}
+        assert!(!echo.is_finished(), "echo exited on the retained baseline");
         let group = echo_topic
             .append_group(moq_net::frame::Frame::new(
                 moq_net::Timestamp::from_millis(400).unwrap(),
