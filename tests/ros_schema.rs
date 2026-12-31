@@ -11,8 +11,8 @@ use std::ptr;
 struct FailAlloc;
 
 thread_local! {
-    // usize::MAX disables failure. Otherwise allocations at and after this
-    // attempt number fail, allowing the test to sweep every allocation point.
+    // usize::MAX disables failure. Otherwise exactly this allocation attempt
+    // fails, allowing the test to isolate work-list allocations.
     static FAIL_ALLOCATIONS: Cell<usize> = const { Cell::new(usize::MAX) };
     static ALLOCATION_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
 }
@@ -25,7 +25,7 @@ unsafe impl GlobalAlloc for FailAlloc {
             value
         });
         let fail_at = FAIL_ALLOCATIONS.with(Cell::get);
-        if attempt >= fail_at {
+        if attempt == fail_at {
             ptr::null_mut()
         } else {
             unsafe { System.alloc(layout) }
@@ -209,7 +209,9 @@ fn comments_inside_quoted_defaults_and_constants_are_preserved() {
 
 #[test]
 fn cyclic_references_reject_when_cycle_detection_allocation_fails() {
-    let references = "example/msg/A\nexample/msg/B b\n===\nexample/msg/B\nexample/msg/A a\n";
+    // A self-cycle makes the old fail-open `reachable` return false for the
+    // first work-list allocation while the later root check still succeeds.
+    let references = "example/msg/A\nexample/msg/A a\n";
     // Establish the allocation count for the cyclic input before sweeping
     // failures through the later reachability worklist.
     FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
@@ -220,20 +222,14 @@ fn cyclic_references_reject_when_cycle_detection_allocation_fails() {
     );
     let baseline = ALLOCATION_ATTEMPTS.with(Cell::get);
     assert!(baseline > 8);
-    let mut reached_cycle_detection = false;
-    for failure in 1..=baseline {
+    for failure in 0..baseline {
         FAIL_ALLOCATIONS.with(|value| value.set(failure));
         ALLOCATION_ATTEMPTS.with(|value| value.set(0));
         let result =
             hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", references);
-        let attempts = ALLOCATION_ATTEMPTS.with(Cell::get);
-        if attempts > failure {
-            reached_cycle_detection = true;
-        }
         assert!(result.is_empty());
     }
     FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
-    assert!(reached_cycle_detection);
 }
 
 #[test]

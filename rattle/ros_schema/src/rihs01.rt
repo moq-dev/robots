@@ -156,6 +156,7 @@ pub fn no_cycle_relation(message: &Message, references: &Vec<Message>) -> bool
     ensures { result ≡ true → specs.NoCycle message.now references.now }
 {
     if message.fields.len() > 512 || references.len() > MAX_REFERENCES { return false; }
+    if message.type_name.is_empty() { return false; }
     matches!(reachable(message, &message.type_name, message, references), Some(false))
 }
 
