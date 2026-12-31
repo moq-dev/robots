@@ -1,7 +1,7 @@
 //! REP-2011 RIHS01 canonical JSON and SHA-256.
 
-use crate::ast::{FieldType, Message};
-ghost { from native.List use length };
+use crate::ast::{Field, FieldType, Message};
+ghost { from native.List use length, get_or };
 
 pub const MAX_HASH_BYTES: usize = 1024 * 1024;
 pub const MAX_REFERENCES: usize = 512;
@@ -70,81 +70,86 @@ fn has_reference_name(name: &str, references: &Vec<Message>) -> bool {
     false
 }
 
-fn fields_reach(message: &Message, target: &str) -> bool {
-    for field in message.fields.iter() { if field.ty.nested_type_name == target { return true; } }
+fn has_nested(fields: &[Field], target: &String) -> bool
+    ensures {
+        result ≡ true → specs.HasNested fields.now target.now
+    }
+    ensures {
+        result ≡ false → ¬ (specs.HasNested fields.now target.now)
+    }
+{
+    let mut rest = fields;
+    while let Some((field, after)) = rest.split_first() {
+        if field.ty.nested_type_name.as_str() == target.as_str() { return true; }
+        rest = after;
+    }
     false
 }
 
-fn node_index(name: &str, root: &Message, references: &Vec<Message>) -> Option<usize> {
-    if name == root.type_name { return Some(0); }
-    for (index, reference) in references.iter().enumerate() {
-        let index = index.checked_add(1)?;
-        if name == reference.type_name { return Some(index); }
+fn node_name<'a>(index: usize, root: &'a Message, references: &'a Vec<Message>) -> &'a String
+    ensures { index ≤ length references.now → result.now ≡ (specs.node root.now references.now index).type_name }
+{
+    if index == 0 { return &root.type_name; }
+    let candidate = match index.checked_sub(1) { Some(value) => value, None => return &root.type_name };
+    match references.get(candidate) { Some(reference) => &reference.type_name, None => &root.type_name }
+}
+
+fn node_has_edge(index: usize, target: usize, root: &Message, references: &Vec<Message>) -> bool
+    ensures { ((index ≤ length references.now) × (target ≤ length references.now)) → result ≡ true → specs.Edge root.now references.now index target }
+    ensures { ((index ≤ length references.now) × (target ≤ length references.now)) → result ≡ false → ¬ (specs.Edge root.now references.now index target) }
+{
+    let target_name = node_name(target, root, references);
+    if target_name.is_empty() { return false; }
+    if index == 0 {
+        return has_nested(&root.fields, target_name);
+    }
+    let candidate = match index.checked_sub(1) { Some(value) => value, None => return false };
+    let reference = match references.get(candidate) { Some(value) => value, None => return false };
+    has_nested(&reference.fields, target_name)
+}
+
+/// Build a certifying rank assignment by bounded relaxation. A cycle keeps
+/// increasing some rank on every pass, so the bounded pass limit rejects it.
+fn compute_topo_ranks(root: &Message, references: &Vec<Message>) -> Option<Vec<usize>> {
+    if references.len() > MAX_REFERENCES { return None; }
+    let node_count = references.len().checked_add(1)?;
+    let mut ranks: Vec<usize> = Vec::new();
+    for _ in 0..node_count { ranks.try_push(0).ok()?; }
+    for _ in 0..node_count {
+        let mut changed = false;
+        for u in 0..node_count {
+            let next_rank = match ranks.get(u) { Some(rank) => (*rank).checked_add(1)?, None => return None };
+            for v in 0..node_count {
+                let current_rank = match ranks.get(v) { Some(rank) => *rank, None => return None };
+                if node_has_edge(u, v, root, references) && current_rank < next_rank {
+                    let rank = match ranks.get_mut(v) { Some(rank) => rank, None => return None };
+                    *rank = next_rank;
+                    changed = true;
+                }
+            }
+        }
+        if !changed { return Some(ranks); }
     }
     None
 }
 
-fn node_name<'a>(index: usize, root: &'a Message, references: &'a Vec<Message>) -> &'a str {
-    if index == 0 { return &root.type_name; }
-    for (candidate, reference) in references.iter().enumerate() {
-        if candidate.checked_add(1) == Some(index) { return &reference.type_name; }
-    }
-    ""
-}
-
-fn node_fields_reach(index: usize, target: &str, root: &Message, references: &Vec<Message>) -> bool {
-    if index == 0 { return fields_reach(root, target); }
-    for (candidate, reference) in references.iter().enumerate() {
-        if candidate.checked_add(1) == Some(index) { return fields_reach(reference, target); }
-    }
-    false
-}
-
-/// Consume one unit of a bounded graph-work budget.  The postcondition is the
-/// loop measure used by `reachable`, so every iteration is mechanically shown
-/// to make progress without underflow.
-fn consume_budget(budget: usize) -> usize
-    ensures {
-        (budget ≡ 0 → result ≡ 0) ×
-        (budget ≢ 0 → result + 1 ≡ budget)
+/// Verify a rank assignment without allocating. Every graph edge must point
+/// to a strictly larger rank, which is a certificate of acyclicity.
+fn check_topo_ranks(root: &Message, references: &Vec<Message>, ranks: &Vec<usize>) -> bool
+        ensures {
+        result ≡ true → (u v : ℕ) → specs.Edge root.now references.now u v → get_or ranks.now u 0 < get_or ranks.now v 0
     }
 {
-    if budget == 0 { 0 } else { budget - 1 }
-}
-
-fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Message>) -> Option<bool> {
-    let start_index = match node_index(&start.type_name, root, references) { Some(value) => value, None => return Some(false) };
-    let mut work = Vec::new();
-    let mut seen = Vec::new();
-    let mut budget = match references.len().checked_add(1) { Some(value) => value, None => return Some(false) };
-    if work.try_push(start_index).is_err() { return None; }
-    while budget != 0 {
-        budget = consume_budget(budget);
-        let index = match work.pop() { Some(value) => value, None => break };
-        let name = node_name(index, root, references);
-        if name.is_empty() { return Some(false); }
-        if seen.iter().any(|previous| *previous == index) { continue; }
-        if seen.try_push(index).is_err() { return None; }
-        if node_fields_reach(index, target, root, references) { return Some(true); }
-        if seen.len() > MAX_REFERENCES { return Some(false); }
-        if index == 0 {
-            for field in root.fields.iter() {
-                if let Some(next) = node_index(&field.ty.nested_type_name, root, references) {
-                    if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return None; }
-                }
-            }
-        } else {
-            for (candidate, reference) in references.iter().enumerate() {
-                if candidate.checked_add(1) != Some(index) { continue; }
-                for field in reference.fields.iter() {
-                    if let Some(next) = node_index(&field.ty.nested_type_name, root, references) {
-                        if !seen.iter().any(|previous| *previous == next) && !work.iter().any(|previous| *previous == next) && work.try_push(next).is_err() { return None; }
-                    }
-                }
-            }
+    let node_count = match references.len().checked_add(1) { Some(value) => value, None => return false };
+    if ranks.len() != node_count { return false; }
+    for u in 0..node_count {
+        for v in 0..node_count {
+            let source_rank = match ranks.get(u) { Some(rank) => *rank, None => return false };
+            let target_rank = match ranks.get(v) { Some(rank) => *rank, None => return false };
+            if node_has_edge(u, v, root, references) && source_rank >= target_rank { return false; }
         }
     }
-    Some(false)
+    true
 }
 
 /// Return whether the root's bounded reference graph has no path back to the
@@ -157,7 +162,8 @@ pub fn no_cycle_relation(message: &Message, references: &Vec<Message>) -> bool
 {
     if message.fields.len() > 512 || references.len() > MAX_REFERENCES { return false; }
     if message.type_name.is_empty() { return false; }
-    matches!(reachable(message, &message.type_name, message, references), Some(false))
+    let ranks = match compute_topo_ranks(message, references) { Some(value) => value, None => return false };
+    check_topo_ranks(message, references, &ranks)
 }
 
 fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool
@@ -173,6 +179,7 @@ fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool
     let mut previous = "";
     for reference in references.iter() {
         if !previous.is_empty() && previous >= reference.type_name.as_str() { return false; }
+        if reference.type_name == message.type_name { return false; }
         previous = &reference.type_name;
     }
     for field in message.fields.iter() {
@@ -182,8 +189,13 @@ fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool
         for field in reference.fields.iter() {
             if !field.ty.nested_type_name.is_empty() && field.ty.nested_type_name != message.type_name && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
         }
-        if !matches!(reachable(reference, &reference.type_name, message, references), Some(false)) { return false; }
-        if !matches!(reachable(message, &reference.type_name, message, references), Some(true)) { return false; }
+    }
+    for target in 1..=references.len() {
+        let mut incoming = false;
+        for source in 0..=references.len() {
+            if node_has_edge(source, target, message, references) { incoming = true; break; }
+        }
+        if !incoming { return false; }
     }
     references_are_acyclic(message, references)
 }

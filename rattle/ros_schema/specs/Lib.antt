@@ -1,11 +1,38 @@
 pub mod Allows
-from Rattle.ros_schema.types use ast-Message
-from native.List use length
-from std.List use List
-from Prim.Native.Nat use ◌≤◌, ◌<◌
+from Rattle.ros_schema.types use ast-Message, ast-Field
+from native.List use get_or, length
+from std.List use List, ◌∷◌
+from std.Path use ◌≡◌
+from std.Bool use true
+from Prim.Native.Nat use ℕ, suc, ◌≤◌, ◌<◌
+from Rattle.std.contracts use string-String-Value as String
+from Rattle.core.specs.Traits.Cmp use text_eq
+
+abbrev pub node : ast-Message → List ast-Message → ℕ → ast-Message
+node root references Prim.Native.Nat.zero = root
+node root references (suc index) = get_or references index root
+
+pub data HasNested : List ast-Field → String → Type 0 where
+  here : {field : ast-Field} {rest : List ast-Field} {target : String}
+    → text_eq field.ty.nested_type_name target ≡ true
+    → HasNested (field ∷ rest) target
+  there : {field : ast-Field} {rest : List ast-Field} {target : String}
+    → HasNested rest target
+    → HasNested (field ∷ rest) target
+
+abbrev pub Edge : ast-Message → List ast-Message → ℕ → ℕ → Type 0
+Edge root references source target =
+  (source ≤ length references) ×
+  (target ≤ length references) ×
+  (Prim.Native.Nat.zero < length (node root references target).type_name) ×
+  HasNested (node root references source).fields (node root references target).type_name
+
+pub data Path (root : ast-Message) (references : List ast-Message) : ℕ → ℕ → Type 0 where
+  step : {source target : ℕ} → Edge root references source target → Path root references source target
+  trans : {source middle target : ℕ}
+    → Edge root references source middle
+    → Path root references middle target
+    → Path root references source target
 
 abbrev pub NoCycle : ast-Message → List ast-Message → Type 0
-NoCycle message references =
-  (length message.fields ≤ 512) ×
-  (length references ≤ 512) ×
-  (0 < length message.type_name)
+NoCycle root references = (source : ℕ) → Path root references source source → ⊥
