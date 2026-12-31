@@ -1,0 +1,2 @@
+- Consume Rattle bindings through `moq-ros-rattle` and validate JSON envelopes against `schemas/*.schema.json` under bounded peer sizes.
+- Exercise live CLI, bridge, and RPC changes against a real `moq-relay` (and `tests/ros_interop.sh` for DDS/cross-distro paths); never ship stubbed handlers or mock-only tests as a completed quest.

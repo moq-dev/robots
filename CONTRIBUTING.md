@@ -10,9 +10,8 @@ nix develop --command just ci
 nix develop --command just ci --all
 ```
 
-For docs, quest links, formatting and workflow linting, run `nix develop .#check --command just check`.
+For docs, quest links, formatting, policy guards, and workflow linting, run `nix develop .#check --command just check`.
 Run `nix develop --command just test` for the CLI and binding tests. This generates the WASM package and TypeScript declarations before Bun checks and runs the workspace tests.
-The CLI currently supports only `--help` and `--version`.
 
 ### Proving Rattle crates
 
@@ -23,11 +22,11 @@ After changing a Rattle crate, regenerate its MIR hashes on Linux, commit every 
 ```sh
 snek prove --write --affected ros_smoke
 just test-crate ros_smoke
-snek upload
+just upload
 just prove
 ```
 
-Only the upload needs write credentials. CI verifies public availability with `snek upload --check`.
+`just upload` uses `SNEK_R2_*` when exported or loads them unprinted via `bws exec`. Only the upload needs write credentials; CI verifies public availability with `snek upload --check`.
 
 ## Commits and PRs
 
@@ -35,5 +34,5 @@ PRs target `main` and land as squash commits, so the PR title becomes the commit
 
 - Use conventional-commit PR titles (`feat: ...`, `fix: ...`, `chore: ...`, `docs: ...`).
 - Never commit compiled binaries or build output.
-- Keep PR bodies structured with **Problem**, **Approach**, **Impact**, **Alternatives**, and **Follow-ups**, plus **Validation** showing what was proven vs. tested.
+- Include **Validation** showing what was proven vs. tested.
 - PR branches run no CI; run local checks before pushing.
