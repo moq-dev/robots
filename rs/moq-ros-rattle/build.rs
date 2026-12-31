@@ -10,7 +10,7 @@ fn main() {
         println!("cargo:rerun-if-changed=../../rattle/{crate_name}/snek.toml");
         emit_watch_path(&Path::new("../../rattle").join(crate_name).join("mir"));
     }
-
+    emit_watch_path(Path::new("../../rattle/sha256/mir"));
     let manifest_dir_value = env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let out_dir_value = env::var_os("OUT_DIR").expect("OUT_DIR");
     let manifest_dir = Path::new(&manifest_dir_value);
@@ -74,24 +74,29 @@ fn copy_generated(lib: &Path, output: &Path, crate_name: &str) {
 }
 
 fn rewrite_generated(output: &Path, crate_name: &str) {
-    for entry in fs::read_dir(output).expect("read generated output directory") {
-        let entry = entry.expect("read generated output entry");
-        if entry
-            .path()
-            .extension()
-            .is_some_and(|extension| extension == "rs")
-        {
-            let path = entry.path();
-            let source = fs::read_to_string(&path).expect("read generated Rust source");
-            let source = source
-                .replace(
-                    "crate::{rt, simd}",
-                    &format!("crate::{crate_name}::{{rt, simd}}"),
-                )
-                .replace("crate::mir", &format!("crate::{crate_name}::mir"))
-                .replace("crate::rt", &format!("crate::{crate_name}::rt"))
-                .replace("crate::simd", &format!("crate::{crate_name}::simd"));
-            fs::write(path, source).expect("write generated Rust source");
+    let mut files = Vec::new();
+    collect_rust_files(output, &mut files);
+    for path in files {
+        let source = fs::read_to_string(&path).expect("read generated Rust source");
+        let source = source
+            .replace(
+                "crate::{rt, simd}",
+                &format!("crate::{crate_name}::{{rt, simd}}"),
+            )
+            .replace("crate::mir", &format!("crate::{crate_name}::mir"))
+            .replace("crate::rt", &format!("crate::{crate_name}::rt"))
+            .replace("crate::simd", &format!("crate::{crate_name}::simd"));
+        fs::write(path, source).expect("write generated Rust source");
+    }
+}
+
+fn collect_rust_files(directory: &Path, files: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(directory).expect("read generated output directory") {
+        let path = entry.expect("read generated output entry").path();
+        if path.is_dir() {
+            collect_rust_files(&path, files);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
         }
     }
 }

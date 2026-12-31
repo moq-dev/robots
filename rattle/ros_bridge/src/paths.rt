@@ -44,7 +44,7 @@ fn scan(bytes: &[u8], segments: u64, length: u64, segment_len: u64, dots: u64, o
         None => finish(segments, length, segment_len, dots, other, escapes),
         Some((byte, rest)) => {
             let byte = *byte;
-            if byte < 0x20 { result(false, segments, length, PathError::ControlChar) }
+            if byte < 0x20 || byte == 0x7f { result(false, segments, length, PathError::ControlChar) }
             else if escapes != 0 {
                 if !is_hex(byte) { result(false, segments, length, PathError::InvalidEscape) }
                 else { scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(if escapes == 1 { 1 } else { 0 }), dots, other, escapes.saturating_sub(1), fuel.saturating_sub(1)) }
@@ -109,7 +109,7 @@ pub fn escape_topic(bytes: &[u8]) -> String {
     if bytes.is_empty() || bytes.len() as u64 > MAX_PATH_BYTES || text_from_bytes(bytes).is_none() { return String::new(); }
     let mut out = String::new();
     for byte in bytes {
-        if *byte < 0x20 { return String::new(); }
+        if *byte < 0x20 || *byte == 0x7f { return String::new(); }
         if is_safe_topic_byte(*byte) {
             if out.try_push(*byte as char).is_err() { return String::new(); }
         } else if out.try_push('%').is_err() || out.try_push(hex_digit(*byte >> 4) as char).is_err() || out.try_push(hex_digit(*byte & 0x0f) as char).is_err() { return String::new(); }
@@ -133,7 +133,7 @@ fn canonical_topic(bytes: &[u8], length: u64, fuel: u64) -> PathCheck {
                             let high = *high; let low = *low;
                             let decoded = match (decode_hex(high), decode_hex(low)) { (Some(h), Some(l)) => (h << 4) | l, _ => return result(false, 1, length, PathError::InvalidEscape) };
                             if !is_upper_hex(high) || !is_upper_hex(low) { result(false, 1, length, PathError::InvalidEscape) }
-                            else if decoded < 0x20 { result(false, 1, length, PathError::ControlChar) }
+                            else if decoded < 0x20 || decoded == 0x7f { result(false, 1, length, PathError::ControlChar) }
                             else if is_safe_topic_byte(decoded) { result(false, 1, length, PathError::InvalidEscape) }
                             else { canonical_topic(after, length.saturating_add(3), fuel.saturating_sub(3)) }
                         }
@@ -170,6 +170,7 @@ pub fn unescape_topic(bytes: &[u8]) -> String {
 fn valid_prefix(prefix: &[u8]) -> bool {
     if prefix.is_empty() { true }
     else if prefix[0] == b'/' || prefix.len() as u64 >= MAX_PATH_BYTES.saturating_sub(16) { false }
+    else if prefix.contains(&b'%') { false }
     else { check_path(prefix).valid }
 }
 

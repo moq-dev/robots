@@ -19,6 +19,7 @@ paths = [
   ".githooks/**",
   ".editorconfig",
   "js/**",
+  "schemas/**",
   "tests/**/*.mjs",
   "*.json",
   "*.jsonc",
@@ -72,6 +73,7 @@ paths = [
   "bun.lock",
   "tsconfig.json",
   "js/**",
+  "schemas/**",
 ]
 run = '''
 just test-crate ros_smoke

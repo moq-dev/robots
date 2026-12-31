@@ -109,8 +109,7 @@ api.arena(() => {
 		max_age_ms: api.types.Option_u64.make("None", {}),
 		max_rate_hz: api.types.Option_u64.make("None", {}),
 		priority: api.types.Option_u8.make("Some", { _0: 1 }),
-		force_datagram: true,
-		force_reliable: false,
+		transport: r.TransportOverride.make("Datagram", {}),
 	});
 	const overridden = r.TrackPolicy.split(r.policy_with_override(qos, override)).fields;
 	assert.equal(overridden.priority, 127);
@@ -132,8 +131,7 @@ api.arena(() => {
 				max_age_ms: api.types.Option_u64.make("Some", { _0: 10n }),
 				max_rate_hz: api.types.Option_u64.make("Some", { _0: 20n }),
 				priority: api.types.Option_u8.make("Some", { _0: 200 }),
-				force_datagram: false,
-				force_reliable: false,
+				transport: r.TransportOverride.make("Inherit", {}),
 			}),
 		),
 	).fields;
@@ -154,8 +152,7 @@ api.arena(() => {
 				max_age_ms: api.types.Option_u64.make("Some", { _0: 10n }),
 				max_rate_hz: api.types.Option_u64.make("Some", { _0: 20n }),
 				priority: api.types.Option_u8.make("None", {}),
-				force_datagram: false,
-				force_reliable: false,
+				transport: r.TransportOverride.make("Inherit", {}),
 			}),
 		),
 	).fields;
@@ -233,7 +230,7 @@ api.arena(() => {
 		value = BigInt.asUintN(64, value + BigInt(info.owner_rank) * 256n);
 		value = BigInt.asUintN(64, value + BigInt(info.verified_owner_rank) * 65536n);
 		value = BigInt.asUintN(64, value + BigInt(info.estop_rank) * 16777216n);
-		value = BigInt.asUintN(64, value + BigInt(info.expired_owner_rank) * 4294967296n);
+		value = BigInt.asUintN(64, value + BigInt(info.estop_rank) * 4294967296n);
 		value = BigInt.asUintN(64, value + BigInt(info.estop ? 1 : 0) * 1099511627776n);
 		return BigInt.asUintN(64, value ^ (admitted ? 1n << 41n : 0n));
 	};
@@ -329,6 +326,6 @@ api.arena(() => {
 		if (sequenceFields.accepted || sequenceFields.state_changed) sequenceState = sequenceFields.state;
 		if (sequenceInfo.estop) assert.equal(admitted, false);
 	}
-	assert.equal(digest, 0xfa0b41a00221aa88n);
+	assert.equal(digest, 0xaa7e8046e6bbb5fen);
 });
 console.log("ros_bridge wasm32 parity passed");

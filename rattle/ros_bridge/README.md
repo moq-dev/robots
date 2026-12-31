@@ -22,4 +22,7 @@ Path builders use bounded, single-pass percent encoding and fallible `String` al
 | Path parsing recursion and all public state transitions remain bounded and panic-free. | **Proven** by MIR termination and panic-freedom checks, with safety behavior **tested** using Rust/WASM parity and randomized host-side sequences. |
 | Topic escaping and path construction are bounded and fail closed on invalid input or OOM. | **Proven** with fallible allocation allowances and **tested** by generated Rust/WASM parity tests. |
 | Canonical publish, camera, command, and track paths share bounded single-pass String builders and reject non-canonical peer escapes. | **Tested** by generated Rust/WASM path parity tests. |
+| Percent-encoded controls, DEL, invalid UTF-8, and encoded prefix traversal or separators fail closed while topic `%2F` remains canonical. | **Proven** by bounded MIR scanning and **tested** by Rust/WASM parity. |
+| Lease heartbeats and admission reject regressed clocks, while ownership-loss transitions clamp their timestamp and emit the dead-man stop. | **Proven** by MIR transition postconditions and **tested** by randomized Rust/WASM sequences. |
+| Snapshot replacement rejects zero writers, invalid writer bounds, and accounting underflow. | **Proven** by MIR postconditions and **tested** with rejected replacements. |
 <!-- /proven -->
