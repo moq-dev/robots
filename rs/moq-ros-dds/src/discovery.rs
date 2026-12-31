@@ -2,6 +2,85 @@
 
 use std::fmt;
 
+/// ROS 2 service endpoint names as they appear in the RTPS graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceEndpointKind {
+    Request,
+    Reply,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceEndpoint {
+    pub name: String,
+    pub kind: ServiceEndpointKind,
+    pub type_name: String,
+    pub type_hash: String,
+}
+
+/// ROS 2 action endpoint names as they appear in the RTPS graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActionEndpointKind {
+    SendGoal,
+    GetResult,
+    CancelGoal,
+    Feedback,
+    Status,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActionEndpoint {
+    pub name: String,
+    pub kind: ActionEndpointKind,
+    pub type_name: String,
+    pub type_hash: String,
+}
+
+pub fn service_endpoint(topic: &str, type_name: &str, type_hash: &str) -> Option<ServiceEndpoint> {
+    let topic = topic.strip_prefix("rt/").unwrap_or(topic);
+    let (prefix, suffix) = topic.split_once('/')?;
+    let (kind, name) = match prefix {
+        "rq" if suffix.ends_with("Request") => (
+            ServiceEndpointKind::Request,
+            suffix.strip_suffix("Request")?,
+        ),
+        "rr" if suffix.ends_with("Reply") => {
+            (ServiceEndpointKind::Reply, suffix.strip_suffix("Reply")?)
+        }
+        _ => return None,
+    };
+    if name.is_empty() || name.contains("..") {
+        return None;
+    }
+    Some(ServiceEndpoint {
+        name: format!("/{name}"),
+        kind,
+        type_name: type_name.to_owned(),
+        type_hash: type_hash.to_owned(),
+    })
+}
+
+pub fn action_endpoint(topic: &str, type_name: &str, type_hash: &str) -> Option<ActionEndpoint> {
+    let topic = topic.strip_prefix("rt/").unwrap_or(topic);
+    let (name, operation) = topic.rsplit_once("/_action/")?;
+    if name.is_empty() || name.contains("..") {
+        return None;
+    }
+    let kind = match operation {
+        "send_goal" => ActionEndpointKind::SendGoal,
+        "get_result" => ActionEndpointKind::GetResult,
+        "cancel_goal" => ActionEndpointKind::CancelGoal,
+        "feedback" => ActionEndpointKind::Feedback,
+        "status" => ActionEndpointKind::Status,
+        _ => return None,
+    };
+    Some(ActionEndpoint {
+        name: format!("/{name}"),
+        kind,
+        type_name: type_name.to_owned(),
+        type_hash: type_hash.to_owned(),
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocatorKind {
     Udpv4,
@@ -109,5 +188,22 @@ mod tests {
         let mut monitor = DiscoveryMonitor::default();
         assert!(monitor.observe(&observation).is_some());
         assert!(monitor.observe(&observation).is_none());
+    }
+
+    #[test]
+    fn recognizes_service_and_action_endpoints_without_identity_assumptions() {
+        let service =
+            service_endpoint("rt/rq/demoResetRequest", "demo/srv/Reset_Request", "hash").unwrap();
+        assert_eq!(service.name, "/demoReset");
+        assert_eq!(service.kind, ServiceEndpointKind::Request);
+        let action = action_endpoint(
+            "rt/turtle1/rotate_absolute/_action/feedback",
+            "demo/action/Rotate_Feedback",
+            "hash",
+        )
+        .unwrap();
+        assert_eq!(action.name, "/turtle1/rotate_absolute");
+        assert_eq!(action.kind, ActionEndpointKind::Feedback);
+        assert!(action_endpoint("rt/foo/_action/unknown", "demo/action/Foo", "hash").is_none());
     }
 }

@@ -1,6 +1,6 @@
 //! Bounded schema discovery at the `$AMENT_PREFIX_PATH` boundary.
 
-use crate::catalog::{CatalogDefinition, CatalogType};
+use crate::catalog::{CatalogAction, CatalogDefinition, CatalogService, CatalogType};
 use crate::ros_schema;
 use std::collections::BTreeMap;
 use std::env;
@@ -191,6 +191,107 @@ impl SchemaCatalog {
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Return service definitions and the RIHS01 hashes of their request and
+    /// response messages.  Service discovery uses these values to advertise
+    /// the wire contract without a YAML allowlist.
+    pub fn services(&self) -> Vec<CatalogService> {
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        self.entries
+            .values()
+            .filter(|entry| entry.type_name.contains("/srv/"))
+            .filter_map(|entry| {
+                let (request, response) = entry.definition.split_once("---")?;
+                let base = entry.type_name.as_str();
+                let service_name = base.replace("/srv/", "/");
+                let package = base.split('/').next()?;
+                let name = base.rsplit('/').next()?;
+                let request_name = format!("{package}/msg/{name}_Request");
+                let response_name = format!("{package}/msg/{name}_Response");
+                let refs = references_for(&entry.type_name, &entry.definition, &definitions);
+                let request_hash =
+                    ros_schema::hash_msg_with_references_text(&request_name, request, &refs);
+                let response_hash =
+                    ros_schema::hash_msg_with_references_text(&response_name, response, &refs);
+                if request_hash.is_empty() || response_hash.is_empty() {
+                    return None;
+                }
+                Some(CatalogService {
+                    name: service_name,
+                    request_type: request_name,
+                    response_type: response_name,
+                    request_hash,
+                    response_hash,
+                    track: String::new(),
+                })
+            })
+            .collect()
+    }
+
+    /// Return action goal, result, and feedback message contracts.
+    pub fn actions(&self) -> Vec<CatalogAction> {
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        self.entries
+            .values()
+            .filter(|entry| entry.type_name.contains("/action/"))
+            .filter_map(|entry| {
+                let mut parts = entry.definition.split("---");
+                let goal = parts.next()?;
+                let result = parts.next()?;
+                let feedback = parts.next()?;
+                let base = entry
+                    .type_name
+                    .strip_suffix("_Goal")
+                    .or_else(|| entry.type_name.strip_suffix("_Result"))
+                    .or_else(|| entry.type_name.strip_suffix("_Feedback"))
+                    .unwrap_or(&entry.type_name);
+                let base = base.strip_suffix("_Action").unwrap_or(base);
+                let package = base.split('/').next()?;
+                let name = base.rsplit('/').next()?;
+                let action_name = base.replace("/action/", "/");
+                let goal_name = format!("{package}/msg/{name}_Goal");
+                let result_name = format!("{package}/msg/{name}_Result");
+                let feedback_name = format!("{package}/msg/{name}_Feedback");
+                let refs = references_for(&entry.type_name, &entry.definition, &definitions);
+                let goal_hash = ros_schema::hash_msg_with_references_text(&goal_name, goal, &refs);
+                let result_hash =
+                    ros_schema::hash_msg_with_references_text(&result_name, result, &refs);
+                let feedback_hash =
+                    ros_schema::hash_msg_with_references_text(&feedback_name, feedback, &refs);
+                if goal_hash.is_empty() || result_hash.is_empty() || feedback_hash.is_empty() {
+                    return None;
+                }
+                Some(CatalogAction {
+                    name: action_name,
+                    goal_type: goal_name,
+                    result_type: result_name,
+                    feedback_type: feedback_name,
+                    goal_hash,
+                    result_hash,
+                    feedback_hash,
+                    track: String::new(),
+                })
+            })
+            .collect()
     }
 
     /// Materialize the proven RIHS01 TypeDescription documents needed by the

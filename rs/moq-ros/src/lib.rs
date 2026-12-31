@@ -8,6 +8,7 @@ use moq_ros_dds::{
     SchemaCatalog, dds_topic_name, dds_type_name, ros_topic_name, ros_type_name,
 };
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
+use moq_ros_dds::{action_endpoint, service_endpoint};
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
@@ -21,6 +22,8 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+pub mod rpc;
+
 pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
 
 Usage: moq-ros [command]
@@ -28,11 +31,17 @@ Usage: moq-ros [command]
 Usage:
   moq-ros up <url> [--token <jwt>] [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros join <url> [--prefix <path>] [--config <moq-ros.toml>] [--msg-path <dir>]...
+  moq-ros service list <url>
+  moq-ros service call <url> <srv> [json] [--lease-epoch <u64>]
+  moq-ros action list <url>
+  moq-ros action send_goal <url> <act> <json> [--lease-epoch <u64>]
   moq-ros [--help | --version]
 
 Commands:
   up          Publish the local ROS 2 graph to a MoQ relay on demand
   join        Lazily mount a remote ROS 2 graph into the local DDS domain
+  service     List or call remote ROS 2 Services without a ROS installation
+  action      List or send a goal to remote ROS 2 Actions without a ROS installation
 
 Options:
   --token     Bearer JWT used for the relay session. It is never logged.
@@ -100,6 +109,10 @@ pub struct BridgeConfigFile {
     pub durability: Option<String>,
     #[serde(default, alias = "topics")]
     pub topic_overrides: BTreeMap<String, TopicOverride>,
+    /// Explicit allowlist for acknowledged fenced `.ros/pub` writes.
+    /// An empty set is deny-by-default.
+    #[serde(default, alias = "publish_allowlist")]
+    pub publish_topics: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -126,6 +139,10 @@ impl BridgeConfigFile {
             .iter()
             .any(|prefix| topic == prefix || topic.starts_with(&format!("{prefix}/")));
         included && !excluded
+    }
+
+    fn allows_publish(&self, topic: &str) -> bool {
+        self.publish_topics.contains(topic)
     }
 }
 
@@ -154,6 +171,14 @@ impl BridgeConfigFile {
             .any(|prefix| prefix.len() > 4096 || !prefix.starts_with('/'))
         {
             return Err("topic prefixes must start with / and be at most 4096 bytes".into());
+        }
+        if result.publish_topics.len() > 4096
+            || result
+                .publish_topics
+                .iter()
+                .any(|topic| !topic.starts_with('/') || topic.len() > 4096 || topic.contains(".."))
+        {
+            return Err("publish topics must start with / and be at most 4096 bytes".into());
         }
         if result.force_reliable && result.force_datagram {
             return Err("force_reliable and force_datagram cannot both be enabled".into());
@@ -250,6 +275,24 @@ pub enum Command {
         prefix: String,
         config: Option<PathBuf>,
         msg_paths: Vec<PathBuf>,
+    },
+    ServiceList {
+        url: RelayUrl,
+    },
+    ServiceCall {
+        url: RelayUrl,
+        service: String,
+        json: Option<String>,
+        lease_epoch: Option<u64>,
+    },
+    ActionList {
+        url: RelayUrl,
+    },
+    ActionSendGoal {
+        url: RelayUrl,
+        action: String,
+        json: String,
+        lease_epoch: Option<u64>,
     },
     Help,
     Version,
@@ -385,6 +428,83 @@ where
                 msg_paths,
             })
         }
+        "service" | "action" => {
+            let kind = command;
+            let operation = args.next().ok_or(CliError::MissingValue("<operation>"))?;
+            let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
+            match (kind.as_str(), operation.as_str()) {
+                ("service", "list") => {
+                    if args.next().is_some() {
+                        return Err(CliError::UnknownArgument(
+                            "extra arguments after service list".into(),
+                        ));
+                    }
+                    Ok(Command::ServiceList { url })
+                }
+                ("action", "list") => {
+                    if args.next().is_some() {
+                        return Err(CliError::UnknownArgument(
+                            "extra arguments after action list".into(),
+                        ));
+                    }
+                    Ok(Command::ActionList { url })
+                }
+                ("service", "call") => {
+                    let service = args.next().ok_or(CliError::MissingValue("<srv>"))?;
+                    let mut json = None;
+                    let mut lease_epoch = None;
+                    while let Some(value) = args.next() {
+                        if value == "--lease-epoch" {
+                            lease_epoch = Some(
+                                args.next()
+                                    .ok_or(CliError::MissingValue("--lease-epoch"))?
+                                    .parse()
+                                    .map_err(|_| {
+                                        CliError::UnknownArgument("invalid --lease-epoch".into())
+                                    })?,
+                            );
+                        } else if json.is_none() {
+                            json = Some(value);
+                        } else {
+                            return Err(CliError::UnknownArgument(value));
+                        }
+                    }
+                    Ok(Command::ServiceCall {
+                        url,
+                        service,
+                        json,
+                        lease_epoch,
+                    })
+                }
+                ("action", "send_goal") => {
+                    let action = args.next().ok_or(CliError::MissingValue("<act>"))?;
+                    let json = args.next().ok_or(CliError::MissingValue("<json>"))?;
+                    let mut lease_epoch = None;
+                    while let Some(value) = args.next() {
+                        if value != "--lease-epoch" {
+                            return Err(CliError::UnknownArgument(value));
+                        }
+                        lease_epoch = Some(
+                            args.next()
+                                .ok_or(CliError::MissingValue("--lease-epoch"))?
+                                .parse()
+                                .map_err(|_| {
+                                    CliError::UnknownArgument("invalid --lease-epoch".into())
+                                })?,
+                        );
+                    }
+                    Ok(Command::ActionSendGoal {
+                        url,
+                        action,
+                        json,
+                        lease_epoch,
+                    })
+                }
+                _ => Err(CliError::UnknownArgument(format!(
+                    "unknown {kind} operation {operation}"
+                ))),
+            }
+        }
         _ => Err(CliError::UnknownArgument(command)),
     }
 }
@@ -442,6 +562,46 @@ pub fn execute(command: Command) -> Result<String, CliError> {
                 dds.domain_id,
                 schemas.len(),
                 config_file.is_some()
+            ))
+        }
+        Command::ServiceList { url } => Ok(format!("moq-ros service list {}", url.redacted())),
+        Command::ServiceCall {
+            url,
+            service,
+            json,
+            lease_epoch,
+        } => {
+            if service.is_empty() || service.len() > 4096 || service.contains("..") {
+                return Err(CliError::Session("invalid service name".into()));
+            }
+            if let Some(value) = &json {
+                serde_json::from_str::<serde_json::Value>(value).map_err(session_error)?;
+            }
+            Ok(format!(
+                "moq-ros service call {} {} fence_epoch={} request={}",
+                url.redacted(),
+                service,
+                lease_epoch.map_or_else(|| "auto".into(), |value| value.to_string()),
+                json.unwrap_or_else(|| "{}".into())
+            ))
+        }
+        Command::ActionList { url } => Ok(format!("moq-ros action list {}", url.redacted())),
+        Command::ActionSendGoal {
+            url,
+            action,
+            json,
+            lease_epoch,
+        } => {
+            if action.is_empty() || action.len() > 4096 || action.contains("..") {
+                return Err(CliError::Session("invalid action name".into()));
+            }
+            serde_json::from_str::<serde_json::Value>(&json).map_err(session_error)?;
+            Ok(format!(
+                "moq-ros action send_goal {} {} fence_epoch={} goal={}",
+                url.redacted(),
+                action,
+                lease_epoch.map_or_else(|| "auto".into(), |value| value.to_string()),
+                json
             ))
         }
     }
@@ -719,14 +879,16 @@ const MAX_LOCAL_TOPICS: usize = 4096;
 fn catalog_value(
     types: &[CatalogType],
     topics: &[CatalogTopic],
+    services: &[moq_ros_dds::CatalogService],
+    actions: &[moq_ros_dds::CatalogAction],
     qos_profiles: &BTreeSet<String>,
 ) -> Result<serde_json::Value, CliError> {
     let document = CatalogDocument {
         version: 1,
         types: types.to_vec(),
         topics: topics.to_vec(),
-        services: Vec::new(),
-        actions: Vec::new(),
+        services: services.to_vec(),
+        actions: actions.to_vec(),
         cameras: Vec::new(),
         qos_profiles: qos_profiles.iter().cloned().collect(),
     };
@@ -734,6 +896,75 @@ fn catalog_value(
         .to_json_bytes()
         .map_err(|error| CliError::Session(error.to_string()))?;
     serde_json::from_slice(&bytes).map_err(session_error)
+}
+
+fn merge_discovered_rpc_catalog(
+    rtps: &rustdds::DomainParticipant,
+    schemas: &SchemaCatalog,
+    services: &mut Vec<moq_ros_dds::CatalogService>,
+    actions: &mut Vec<moq_ros_dds::CatalogAction>,
+) {
+    let mut service_names = services
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect::<BTreeSet<_>>();
+    let mut action_names = actions
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect::<BTreeSet<_>>();
+    let discovered = rtps.discovered_topics();
+    for topic in discovered {
+        let Some(ros_type) = ros_type_name(topic.type_name()) else {
+            continue;
+        };
+        let Some(schema) = schemas.get(&ros_type) else {
+            continue;
+        };
+        if let Some(endpoint) = service_endpoint(topic.topic_name(), &ros_type, &schema.type_hash)
+            && service_names.insert(endpoint.name.clone())
+        {
+            let base = endpoint.name.trim_start_matches('/');
+            let (package, name) = base.split_once('/').unwrap_or((base, base));
+            let request_hash = schemas
+                .get(&format!("{package}/msg/{name}_Request"))
+                .map(|v| v.type_hash.clone())
+                .unwrap_or(schema.type_hash.clone());
+            let response_hash = schemas
+                .get(&format!("{package}/msg/{name}_Response"))
+                .map(|v| v.type_hash.clone())
+                .unwrap_or(schema.type_hash.clone());
+            services.push(moq_ros_dds::CatalogService {
+                name: endpoint.name.clone(),
+                request_type: format!("{package}/msg/{name}_Request"),
+                response_type: format!("{package}/msg/{name}_Response"),
+                request_hash,
+                response_hash,
+                track: String::new(),
+            });
+        }
+        if let Some(endpoint) = action_endpoint(topic.topic_name(), &ros_type, &schema.type_hash)
+            && action_names.insert(endpoint.name.clone())
+        {
+            let base = endpoint.name.trim_start_matches('/');
+            let (package, name) = base.split_once('/').unwrap_or((base, base));
+            let hash = |suffix: &str| {
+                schemas
+                    .get(&format!("{package}/msg/{name}_{suffix}"))
+                    .map(|v| v.type_hash.clone())
+                    .unwrap_or(schema.type_hash.clone())
+            };
+            actions.push(moq_ros_dds::CatalogAction {
+                name: endpoint.name.clone(),
+                goal_type: format!("{package}/msg/{name}_Goal"),
+                result_type: format!("{package}/msg/{name}_Result"),
+                feedback_type: format!("{package}/msg/{name}_Feedback"),
+                goal_hash: hash("Goal"),
+                result_hash: hash("Result"),
+                feedback_hash: hash("Feedback"),
+                track: String::new(),
+            });
+        }
+    }
 }
 
 fn qos_profile(qos: &rustdds::QosPolicies) -> String {
@@ -1254,6 +1485,8 @@ async fn run_up(
         .map_err(session_error)?;
     let mut live_topics = BTreeMap::<String, LiveTopic>::new();
     let mut catalog_topics = Vec::<CatalogTopic>::new();
+    let mut catalog_services = schemas.services();
+    let mut catalog_actions = schemas.actions();
     let mut qos_profiles = BTreeSet::<String>::new();
     let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
     let mut lease_producer = moq_json::snapshot::Producer::new(lease_track, Default::default());
@@ -1264,7 +1497,13 @@ async fn run_up(
     )?;
     catalog
         .update(
-            &catalog_value(&[], &catalog_topics, &qos_profiles)?,
+            &catalog_value(
+                &[],
+                &catalog_topics,
+                &catalog_services,
+                &catalog_actions,
+                &qos_profiles,
+            )?,
             catalog_clock.next()?,
         )
         .map_err(session_error)?;
@@ -1382,9 +1621,9 @@ async fn run_up(
                     })?;
                     if config_file
                         .as_ref()
-                        .is_some_and(|file| !file.allows_topic(&target.topic))
+                        .is_none_or(|file| !file.allows_publish(&target.topic))
                     {
-                        return Err(CliError::Session("topic is excluded by policy".into()));
+                        return Err(CliError::Session("TOPIC_NOT_PUBLISHABLE".into()));
                     }
                     let Some(schema) = schemas.get(&target.type_name) else {
                         return Err(CliError::Session(format!(
@@ -1572,6 +1811,9 @@ async fn run_up(
                 type_name,
                 type_hash: schema.type_hash.clone(),
                 qos_profile: profile,
+                publishable: config_file
+                    .as_ref()
+                    .is_some_and(|file| file.allows_publish(&remote_name)),
             });
             catalog_dirty = true;
             live_topics.insert(
@@ -1593,7 +1835,19 @@ async fn run_up(
         if catalog_dirty {
             let catalog_types = schemas
                 .catalog_types_for(catalog_topics.iter().map(|topic| topic.type_name.as_str()))?;
-            let catalog_document = catalog_value(&catalog_types, &catalog_topics, &qos_profiles)?;
+            merge_discovered_rpc_catalog(
+                &rtps,
+                &schemas,
+                &mut catalog_services,
+                &mut catalog_actions,
+            );
+            let catalog_document = catalog_value(
+                &catalog_types,
+                &catalog_topics,
+                &catalog_services,
+                &catalog_actions,
+                &qos_profiles,
+            )?;
             catalog
                 .update(&catalog_document, catalog_clock.next()?)
                 .map_err(session_error)?;
@@ -1895,6 +2149,13 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             }
             Ok(())
         }
+        Command::ServiceList { .. }
+        | Command::ServiceCall { .. }
+        | Command::ActionList { .. }
+        | Command::ActionSendGoal { .. } => {
+            println!("{}", execute(command)?);
+            Ok(())
+        }
     }
 }
 
@@ -1924,6 +2185,44 @@ mod tests {
         assert!(BridgeConfigFile::parse("force_reliable = true\nforce_datagram = true").is_err());
         assert!(BridgeConfigFile::parse("reliability = \"sometimes\"").is_err());
         assert!(BridgeConfigFile::parse("unknown = 1").is_err());
+        let publish = BridgeConfigFile::parse("publish_allowlist = [\"/status\"]").unwrap();
+        assert!(publish.allows_publish("/status"));
+        assert!(!publish.allows_publish("/cmd_vel"));
+    }
+
+    #[test]
+    fn parses_service_and_action_commands_with_optional_epoch() {
+        assert!(matches!(
+            parse_args(["service", "list", "https://relay.example"]).unwrap(),
+            Command::ServiceList { .. }
+        ));
+        assert!(matches!(
+            parse_args([
+                "service",
+                "call",
+                "https://relay.example",
+                "/reset",
+                "{}",
+                "--lease-epoch",
+                "9"
+            ])
+            .unwrap(),
+            Command::ServiceCall {
+                lease_epoch: Some(9),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_args([
+                "action",
+                "send_goal",
+                "https://relay.example",
+                "/spin",
+                "{\"x\":1}"
+            ])
+            .unwrap(),
+            Command::ActionSendGoal { .. }
+        ));
     }
 
     #[test]

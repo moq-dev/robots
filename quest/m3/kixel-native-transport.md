@@ -24,6 +24,3 @@ Implementation guidance:
 - moq-dev/moq: promote `kixel-00` out of the private `_kixel` feature into a published `0.23+` release (check `moq-dev/moq` `quest/0.23/kixel-net/` and `crates.io` release notes)
 - kixel-ai/kixel: ship `m1` local `kixel` daemon with in-network cache and `1:1` `DIAL` proxying (check `kixel-ai/kixel` `quest/m1/` completion)
 
-## Required
-
-- [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - defines the `RpcTransport` seam and Service/Action framing upgraded here
