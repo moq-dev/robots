@@ -35,6 +35,12 @@ Usage:
 Commands:
   up          Publish the local ROS 2 graph to a MoQ relay on demand
   join        Lazily mount a remote ROS 2 graph into the local DDS domain
+  topic list  List topics from a remote ROS graph
+  topic info  Show topic type, QoS, track metadata, and JSON Schema
+  topic echo  Decode remote ROS samples as JSON or raw CDR
+  topic hz    Measure remote sample rate, frame size, and jitter
+  topic pub   Publish a remote ROS sample, with optional lease control
+  graph       Discover ROS broadcasts under a fleet prefix
 
 Options:
   --token     Bearer JWT used for the relay session. It is never logged.
@@ -1141,11 +1147,16 @@ async fn consume_cmd_vel_track(
             tokio::time::sleep(next_datagram_lookup.saturating_duration_since(Instant::now()))
                 .await;
         }
-        let Ok(mut datagrams) = broadcast.datagrams("cmd_vel") else {
-            // Non-motion command broadcasts intentionally have no cmd_vel track.
-            // Avoid a tight NotFound loop while still revisiting the lazy handle.
-            next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
-            continue;
+        let mut datagrams = match broadcast.datagrams("cmd_vel") {
+            Ok(datagrams) => datagrams,
+            Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
+                next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
+                continue;
+            }
+            Err(_) => {
+                next_datagram_lookup = Instant::now() + std::time::Duration::from_millis(20);
+                continue;
+            }
         };
         next_datagram_lookup = Instant::now();
         loop {

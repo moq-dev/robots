@@ -346,7 +346,12 @@ fn collect_files(
     Ok(())
 }
 
-fn references_for(
+/// Return only the transitive message definitions needed by a message root.
+///
+/// Schema discovery also sees service, action, and IDL files. Those are useful
+/// to the bridge catalog, but they must never become references for a `.msg`
+/// compiler simply because they happen to share a package name.
+pub fn references_for(
     root: &str,
     definition: &str,
     all: &BTreeMap<String, (PathBuf, String)>,
@@ -394,6 +399,9 @@ fn references_for(
                 format!("{package}/msg/{token}")
             };
             if candidate == root || wanted.contains(&candidate) {
+                continue;
+            }
+            if !candidate.contains("/msg/") {
                 continue;
             }
             if let Some((_, nested)) = all.get(&candidate) {
@@ -522,5 +530,25 @@ mod tests {
             "std_srvs/srv/SetBool",
             "bool data # e.g. for hardware enabling / disabling\n---\nbool success\nstring message\n",
         ));
+    }
+
+    #[test]
+    fn references_for_excludes_service_and_action_entries() {
+        let mut definitions = BTreeMap::new();
+        definitions.insert(
+            "example/msg/Root".into(),
+            (PathBuf::new(), "example/Child child".into()),
+        );
+        definitions.insert(
+            "example/msg/Child".into(),
+            (PathBuf::new(), "string value".into()),
+        );
+        definitions.insert(
+            "example/srv/Child".into(),
+            (PathBuf::new(), "string value\n---\nstring result".into()),
+        );
+        let refs = references_for("example/msg/Root", "example/Child child", &definitions);
+        assert!(refs.contains("example/msg/Child"));
+        assert!(!refs.contains("example/srv/Child"));
     }
 }
