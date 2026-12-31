@@ -4,7 +4,7 @@ pub mod Allows
 from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian, rotate_right
 from Rattle.sha256.types use K, State
-from native.List use drop, get_or, length, replicate, take
+from native.List use drop, get_or, take
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
 
@@ -68,17 +68,7 @@ abbrev pub blocks : ℕ → List ℕ → State
 blocks zero _ = initial
 blocks (suc n) padded = compress (blocks n padded) (take 64 (drop (64 * n) padded))
 
--- Section 5.1.1: a one, zeros up to 8 bytes before a block's end, and the message's length in bits.
-abbrev pub pad : List ℕ → List ℕ
-pad message =
-    message ++ [ 0x80 ] ++ replicate ((119 - length message % 64) % 64) 0
-    ++ big_endian 8 (length message * 8 % 2 ^ 64)
-
 abbrev pub bytes : State → List ℕ
 bytes it =
     big_endian 4 it.a ++ big_endian 4 it.b ++ big_endian 4 it.c ++ big_endian 4 it.d
     ++ big_endian 4 it.e ++ big_endian 4 it.f ++ big_endian 4 it.g ++ big_endian 4 it.h
-
--- It never unfolds by itself, since a tactic that does so computes all of it.
-unfoldable pub sha256 : List ℕ → List ℕ
-sha256 message = bytes (blocks (length (pad message) / 64) (pad message))

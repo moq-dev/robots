@@ -7,7 +7,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
 use Rattle.sha256.crate.needs as needs
-from Rattle.sha256.crate.proofs.Hashing use one_block, one_loaded, one_mixed, one_round, one_zero, finished, hashed, summed
+from Rattle.sha256.crate.proofs.Hashing use one_block, one_loaded, one_mixed, one_round, summed
 from Rattle.sha256.crate.needs use sha256_borrowed-overflow_add-count-goal, sha256_borrowed-blocks-init-goal,
   sha256_borrowed-overflow_mul-start-goal, sha256_borrowed-copy-init-goal, sha256_borrowed-overflow_add-source-goal,
   sha256_borrowed-in_bounds-message-goal, sha256_borrowed-in_bounds-block-goal, sha256_borrowed-in_bounds-block-2-goal,
@@ -15,7 +15,7 @@ from Rattle.sha256.crate.needs use sha256_borrowed-overflow_add-count-goal, sha2
   sha256_borrowed-overflow_add-block_number-goal, sha256_borrowed-cast-bits-goal, sha256_borrowed-overflow_add-block_number-2-goal,
   sha256_borrowed-blocks-preserved-goal, sha256_borrowed-blocks-smaller-goal
 from Rattle.core.specs.Numbers.Bits use of_big_endian
-from Rattle.sha256.specs use blocks, bytes, compress, loaded, pad, rounds, schedule, sha256
+from Rattle.sha256.specs use blocks, bytes, compress, loaded, rounds, schedule
 from native.List use length-set, drop, replicate, set, take, take_of_length-le
 from std.List use append-nil, append_assoc, ◌++◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -67,28 +67,6 @@ schedule-returns known =
     ∙ ap (λ n. take n known.extend.words) {x = 64} {y = known.extend.i} omega
     ∙ known.extend.invariant.0
     ∙ ap (λ n. schedule n known.args.block.now) {x = known.extend.i - 16} {y = 48} omega
-
-pub sha256-pad-init {𝓁} : needs.sha256-pad-init-goal {𝓁}
-unfolding replicate
-sha256-pad-init known = (known.push.ensures.value ∙ sym (append-nil _), omega)
-
-pub sha256-pad-preserved {𝓁} : needs.sha256-pad-preserved-goal {𝓁}
-sha256-pad-preserved known = (one_zero known.pad.written _ _ _ _ known.pad.invariant.0 known.push-2.ensures.value known.written.is, omega)
-
-pub sha256-blocks-preserved {𝓁} : needs.sha256-blocks-preserved-goal {𝓁}
-sha256-blocks-preserved known =
-    (known.compress-state.ensures.value
-      ∙ one_block known.blocks.n _ _ _ _ known.blocks.invariant.0
-        (known.copy_chunk_at-block.ensures.value ∙ ap (λ it. take 64 (drop (64 * known.blocks.n) it)) known.deref.ensures.value) known.n.is,
-      omega)
-
-pub sha256-returns {𝓁} : needs.sha256-returns-goal {𝓁}
-sha256-returns known =
-    known.bytes.ensures.value
-    ∙ hashed known.blocks.n known.count.result known.args.message _ _ known.blocks.invariant.0 omega (known.count.is ∙ ap (λ n. n / 64) known.len.ensures.value)
-      (finished known.pad.written known.len-length.result _ _ _ _ _ known.pad.invariant.0
-        omega known.len-length.ensures.value known.extend_from_copies.ensures.value
-        known.to_be_bytes.ensures.value known.wrapping_mul.ensures.value)
 
 pub sha256_borrowed-overflow_add-count {𝓁} : sha256_borrowed-overflow_add-count-goal {𝓁}
 sha256_borrowed-overflow_add-count known = omega

@@ -27,32 +27,6 @@ pub struct State {
     pub h: u32,
 }
 
-/// Takes the whole message, to pad it in place.
-pub fn sha256(message: Vec<u8>) -> [u8; 32]
-    ensures { result ≡ specs.sha256 message }
-{
-    let length = message.len();
-    let mut padded = message;
-    padded.push(0x80);
-    let zeros = (119 - length % 64) % 64;
-    let mut written = 0;
-    'pad: while written < zeros {
-        padded.push(0);
-        written += 1;
-    }
-    padded.extend_from_copies(&(length as u64).wrapping_mul(8).to_be_bytes());
-
-    let mut state = initial();
-    let count = padded.len() / 64;
-    let mut n = 0;
-    'blocks: while n < count {
-        let block: [u8; 64] = copy_chunk_at(&padded, 64 * n);
-        state = compress(state, &block);
-        n += 1;
-    }
-    bytes(state)
-}
-
 /// Hash a borrowed message without allocating or growing a heap buffer.
 pub fn sha256_borrowed(message: &[u8]) -> [u8; 32] {
     let length = message.len();

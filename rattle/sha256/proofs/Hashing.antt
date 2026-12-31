@@ -1,11 +1,11 @@
 -- One more step of each loop of SHA-256 is one more step of its specification.
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌%◌, ◌/◌, ◌-◌, ◌^◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take, written_next
-from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
-from Rattle.sha256.specs use blocks, bytes, compress, loaded, mix, next_word, pad, round, rounds, schedule, sha256, sum
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.sha256.specs use blocks, bytes, compress, loaded, mix, next_word, round, rounds, schedule, sum
 from Rattle.sha256.types use K, State
-from native.List use drop, get_elem?, get_or, length, replicate, replicate-append-replicate, set, take
-from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from native.List use drop, get_elem?, get_or, length, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -78,37 +78,3 @@ pub summed : (t : ℕ) (words block : List ℕ) (start now : State)
     → sum start now ≡ compress start block
 summed t words block start now is all words_is =
     ap (sum start) (is ∙ λ i. rounds (all i) (words_is i) start)
-
--- Zeros that are written one by one.
-pub one_zero : (n after : ℕ) (front list next : List ℕ)
-    → list ≡ front ++ replicate n 0
-    → next ≡ list ++ [ 0 ]
-    → after ≡ n + 1
-    → next ≡ front ++ replicate after 0
-unfolding replicate
-one_zero n after front list next is pushed one =
-    pushed ∙ ap (λ it. it ++ [ 0 ]) is ∙ append_assoc front (replicate n 0) [ 0 ]
-    ∙ ap (λ it. front ++ it) (replicate-append-replicate n 1 0 ∙ ap (λ n. replicate n 0) (sym one))
-
-pub hashed : (n count : ℕ) (message padded : List ℕ) (state : State)
-    → state ≡ blocks n padded
-    → n ≡ count
-    → count ≡ length padded / 64
-    → padded ≡ pad message
-    → bytes state ≡ sha256 message
-unfolding sha256
-hashed n count message padded state is all count_is padded_is =
-    ap bytes (is ∙ ap (λ n. blocks n padded) (all ∙ count_is) ∙ ap (λ it. blocks (length it / 64) it) padded_is)
-
-pub finished : (written length_is bits : ℕ) (message zeroed padded tail : List ℕ)
-    → zeroed ≡ message ++ [ 0x80 ] ++ replicate written 0
-    → written ≡ (119 - length_is % 64) % 64
-    → length_is ≡ length message
-    → padded ≡ zeroed ++ tail
-    → tail ≡ big_endian 8 bits
-    → bits ≡ length_is * 8 % 2 ^ 64
-    → padded ≡ pad message
-finished written length_is bits message zeroed padded tail is zeros long whole tail_is bits_is =
-    let count : written ≡ (119 - length message % 64) % 64 = zeros ∙ ap (λ n. (119 - n % 64) % 64) long in
-    let total : bits ≡ length message * 8 % 2 ^ 64 = bits_is ∙ ap (λ n. n * 8 % 2 ^ 64) long in
-    whole ∙ λ i. (is ∙ ap (λ n. message ++ [ 0x80 ] ++ replicate n 0) count) i ++ (tail_is ∙ ap (big_endian 8) total) i
