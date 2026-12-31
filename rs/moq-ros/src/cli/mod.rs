@@ -1,17 +1,20 @@
 //! Remote, zero-ROS inspection and publishing commands.
 use base64::Engine;
+use bytes::Bytes;
 use moq_ros_dds::{
     CatalogDefinition, CatalogDescription, CatalogDocument, CatalogFieldType, CatalogTopic,
     CatalogType, CmdVelFrame, MAX_CATALOG_BYTES, SchemaCatalog,
 };
 use moq_ros_rattle::CompiledSchema;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::{
-    CliError, RelayUrl, decode_remote_catalog, session_error, token_credentials, topic_track_name,
+    CliError, MAX_RETAINED_FRAMES, RelayUrl, decode_remote_catalog, load_schemas, session_error,
+    token_credentials, topic_track_name,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +358,20 @@ fn connect(
         Ok((conn, consumer))
     }
 }
+async fn read_catalog(
+    broadcast: &moq_net::broadcast::Consumer,
+) -> Result<CatalogDocument, CliError> {
+    let track = broadcast.track("catalog").map_err(session_error)?;
+    let mut config = moq_json::snapshot::consumer::Config::default();
+    config.max_size = Some(MAX_CATALOG_BYTES);
+    let snapshot = moq_json::snapshot::Consumer::<serde_json::Value>::new(track, config)
+        .next()
+        .await
+        .map_err(session_error)?
+        .ok_or_else(|| CliError::Session("catalog ended".into()))?;
+    decode_remote_catalog(snapshot.value)
+}
+
 async fn catalog(
     url: &RelayUrl,
     token: Option<String>,
@@ -371,18 +388,8 @@ async fn catalog(
         .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
         .await
         .map_err(session_error)?;
-    let track = b.track("catalog").map_err(session_error)?;
-    let mut c = moq_json::snapshot::Consumer::<serde_json::Value>::new(track, {
-        let mut config = moq_json::snapshot::consumer::Config::default();
-        config.max_size = Some(MAX_CATALOG_BYTES);
-        config
-    });
-    let snap = c
-        .next()
-        .await
-        .map_err(session_error)?
-        .ok_or_else(|| CliError::Session("catalog ended".into()))?;
-    Ok((conn, consumer, decode_remote_catalog(snap.value)?))
+    let document = read_catalog(&b).await?;
+    Ok((conn, consumer, document))
 }
 
 pub async fn run(command: Command) -> Result<(), CliError> {
@@ -559,19 +566,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                         .request(path.as_str(), None)
                         .await
                         .map_err(session_error)?;
-                    let track = broadcast.track("catalog").map_err(session_error)?;
-                    let mut reader =
-                        moq_json::snapshot::Consumer::<serde_json::Value>::new(track, {
-                            let mut config = moq_json::snapshot::consumer::Config::default();
-                            config.max_size = Some(MAX_CATALOG_BYTES);
-                            config
-                        });
-                    let snapshot = reader
-                        .next()
-                        .await
-                        .map_err(session_error)?
-                        .ok_or_else(|| CliError::Session(format!("catalog ended at {path}")))?;
-                    decode_remote_catalog(snapshot.value)
+                    read_catalog(&broadcast).await
                 })
                 .await;
                 match result {
@@ -604,20 +599,6 @@ pub async fn run(command: Command) -> Result<(), CliError> {
     Ok(())
 }
 
-fn local_schemas(paths: &[PathBuf]) -> Result<SchemaCatalog, CliError> {
-    let mut s = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-        SchemaCatalog::from_env()?
-    } else {
-        SchemaCatalog::new()
-    };
-    for p in paths {
-        if p.as_os_str().is_empty() {
-            continue;
-        }
-        s.scan_prefix(p)?;
-    }
-    Ok(s)
-}
 fn compiled(
     s: &SchemaCatalog,
     name: &str,
@@ -790,7 +771,7 @@ fn schema_for_topic(
     // the codec.  Ambient AMENT_PREFIX_PATH remains isolated from the remote
     // catalog so a sourced local distro cannot change the wire layout.
     if !paths.is_empty() {
-        let local = local_schemas(paths)?;
+        let local = load_schemas(paths)?;
         if local.get(&topic.type_name).is_some() {
             return compiled(&local, &topic.type_name, &topic.type_hash);
         }
@@ -826,6 +807,106 @@ async fn shutdown_signal() {
     }
     let _ = ctrl_c.await;
 }
+/// How long to wait for the relay to report a group retained from before the
+/// subscription. moq-net reports nothing at all for an empty track, so this is
+/// the only way to tell "empty" from "not answered yet". The report takes one
+/// round trip to the robot; a second covers cellular and satellite links.
+const BASELINE_WAIT: Duration = Duration::from_secs(1);
+
+/// The newest group published before this subscription, which is not a live
+/// sample, or `None` when the track was still empty.
+async fn retained_group(subscriber: &mut moq_net::track::Subscriber) -> Option<u64> {
+    tokio::time::timeout(BASELINE_WAIT, subscriber.largest())
+        .await
+        .ok()
+        .flatten()
+        .map(|position| position.group)
+}
+
+/// Picks the new samples out of `transient_local` groups.
+///
+/// The robot republishes every retained sample in each group so late joiners
+/// get full state from one group, which means most frames repeat the last one.
+#[derive(Default)]
+struct SnapshotDiff {
+    previous: HashMap<Bytes, usize>,
+    current: HashMap<Bytes, usize>,
+    frames: usize,
+    fresh: bool,
+    last: Option<Bytes>,
+}
+
+impl SnapshotDiff {
+    /// Whether `payload` was absent from the previous group.
+    fn push(&mut self, payload: &Bytes) -> Result<bool, CliError> {
+        self.frames += 1;
+        if self.frames > MAX_RETAINED_FRAMES {
+            return Err(CliError::Session(
+                "transient_local group exceeds the retained sample limit".into(),
+            ));
+        }
+        let count = self.current.entry(payload.clone()).or_default();
+        *count += 1;
+        let fresh = *count > self.previous.get(payload).copied().unwrap_or(0);
+        self.fresh |= fresh;
+        self.last = Some(payload.clone());
+        Ok(fresh)
+    }
+
+    /// End a fully read group. A group is only sent for a new sample, so one
+    /// identical to its predecessor republished a retained value: return the
+    /// last frame, the newest for a single writer.
+    fn finish(&mut self) -> Option<Bytes> {
+        self.previous = std::mem::take(&mut self.current);
+        self.frames = 0;
+        let last = self.last.take();
+        if std::mem::take(&mut self.fresh) {
+            None
+        } else {
+            last
+        }
+    }
+
+    /// End a group that was cut short: what it did not carry may still repeat.
+    fn abandon(&mut self) {
+        for (payload, count) in self.current.drain() {
+            let previous = self.previous.entry(payload).or_default();
+            *previous = count.max(*previous);
+        }
+        self.frames = 0;
+        self.fresh = false;
+        self.last = None;
+    }
+}
+
+fn format_sample(
+    payload: &[u8],
+    schema: Option<&CompiledSchema>,
+    topic: &str,
+    pretty: bool,
+) -> Result<String, CliError> {
+    let value = if let Some(schema) = schema {
+        let text = schema.decode_base64(payload);
+        if text.is_empty() {
+            return Err(CliError::Session(format!(
+                "CDR decode failed for topic {topic}"
+            )));
+        }
+        serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
+            CliError::Session(format!(
+                "CDR decode produced invalid JSON for topic {topic}: {error}"
+            ))
+        })?
+    } else {
+        serde_json::json!({"cdr_base64": base64::engine::general_purpose::STANDARD.encode(payload)})
+    };
+    if pretty {
+        serde_json::to_string_pretty(&value).map_err(session_error)
+    } else {
+        serde_json::to_string(&value).map_err(session_error)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_echo(
     url: RelayUrl,
@@ -868,12 +949,16 @@ async fn run_echo(
         )
         .await
         .map_err(session_error)?;
-    let stale_group = if once && !entry.qos_profile.contains("transient_local") {
-        subscriber.largest().await.map(|position| position.group)
+    let transient_local = entry.qos_profile.contains("transient_local");
+    // A late joiner wants the retained state of a transient_local topic, but a
+    // volatile one must not report a sample from before the subscription.
+    let retained = if once && !transient_local {
+        retained_group(&mut subscriber).await
     } else {
         None
     };
     let mut ordered = subscriber.ordered();
+    let mut diff = SnapshotDiff::default();
     loop {
         let mut group = match ordered.next_group().await {
             Ok(Some(group)) => group,
@@ -881,45 +966,31 @@ async fn run_echo(
             Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
             Err(error) => return Err(session_error(error)),
         };
-        if stale_group.is_some_and(|start| group.start <= start) {
+        if retained.is_some_and(|retained| group.start <= retained) {
             continue;
         }
         loop {
-            let Some(frame) = (match group.read_frame().await {
-                Ok(frame) => frame,
-                Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => break,
+            let (sample, ended) = match group.read_frame().await {
+                Ok(Some(frame)) if transient_local => {
+                    let fresh = diff.push(&frame.payload)?;
+                    (fresh.then_some(frame.payload), false)
+                }
+                Ok(Some(frame)) => (Some(frame.payload), false),
+                Ok(None) => (diff.finish(), true),
+                Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => {
+                    diff.abandon();
+                    (None, true)
+                }
                 Err(error) => return Err(session_error(error)),
-            }) else {
-                break;
             };
-            let value = if let Some(schema) = &schema {
-                let text = schema.decode_base64(&frame.payload);
-                if text.is_empty() {
-                    return Err(CliError::Session(format!(
-                        "CDR decode failed for topic {topic}"
-                    )));
+            if let Some(payload) = sample {
+                let line = format_sample(&payload, schema.as_ref(), &topic, pretty)?;
+                if !print_line(&line)? || once {
+                    return Ok(());
                 }
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return Err(CliError::Session(format!(
-                            "CDR decode produced invalid JSON for topic {topic}: {error}"
-                        )));
-                    }
-                }
-            } else {
-                serde_json::json!({"cdr_base64": base64::engine::general_purpose::STANDARD.encode(&frame.payload)})
-            };
-            let line = if pretty {
-                serde_json::to_string_pretty(&value).map_err(session_error)?
-            } else {
-                serde_json::to_string(&value).map_err(session_error)?
-            };
-            if !print_line(&line)? {
-                return Ok(());
             }
-            if once {
-                return Ok(());
+            if ended {
+                break;
             }
         }
     }
@@ -934,9 +1005,14 @@ async fn run_hz(
     json: bool,
 ) -> Result<(), CliError> {
     let (_c, consumer, doc) = catalog(&url, token).await?;
-    if !doc.topics.iter().any(|x| x.name == topic) {
-        return Err(CliError::Session("topic not found".into()));
-    }
+    let entry = doc
+        .topics
+        .iter()
+        .find(|x| x.name == topic)
+        .ok_or_else(|| CliError::Session("topic not found".into()))?;
+    // A transient_local group resends every retained sample, so only the group
+    // itself is an arrival.
+    let transient_local = entry.qos_profile.contains("transient_local");
     let broadcast = consumer
         .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
         .await
@@ -951,65 +1027,45 @@ async fn run_hz(
         .with_order(moq_net::track::Order::Ascending)]);
     let mut arrivals = Vec::new();
     let mut sizes = Vec::new();
-    if let Ok(track) = broadcast.meta(&topic_track_name(&topic)) {
-        let mut reader = track
-            .subscribe(subscription.clone())
-            .await
-            .map_err(session_error)?
-            .ordered();
-        while arrivals.len() < window {
-            let Some(mut group) = (match reader.next_group().await {
-                Ok(group) => group,
-                Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
-                Err(error) => return Err(session_error(error)),
-            }) else {
-                break;
-            };
-            loop {
-                match group.next_header().await {
-                    Ok(Some(header)) => {
-                        arrivals.push(Instant::now());
-                        sizes.push(header.size as f64);
-                        if arrivals.len() >= window {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => break,
-                    Err(error) => return Err(session_error(error)),
-                }
-            }
+    // Frame headers are enough to measure cadence. moq-net reads the payload
+    // copy instead on a wire that cannot carry a metadata subscription.
+    let mut reader = broadcast
+        .meta(&topic_track_name(&topic))
+        .map_err(session_error)?
+        .subscribe(subscription)
+        .await
+        .map_err(session_error)?
+        .ordered();
+    // The first group may be retained from long before this subscription, so its
+    // arrival says nothing about cadence. Dropping a live one costs one period.
+    let mut warm = false;
+    while arrivals.len() < window {
+        let mut group = match reader.next_group().await {
+            Ok(Some(group)) => group,
+            Ok(None) => break,
+            Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
+            Err(error) => return Err(session_error(error)),
+        };
+        if !std::mem::replace(&mut warm, true) {
+            continue;
         }
-    } else {
-        let track = broadcast
-            .track(&topic_track_name(&topic))
-            .map_err(session_error)?;
-        let mut reader = track
-            .subscribe(subscription)
-            .await
-            .map_err(session_error)?
-            .ordered();
-        while arrivals.len() < window {
-            let Some(mut group) = (match reader.next_group().await {
-                Ok(group) => group,
-                Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
-                Err(error) => return Err(session_error(error)),
-            }) else {
-                break;
-            };
-            loop {
-                match group.read_frame().await {
-                    Ok(Some(frame)) => {
-                        arrivals.push(Instant::now());
-                        sizes.push(frame.payload.len() as f64);
-                        if arrivals.len() >= window {
-                            break;
-                        }
+        let mut frames = 0usize;
+        while arrivals.len() < window || (transient_local && frames > 0) {
+            match group.next_header().await {
+                Ok(Some(header)) => {
+                    frames += 1;
+                    if frames > MAX_RETAINED_FRAMES {
+                        return Err(CliError::Session(
+                            "topic group exceeds the retained sample limit".into(),
+                        ));
                     }
-                    Ok(None) => break,
-                    Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => break,
-                    Err(error) => return Err(session_error(error)),
+                    if !transient_local || frames == 1 {
+                        arrivals.push(Instant::now());
+                    }
+                    sizes.push(header.size as f64);
                 }
+                Ok(None) | Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => break,
+                Err(error) => return Err(session_error(error)),
             }
         }
     }
@@ -1084,7 +1140,7 @@ async fn run_pub(
             target.type_hash.clone(),
         )
     } else {
-        let local = local_schemas(&paths)?;
+        let local = load_schemas(&paths)?;
         let entry = local.get(&type_name).ok_or_else(|| {
             CliError::Session("topic not found and no matching --msg-path schema".into())
         })?;
@@ -1205,7 +1261,7 @@ async fn run_pub(
         && !interrupted
     {
         let initial = tokio::select! {
-            snapshot = reader.next() => Some(snapshot.map_err(session_error)?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?),
+            snapshot = reader.next() => Some(snapshot.map_err(session_error)?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?.value),
             _ = &mut signal => {
                 interrupted = true;
                 None
@@ -1213,28 +1269,20 @@ async fn run_pub(
         };
         if let Some(initial) = initial {
             lease_epoch = initial
-                .value
                 .get("lease_epoch")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             lease_ttl_ms = initial
-                .value
                 .get("ttl_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(lease_ttl_ms)
                 .max(3);
             lease_estop = initial
-                .value
                 .get("estop")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            lease_initial_owner = initial
-                .value
-                .get("owner")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            lease_initial_owner = initial.get("owner").and_then(|v| v.as_u64()).unwrap_or(0);
             lease_initial_rank = initial
-                .value
                 .get("rank")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
@@ -1357,17 +1405,15 @@ async fn run_pub(
             let claim = async {
                 loop {
                     let snapshot = tokio::select! {
-                        snapshot = reader.next() => snapshot.map_err(session_error)?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?,
+                        snapshot = reader.next() => snapshot.map_err(session_error)?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?.value,
                         _ = &mut signal => return Ok(false),
                     };
                     let next_epoch = snapshot
-                        .value
                         .get("lease_epoch")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    let owner = snapshot.value.get("owner").and_then(|v| v.as_u64());
+                    let owner = snapshot.get("owner").and_then(|v| v.as_u64());
                     let estop = snapshot
-                        .value
                         .get("estop")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
@@ -1409,12 +1455,12 @@ async fn run_pub(
                             std::future::pending().await
                         }
                     }, if needs_lease => {
-                        let snapshot = snapshot?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?;
-                        if snapshot.value.get("estop").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let snapshot = snapshot?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?.value;
+                        if snapshot.get("estop").and_then(|v| v.as_bool()).unwrap_or(false) {
                             return Err(CliError::Session("lease was lost because the robot is e-stopped".into()));
                         }
-                        if snapshot.value.get("owner").and_then(|v| v.as_u64()) != Some(expected_owner)
-                            || snapshot.value.get("lease_epoch").and_then(|v| v.as_u64()) != Some(lease_epoch)
+                        if snapshot.get("owner").and_then(|v| v.as_u64()) != Some(expected_owner)
+                            || snapshot.get("lease_epoch").and_then(|v| v.as_u64()) != Some(lease_epoch)
                         {
                             return Err(CliError::Session("lease was lost to another operator".into()));
                         }
@@ -1436,15 +1482,20 @@ async fn run_pub(
     if needs_lease && (lease_owned || claim_sent || interrupted) {
         let _ = send("release", lease_epoch);
     }
-    let _ = track.finish().map_err(session_error)?;
-    connection
-        .drain(Duration::from_secs(2))
-        .await
-        .map_err(session_error)?;
+    // The robot reads both tracks for as long as they are open, so either one
+    // left unfinished keeps the session busy until the drain times out.
+    let finished = track.finish().map_err(session_error);
     if let Some(track) = cmd_vel.take() {
         track.finish();
     }
+    let drained = connection
+        .drain(Duration::from_secs(2))
+        .await
+        .map_err(session_error);
+    // Why publishing stopped matters more than how the session closed.
     run_result?;
+    let _ = finished?;
+    drained?;
     if json {
         println!(
             "{}",
@@ -1457,6 +1508,9 @@ async fn run_pub(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner id the robot derives for operator `alice`.
+    const ALICE: u64 = 12291101616808316325;
 
     fn test_catalog() -> (CatalogDocument, String, Vec<u8>) {
         let definition = CatalogDefinition {
@@ -1584,18 +1638,28 @@ mod tests {
             .broadcast()
             .create_track("t/%2Fchatter", info.clone())
             .unwrap();
-        let mut catalog = moq_json::snapshot::Producer::new(catalog_track, Default::default());
-        let mut lease = moq_json::snapshot::Producer::new(lease_track, Default::default());
+        let mut catalog = crate::snapshot_producer(catalog_track);
+        let mut lease = crate::snapshot_producer(lease_track);
         let value = serde_json::to_value(document).unwrap();
-        catalog
-            .update(&value, moq_net::Timestamp::from_millis(1).unwrap())
-            .unwrap();
-        lease
-            .update(
-                &serde_json::json!({"lease_epoch":0,"owner":0,"rank":0,"estop":false,"ttl_ms":2000}),
-                moq_net::Timestamp::from_millis(1).unwrap(),
-            )
-            .unwrap();
+        // Like the real robot, start with an empty catalog and fill it in later.
+        let mut empty = document.clone();
+        empty.topics.clear();
+        empty.types.clear();
+        let empty = serde_json::to_value(empty).unwrap();
+        for (at, value) in [(1, &empty), (2, &value)] {
+            catalog
+                .update(value, moq_net::Timestamp::from_millis(at).unwrap())
+                .unwrap();
+        }
+        // An earlier session of the same operator already claimed and released.
+        for (epoch, owner) in [(0, 0), (1, ALICE), (2, 0)] {
+            lease
+                .update(
+                    &serde_json::json!({"lease_epoch":epoch,"owner":owner,"rank":0,"estop":false,"ttl_ms":2000}),
+                    moq_net::Timestamp::from_millis(epoch + 1).unwrap(),
+                )
+                .unwrap();
+        }
         for index in 0..4 {
             let group = topic_track
                 .append_group(moq_net::frame::Frame::new(
@@ -1695,38 +1759,44 @@ mod tests {
                 .ordered();
             let mut got_datagram = false;
             let mut got_release = false;
-            loop {
+            // Like the real robot, read both tracks until the CLI ends them.
+            let mut lease_open = true;
+            let mut datagrams_open = true;
+            while lease_open || datagrams_open {
                 tokio::select! {
-                    group = reader.next_group() => {
-                        let Some(mut group) = group.unwrap() else { continue };
+                    group = reader.next_group(), if lease_open => {
+                        let Some(mut group) = group.unwrap() else {
+                            lease_open = false;
+                            continue;
+                        };
                         let Some(frame) = group.read_frame().await.unwrap() else { continue };
                         let value: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
                         if value["kind"] == "claim" {
+                            assert_eq!(value["expected_lease_epoch"], 2);
                             command_lease
                                 .update(
-                                    &serde_json::json!({"lease_epoch":1,"owner":12291101616808316325u64,"rank":0,"estop":false,"ttl_ms":2000}),
-                                    moq_net::Timestamp::from_millis(2).unwrap(),
+                                    &serde_json::json!({"lease_epoch":3,"owner":ALICE,"rank":0,"estop":false,"ttl_ms":2000}),
+                                    moq_net::Timestamp::from_millis(4).unwrap(),
                                 )
                                 .unwrap();
                         }
                         if value["kind"] == "release" {
                             got_release = true;
-                            if got_datagram {
-                                return serde_json::json!({"type_hash": command_type_hash.clone()});
-                            }
                         }
                     }
-                    datagram = datagrams.recv() => {
-                        let datagram = datagram.unwrap().expect("cmd_vel datagram track ended");
+                    datagram = datagrams.recv(), if datagrams_open => {
+                        let Some(datagram) = datagram.unwrap() else {
+                            datagrams_open = false;
+                            continue;
+                        };
                         let frame = moq_ros_dds::CmdVelFrame::decode(&datagram.payload).unwrap();
-                        assert_eq!(frame.lease_epoch, 1);
+                        assert_eq!(frame.lease_epoch, 3);
                         got_datagram = true;
-                        if got_release {
-                            return serde_json::json!({"type_hash": command_type_hash.clone()});
-                        }
                     }
                 }
             }
+            assert!(got_datagram && got_release);
+            serde_json::json!({"type_hash": command_type_hash})
         });
         let url = RelayUrl::parse(&format!("moqt://127.0.0.1:{port}")).unwrap();
         run(Command::TopicList {
@@ -1812,9 +1882,9 @@ mod tests {
         assert_eq!(non_motion["topic"], "/chatter");
         assert_eq!(non_motion["type_hash"], type_hash);
         let hz_topic = robot_topic.clone();
-        tokio::spawn(async move {
+        let hz_publisher = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(20));
-            for index in 0..3 {
+            for index in 0..1_000_000 {
                 tick.tick().await;
                 let group = hz_topic
                     .append_group(moq_net::frame::Frame::new(
@@ -1834,6 +1904,7 @@ mod tests {
         })
         .await
         .unwrap();
+        hz_publisher.abort();
         run(Command::TopicPub {
             url: url.clone(),
             token: None,
@@ -1853,6 +1924,95 @@ mod tests {
         assert_eq!(command_reader.await.unwrap()["type_hash"], type_hash);
         accept.abort();
     }
+    #[tokio::test]
+    async fn a_late_reader_starts_at_the_current_snapshot() {
+        let route = moq_tokio::origin::spawn()
+            .route("ros", moq_net::origin::RouteOptions::default())
+            .unwrap();
+        let info = moq_net::track::Info::default()
+            .with_timescale(moq_net::Timescale::MICRO)
+            .with_max_age(None);
+        let track = route.broadcast().create_track("lease", info).unwrap();
+        let consumer = track.consume();
+        let mut producer = crate::snapshot_producer(track);
+        for epoch in 0..3 {
+            let value = serde_json::json!({"lease_epoch": epoch, "padding": "x".repeat(256)});
+            producer
+                .update(&value, moq_net::Timestamp::from_millis(epoch + 1).unwrap())
+                .unwrap();
+        }
+        let mut reader =
+            moq_json::snapshot::Consumer::<serde_json::Value>::new(consumer, Default::default());
+        let first = reader.next().await.unwrap().unwrap().value;
+        assert_eq!(first["lease_epoch"], 2);
+    }
+
+    #[tokio::test]
+    async fn an_empty_track_has_no_retained_group() {
+        let route = moq_tokio::origin::spawn()
+            .route("ros", moq_net::origin::RouteOptions::default())
+            .unwrap();
+        let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO);
+        let track = route.broadcast().create_track("t", info).unwrap();
+        let append = |millis| {
+            let timestamp = moq_net::Timestamp::from_millis(millis).unwrap();
+            let group = track
+                .append_group(moq_net::frame::Frame::new(
+                    timestamp,
+                    Bytes::from_static(b"x"),
+                ))
+                .unwrap();
+            group.finish().unwrap();
+        };
+        let consumer = track.consume();
+        let mut empty = consumer.subscribe(None).await.unwrap();
+        assert_eq!(retained_group(&mut empty).await, None);
+        // The first sample after an empty baseline is live and must be read.
+        append(1);
+        let first = empty.ordered().next_group().await.unwrap().unwrap();
+        let mut late = consumer.subscribe(None).await.unwrap();
+        assert_eq!(retained_group(&mut late).await, Some(first.start));
+    }
+
+    #[test]
+    fn snapshot_diff_reports_only_new_samples() {
+        let mut diff = SnapshotDiff::default();
+        let mut group = |frames: &[&'static str], complete: bool| {
+            let mut fresh = Vec::new();
+            for frame in frames {
+                let payload = Bytes::from_static(frame.as_bytes());
+                if diff.push(&payload).unwrap() {
+                    fresh.push(payload);
+                }
+            }
+            if complete {
+                fresh.extend(diff.finish());
+            } else {
+                diff.abandon();
+            }
+            fresh
+        };
+        assert_eq!(group(&["a", "b"], true), ["a", "b"]);
+        assert_eq!(group(&["a", "b", "c"], true), ["c"]);
+        // A second copy of a retained value is a new sample.
+        assert_eq!(group(&["b", "c", "c"], true), ["c"]);
+        // Republishing the value that was evicted leaves the group unchanged.
+        assert_eq!(group(&["b", "c", "c"], true), ["c"]);
+        // A group cut short forgets nothing it did not get to resend.
+        assert_eq!(group(&["b"], false), [""; 0]);
+        assert_eq!(group(&["b", "c", "c", "d"], true), ["d"]);
+        assert!(group(&[], true).is_empty());
+    }
+
+    #[test]
+    fn snapshot_diff_bounds_a_group() {
+        let mut diff = SnapshotDiff::default();
+        for _ in 0..MAX_RETAINED_FRAMES {
+            diff.push(&Bytes::new()).unwrap();
+        }
+        assert!(diff.push(&Bytes::new()).is_err());
+    }
+
     #[test]
     fn parses_environment_url_and_topic_options() {
         let parsed = parse([

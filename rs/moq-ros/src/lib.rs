@@ -431,18 +431,7 @@ pub fn execute(command: Command) -> Result<String, CliError> {
         } => {
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
-            // Schema discovery is optional when no ROS installation is present,
-            // while an explicitly set AMENT_PREFIX_PATH remains fail-closed.
-            let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-                SchemaCatalog::from_env()?
-            } else {
-                SchemaCatalog::new()
-            };
-            for path in &msg_paths {
-                if !path.as_os_str().is_empty() {
-                    schemas.scan_prefix(path)?;
-                }
-            }
+            let schemas = load_schemas(&msg_paths)?;
             Ok(format!(
                 "moq-ros up {} domain={} schemas={} config={}",
                 url.redacted(),
@@ -459,16 +448,7 @@ pub fn execute(command: Command) -> Result<String, CliError> {
         } => {
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
-            let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-                SchemaCatalog::from_env()?
-            } else {
-                SchemaCatalog::new()
-            };
-            for path in &msg_paths {
-                if !path.as_os_str().is_empty() {
-                    schemas.scan_prefix(path)?;
-                }
-            }
+            let schemas = load_schemas(&msg_paths)?;
             Ok(format!(
                 "moq-ros join {} prefix={} domain={} schemas={} config={}",
                 url.redacted(),
@@ -527,22 +507,27 @@ fn session_error(error: impl fmt::Display) -> CliError {
     CliError::Session(error.to_string())
 }
 
+/// Load the ambient ROS schemas with `msg_paths` layered on top.
+///
+/// Discovery is optional when no ROS installation is present, while an
+/// explicitly set `AMENT_PREFIX_PATH` remains fail-closed.
+fn load_schemas(msg_paths: &[PathBuf]) -> Result<SchemaCatalog, CliError> {
+    let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
+        SchemaCatalog::from_env()?
+    } else {
+        SchemaCatalog::new()
+    };
+    schemas.scan_prefixes(msg_paths.iter().filter(|path| !path.as_os_str().is_empty()))?;
+    Ok(schemas)
+}
+
 fn load_runtime(
     config: Option<PathBuf>,
     msg_paths: &[PathBuf],
 ) -> Result<(DdsConfig, SchemaCatalog, Option<BridgeConfigFile>), CliError> {
     let config_file = config.map(BridgeConfigFile::read).transpose()?;
     let dds = DdsConfig::from_env()?;
-    let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-        SchemaCatalog::from_env()?
-    } else {
-        SchemaCatalog::new()
-    };
-    for path in msg_paths {
-        if !path.as_os_str().is_empty() {
-            schemas.scan_prefix(path)?;
-        }
-    }
+    let schemas = load_schemas(msg_paths)?;
     Ok((dds, schemas, config_file))
 }
 
@@ -935,15 +920,32 @@ fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, Cl
     Ok(command)
 }
 
+/// A marker sample is a CDR frame holding the 16 GUID bytes.
 fn writer_guid_bytes(guid: rustdds::GUID) -> Vec<u8> {
-    guid.to_bytes().to_vec()
+    let mut frame = vec![0, 1, 0, 0];
+    frame.extend_from_slice(&guid.to_bytes());
+    frame
 }
 
 fn is_bridge_marker(value: &[u8]) -> Option<rustdds::GUID> {
-    let bytes = value.get(..16)?;
+    let bytes = value.get(4..20)?;
     let mut guid = [0u8; 16];
     guid.copy_from_slice(bytes);
     Some(rustdds::GUID::from_bytes(guid))
+}
+
+/// Publish each value as its own group rather than as deltas.
+///
+/// A reader joins at the latest group and replays it from the start. With
+/// deltas that first yields superseded values, such as the empty startup catalog
+/// or a lease grant that was since released, and nothing marks where they end.
+fn snapshot_producer(
+    track: moq_net::track::Producer,
+) -> moq_json::snapshot::Producer<serde_json::Value> {
+    moq_json::snapshot::Producer::new(
+        track,
+        moq_json::snapshot::Config::default().with_deltas(false),
+    )
 }
 
 fn publish_lease_snapshot(
@@ -1105,9 +1107,10 @@ async fn forward_remote_topic(
                         return Ok(());
                     };
                     while let Some(frame) = group.read_frame().await.map_err(session_error)? {
-                        writer
-                            .write(frame.payload.to_vec(), None)
-                            .map_err(session_error)?;
+                        writer.write(frame.payload.to_vec(), None).map_err(|error| {
+                            eprintln!("moq-ros: stopped forwarding {dds_name}: {error}");
+                            session_error(error)
+                        })?;
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
@@ -1284,7 +1287,7 @@ async fn run_up(
         .ok_or_else(|| CliError::Session("lease track already exists".into()))?;
     let mut catalog_clock = MonotonicTimestamp::default();
     let mut lease_clock = MonotonicTimestamp::default();
-    let mut catalog = moq_json::snapshot::Producer::new(catalog_track, Default::default());
+    let mut catalog = snapshot_producer(catalog_track);
     let subscriber = rtps
         .create_subscriber(&topic_qos())
         .map_err(session_error)?;
@@ -1313,7 +1316,7 @@ async fn run_up(
     let mut catalog_topics = Vec::<CatalogTopic>::new();
     let mut qos_profiles = BTreeSet::<String>::new();
     let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
-    let mut lease_producer = moq_json::snapshot::Producer::new(lease_track, Default::default());
+    let mut lease_producer = snapshot_producer(lease_track);
     publish_lease_snapshot(
         &mut lease_producer,
         &mut lease_clock,
@@ -1428,9 +1431,10 @@ async fn run_up(
                 && command.kind == CommandKind::Twist
                 && let Some(writer) = cmd_writer.as_mut()
             {
-                writer
-                    .write(command.payload.clone(), None)
-                    .map_err(session_error)?;
+                // An operator picks the encoding, so a bad one must not end the bridge.
+                if let Err(error) = writer.write(command.payload.clone(), None) {
+                    eprintln!("moq-ros: dropping cmd_vel: {error}");
+                }
             }
             if result.accepted && command.kind == CommandKind::Publish {
                 let publish_result: Result<(), CliError> = (|| {
