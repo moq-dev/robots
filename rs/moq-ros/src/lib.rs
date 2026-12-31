@@ -792,6 +792,13 @@ struct LiveTopic {
     max_rate_hz: u64,
 }
 
+struct PublishWriter {
+    dds_name: String,
+    type_name: String,
+    type_hash: String,
+    writer: RawCdrWriter,
+}
+
 const MAX_RETAINED_PER_WRITER: usize = 256;
 const MAX_RETAINED_FRAMES: usize = 4096;
 const BRIDGE_MARKER_DDS_TOPIC: &str = "rt/__moq_ros_bridge_origin";
@@ -862,6 +869,7 @@ fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, Cl
             .ok_or_else(|| CliError::Session("publish command is missing type_hash".into()))?;
         if !topic.starts_with('/')
             || topic.contains("..")
+            || topic.contains('\0')
             || topic.len() > 4096
             || type_name.len() > 4096
             || type_hash.len() > 256
@@ -1018,6 +1026,11 @@ async fn forward_remote_topic(
             .lock()
             .await
             .write(marker_value, None)
+            .map_err(session_error)?;
+        marker
+            .lock()
+            .await
+            .wait_for_acknowledgments(std::time::Duration::from_secs(2))
             .map_err(session_error)?;
         let subscription = track.subscribe(None).await.map_err(session_error)?;
         let mut ordered = subscription.ordered();
@@ -1207,7 +1220,8 @@ async fn run_up(
     let (command_done_tx, mut command_done_rx) = tokio::sync::mpsc::channel(64);
     let mut announcements = remote_consumer.clone().with_hidden(true).announced();
     let mut command_paths = BTreeSet::<String>::new();
-    let mut publish_writers = BTreeMap::<String, RawCdrWriter>::new();
+    let mut publish_writers = BTreeMap::<String, PublishWriter>::new();
+    let mut pending_publishes = BTreeMap::<String, VecDeque<Vec<u8>>>::new();
     let mut ignored_bridge_writers = BTreeSet::<rustdds::GUID>::new();
     let local_participant = rtps.guid();
     let mut cmd_writer: Option<RawCdrWriter> = if schemas.get("geometry_msgs/msg/Twist").is_some() {
@@ -1282,54 +1296,84 @@ async fn run_up(
                     .map_err(session_error)?;
             }
             if result.accepted && command.kind == CommandKind::Publish {
-                let target = command.publish.as_ref().ok_or_else(|| {
-                    CliError::Session("publish command has no target metadata".into())
-                })?;
-                if config_file
-                    .as_ref()
-                    .is_some_and(|file| !file.allows_topic(&target.topic))
-                {
-                    eprintln!("moq-ros: dropping publish excluded by topic policy");
-                    continue;
+                let publish_result: Result<(), CliError> = (|| {
+                    let target = command.publish.as_ref().ok_or_else(|| {
+                        CliError::Session("publish command has no target metadata".into())
+                    })?;
+                    if config_file
+                        .as_ref()
+                        .is_some_and(|file| !file.allows_topic(&target.topic))
+                    {
+                        return Err(CliError::Session("topic is excluded by policy".into()));
+                    }
+                    let Some(schema) = schemas.get(&target.type_name) else {
+                        return Err(CliError::Session(format!(
+                            "unknown ROS type {}",
+                            target.type_name
+                        )));
+                    };
+                    if schema.type_hash != target.type_hash {
+                        return Err(CliError::Session("RIHS01 hash mismatch".into()));
+                    }
+                    let dds_name = dds_topic_name(&target.topic).ok_or_else(|| {
+                        CliError::Session("publish target topic is invalid".into())
+                    })?;
+                    let dds_type = dds_type_name(&target.type_name).ok_or_else(|| {
+                        CliError::Session("publish target type is invalid".into())
+                    })?;
+                    let writer = if let Some(existing) = publish_writers.get_mut(&target.topic) {
+                        if existing.type_name != target.type_name
+                            || existing.type_hash != target.type_hash
+                        {
+                            return Err(CliError::Session(
+                                "publish target type changed for an existing topic".into(),
+                            ));
+                        }
+                        existing
+                    } else {
+                        let qos = qos_with_override(
+                            &remote_topic_qos(Some("volatile"), Some("reliable"), Some(64)),
+                            &target.topic,
+                            config_file.as_ref(),
+                        );
+                        let topic = rtps
+                            .create_topic(
+                                dds_name.clone(),
+                                dds_type,
+                                &qos,
+                                rustdds::TopicKind::NoKey,
+                            )
+                            .map_err(session_error)?;
+                        let writer = publisher
+                            .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
+                            .map_err(session_error)?;
+                        marker_writer
+                            .write(writer_guid_bytes(writer.guid()), None)
+                            .map_err(session_error)?;
+                        publish_writers.insert(
+                            target.topic.clone(),
+                            PublishWriter {
+                                dds_name,
+                                type_name: target.type_name.clone(),
+                                type_hash: target.type_hash.clone(),
+                                writer,
+                            },
+                        );
+                        publish_writers.get_mut(&target.topic).ok_or_else(|| {
+                            CliError::Session("publish writer was not retained".into())
+                        })?
+                    };
+                    let pending = pending_publishes.entry(target.topic.clone()).or_default();
+                    if pending.len() >= 64 {
+                        return Err(CliError::Session("publish queue is full".into()));
+                    }
+                    pending.push_back(command.payload.clone());
+                    let _ = writer;
+                    Ok(())
+                })();
+                if let Err(error) = publish_result {
+                    eprintln!("moq-ros: dropping publish: {error}");
                 }
-                let Some(schema) = schemas.get(&target.type_name) else {
-                    eprintln!(
-                        "moq-ros: dropping publish for unknown type {}",
-                        target.type_name
-                    );
-                    continue;
-                };
-                if schema.type_hash != target.type_hash {
-                    eprintln!("moq-ros: dropping publish with RIHS01 hash mismatch");
-                    continue;
-                }
-                let dds_name = dds_topic_name(&target.topic)
-                    .ok_or_else(|| CliError::Session("publish target topic is invalid".into()))?;
-                let dds_type = dds_type_name(&target.type_name)
-                    .ok_or_else(|| CliError::Session("publish target type is invalid".into()))?;
-                let qos = qos_with_override(
-                    &remote_topic_qos(Some("volatile"), Some("best_effort"), Some(64)),
-                    &target.topic,
-                    config_file.as_ref(),
-                );
-                let writer = if let Some(writer) = publish_writers.get_mut(&target.topic) {
-                    writer
-                } else {
-                    let topic = rtps
-                        .create_topic(dds_name, dds_type, &qos, rustdds::TopicKind::NoKey)
-                        .map_err(session_error)?;
-                    let writer = publisher
-                        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
-                        .map_err(session_error)?;
-                    publish_writers.insert(target.topic.clone(), writer);
-                    publish_writers.get_mut(&target.topic).ok_or_else(|| {
-                        CliError::Session("publish writer was not retained".into())
-                    })?
-                };
-                marker_writer
-                    .write(writer_guid_bytes(writer.guid()), None)
-                    .map_err(session_error)?;
-                writer.write(command.payload, None).map_err(session_error)?;
             }
             if result.emitted_zero_twist
                 && let Some(writer) = cmd_writer.as_mut()
@@ -1339,6 +1383,22 @@ async fn run_up(
                     .map_err(session_error)?;
             }
             publish_lease_snapshot(&mut lease_producer, &mut lease_clock, result.state)?;
+        }
+        for (topic, pending) in &mut pending_publishes {
+            let Some(writer) = publish_writers.get_mut(topic) else {
+                pending.clear();
+                continue;
+            };
+            if !has_local_reader(&rtps, &writer.dds_name) {
+                continue;
+            }
+            while let Some(payload) = pending.pop_front() {
+                if let Err(error) = writer.writer.write(payload, None) {
+                    eprintln!("moq-ros: dropping queued publish for {topic}: {error}");
+                    pending.clear();
+                    break;
+                }
+            }
         }
         let timeout = command_bridge.tick(now_millis());
         if timeout.accepted {
@@ -1807,6 +1867,20 @@ mod tests {
         assert_eq!(command.kind, CommandKind::Publish);
         assert_eq!(command.payload, [1, 2]);
         assert_eq!(command.publish.unwrap().topic, "/status");
+        let malformed = serde_json::json!({
+            "kind": "publish",
+            "topic": "/bad\u{0000}topic",
+            "type": "std_msgs/msg/String",
+            "type_hash": format!("RIHS01_{}", "a".repeat(64)),
+            "payload": [1]
+        });
+        assert!(
+            decode_command(
+                serde_json::to_string(&malformed).unwrap().as_bytes(),
+                ".ros/cmd/rank-1/operator"
+            )
+            .is_err()
+        );
     }
 
     #[test]

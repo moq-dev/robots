@@ -306,6 +306,18 @@ fn non_motion_publish_is_admitted_only_when_estop_is_clear() {
         type_hash: format!("RIHS01_{}", "a".repeat(64)),
     });
     assert!(bridge.apply(&publish, 1).unwrap().accepted);
+    let motion = CommandMessage::from_relay_path(
+        "robot/.ros/cmd/rank-2/operator",
+        CommandKind::Publish,
+        [1, 2, 3],
+    )
+    .unwrap()
+    .with_publish_target(PublishTarget {
+        topic: "//cmd_vel".into(),
+        type_name: "geometry_msgs/msg/Twist".into(),
+        type_hash: format!("RIHS01_{}", "b".repeat(64)),
+    });
+    assert!(bridge.apply(&motion, 1).is_err());
 
     let estop =
         CommandMessage::from_relay_path("robot/.ros/cmd/rank-2/operator", CommandKind::Estop, [])

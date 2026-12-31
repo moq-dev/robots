@@ -51,7 +51,9 @@ jazzy_container=$($ENGINE run -d --rm --network host -e ROS_DOMAIN_ID="$ROS_DOMA
   set -e
   source /opt/ros/jazzy/setup.bash
   ros2 topic pub /cmd_vel geometry_msgs/msg/Twist "{linear: {x: 0.25}, angular: {z: 0.1}}" --rate 2 &
-  ros2 topic pub /tf_static tf2_msgs/msg/TFMessage "{transforms: []}" --rate 1
+  ros2 topic pub /tf_static tf2_msgs/msg/TFMessage "{transforms: []}" \
+    --qos-durability transient_local --once
+  tail -f /dev/null
 ')
 humble_container=$($ENGINE run -d --rm --network host -e ROS_DOMAIN_ID="$ROS_DOMAIN_ID" "$HUMBLE_IMAGE" tail -f /dev/null)
 
@@ -71,7 +73,8 @@ $ENGINE exec "$humble_container" bash -lc '
   set -e
   source /opt/ros/humble/setup.bash
   timeout 20 ros2 topic echo /interop/cmd_vel geometry_msgs/msg/Twist --once >/tmp/cmd_vel.out
-  timeout 20 ros2 topic echo /interop/tf_static tf2_msgs/msg/TFMessage --once >/tmp/tf_static.out
+  timeout 20 ros2 topic echo /interop/tf_static tf2_msgs/msg/TFMessage \
+    --qos-durability transient_local --once >/tmp/tf_static.out
   grep -q "linear" /tmp/cmd_vel.out
   grep -q "transforms" /tmp/tf_static.out
 '

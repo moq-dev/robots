@@ -81,6 +81,16 @@ pub fn zero_twist_payload() -> Vec<u8> {
     payload
 }
 
+fn is_motion_publish(command: &CommandMessage) -> bool {
+    command.publish.as_ref().is_some_and(|target| {
+        let mut segments = target
+            .topic
+            .split('/')
+            .filter(|segment| !segment.is_empty());
+        segments.next() == Some("cmd_vel") && segments.next().is_none()
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandResult {
     pub accepted: bool,
@@ -161,7 +171,7 @@ impl LiveCommandBridge {
                 }
             }
             CommandKind::Publish => {
-                if command.publish.is_none() || self.lease.estop {
+                if command.publish.is_none() || is_motion_publish(command) || self.lease.estop {
                     return Err(BridgeError::Unauthorized);
                 }
                 LeaseResult {
@@ -697,7 +707,7 @@ impl CommandBridge {
                 }
             }
             CommandKind::Publish => {
-                if command.publish.is_none() || self.lease.estop {
+                if command.publish.is_none() || is_motion_publish(&command) || self.lease.estop {
                     return Err(BridgeError::Unauthorized);
                 }
                 LeaseResult {
