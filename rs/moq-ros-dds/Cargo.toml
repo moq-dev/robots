@@ -13,6 +13,7 @@ missing_debug_implementations = "warn"
 all = "warn"
 
 [dependencies]
+bytes = "1"
 # The bridge intentionally depends on the published protocol implementations.  The
 # in-process relay below is a deterministic test double for the same track model.
 moq-net = "0.22.6"

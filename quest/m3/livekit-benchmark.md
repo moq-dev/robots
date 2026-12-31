@@ -21,6 +21,7 @@ Non-goals: hand-wavy synthetic microbenchmarks without real ROS 2 graphs, or run
 
 ## Required
 
+- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - provides the `moq-ros` bridge under test
 - [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides camera and image-topic paths under test
 
 ## Related

@@ -68,7 +68,7 @@ pub fn detect_fastdds(observation: &DiscoveryObservation) -> Option<FastDdsDiagn
         .locators
         .iter()
         .any(|locator| locator.local && locator.kind == LocatorKind::SharedMemory);
-    if has_shm && !has_udpv4 && observation.udp_samples == 0 {
+    if has_shm && observation.udp_samples == 0 && (!has_udpv4 || observation.local_fastdds) {
         Some(FastDdsDiagnostic {
             warning: FASTDDS_UDP_HINT.to_owned(),
             needs_udp_override: true,

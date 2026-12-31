@@ -20,5 +20,6 @@ Non-goals: per-ROS-distro `.deb` / `rosdistro` bloom packages (unnecessary by de
 
 ## Required
 
+- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - produces the `moq-ros` binary being packaged
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - first npm package published by this pipeline
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - second npm package published by this pipeline

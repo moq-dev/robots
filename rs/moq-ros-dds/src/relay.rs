@@ -330,6 +330,10 @@ impl MockRelay {
 
     pub fn publish_command(&self, command: CommandMessage) -> Result<(), RelayError> {
         let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
+        if state.datagram_loss && command.kind == CommandKind::Twist {
+            state.stats.commands_dropped = state.stats.commands_dropped.saturating_add(1);
+            return Ok(());
+        }
         if state.commands.len() >= MAX_FRAMES_PER_TOPIC {
             state.commands.pop_front();
         }

@@ -30,6 +30,7 @@ Implementation guidance:
 
 ## Required
 
+- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - provides `ros/catalog`, lazy CDR tracks, and the `moq-ros` CLI
 - [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides `.hang` camera tracks wrapped as `foxglove.CompressedVideo`
 
 ## Related

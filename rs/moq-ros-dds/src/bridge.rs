@@ -8,7 +8,7 @@ use crate::relay::{
     RelaySubscription, TopicFrame,
 };
 use crate::ros_bridge::{self as proven, Lease, LeaseEvent, LeaseResult, TopicClass};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Clone, Debug)]
@@ -103,6 +103,7 @@ pub struct UpBridge {
     source_bridge: u64,
     topics: BTreeMap<String, BridgeTopic>,
     groups: BTreeMap<String, u64>,
+    ignored_writer_gids: BTreeSet<u64>,
 }
 
 impl fmt::Debug for UpBridge {
@@ -128,6 +129,7 @@ impl UpBridge {
             source_bridge: source_bridge.max(1),
             topics: BTreeMap::new(),
             groups: BTreeMap::new(),
+            ignored_writer_gids: BTreeSet::new(),
         }
     }
 
@@ -164,6 +166,12 @@ impl UpBridge {
         Ok(self.participant.create_writer(&item.topic)?)
     }
 
+    /// Mark a local mirror writer so samples received from that writer cannot
+    /// be re-exported by the up direction.
+    pub fn ignore_writer_gid(&mut self, gid: u64) {
+        self.ignored_writer_gids.insert(gid.max(1));
+    }
+
     /// Publish one DDS sample only when a remote consumer is attached.  The
     /// reader edge is therefore idle with zero topic bytes on the relay.
     pub fn forward_sample(&mut self, sample: DdsSample) -> Result<bool, BridgeError> {
@@ -171,10 +179,15 @@ impl UpBridge {
             .topics
             .get(&sample.topic)
             .ok_or(BridgeError::Relay(RelayError::UnknownTopic))?;
+        if self.ignored_writer_gids.contains(&sample.writer_gid) {
+            return Ok(false);
+        }
         if sample.type_hash != item.topic.type_hash {
             return Err(BridgeError::TypeMismatch);
         }
-        if self.relay.subscriber_count(&sample.topic) == 0 {
+        if self.relay.subscriber_count(&sample.topic) == 0
+            && item.topic.qos.durability != Durability::TransientLocal
+        {
             return Ok(false);
         }
         let group_id = if item.topic.qos.durability == Durability::TransientLocal {
@@ -228,6 +241,9 @@ impl UpBridge {
             .or_insert(1);
         let mut sent = 0;
         for sample in samples {
+            if self.ignored_writer_gids.contains(&sample.writer_gid) {
+                continue;
+            }
             if sample.topic != topic || sample.type_hash != item.topic.type_hash {
                 return Err(BridgeError::TypeMismatch);
             }
@@ -319,9 +335,10 @@ impl JoinBridge {
 
     pub fn import_catalog(&mut self) -> Result<usize, BridgeError> {
         let entries = self.relay.catalog()?;
+        let mut imported = 0;
         for entry in &entries {
             let local_name = self.local_topic_name(&entry.topic)?;
-            let topic = DdsTopic::new(
+            let topic = match DdsTopic::new(
                 local_name,
                 entry.type_name.clone(),
                 entry.type_hash.clone(),
@@ -330,8 +347,23 @@ impl JoinBridge {
                     durability: entry.durability,
                     history_depth: entry.history_depth,
                 },
-            )?;
-            self.participant.declare_topic(topic.clone())?;
+            ) {
+                Ok(topic) => topic,
+                Err(error) => {
+                    eprintln!(
+                        "moq-ros-dds: skipping catalog topic {} ({}; hash {})",
+                        entry.topic, error, entry.type_hash
+                    );
+                    continue;
+                }
+            };
+            if let Err(error) = self.participant.declare_topic(topic.clone()) {
+                eprintln!(
+                    "moq-ros-dds: skipping catalog topic {} ({})",
+                    entry.topic, error
+                );
+                continue;
+            }
             self.topics.insert(
                 entry.topic.clone(),
                 BridgeTopic {
@@ -340,8 +372,9 @@ impl JoinBridge {
                     source_bridge: self.source_bridge,
                 },
             );
+            imported += 1;
         }
-        Ok(entries.len())
+        Ok(imported)
     }
 
     /// A local DDS reader is the demand signal.  The relay subscription is
@@ -399,6 +432,9 @@ impl LocalMirror {
     pub fn close(&mut self) {
         self.subscription.close();
         self.writer.close();
+    }
+    pub fn writer_gid(&self) -> u64 {
+        self.writer.gid()
     }
 }
 

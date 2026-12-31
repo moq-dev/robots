@@ -1596,10 +1596,12 @@ dependencies = [
 name = "moq-ros"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "moq-json",
  "moq-net",
  "moq-ros-dds",
  "moq-tokio",
+ "rustdds",
  "serde",
  "serde_json",
  "tokio",
@@ -1611,6 +1613,7 @@ dependencies = [
 name = "moq-ros-dds"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "moq-net",
  "moq-tokio",
  "rustdds",

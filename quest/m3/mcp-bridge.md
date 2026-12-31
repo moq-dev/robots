@@ -64,6 +64,7 @@ Implementation guidance:
 
 ## Required
 
+- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - provides `ros/catalog`, `<prefix>/ros` `lease` snapshots, timed CDR tracks, robot-side publish allowlist + fence checks, and the `moq-ros` CLI
 - [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides `.hang` camera tracks and `moq-video` decoding
 - [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - provides `RpcTransport` with robot-side causal fence preconditions backing `service_call`, `action_start`, `action_status`, and `action_cancel`
 - [On-robot flight recorder and lossless MCAP export (moq-archive)](/quest/m3/flight-recorder-and-mcap.md) - provides `moq-ros up --ring`, `moq-ros replay`, and recorded `lease` snapshot history required by `topic_history`, `lease_status(from=...)`, and `camera_snapshot` DVR strips

@@ -77,16 +77,14 @@ impl SchemaCatalog {
                 "environment variable is not set",
             ),
         })?;
-        let mut catalog = Self::new();
-        for prefix in value
-            .to_str()
-            .ok_or(SchemaError::InvalidTypeName)?
-            .split(':')
-            .filter(|part| !part.is_empty())
-        {
-            catalog.scan_prefix(Path::new(prefix))?;
-        }
-        Ok(catalog)
+        Self::from_prefixes(
+            value
+                .to_str()
+                .ok_or(SchemaError::InvalidTypeName)?
+                .split(':')
+                .filter(|part| !part.is_empty())
+                .map(Path::new),
+        )
     }
 
     pub fn from_prefixes<I, P>(prefixes: I) -> Result<Self, SchemaError>
@@ -109,6 +107,10 @@ impl SchemaCatalog {
                 ros_schema::hash_msg_with_references_text(&type_name, &definition, &references)
             };
             if !valid_type_hash(&hash) {
+                eprintln!(
+                    "moq-ros-dds: skipping {} because its RIHS01 hash could not be computed",
+                    source.display()
+                );
                 continue;
             }
             catalog.entries.insert(
@@ -207,10 +209,27 @@ fn collect_files(
             source,
         })?;
         let entry_path = entry.path();
-        let metadata = fs::metadata(&entry_path).map_err(|source| SchemaError::Io {
-            path: entry_path.clone(),
-            source,
-        })?;
+        let metadata = match fs::metadata(&entry_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if matches!(
+                    entry_path.extension().and_then(|value| value.to_str()),
+                    Some("msg" | "idl")
+                ) {
+                    eprintln!(
+                        "moq-ros-dds: skipping dangling schema link {}",
+                        entry_path.display()
+                    );
+                }
+                continue;
+            }
+            Err(source) => {
+                return Err(SchemaError::Io {
+                    path: entry_path.clone(),
+                    source,
+                });
+            }
+        };
         if metadata.is_dir() {
             collect_files(&entry_path, depth + 1, count, files)?;
             continue;
@@ -238,7 +257,18 @@ fn collect_files(
             path: entry_path.clone(),
             source,
         })?;
-        files.entry(type_name).or_insert((entry_path, definition));
+        match files.entry(type_name) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert((entry_path, definition));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot)
+                if slot.get().0.extension().and_then(|value| value.to_str()) == Some("idl")
+                    && entry_path.extension().and_then(|value| value.to_str()) == Some("msg") =>
+            {
+                slot.insert((entry_path, definition));
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {}
+        }
     }
     Ok(())
 }
@@ -257,10 +287,13 @@ fn references_for(
                 .split_whitespace()
                 .next()
                 .unwrap_or_default()
-                .trim_end_matches("[]");
+                .split('[')
+                .next()
+                .unwrap_or_default();
+            let token = token.replace("::", "/");
             if token.is_empty()
                 || matches!(
-                    token,
+                    token.as_str(),
                     "bool"
                         | "byte"
                         | "char"
@@ -281,7 +314,7 @@ fn references_for(
                 continue;
             }
             let candidate = if token.matches('/').count() >= 2 {
-                token.to_owned()
+                token.clone()
             } else if let Some((pkg, name)) = token.split_once('/') {
                 format!("{pkg}/msg/{name}")
             } else {

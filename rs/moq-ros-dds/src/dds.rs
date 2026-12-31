@@ -10,6 +10,12 @@ use std::env;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
+use rustdds::RepresentationIdentifier;
+use rustdds::dds::adapters::no_key::{
+    Decode, DefaultDecoder, DeserializerAdapter, SerializerAdapter,
+};
+
 #[allow(unused_imports)]
 use moq_net as _;
 #[allow(unused_imports)]
@@ -20,6 +26,83 @@ use rustdds as _;
 const MAX_DOMAIN_ID: u32 = 232;
 const MAX_TOPIC_BYTES: usize = 4096;
 const MAX_TYPE_BYTES: usize = 4096;
+const MAX_RAW_CDR_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawCdrAdapter;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawCdrDecoder;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawCdrError;
+
+impl fmt::Display for RawCdrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("raw CDR payload exceeds the configured bound")
+    }
+}
+
+impl std::error::Error for RawCdrError {}
+
+const RAW_CDR_ENCODINGS: [RepresentationIdentifier; 8] = [
+    RepresentationIdentifier::CDR_BE,
+    RepresentationIdentifier::CDR_LE,
+    RepresentationIdentifier::PL_CDR_BE,
+    RepresentationIdentifier::PL_CDR_LE,
+    RepresentationIdentifier::CDR2_BE,
+    RepresentationIdentifier::CDR2_LE,
+    RepresentationIdentifier::XCDR2_BE,
+    RepresentationIdentifier::XCDR2_LE,
+];
+
+impl DeserializerAdapter<Vec<u8>> for RawCdrAdapter {
+    type Error = RawCdrError;
+    type Decoded = Vec<u8>;
+
+    fn supported_encodings() -> &'static [RepresentationIdentifier] {
+        &RAW_CDR_ENCODINGS
+    }
+
+    fn transform_decoded(decoded: Self::Decoded) -> Vec<u8> {
+        decoded
+    }
+}
+
+impl DefaultDecoder<Vec<u8>> for RawCdrAdapter {
+    type Decoder = RawCdrDecoder;
+    const DECODER: Self::Decoder = RawCdrDecoder;
+}
+
+impl<'de> Decode<'de, Vec<u8>> for RawCdrDecoder {
+    type Error = RawCdrError;
+
+    fn decode_bytes(
+        self,
+        input_bytes: &'de [u8],
+        _encoding: RepresentationIdentifier,
+    ) -> Result<Vec<u8>, Self::Error> {
+        if input_bytes.len() > MAX_RAW_CDR_BYTES {
+            return Err(RawCdrError);
+        }
+        Ok(input_bytes.to_vec())
+    }
+}
+
+impl SerializerAdapter<Vec<u8>> for RawCdrAdapter {
+    type Error = RawCdrError;
+
+    fn output_encoding() -> RepresentationIdentifier {
+        RepresentationIdentifier::CDR_LE
+    }
+
+    fn to_bytes(value: &Vec<u8>) -> Result<Bytes, Self::Error> {
+        if value.len() > MAX_RAW_CDR_BYTES {
+            return Err(RawCdrError);
+        }
+        Ok(Bytes::copy_from_slice(value))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Reliability {
@@ -117,11 +200,22 @@ impl std::error::Error for DdsError {}
 /// bounded reducer in this module remains the deterministic raw-sample edge
 /// used by tests, while this participant owns SPDP/SEDP and RTPS sockets.
 pub fn open_rtps_participant(config: &DdsConfig) -> Result<rustdds::DomainParticipant, DdsError> {
-    rustdds::DomainParticipant::new(
+    let localhost = config.localhost_only
+        || config
+            .automatic_discovery_range
+            .as_deref()
+            .is_some_and(|range| range.eq_ignore_ascii_case("LOCALHOST"));
+    let mut builder = rustdds::DomainParticipantBuilder::new(
         u16::try_from(config.domain_id)
             .map_err(|_| DdsError::InvalidEnvironment("ROS_DOMAIN_ID"))?,
     )
-    .map_err(|error| DdsError::Runtime(error.to_string()))
+    .same_host_loopback(localhost);
+    if localhost {
+        builder = builder.with_only_networks([std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]);
+    }
+    builder
+        .build()
+        .map_err(|error| DdsError::Runtime(error.to_string()))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
