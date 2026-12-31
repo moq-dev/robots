@@ -6,6 +6,7 @@ use moq_ros_dds::{
     DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, RawCdrAdapter, SchemaCatalog, dds_topic_name,
     dds_type_name, ros_topic_name, ros_type_name,
 };
+use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use serde::{Deserialize, Serialize};
@@ -611,33 +612,44 @@ fn publish_lease_snapshot(
         .map_err(session_error)
 }
 
-fn warn_fastdds_transport() {
+fn observe_fastdds_transport(
+    participant: &rustdds::DomainParticipant,
+    monitor: &mut DiscoveryMonitor,
+) {
     let implementation = std::env::var("RMW_IMPLEMENTATION").unwrap_or_default();
     let transports = std::env::var("FASTDDS_BUILTIN_TRANSPORTS").unwrap_or_default();
-    let fastdds = implementation.to_ascii_lowercase().contains("fastrtps")
+    let fastdds_environment = implementation.to_ascii_lowercase().contains("fastrtps")
         || implementation.to_ascii_lowercase().contains("fastdds")
         || !transports.is_empty();
-    let shm_only = transports
-        .split(',')
-        .map(str::trim)
-        .any(|value| value.eq_ignore_ascii_case("shm"))
-        && !transports
-            .split(',')
-            .map(str::trim)
-            .any(|value| value.eq_ignore_ascii_case("udpv4"));
-    if fastdds && shm_only {
-        let mut monitor = moq_ros_dds::DiscoveryMonitor::default();
-        let observation = moq_ros_dds::DiscoveryObservation {
-            participant_name: "FastDDS".into(),
-            locators: vec![moq_ros_dds::EndpointLocator {
-                kind: moq_ros_dds::LocatorKind::SharedMemory,
-                local: true,
-            }],
+    for writer in participant.discovered_writers() {
+        let mut locators = Vec::new();
+        let mut has_shared_memory = false;
+        for locator in writer
+            .writer_proxy
+            .unicast_locator_list
+            .iter()
+            .chain(writer.writer_proxy.multicast_locator_list.iter())
+        {
+            let (kind, local) = if locator.is_udp() {
+                (LocatorKind::Udpv4, locator.is_loopback())
+            } else {
+                has_shared_memory = true;
+                (LocatorKind::SharedMemory, true)
+            };
+            locators.push(EndpointLocator { kind, local });
+        }
+        if !has_shared_memory {
+            continue;
+        }
+        let observation = DiscoveryObservation {
+            participant_name: format!("{:?}", writer.publication_topic_data.participant_key),
+            locators,
             udp_samples: 0,
-            local_fastdds: true,
+            local_fastdds: fastdds_environment || has_shared_memory,
         };
         if let Some(diagnostic) = monitor.observe(&observation) {
             eprintln!("moq-ros: {diagnostic}");
+            break;
         }
     }
 }
@@ -806,9 +818,9 @@ async fn run_up(
     token: Option<String>,
     config: Option<PathBuf>,
 ) -> Result<(), CliError> {
-    warn_fastdds_transport();
     let (dds, schemas, config_file) = load_runtime(config)?;
     let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
+    let mut discovery_monitor = DiscoveryMonitor::default();
     let origin = moq_tokio::origin::spawn();
     let route = origin
         .route(
@@ -912,6 +924,7 @@ async fn run_up(
     };
 
     loop {
+        observe_fastdds_transport(&rtps, &mut discovery_monitor);
         while let Some(event) = announcements.try_next() {
             let moq_net::announce::Event::Present(announce) = event else {
                 continue;
@@ -1198,9 +1211,9 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             prefix,
             config,
         } => {
-            warn_fastdds_transport();
             let (dds, schemas, config_file) = load_runtime(config)?;
             let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
+            let mut discovery_monitor = DiscoveryMonitor::default();
             let origin = moq_tokio::origin::spawn();
             let subscriber_origin = origin.clone();
             let consumer = subscriber_origin.consume();
@@ -1242,6 +1255,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             let mut tasks = Vec::new();
             let mut seen_tracks = BTreeSet::new();
             loop {
+                observe_fastdds_transport(&rtps, &mut discovery_monitor);
                 tokio::select! {
                     snapshot = catalog_reader.next() => {
                         let Some(snapshot) = snapshot.map_err(|error| {
