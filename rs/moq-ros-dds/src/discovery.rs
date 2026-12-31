@@ -30,6 +30,24 @@ pub struct FastDdsDiagnostic {
     pub needs_udp_override: bool,
 }
 
+/// Startup diagnostic state. A bridge may observe several SPDP/SEDP updates
+/// for one participant, so the operator warning is emitted once per monitor.
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryMonitor {
+    warned: bool,
+}
+
+impl DiscoveryMonitor {
+    pub fn observe(&mut self, observation: &DiscoveryObservation) -> Option<FastDdsDiagnostic> {
+        if self.warned {
+            return None;
+        }
+        let diagnostic = detect_fastdds(observation)?;
+        self.warned = true;
+        Some(diagnostic)
+    }
+}
+
 impl fmt::Display for FastDdsDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.warning)
@@ -84,9 +102,12 @@ mod tests {
         assert!(
             detect_fastdds(&DiscoveryObservation {
                 udp_samples: 1,
-                ..observation
+                ..observation.clone()
             })
             .is_none()
         );
+        let mut monitor = DiscoveryMonitor::default();
+        assert!(monitor.observe(&observation).is_some());
+        assert!(monitor.observe(&observation).is_none());
     }
 }

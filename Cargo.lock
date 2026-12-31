@@ -1580,7 +1580,14 @@ dependencies = [
 name = "moq-ros"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "moq-net",
  "moq-ros-dds",
+ "moq-tokio",
+ "serde",
+ "tokio",
+ "toml",
+ "url",
 ]
 
 [[package]]

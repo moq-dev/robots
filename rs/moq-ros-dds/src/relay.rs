@@ -160,6 +160,8 @@ impl std::error::Error for RelayError {}
 struct RelayState {
     catalog: BTreeMap<String, CatalogEntry>,
     tracks: BTreeMap<String, VecDeque<TopicFrame>>,
+    track_ids: BTreeMap<String, VecDeque<u64>>,
+    next_frame_id: u64,
     subscribers: BTreeMap<String, usize>,
     lease: Option<LeaseSnapshot>,
     commands: VecDeque<CommandMessage>,
@@ -198,6 +200,7 @@ impl MockRelay {
                 return Err(RelayError::TooManyTopics);
             }
             state.tracks.entry(entry.topic.clone()).or_default();
+            state.track_ids.entry(entry.topic.clone()).or_default();
             state.subscribers.entry(entry.topic.clone()).or_default();
             state.catalog.insert(entry.topic.clone(), entry);
         }
@@ -273,15 +276,38 @@ impl MockRelay {
             return Ok(false);
         }
         let bytes = frame.payload.len() as u64;
-        let queue = state
+        let topic = frame.topic.clone();
+        let drop_oldest = state
             .tracks
-            .get_mut(&frame.topic)
-            .ok_or(RelayError::UnknownTopic)?;
-        if queue.len() >= MAX_FRAMES_PER_TOPIC {
-            queue.pop_front();
-        }
+            .get(&topic)
+            .ok_or(RelayError::UnknownTopic)?
+            .len()
+            >= MAX_FRAMES_PER_TOPIC;
         frame.source_bridge = frame.source_bridge.max(1);
-        queue.push_back(frame);
+        state.next_frame_id = state.next_frame_id.saturating_add(1).max(1);
+        let frame_id = state.next_frame_id;
+        if drop_oldest {
+            state
+                .tracks
+                .get_mut(&topic)
+                .ok_or(RelayError::UnknownTopic)?
+                .pop_front();
+            state
+                .track_ids
+                .get_mut(&topic)
+                .ok_or(RelayError::UnknownTopic)?
+                .pop_front();
+        }
+        state
+            .tracks
+            .get_mut(&topic)
+            .ok_or(RelayError::UnknownTopic)?
+            .push_back(frame);
+        state
+            .track_ids
+            .get_mut(&topic)
+            .ok_or(RelayError::UnknownTopic)?
+            .push_back(frame_id);
         state.stats.topic_bytes = state.stats.topic_bytes.saturating_add(bytes);
         Ok(true)
     }
@@ -335,7 +361,7 @@ impl MockRelay {
 pub struct RelaySubscription {
     relay: MockRelay,
     topic: String,
-    cursor: usize,
+    cursor: u64,
     closed: bool,
 }
 
@@ -361,12 +387,16 @@ impl RelaySubscription {
             .tracks
             .get(&self.topic)
             .ok_or(RelayError::UnknownTopic)?;
-        if self.cursor >= queue.len() {
-            self.cursor = queue.len();
+        let ids = state
+            .track_ids
+            .get(&self.topic)
+            .ok_or(RelayError::UnknownTopic)?;
+        let Some(index) = ids.iter().position(|id| *id >= self.cursor) else {
+            self.cursor = state.next_frame_id.saturating_add(1);
             return Ok(None);
-        }
-        let frame = queue.get(self.cursor).cloned();
-        self.cursor = self.cursor.saturating_add(1);
+        };
+        let frame = queue.get(index).cloned();
+        self.cursor = ids[index].saturating_add(1);
         Ok(frame)
     }
     pub fn close(&mut self) {

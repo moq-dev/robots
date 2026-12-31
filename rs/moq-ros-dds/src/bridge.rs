@@ -74,6 +74,13 @@ impl From<RelayError> for BridgeError {
     }
 }
 
+pub fn zero_twist_payload() -> Vec<u8> {
+    let mut payload = vec![0u8; 52];
+    payload[0] = 0;
+    payload[1] = 1;
+    payload
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandResult {
     pub accepted: bool,
@@ -353,7 +360,7 @@ impl LocalMirror {
         let Some(frame) = self.subscription.poll()? else {
             return Ok(None);
         };
-        if frame.source_bridge == self.source_bridge {
+        if !proven::loop_allowed(frame.source_bridge, self.source_bridge) {
             return Ok(None);
         }
         if frame.topic != self.topic || frame.type_hash != self.expected_hash {
@@ -478,14 +485,10 @@ impl CommandBridge {
                 now,
             ),
             CommandKind::Twist => {
-                if !proven::admit_cmd_at(
-                    self.lease,
-                    operator,
-                    command
-                        .expected_lease_epoch
-                        .unwrap_or(self.lease.lease_epoch),
-                    now,
-                ) {
+                let expected_epoch = command
+                    .expected_lease_epoch
+                    .ok_or(BridgeError::InvalidCommand)?;
+                if !proven::admit_cmd_at(self.lease, operator, expected_epoch, now) {
                     return Err(BridgeError::Unauthorized);
                 }
                 if let Some(writer) = self.cmd_writer.as_mut() {
@@ -511,7 +514,7 @@ impl CommandBridge {
         if result.emit_zero_twist
             && let Some(writer) = self.cmd_writer.as_mut()
         {
-            writer.publish(vec![0; 24])?;
+            writer.publish(zero_twist_payload())?;
             self.zero_twists = self.zero_twists.saturating_add(1);
         }
         self.relay.publish_lease(self.lease.into())?;
@@ -530,7 +533,7 @@ impl CommandBridge {
             if result.emit_zero_twist
                 && let Some(writer) = self.cmd_writer.as_mut()
             {
-                writer.publish(vec![0; 24])?;
+                writer.publish(zero_twist_payload())?;
                 self.zero_twists = self.zero_twists.saturating_add(1);
             }
             self.relay.publish_lease(self.lease.into())?;
@@ -551,7 +554,7 @@ impl CommandBridge {
             if result.emit_zero_twist
                 && let Some(writer) = self.cmd_writer.as_mut()
             {
-                writer.publish(vec![0; 24])?;
+                writer.publish(zero_twist_payload())?;
                 self.zero_twists = self.zero_twists.saturating_add(1);
             }
             self.relay.publish_lease(self.lease.into())?;
@@ -565,11 +568,20 @@ impl CommandBridge {
     }
 
     pub fn process_pending(&mut self, now: u64) -> Result<Vec<CommandResult>, BridgeError> {
-        self.relay
-            .take_commands()?
-            .into_iter()
-            .map(|command| self.apply(command, now))
-            .collect()
+        let mut results = Vec::new();
+        let mut first_error = None;
+        for command in self.relay.take_commands()? {
+            match self.apply(command, now) {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(results),
+        }
     }
 }
 

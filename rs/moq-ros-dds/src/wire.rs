@@ -23,8 +23,8 @@ impl CdrEncoding {
         match value {
             0x0000 => Self::Xcdr1Big,
             0x0001 => Self::Xcdr1Little,
-            0x0002 => Self::Xcdr2Big,
-            0x0003 => Self::Xcdr2Little,
+            0x0006 => Self::Xcdr2Big,
+            0x0007 => Self::Xcdr2Little,
             other => Self::Unknown(other),
         }
     }
@@ -82,12 +82,7 @@ impl std::error::Error for WireError {}
 
 impl RtpsData {
     pub fn from_sample(sample: DdsSample) -> Result<Self, WireError> {
-        if sample.type_hash.len() != 64
-            || !sample
-                .type_hash
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
+        if !valid_type_hash(&sample.type_hash) {
             return Err(WireError::InvalidTypeHash);
         }
         Ok(Self {
@@ -105,7 +100,7 @@ impl RtpsData {
         let topic = self.topic.as_bytes();
         let hash = self.type_hash.as_bytes();
         if topic.len() > u16::MAX as usize
-            || hash.len() != 64
+            || !valid_type_hash(&self.type_hash)
             || self.payload.bytes.len() > MAX_PACKET_BYTES
         {
             return Err(WireError::TooLarge);
@@ -144,12 +139,12 @@ impl RtpsData {
         let writer_gid = u64::from_be_bytes(take_array(bytes, &mut offset)?);
         let sequence = u64::from_be_bytes(take_array(bytes, &mut offset)?);
         let hash_len = take_u16(bytes, &mut offset)? as usize;
-        if hash_len != 64 {
+        if hash_len != 64 && hash_len != 71 {
             return Err(WireError::InvalidTypeHash);
         }
         let type_hash = String::from_utf8(take(bytes, &mut offset, hash_len)?.to_owned())
             .map_err(|_| WireError::InvalidTypeHash)?;
-        if !type_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !valid_type_hash(&type_hash) {
             return Err(WireError::InvalidTypeHash);
         }
         let payload_len = take_u32(bytes, &mut offset)? as usize;
@@ -165,6 +160,13 @@ impl RtpsData {
             payload,
         })
     }
+}
+
+fn valid_type_hash(value: &str) -> bool {
+    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || (value.len() == 71
+            && value.starts_with("RIHS01_")
+            && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn take<'a>(bytes: &'a [u8], offset: &mut usize, length: usize) -> Result<&'a [u8], WireError> {

@@ -1,9 +1,13 @@
 //! Command-line surface for the zero-config ROS bridge.
 
+use bytes::Bytes;
 use moq_ros_dds::{DdsConfig, SchemaCatalog};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
 
 pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
 
@@ -40,13 +44,36 @@ impl RelayUrl {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Return a URL suitable for human-facing status output. Credentials and
+    /// query parameters are removed before the value leaves the process.
+    pub fn redacted(&self) -> String {
+        let Ok(mut url) = Url::parse(&self.0) else {
+            return format!(
+                "{}://…",
+                self.0
+                    .split_once("://")
+                    .map_or("unknown", |(scheme, _)| scheme)
+            );
+        };
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        url.to_string()
+    }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BridgeConfigFile {
+    #[serde(default, alias = "include_prefix")]
     pub include_prefixes: Vec<String>,
+    #[serde(default, alias = "exclude_prefix")]
     pub exclude_prefixes: Vec<String>,
+    #[serde(default)]
     pub max_rate_hz: Option<u64>,
+    #[serde(default)]
     pub priority: Option<u8>,
 }
 
@@ -64,67 +91,19 @@ impl BridgeConfigFile {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut result = Self::default();
-        for (line_number, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            if line.is_empty() || line.starts_with('[') {
-                continue;
-            }
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| format!("line {} is not key = value", line_number + 1))?;
-            let key = key.trim();
-            let value = value.trim();
-            match key {
-                "include_prefix" | "include_prefixes" => {
-                    result.include_prefixes.extend(parse_string_list(value)?)
-                }
-                "exclude_prefix" | "exclude_prefixes" => {
-                    result.exclude_prefixes.extend(parse_string_list(value)?)
-                }
-                "max_rate_hz" => {
-                    result.max_rate_hz = Some(value.parse().map_err(|_| {
-                        format!("line {} has an invalid max_rate_hz", line_number + 1)
-                    })?)
-                }
-                "priority" => {
-                    result.priority =
-                        Some(value.parse().map_err(|_| {
-                            format!("line {} has an invalid priority", line_number + 1)
-                        })?)
-                }
-                _ => {
-                    return Err(format!(
-                        "line {} has an unsupported key {key}",
-                        line_number + 1
-                    ));
-                }
-            }
+        let result: Self = toml::from_str(text).map_err(|error| error.to_string())?;
+        if result.include_prefixes.len() > 4096 || result.exclude_prefixes.len() > 4096 {
+            return Err("topic prefix limit exceeded".into());
+        }
+        if result
+            .include_prefixes
+            .iter()
+            .chain(result.exclude_prefixes.iter())
+            .any(|prefix| prefix.len() > 4096 || !prefix.starts_with('/'))
+        {
+            return Err("topic prefixes must start with / and be at most 4096 bytes".into());
         }
         Ok(result)
-    }
-}
-
-fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
-    let value = value.trim();
-    if value.starts_with('[') && value.ends_with(']') {
-        return value[1..value.len() - 1]
-            .split(',')
-            .filter(|part| !part.trim().is_empty())
-            .map(parse_string)
-            .collect();
-    }
-    Ok(vec![parse_string(value)?])
-}
-fn parse_string(value: &str) -> Result<String, String> {
-    let value = value.trim();
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        Ok(value[1..value.len() - 1].to_owned())
-    } else {
-        Err(format!("value {value} must be quoted"))
     }
 }
 
@@ -157,6 +136,7 @@ pub enum CliError {
         path: PathBuf,
         message: String,
     },
+    Session(String),
     Dds(moq_ros_dds::DdsError),
     Schema(moq_ros_dds::SchemaError),
 }
@@ -168,6 +148,7 @@ impl fmt::Display for CliError {
             Self::UnknownArgument(value) => write!(f, "unexpected argument {value}"),
             Self::Config { path, source } => write!(f, "{}: {source}", path.display()),
             Self::ConfigText { path, message } => write!(f, "{}: {message}", path.display()),
+            Self::Session(message) => f.write_str(message),
             Self::Dds(error) => error.fmt(f),
             Self::Schema(error) => error.fmt(f),
         }
@@ -205,9 +186,9 @@ where
         }
         return Ok(Command::Version);
     }
-    let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
     match command.as_str() {
         "up" => {
+            let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
             let mut token = None;
             let mut config = None;
             while let Some(arg) = args.next() {
@@ -226,6 +207,7 @@ where
             Ok(Command::Up { url, token, config })
         }
         "join" => {
+            let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
             let mut prefix = "/".to_owned();
             let mut config = None;
             while let Some(arg) = args.next() {
@@ -272,7 +254,7 @@ pub fn execute(command: Command) -> Result<String, CliError> {
             };
             Ok(format!(
                 "moq-ros up {} domain={} schemas={} config={}",
-                url.as_str(),
+                url.redacted(),
                 dds.domain_id,
                 schemas,
                 config_file.is_some()
@@ -287,11 +269,130 @@ pub fn execute(command: Command) -> Result<String, CliError> {
             let dds = DdsConfig::from_env()?;
             Ok(format!(
                 "moq-ros join {} prefix={} domain={} config={}",
-                url.as_str(),
+                url.redacted(),
                 prefix,
                 dds.domain_id,
                 config_file.is_some()
             ))
+        }
+    }
+}
+
+fn now_millis() -> Result<moq_net::Timestamp, CliError> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| CliError::Session(format!("clock before UNIX_EPOCH: {error}")))?;
+    moq_net::Timestamp::from_millis(
+        elapsed.as_millis().try_into().map_err(|_| {
+            CliError::Session("wall clock is outside the MoQ timestamp range".into())
+        })?,
+    )
+    .map_err(|error| CliError::Session(format!("invalid MoQ timestamp: {error}")))
+}
+
+fn session_error(error: impl fmt::Display) -> CliError {
+    CliError::Session(error.to_string())
+}
+
+fn load_runtime(config: Option<PathBuf>) -> Result<(DdsConfig, usize, bool), CliError> {
+    let config_file = config.map(BridgeConfigFile::read).transpose()?;
+    let dds = DdsConfig::from_env()?;
+    let schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
+        SchemaCatalog::from_env()?.len()
+    } else {
+        0
+    };
+    Ok((dds, schemas, config_file.is_some()))
+}
+
+fn token_credentials(token: Option<String>) -> Result<Option<Vec<moq_net::auth::Token>>, CliError> {
+    token
+        .map(|value| {
+            value
+                .try_into()
+                .map(|token| vec![token])
+                .map_err(|_| CliError::Session("token must not be empty".into()))
+        })
+        .transpose()
+}
+
+/// Start the long-lived MoQ session for a parsed command.
+///
+/// The synchronous [`execute`] function remains useful for validation and
+/// help output. The real command path enters the published `moq-tokio`
+/// session and does not return until the connection has permanently closed.
+pub async fn run(command: Command) -> Result<(), CliError> {
+    match command {
+        Command::Help | Command::Version => {
+            println!("{}", execute(command)?);
+            Ok(())
+        }
+        Command::Up { url, token, config } => {
+            let (dds, schemas, config_loaded) = load_runtime(config)?;
+            let origin = moq_tokio::origin::spawn();
+            let route = origin
+                .route("ros", moq_net::origin::RouteOptions::default())
+                .map_err(session_error)?;
+            let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+            let mut catalog = route
+                .broadcast()
+                .create_track("catalog", info)
+                .ok_or_else(|| CliError::Session("catalog track already exists".into()))?;
+            let timestamp = now_millis()?;
+            let catalog_payload = format!(
+                "{{\"domain_id\":{},\"schemas\":{},\"config\":{}}}",
+                dds.domain_id, schemas, config_loaded
+            );
+            catalog
+                .write_frame(moq_net::frame::Frame::new(
+                    timestamp,
+                    Bytes::from(catalog_payload),
+                ))
+                .map_err(session_error)?;
+            let mut client = moq_tokio::connect::Config::default()
+                .init(Default::default())
+                .map_err(session_error)?;
+            if let Some(credentials) = token_credentials(token)? {
+                client = client.with_credentials(credentials);
+            }
+            let connection = client
+                .with_publisher(&origin)
+                .connect(Url::parse(url.as_str()).map_err(session_error)?)
+                .await
+                .map_err(session_error)?;
+            println!(
+                "moq-ros up connected {} domain={} schemas={}",
+                url.redacted(),
+                dds.domain_id,
+                schemas
+            );
+            connection.closed().await.map_err(session_error)?;
+            Ok(())
+        }
+        Command::Join {
+            url,
+            prefix,
+            config,
+        } => {
+            let (dds, schemas, _config_loaded) = load_runtime(config)?;
+            let origin = moq_tokio::origin::spawn();
+            let client = moq_tokio::connect::Config::default()
+                .init(Default::default())
+                .map_err(session_error)?;
+            let connection = client
+                .with_subscriber(origin)
+                .connect(Url::parse(url.as_str()).map_err(session_error)?)
+                .await
+                .map_err(session_error)?;
+            println!(
+                "moq-ros join connected {} prefix={} domain={} schemas={}",
+                url.redacted(),
+                prefix,
+                dds.domain_id,
+                schemas
+            );
+            connection.closed().await.map_err(session_error)?;
+            Ok(())
         }
     }
 }
@@ -306,6 +407,8 @@ mod tests {
         assert!(matches!(command, Command::Up { token: Some(ref value), .. } if value == "secret"));
         let output = execute(command).unwrap();
         assert!(!output.contains("secret"));
+        let command = parse_args(["up", "https://relay.example/path?token=secret"]).unwrap();
+        assert!(!execute(command).unwrap().contains("secret"));
     }
 
     #[test]

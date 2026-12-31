@@ -18,10 +18,15 @@ pub mod wire;
 
 pub use bridge::{
     BridgeConfig, BridgeError, CommandBridge, CommandResult, JoinBridge, LocalMirror, UpBridge,
+    zero_twist_payload,
 };
 pub use dds::{
     DdsConfig, DdsError, DdsParticipant, DdsQos, DdsReader, DdsSample, DdsTopic, DdsWriter,
     Durability, Reliability,
+};
+pub use discovery::{
+    DiscoveryMonitor, DiscoveryObservation, EndpointLocator, FASTDDS_UDP_HINT, FastDdsDiagnostic,
+    LocatorKind, detect_fastdds,
 };
 pub use relay::{
     CatalogEntry, CommandKind, CommandMessage, LeaseSnapshot, MockRelay, RelayError, RelayStats,

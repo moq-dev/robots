@@ -12,7 +12,7 @@ track, group, and demand contracts.
 <!-- proven -->
 | Invariant | MIR proves | Tests cover |
 | --- | --- | --- |
-| Demand and loop fences | Rattle `ros_bridge` | lazy upload, attach/detach, source bridge filtering |
-| Lease rank and epoch fencing | Rattle `ros_bridge` | rank escalation, E-Stop clear, timeout/release zero twist |
-| RIHS01 schema hashing | Rattle `ros_schema` | definitions and catalog registration |
-| RTPS/CDR boundary | Rust differential shell | bounded encode/decode and truncation |
+| Demand and source-bridge fences | `ros_bridge` generated reducer supplies the loop predicate | lazy upload, attach/detach, and mirrored-source filtering |
+| Lease rank and epoch fencing | `ros_bridge` generated reducer | rank escalation, E-Stop clear, timeout/release zero twist |
+| RIHS01 schema hashing | `ros_schema` generated hash functions | local definitions and catalog registration |
+| RTPS/CDR boundary | Rust envelope checks | bounded encode/decode and truncation behavior |

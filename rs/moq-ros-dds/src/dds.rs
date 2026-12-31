@@ -308,6 +308,14 @@ impl DdsParticipant {
             .collect())
     }
 
+    fn remove_writer(&self, topic: &str, gid: u64) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(topic_state) = state.topics.get_mut(topic)
+        {
+            topic_state.writers.remove(&gid);
+        }
+    }
+
     fn close_reader(&self, topic: &str) {
         if let Ok(mut state) = self.state.lock()
             && let Some(topic_state) = state.topics.get_mut(topic)
@@ -325,6 +333,12 @@ pub struct DdsWriter {
     closed: bool,
 }
 
+impl Drop for DdsWriter {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl DdsWriter {
     pub fn gid(&self) -> u64 {
         self.gid
@@ -337,7 +351,10 @@ impl DdsWriter {
             .publish(&self.topic, self.gid, payload.into())
     }
     pub fn close(&mut self) {
-        self.closed = true;
+        if !self.closed {
+            self.participant.remove_writer(&self.topic, self.gid);
+            self.closed = true;
+        }
     }
 }
 
@@ -359,6 +376,7 @@ impl DdsReader {
             return Err(DdsError::Closed);
         }
         if let Some(sample) = self.queue.pop_front() {
+            self.after = self.after.max(sample.sequence);
             return Ok(Some(sample));
         }
         let mut fresh = self.participant.take_since(&self.topic, self.after)?;

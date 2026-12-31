@@ -2,7 +2,7 @@ use moq_ros_dds::bridge::CommandBridge;
 use moq_ros_dds::ros_bridge::TopicClass;
 use moq_ros_dds::{
     BridgeConfig, CommandKind, CommandMessage, DdsConfig, DdsParticipant, DdsQos, DdsTopic,
-    Durability, JoinBridge, MockRelay, Reliability, UpBridge,
+    Durability, JoinBridge, MockRelay, Reliability, UpBridge, zero_twist_payload,
 };
 
 fn topic(name: &str, durability: Durability) -> DdsTopic {
@@ -117,6 +117,8 @@ fn lease_is_reliable_when_datagrams_are_lost_and_zero_twist_is_emitted() {
     let result = bridge.apply(release, 12).unwrap();
     assert!(result.emitted_zero_twist);
     assert_eq!(bridge.zero_twist_count(), 1);
+    assert_eq!(zero_twist_payload().len(), 52);
+    assert_eq!(&zero_twist_payload()[..4], &[0, 1, 0, 0]);
     assert!(relay.lease().unwrap().is_some());
 }
 
@@ -170,4 +172,51 @@ fn dead_man_timeout_gates_twist_and_emits_zero() {
     )
     .unwrap();
     assert!(bridge.apply(twist, 22).is_err());
+}
+
+#[test]
+fn twist_requires_an_explicit_lease_epoch() {
+    let relay = MockRelay::new();
+    let mut bridge = CommandBridge::new(
+        DdsParticipant::new(DdsConfig::default()),
+        relay,
+        BridgeConfig::default().authorize_operator("operator", 3),
+    );
+    bridge
+        .apply(
+            CommandMessage::new("robot/.ros/cmd/rank-3/operator", CommandKind::Claim, []).unwrap(),
+            1,
+        )
+        .unwrap();
+    let twist = CommandMessage::new(
+        "robot/.ros/cmd/rank-3/operator",
+        CommandKind::Twist,
+        vec![1],
+    )
+    .unwrap();
+    assert!(bridge.apply(twist, 2).is_err());
+}
+
+#[test]
+fn rejected_pending_command_does_not_drop_following_estop() {
+    let relay = MockRelay::new();
+    let mut bridge = CommandBridge::new(
+        DdsParticipant::new(DdsConfig::default()),
+        relay.clone(),
+        BridgeConfig::default()
+            .authorize_operator("low", 2)
+            .authorize_operator("high", 7),
+    );
+    relay
+        .publish_command(
+            CommandMessage::new("robot/.ros/cmd/rank-7/low", CommandKind::Claim, []).unwrap(),
+        )
+        .unwrap();
+    relay
+        .publish_command(
+            CommandMessage::new("robot/.ros/cmd/rank-2/low", CommandKind::Estop, []).unwrap(),
+        )
+        .unwrap();
+    assert!(bridge.process_pending(1).is_err());
+    assert!(bridge.lease().estop);
 }

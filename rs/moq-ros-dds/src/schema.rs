@@ -94,97 +94,41 @@ impl SchemaCatalog {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
-        let mut catalog = Self::new();
+        let mut files = BTreeMap::<String, (PathBuf, String)>::new();
+        let mut count = 0usize;
         for prefix in prefixes {
-            catalog.scan_prefix(prefix.as_ref())?;
+            collect_files(prefix.as_ref(), 0, &mut count, &mut files)?;
+        }
+        let mut catalog = Self::new();
+        let definitions = files.clone();
+        for (type_name, (source, definition)) in files {
+            let references = references_for(&type_name, &definition, &definitions);
+            let hash = if source.extension().and_then(|value| value.to_str()) == Some("idl") {
+                ros_schema::hash_idl_text(&type_name, &definition, &references)
+            } else {
+                ros_schema::hash_msg_with_references_text(&type_name, &definition, &references)
+            };
+            if !valid_type_hash(&hash) {
+                continue;
+            }
+            catalog.entries.insert(
+                type_name.clone(),
+                SchemaEntry {
+                    type_name,
+                    source,
+                    definition,
+                    type_hash: hash,
+                },
+            );
         }
         Ok(catalog)
     }
 
     pub fn scan_prefix(&mut self, prefix: &Path) -> Result<(), SchemaError> {
-        let mut files = 0usize;
-        self.scan_dir(prefix, 0, &mut files)
-    }
-
-    fn scan_dir(
-        &mut self,
-        path: &Path,
-        depth: usize,
-        files: &mut usize,
-    ) -> Result<(), SchemaError> {
-        if depth > MAX_DEPTH {
-            return Ok(());
+        let scanned = Self::from_prefixes([prefix])?;
+        for (name, entry) in scanned.entries {
+            self.entries.entry(name).or_insert(entry);
         }
-        let entries = fs::read_dir(path).map_err(|source| SchemaError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|source| SchemaError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-            let entry_path = entry.path();
-            let file_type = entry.file_type().map_err(|source| SchemaError::Io {
-                path: entry_path.clone(),
-                source,
-            })?;
-            if file_type.is_dir() {
-                self.scan_dir(&entry_path, depth + 1, files)?;
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            let extension = entry_path.extension().and_then(|value| value.to_str());
-            if !matches!(extension, Some("msg" | "idl")) {
-                continue;
-            }
-            *files = files.saturating_add(1);
-            if *files > MAX_FILES {
-                return Err(SchemaError::TooManyFiles);
-            }
-            self.add_file(&entry_path)?;
-        }
-        Ok(())
-    }
-
-    fn add_file(&mut self, path: &Path) -> Result<(), SchemaError> {
-        let metadata = fs::metadata(path).map_err(|source| SchemaError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        if metadata.len() > MAX_BYTES_PER_FILE as u64 {
-            return Err(SchemaError::TooLarge {
-                path: path.to_owned(),
-            });
-        }
-        let definition = fs::read_to_string(path).map_err(|source| SchemaError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        let type_name = type_name_for_path(path).ok_or(SchemaError::InvalidDefinition {
-            path: path.to_owned(),
-        })?;
-        let hash = if path.extension().and_then(|value| value.to_str()) == Some("idl") {
-            ros_schema::hash_idl_text(&type_name, &definition, "")
-        } else {
-            ros_schema::hash_msg_text(&type_name, &definition)
-        };
-        if !valid_type_hash(&hash) {
-            return Err(SchemaError::MissingTypeHash {
-                path: path.to_owned(),
-            });
-        }
-        self.entries.insert(
-            type_name.clone(),
-            SchemaEntry {
-                type_name,
-                source: path.to_owned(),
-                definition,
-                type_hash: hash,
-            },
-        );
         Ok(())
     }
 
@@ -194,7 +138,22 @@ impl SchemaCatalog {
         definition: &str,
     ) -> Result<&SchemaEntry, SchemaError> {
         validate_type_name(type_name)?;
-        let hash = ros_schema::hash_msg_text(type_name, definition);
+        let mut definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        definitions.insert(
+            type_name.to_owned(),
+            (PathBuf::new(), definition.to_owned()),
+        );
+        let references = references_for(type_name, definition, &definitions);
+        let hash = ros_schema::hash_msg_with_references_text(type_name, definition, &references);
 
         if !valid_type_hash(&hash) {
             return Err(SchemaError::MissingTypeHash {
@@ -208,7 +167,11 @@ impl SchemaCatalog {
             type_hash: hash,
         };
         self.entries.insert(type_name.to_owned(), entry);
-        Ok(self.entries.get(type_name).expect("inserted entry"))
+        self.entries
+            .get(type_name)
+            .ok_or_else(|| SchemaError::InvalidDefinition {
+                path: PathBuf::from(type_name),
+            })
     }
 
     pub fn get(&self, type_name: &str) -> Option<&SchemaEntry> {
@@ -223,6 +186,121 @@ impl SchemaCatalog {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+fn collect_files(
+    path: &Path,
+    depth: usize,
+    count: &mut usize,
+    files: &mut BTreeMap<String, (PathBuf, String)>,
+) -> Result<(), SchemaError> {
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
+    let entries = fs::read_dir(path).map_err(|source| SchemaError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| SchemaError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        let entry_path = entry.path();
+        let metadata = fs::metadata(&entry_path).map_err(|source| SchemaError::Io {
+            path: entry_path.clone(),
+            source,
+        })?;
+        if metadata.is_dir() {
+            collect_files(&entry_path, depth + 1, count, files)?;
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        if !matches!(
+            entry_path.extension().and_then(|value| value.to_str()),
+            Some("msg" | "idl")
+        ) {
+            continue;
+        }
+        *count = count.saturating_add(1);
+        if *count > MAX_FILES {
+            return Err(SchemaError::TooManyFiles);
+        }
+        let Some(type_name) = type_name_for_path(&entry_path) else {
+            continue;
+        };
+        if metadata.len() > MAX_BYTES_PER_FILE as u64 {
+            return Err(SchemaError::TooLarge { path: entry_path });
+        }
+        let definition = fs::read_to_string(&entry_path).map_err(|source| SchemaError::Io {
+            path: entry_path.clone(),
+            source,
+        })?;
+        files.entry(type_name).or_insert((entry_path, definition));
+    }
+    Ok(())
+}
+
+fn references_for(
+    root: &str,
+    definition: &str,
+    all: &BTreeMap<String, (PathBuf, String)>,
+) -> String {
+    let package = root.split('/').next().unwrap_or_default();
+    let mut wanted = std::collections::BTreeSet::new();
+    let mut pending = vec![(root.to_owned(), definition.to_owned())];
+    while let Some((_current, text)) = pending.pop() {
+        for line in text.lines() {
+            let token = line
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches("[]");
+            if token.is_empty()
+                || matches!(
+                    token,
+                    "bool"
+                        | "byte"
+                        | "char"
+                        | "float32"
+                        | "float64"
+                        | "int8"
+                        | "uint8"
+                        | "int16"
+                        | "uint16"
+                        | "int32"
+                        | "uint32"
+                        | "int64"
+                        | "uint64"
+                        | "string"
+                        | "wstring"
+                )
+            {
+                continue;
+            }
+            let candidate = if token.matches('/').count() >= 2 {
+                token.to_owned()
+            } else if let Some((pkg, name)) = token.split_once('/') {
+                format!("{pkg}/msg/{name}")
+            } else {
+                format!("{package}/msg/{token}")
+            };
+            if candidate == root || wanted.contains(&candidate) {
+                continue;
+            }
+            if let Some((_, nested)) = all.get(&candidate) {
+                wanted.insert(candidate.clone());
+                pending.push((candidate, nested.clone()));
+            }
+        }
+    }
+    wanted
+        .into_iter()
+        .filter_map(|name| all.get(&name).map(|(_, text)| format!("{name}\n{text}")))
+        .collect::<Vec<_>>()
+        .join("\n===\n")
 }
 
 fn valid_type_hash(value: &str) -> bool {
