@@ -5,13 +5,10 @@ const CRATES: [&str; 2] = ["ros_schema", "ros_bridge"];
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(mir2rs_scalar)");
     println!("cargo:rustc-check-cfg=cfg(mir2rs_test_sets)");
+    println!("cargo:rerun-if-changed=../../snek.toml");
     for crate_name in CRATES {
-        println!("cargo:rustc-check-cfg=cfg(moq_ros_rattle_materialized_{crate_name})");
-    }
-    println!("cargo:rerun-if-changed=snek.toml");
-    for crate_name in CRATES {
-        println!("cargo:rerun-if-changed=rattle/{crate_name}/snek.toml");
-        println!("cargo:rerun-if-changed=rattle/{crate_name}/mir/");
+        println!("cargo:rerun-if-changed=../../rattle/{crate_name}/snek.toml");
+        emit_watch_path(&Path::new("../../rattle").join(crate_name).join("mir"));
     }
 
     let manifest_dir_value = env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
@@ -28,6 +25,11 @@ fn main() {
         let output = out_dir.join(crate_name);
         fs::create_dir_all(&output).expect("create generated output directory");
         if materialized.is_file() {
+            emit_watch_path(
+                materialized
+                    .parent()
+                    .expect("materialized source has a parent"),
+            );
             copy_generated(&materialized, &output, crate_name);
         } else {
             run_snek(manifest_dir, &["fetch", crate_name]);
@@ -42,6 +44,15 @@ fn main() {
                 ],
             );
             rewrite_generated(&output, crate_name);
+        }
+    }
+}
+
+fn emit_watch_path(path: &Path) {
+    println!("cargo:rerun-if-changed={}", path.display());
+    if path.is_dir() {
+        for entry in fs::read_dir(path).expect("read watched directory") {
+            emit_watch_path(&entry.expect("read watched entry").path());
         }
     }
 }

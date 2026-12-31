@@ -4,18 +4,29 @@ set -eu
 
 # Check the entire branch, including earlier code commits under a docs tip.
 pushes=false
-tip=
+code_push=false
+wrong_head=false
 while read -r _ sha _ _; do
 	case $sha in
 	*[!0]*)
-		tip=$sha
 		pushes=true
+		if git diff --quiet origin/main..."$sha" -- . ':(exclude)*.md'; then
+			continue
+		fi
+		code_push=true
+		if [ "$(git rev-parse "$sha^{commit}")" != "$(git rev-parse HEAD)" ]; then
+			wrong_head=true
+		fi
 		;;
 	esac
 done
 $pushes || exit 0
+if $code_push && $wrong_head; then
+	echo "pre-push: check out the commit being pushed so its tests can run" >&2
+	exit 1
+fi
 for var in $(git rev-parse --local-env-vars); do unset "$var"; done
-if git diff --quiet origin/main..."$tip" -- . ':(exclude)*.md'; then
+if ! $code_push; then
 	exec quest check
 fi
 exec nix develop --command just ci
