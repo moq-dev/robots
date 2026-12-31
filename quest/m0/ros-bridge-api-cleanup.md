@@ -11,6 +11,7 @@ Non-goals: adding network/DDS IO (owned by `/quest/m1/dds-rtps-bridge.md`) or mo
 Decided 2026-12-30 with the maintainer (`/quest-plan` after 24h audit):
 
 - **Keep `lease`, `demand`, and `qos` policy/snapshot-accounting invariants in proven Rattle; replace byte-stepping `path_byte_at` with clean `String`-returning path builders and prune dead/trivial FFI glue.** ✅ Removes $O(N^2)$ per-byte WASM arena copying and trivial FFI wrappers while preserving formal panic-freedom and teleop/latched safety proofs (rejected: keeping byte-at-a-time `path_byte_at`; moving `ros_bridge` out of Rattle).
+- **Allow an empty root prefix (`""`) in the `ros_bridge` wire path contract.** ✅ Emits `ros`, `ros/t/<escaped>`, `cam/<name>.hang`, and `.ros/...` directly at the relay root for zero-config single-robot deployments instead of forcing a synthetic prefix (rejected: keeping a non-empty prefix requirement; having the CLI inject a default prefix like `robot`).
 
 Implementation guidance:
 

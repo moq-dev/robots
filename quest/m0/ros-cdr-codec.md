@@ -24,10 +24,13 @@ Decided 2026-12-30 with the maintainer (`/quest-plan` after 24h audit):
   - Differential-test against official ROS 2 CDR byte captures from `rclcpp` (`Twist`, `Imu`, `LaserScan`, `Odometry`, `TFMessage`, `PointCloud2`, `OccupancyGrid`, `Empty`, nested arrays/strings, big-endian + little-endian).
   - Run Rust (`mir2rs`) ↔ browser WASM (`snek js`) parity, byte-mutation/truncation fuzzing, and OOM-injection tests.
 
+## Required
+
+- [Harden ros_schema, prune fixtures, and prove cycle-freedom](/quest/m0/ros-schema-hardening.md) - provides the hardened `ros_schema` AST and cleaned-up `snek` layout consumed by `ros_cdr`
+
 ## Related
 
-- [Harden ros_schema, prune fixtures, and prove cycle-freedom](/quest/m0/ros-schema-hardening.md) - provides the hardened `ros_schema` AST consumed by `ros_cdr`
-- [Shared build-time Rust bindings for Rattle crates (moq-ros-rattle)](/quest/m0/rust-rattle-bindings.md) - exposes `ros_cdr` to Rust workspace crates without committing generated `mir.rs`
+- [Shared build-time Rust bindings for Rattle crates (moq-ros-rattle)](/quest/m0/rust-rattle-bindings.md) - exposes `ros_cdr` to Rust workspace crates without committing generated `mir.rs` (wire `ros_cdr` into `moq-ros-rattle` here if it already exists on `main`, or in `rust-rattle-bindings.md` otherwise)
 - [Zero-ROS remote CLI (topic list, echo, pub, hz)](/quest/m1/remote-cli.md) - first Rust consumer decoding live CDR tracks to JSON
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - first browser consumer decoding live CDR tracks via `snek js`
 

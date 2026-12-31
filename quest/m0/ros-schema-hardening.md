@@ -10,7 +10,7 @@ Non-goals: building a general-purpose JSON parser in Rattle (handled by `serde_j
 
 Decided 2026-12-30 with the maintainer (`/quest-plan` after 24h audit):
 
-- **Right-size `rattle/ros_schema` to parsing, RIHS01 hashing, and JSON Schema generation; remove `catalog.rt`'s `split_once` JSON codec and test-only exports.** ✅ Keeps `rattle/ros_schema` focused on proven wire-critical schema/hashing logic and lets `rs/` (`serde_json`) and `js/` handle `ros/catalog` JSON cleanly against shared schemas rather than maintaining a fragile string-splitting JSON parser and hardcoded test exports inside a proven crate (rejected: rewriting `catalog.rt` with a full bounded JSON tokenizer inside Rattle; moving `ros_bridge` out of Rattle).
+- **Right-size `rattle/ros_schema` to parsing, RIHS01 hashing, and JSON Schema generation; remove `catalog.rt`'s `split_once` JSON codec and test-only exports.** ✅ Keeps `rattle/ros_schema` focused on proven wire-critical schema/hashing logic and moves the `ros/catalog` wire contract to one canonical, versioned JSON Schema (`schemas/ros-catalog.v1.schema.json`) + golden parity fixtures validated by both `rs/` (`serde_json`) and `js/` rather than maintaining a fragile string-splitting JSON parser and hardcoded test exports inside a proven crate (rejected: rewriting `catalog.rt` with a full bounded JSON tokenizer inside Rattle; moving `ros_bridge` out of Rattle).
 
 Implementation guidance:
 
@@ -21,7 +21,8 @@ Implementation guidance:
   - Change `rihs01::reachable` to return `Option<bool>` (or `Result`) so OOM in `work.try_push`/`seen.try_push` fails closed instead of returning `false` and passing `!reachable(...)` in `references_are_acyclic` and `references_are_resolved`.
   - Remove dead unbounded `Message.constants` allocation in `ast::parse_msg` (validate and discard constant lines without allocating an unbounded `Vec<Field>`, or cap them under `MAX_FIELDS` if retained).
   - Fix `#` comment stripping in `ast::parse_msg` so `#` inside quoted default/constant string literals (e.g. `string COLOR="#ff0000"`) is not truncated.
-- **Prune `catalog.rt` JSON codec & test-only exports:**
+- **Prune `catalog.rt` JSON codec & establish canonical `schemas/ros-catalog.v1.schema.json`:**
+  - Commit the single canonical, versioned Draft 2020-12 JSON Schema at `schemas/ros-catalog.v1.schema.json` defining `version`, `types`, `topics`, `services`, `actions`, `cameras`, and `qos_profiles`, carrying over the peer-memory bounds from `catalog.rt` (`MAX_CATALOG_BYTES = 1 MiB` enforced before JSON parse, `MAX_CATALOG_ENTRIES = 4096` as `maxItems` on every collection, and strict `additionalProperties: false` / `RIHS01_<64-hex>` hash patterns). Add canonical valid and malformed golden fixtures under `tests/fixtures/ros_catalog/` so both Rust (`rs/moq-ros-dds`) and TypeScript (`@moq/ros`) enforce the exact same contract without divergence.
   - Remove `Catalog`, `CatalogType`, `CatalogTopic`, `CatalogService`, `CatalogAction`, `CatalogCamera`, `encode`, `decode`, `valid_definition`, and all `catalog_*` / `catalog_round_trip_*` exports (including hardcoded `"/demo"` and `"front \"left\""` test helpers) from `rattle/ros_schema` and `rattle/ros_schema/snek.toml`.
   - Keep Draft 2020-12 JSON Schema generation (`json_schema`, `json_schema_with_references`, and their clean Rust/WASM exports) alongside `.msg`/`.srv`/`.action`/`.idl` parsing and RIHS01 hashing, with fail-closed `specs/Allows.antt` (`("", no_more)` default).
 - **Formal cycle-freedom MIR proof (closing issue #7):**
@@ -42,7 +43,8 @@ Implementation guidance:
 
 - [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - consumes `ros_schema`'s AST directly inside Rattle
 - [Shared build-time Rust bindings for Rattle crates (moq-ros-rattle)](/quest/m0/rust-rattle-bindings.md) - compiles and exposes `ros_schema` to the Rust workspace
-- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - builds `ros/catalog` JSON in Rust using `ros_schema` RIHS01 hashes and definitions
+- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - produces and validates `ros/catalog` JSON against `schemas/ros-catalog.v1.schema.json` using `ros_schema` RIHS01 hashes and definitions
+- [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - consumes and validates `ros/catalog` JSON against `schemas/ros-catalog.v1.schema.json` and `tests/fixtures/ros_catalog/`
 
 ## Hosts
 

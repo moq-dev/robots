@@ -15,7 +15,7 @@
 ## Architecture pillars
 
 - **Proven sans-IO core (`rattle/`):**
-  - `ros_schema`: bounded `.msg`/`.srv`/`.action`/`.idl` parser, RIHS01 type hasher, and Draft 2020-12 JSON Schema generator (`ros/catalog` JSON is assembled/parsed in Rust and TypeScript against shared schemas).
+  - `ros_schema`: bounded `.msg`/`.srv`/`.action`/`.idl` parser, RIHS01 type hasher, and Draft 2020-12 JSON Schema generator (`ros/catalog` JSON is assembled/parsed in Rust and TypeScript against `schemas/ros-catalog.v1.schema.json` with enforced byte/entry bounds).
   - `ros_cdr`: schema-driven bidirectional XCDR1/XCDR2 ↔ JSON codec with strict bounds and OOM-safe allocation caps.
   - `ros_bridge`: bidirectional lazy-demand graph bridge, DDS QoS → MoQ track policy (`RELIABLE`/`BEST_EFFORT`, native `TRANSIENT_LOCAL` latched retention, priority classes, stream vs datagram tracks), and deterministic teleop lease / dead-man E-stop state machine.
 - **Rust IO shell & CLI (`rs/`):**

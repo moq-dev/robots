@@ -19,8 +19,9 @@ Implementation guidance:
   - Implement `rs/moq-ros-rattle/build.rs` to invoke `snek fetch <crate>` and `snek rs emit <crate> --out <OUT_DIR>/<crate>` (reusing `~/.cache/snek/rs` whenever MIR hashes are unchanged), emitting `cargo:rerun-if-changed` directives for `snek.toml`, `rattle/<crate>/snek.toml`, and `rattle/<crate>/mir/`.
   - Honor `snek`'s `materialize` publish convention: if `src/generated/<crate>/lib.rs` exists (for a temporary `snek rs materialize` + `cargo publish` workflow), compile it without invoking `snek`; otherwise generate into `OUT_DIR`.
   - Scope clippy/rustc lint allows strictly to the generated `include!` modules so the workspace's `unsafe_code = "forbid"` and `-D warnings` remain enforced on all handwritten Rust code (keep `unsafe_code = "allow"` localized only to `rs/moq-ros-rattle` if generated `mir2rs` code requires it).
-- **Gitignore & CI cache wiring:**
+- **Gitignore, migration, & CI cache wiring:**
   - Add `**/src/generated/` to `.gitignore` so generated `mir2rs` output cannot be committed accidentally.
+  - If any workspace crate (such as `rs/moq-ros-dds` if an in-flight branch lands first) already contains a committed `src/generated/` tree when this quest runs, migrate its imports to `moq-ros-rattle` and delete the committed `src/generated/` directory so zero generated `mir.rs` files remain tracked in git.
   - Update `[tests.rust].paths` in `quest.toml` to include `snek.toml`, `rattle/*/snek.toml`, and `rattle/*/mir/**` so workspace clippy and tests automatically re-run whenever proven MIR changes.
 - **Fix `.githooks/pre-push` (closing issue #6):**
   - Allow pure quest-claim pushes (docs/quest-only diffs against `origin/main`) to pass `quest check` even when the pushed commit SHA differs from `HEAD`, or remove `.githooks/pre-push` if the shared merge queue is already live.
