@@ -100,7 +100,7 @@ fn nibble(value: u8) -> char { match value { 0 => '0', 1 => '1', 2 => '2', 3 => 
 /// Return `RIHS01_` followed by the SHA-256 digest of hashable canonical JSON.
 pub fn hash(message: &Message) -> String {
     let text = canonical_json(message);
-    if text.len() > MAX_HASH_BYTES { return String::new(); }
+    if text.is_empty() || text.len() > MAX_HASH_BYTES { return String::new(); }
     let digest = match bounded_digest(&text) { Some(value) => value, None => return String::new() };
     let mut result = String::new();
     if !append(&mut result, "RIHS01_") { return result; }
