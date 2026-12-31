@@ -18,15 +18,32 @@ fn bounded_digest(text: &str) -> Option<[u8; 32]> {
 /// Append a JSON string. The caller has a bounded reserve and receives false on OOM.
 pub fn json_escape(value: &str, out: &mut String) -> bool {
     if !append(out, "\"") { return false; }
-    for byte in value.as_bytes() {
-        let ok = match *byte {
-            b'"' => append(out, "\\\""), b'\\' => append(out, "\\\\"),
-            b'\n' => append(out, "\\n"), b'\r' => append(out, "\\r"), b'\t' => append(out, "\\t"),
-            0..=31 => append(out, "\\u00"), _ => out.try_push(*byte as char).is_ok(),
+    for character in value.chars() {
+        let ok = match character {
+            '"' => append(out, "\\\""), '\\' => append(out, "\\\\"),
+            '\n' => append(out, "\\n"), '\r' => append(out, "\\r"), '\t' => append(out, "\\t"),
+            character if (character as u32) < 32 => append_control(character, out),
+            character => out.try_push(character).is_ok(),
         };
         if !ok { return false; }
     }
     append(out, "\"")
+}
+
+fn append_control(character: char, out: &mut String) -> bool {
+    match character as u32 {
+        0 => append(out, "\\u0000"), 1 => append(out, "\\u0001"), 2 => append(out, "\\u0002"),
+        3 => append(out, "\\u0003"), 4 => append(out, "\\u0004"), 5 => append(out, "\\u0005"),
+        6 => append(out, "\\u0006"), 7 => append(out, "\\u0007"), 8 => append(out, "\\u0008"),
+        9 => append(out, "\\u0009"), 10 => append(out, "\\u000a"), 11 => append(out, "\\u000b"),
+        12 => append(out, "\\u000c"), 13 => append(out, "\\u000d"), 14 => append(out, "\\u000e"),
+        15 => append(out, "\\u000f"), 16 => append(out, "\\u0010"), 17 => append(out, "\\u0011"),
+        18 => append(out, "\\u0012"), 19 => append(out, "\\u0013"), 20 => append(out, "\\u0014"),
+        21 => append(out, "\\u0015"), 22 => append(out, "\\u0016"), 23 => append(out, "\\u0017"),
+        24 => append(out, "\\u0018"), 25 => append(out, "\\u0019"), 26 => append(out, "\\u001a"),
+        27 => append(out, "\\u001b"), 28 => append(out, "\\u001c"), 29 => append(out, "\\u001d"),
+        30 => append(out, "\\u001e"), 31 => append(out, "\\u001f"), _ => false,
+    }
 }
 
 /// Append the ROS TypeDescription field-type object.
@@ -40,6 +57,7 @@ pub fn append_type(ty: &FieldType, out: &mut String) -> bool {
 
 /// The exact hashable JSON form emitted by rosidl_generator_type_description.
 pub fn canonical_json(message: &Message) -> String {
+    if !references_are_resolved(message, &Vec::new()) { return String::new(); }
     let mut out = String::new();
     if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": []}") { return String::new(); }
     out

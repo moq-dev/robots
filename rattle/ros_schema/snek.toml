@@ -7,9 +7,13 @@ exports = [
   "ros_schema::rihs01::hash_msg_text",
   "ros_schema::catalog::catalog_round_trip_text",
   "ros_schema::catalog::catalog_round_trip_multi_text",
+  "ros_schema::catalog::catalog_round_trip_with_references_text",
+  "ros_schema::catalog::catalog_round_trip_populated_text",
   "ros_schema::catalog::json_schema_text",
   "ros_schema::ast::parse_srv_text",
+  "ros_schema::ast::parse_srv_wrappers_text",
   "ros_schema::ast::parse_action_text",
+  "ros_schema::ast::parse_action_wrappers_text",
   "ros_schema::ast::parse_idl_text",
 ]
 no-interp-reason = "The parser is bounded by MAX_INPUT_BYTES and MAX_FIELDS. Canonical JSON and SHA-256 are pure deterministic functions shared by Rust and WASM."

@@ -1,7 +1,7 @@
 //! Small, versioned ros/catalog model shared by Rust and browser bindings.
 
 use crate::ast::{Message, Shape};
-use crate::rihs01::{canonical_json, hash, json_escape};
+use crate::rihs01::{canonical_json, canonical_json_with_references, hash, hash_with_references, json_escape};
 
 #[derive(PartialEq, Eq, Drop)]
 pub struct CatalogType { pub type_name: String, pub type_hash: String, pub definition: String }
@@ -39,9 +39,19 @@ pub fn type_entry(message: &Message) -> CatalogType {
     CatalogType { type_name: copy(&message.type_name), type_hash: hash(message), definition: canonical_json(message) }
 }
 
+pub fn type_entry_with_references(message: &Message, references: &Vec<Message>) -> CatalogType {
+    CatalogType { type_name: copy(&message.type_name), type_hash: hash_with_references(message, references), definition: canonical_json_with_references(message, references) }
+}
+
 pub fn catalog(version: u16, message: &Message) -> Catalog {
     let mut types = Vec::new();
     if types.try_push(type_entry(message)).is_err() { return Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }; }
+    Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }
+}
+
+pub fn catalog_with_references(version: u16, message: &Message, references: &Vec<Message>) -> Catalog {
+    let mut types = Vec::new();
+    if types.try_push(type_entry_with_references(message, references)).is_err() { return Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }; }
     Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() }
 }
 
@@ -63,10 +73,21 @@ pub fn json_schema(message: &Message) -> String {
     if !append(&mut out, "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":") || !json_escape(&message.type_name, &mut out) || !append(&mut out, ",\"type\":\"object\",\"properties\":{") { return String::new(); }
     for (index, field) in message.fields.iter().enumerate() {
         if index != 0 && !append(&mut out, ",") { return String::new(); }
-        if !json_escape(&field.name, &mut out) || !append(&mut out, ":{\"type\":\"") || !append(&mut out, json_type(&field.ty)) || !append(&mut out, "\"") { return String::new(); }
+        if !json_escape(&field.name, &mut out) || !append(&mut out, ":{\"type\":\"") { return String::new(); }
         if matches!(field.ty.shape, Shape::Array(_) | Shape::BoundedSequence(_) | Shape::Sequence) {
-            if !append(&mut out, ",\"items\":{\"type\":\"") || !append(&mut out, json_type(&field.ty)) || !append(&mut out, "\"}") { return String::new(); }
-        }
+            if !append(&mut out, "array\",\"items\":{\"type\":\"") || !append(&mut out, json_type(&field.ty)) || !append(&mut out, "\"}") { return String::new(); }
+            match field.ty.shape {
+                Shape::Array(_) => {
+                    if !append(&mut out, ",\"minItems\":") || !append(&mut out, &field.ty.capacity_text) || !append(&mut out, ",\"maxItems\":") || !append(&mut out, &field.ty.capacity_text) { return String::new(); }
+                }
+                Shape::BoundedSequence(_) => {
+                    if !append(&mut out, ",\"minItems\":0,\"maxItems\":") || !append(&mut out, &field.ty.capacity_text) { return String::new(); }
+                }
+                Shape::Sequence => {}
+                Shape::Scalar => {}
+            }
+        } else if !append(&mut out, json_type(&field.ty)) { return String::new(); }
+        if matches!(field.ty.shape, Shape::Scalar) && !append(&mut out, "\"") { return String::new(); }
         if !append(&mut out, "}") { return String::new(); }
     }
     if !append(&mut out, "},\"additionalProperties\":false}") { return String::new(); }
@@ -81,6 +102,64 @@ fn parse_usize(value: &str) -> Option<usize> {
         result = result.checked_mul(10)?.checked_add((*byte - b'0') as usize)?;
     }
     Some(result)
+}
+
+fn parse_u32(value: &str) -> Option<u32> {
+    if value.is_empty() { return None; }
+    let mut result = 0u32;
+    for byte in value.as_bytes() {
+        if *byte < b'0' || *byte > b'9' { return None; }
+        result = result.checked_mul(10)?.checked_add((*byte - b'0') as u32)?;
+    }
+    Some(result)
+}
+
+/// Split an array of JSON objects without treating object-looking text inside
+/// strings or nested definitions as a record boundary.
+fn split_objects(value: &str) -> Option<Vec<String>> {
+    let mut objects = Vec::new();
+    if value.is_empty() { return Some(objects); }
+    let bytes = value.as_bytes();
+    let mut current = Vec::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut separator = false;
+    let mut need_object = false;
+    for byte in bytes.iter() {
+        if separator {
+            if *byte != b',' { return None; }
+            separator = false;
+            need_object = true;
+            continue;
+        }
+        if need_object {
+            if *byte != b'{' { return None; }
+            need_object = false;
+        }
+        if escaped { escaped = false; current.try_push(*byte).ok()?; continue; }
+        if quoted {
+            if *byte == b'\\' { escaped = true; }
+            else if *byte == b'"' { quoted = false; }
+            current.try_push(*byte).ok()?;
+            continue;
+        }
+        if *byte == b'"' { quoted = true; current.try_push(*byte).ok()?; continue; }
+        if *byte == b'{' {
+            if depth == 0 && !current.is_empty() { return None; }
+            depth = depth.checked_add(1)?;
+        } else if *byte == b'}' {
+            depth = depth.checked_sub(1)?;
+        }
+        current.try_push(*byte).ok()?;
+        if depth == 0 {
+            objects.try_push(String::from_utf8(current).ok()?).ok()?;
+            current = Vec::new();
+            separator = true;
+        }
+    }
+    if quoted || depth != 0 || need_object || !current.is_empty() { return None; }
+    Some(objects)
 }
 
 /// Encode the versioned one-type catalog in its canonical JSON form.
@@ -130,17 +209,67 @@ pub fn decode(value: &str) -> Option<Catalog> {
     let (type_body, tail) = body.split_once("],\"topics\":[")?;
     let mut types = Vec::new();
     if !type_body.trim().is_empty() {
-        for item in type_body.split("},{") {
-            let item = item.strip_prefix("{\"type_name\":\"").or_else(|| item.strip_prefix("\"type_name\":\""))?;
+        for item in split_objects(type_body)?.iter() {
+            let item = item.strip_prefix("{\"type_name\":\"")?;
             let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
             let (type_hash, definition) = item.split_once("\",\"definition\":")?;
-            let definition = if definition.ends_with("}}") { definition.strip_suffix('}')? } else { definition };
+            let definition = definition.strip_suffix('}')?;
             if type_name.is_empty() || type_hash.is_empty() || definition.is_empty() { return None; }
             types.try_push(CatalogType { type_name: copy(type_name), type_hash: copy(type_hash), definition: copy(definition) }).ok()?;
         }
     }
-    if !tail.ends_with("]}") { return None; }
-    Some(Catalog { version: version as u16, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() })
+    let tail = tail.strip_suffix("]}")?;
+    let (topics_text, tail) = tail.split_once("],\"services\":[")?;
+    let (services_text, tail) = tail.split_once("],\"actions\":[")?;
+    let (actions_text, tail) = tail.split_once("],\"cameras\":[")?;
+    let (cameras_text, qos_text) = tail.split_once("],\"qos_profiles\":[")?;
+    let mut topics = Vec::new();
+    for item in split_objects(topics_text)?.iter() {
+        let item = item.strip_prefix("{\"name\":\"")?;
+        let (name, item) = item.split_once("\",\"type_name\":\"")?;
+        let (type_name, item) = item.split_once("\",\"type_hash\":\"")?;
+        let (type_hash, qos) = item.split_once("\",\"qos_profile\":\"")?;
+        let qos = qos.strip_suffix("}").unwrap_or(qos).strip_suffix('"')?;
+        topics.try_push(CatalogTopic { name: copy(name), type_name: copy(type_name), type_hash: copy(type_hash), qos_profile: copy(qos) }).ok()?;
+    }
+    let mut services = Vec::new();
+    for item in split_objects(services_text)?.iter() {
+        let item = item.strip_prefix("{\"name\":\"")?;
+        let (name, item) = item.split_once("\",\"request_type\":\"")?;
+        let (request_type, item) = item.split_once("\",\"response_type\":\"")?;
+        let (response_type, item) = item.split_once("\",\"request_hash\":\"")?;
+        let (request_hash, item) = item.split_once("\",\"response_hash\":\"")?;
+        let response_hash = item.strip_suffix("}").unwrap_or(item).strip_suffix('"')?;
+        services.try_push(CatalogService { name: copy(name), request_type: copy(request_type), response_type: copy(response_type), request_hash: copy(request_hash), response_hash: copy(response_hash) }).ok()?;
+    }
+    let mut actions = Vec::new();
+    for item in split_objects(actions_text)?.iter() {
+        let item = item.strip_prefix("{\"name\":\"")?;
+        let (name, item) = item.split_once("\",\"goal_type\":\"")?;
+        let (goal_type, item) = item.split_once("\",\"result_type\":\"")?;
+        let (result_type, item) = item.split_once("\",\"feedback_type\":\"")?;
+        let (feedback_type, item) = item.split_once("\",\"goal_hash\":\"")?;
+        let (goal_hash, item) = item.split_once("\",\"result_hash\":\"")?;
+        let (result_hash, item) = item.split_once("\",\"feedback_hash\":\"")?;
+        let feedback_hash = item.strip_suffix("}").unwrap_or(item).strip_suffix('"')?;
+        actions.try_push(CatalogAction { name: copy(name), goal_type: copy(goal_type), result_type: copy(result_type), feedback_type: copy(feedback_type), goal_hash: copy(goal_hash), result_hash: copy(result_hash), feedback_hash: copy(feedback_hash) }).ok()?;
+    }
+    let mut cameras = Vec::new();
+    for item in split_objects(cameras_text)?.iter() {
+        let item = item.strip_prefix("{\"name\":\"")?;
+        let (name, item) = item.split_once("\",\"track\":\"")?;
+        let (track, item) = item.split_once("\",\"codec\":\"")?;
+        let (codec, item) = item.split_once("\",\"width\":")?;
+        let (width, item) = item.split_once(",\"height\":")?;
+        let height = item.strip_suffix('}')?;
+        cameras.try_push(CatalogCamera { name: copy(name), track: copy(track), codec: copy(codec), width: parse_u32(width)?, height: parse_u32(height)? }).ok()?;
+    }
+    let mut qos_profiles = Vec::new();
+    let qos_text = qos_text.trim();
+    if !qos_text.is_empty() {
+        for item in qos_text.split(',') { qos_profiles.try_push(copy(item.strip_prefix('"')?.strip_suffix('"')?)).ok()?; }
+    }
+    Some(Catalog { version: version as u16, types, topics, services, actions, cameras, qos_profiles })
 }
 
 /// Exercise the canonical catalog encode/decode invariant at the generated
@@ -157,6 +286,38 @@ pub fn catalog_round_trip_multi_text(type_name: &str, input: &str, second_type_n
     let mut types = Vec::new();
     if types.try_push(type_entry(&first)).is_err() || types.try_push(type_entry(&second)).is_err() { return false; }
     let value = Catalog { version, types, topics: Vec::new(), services: Vec::new(), actions: Vec::new(), cameras: Vec::new(), qos_profiles: Vec::new() };
+    let encoded = encode(&value);
+    match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
+}
+
+pub fn catalog_round_trip_with_references_text(type_name: &str, input: &str, references_text: &str, version: u16) -> bool {
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
+    let mut references = Vec::new();
+    if !references_text.is_empty() {
+        for record in references_text.split("\n===\n") {
+            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return false };
+            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return false };
+            if references.try_push(reference).is_err() { return false; }
+        }
+    }
+    let value = catalog_with_references(version, &message, &references);
+    let first = match value.types.iter().next() { Some(value) => value, None => return false };
+    if first.type_hash.is_empty() || first.definition.is_empty() { return false; }
+    let encoded = encode(&value);
+    match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
+}
+
+pub fn catalog_round_trip_populated_text(type_name: &str, input: &str, version: u16) -> bool {
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
+    let entry = type_entry(&message);
+    let mut types = Vec::new();
+    let mut topics = Vec::new();
+    let mut services = Vec::new();
+    let mut actions = Vec::new();
+    let mut cameras = Vec::new();
+    let mut qos_profiles = Vec::new();
+    if types.try_push(entry).is_err() || topics.try_push(CatalogTopic { name: copy("/demo"), type_name: copy(&message.type_name), type_hash: hash(&message), qos_profile: copy("reliable") }).is_err() || services.try_push(CatalogService { name: copy("/demo_service"), request_type: copy(&message.type_name), response_type: copy(&message.type_name), request_hash: hash(&message), response_hash: hash(&message) }).is_err() || actions.try_push(CatalogAction { name: copy("/demo_action"), goal_type: copy(&message.type_name), result_type: copy(&message.type_name), feedback_type: copy(&message.type_name), goal_hash: hash(&message), result_hash: hash(&message), feedback_hash: hash(&message) }).is_err() || cameras.try_push(CatalogCamera { name: copy("cam"), track: copy("/cam.hang"), codec: copy("h264"), width: 640, height: 480 }).is_err() || qos_profiles.try_push(copy("reliable")).is_err() { return false; }
+    let value = Catalog { version, types, topics, services, actions, cameras, qos_profiles };
     let encoded = encode(&value);
     match decode(&encoded) { Some(decoded) => encode(&decoded) == encoded, None => false }
 }

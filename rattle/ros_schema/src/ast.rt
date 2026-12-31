@@ -98,12 +98,13 @@ pub fn parse_type(value: &str) -> Result<FieldType, ParseError> {
         else { Shape::Array(parse_usize(inner).ok_or(ParseError::InvalidBound)?) };
         (base, shape, inner.strip_prefix("<=").unwrap_or(if inner.is_empty() { "0" } else { inner }))
     } else { (value, Shape::Scalar, "0") };
-    let (base, bounded_string) = if let Some((base, bound)) = base_with_bound.split_once("<=") {
+    let (base, bounded_string, string_bound_text) = if let Some((base, bound)) = base_with_bound.split_once("<=") {
         if base != "string" && base != "wstring" { return Err(ParseError::InvalidType); }
-        (base, parse_usize(bound).ok_or(ParseError::InvalidBound)?)
-    } else { (base_with_bound, 0usize) };
+        (base, parse_usize(bound).ok_or(ParseError::InvalidBound)?, bound)
+    } else { (base_with_bound, 0usize, "") };
     let primitive = primitive_id(base);
-    let (name, type_id, nested) = if let Some(id) = primitive {
+    let (name, type_id, nested) = if let Some(mut id) = primitive {
+        if !string_bound_text.is_empty() { id = id.checked_add(4).ok_or(ParseError::InvalidBound)?; }
         (copy_string(base).ok_or(ParseError::OutOfMemory)?, id, String::new())
     } else {
         let nested = normalize_nested(base).ok_or(ParseError::InvalidType)?;
@@ -118,7 +119,7 @@ pub fn parse_type(value: &str) -> Result<FieldType, ParseError> {
         Shape::Array(_) | Shape::BoundedSequence(_) => bound_text,
         Shape::Sequence => "0",
     };
-    Ok(FieldType { name, type_id, nested_type_name: nested, capacity, string_capacity: bounded_string, capacity_text: copy_string(capacity_text).ok_or(ParseError::OutOfMemory)?, string_capacity_text: copy_string(if bounded_string == 0 { "0" } else { bound_text }).ok_or(ParseError::OutOfMemory)?, shape })
+    Ok(FieldType { name, type_id, nested_type_name: nested, capacity, string_capacity: bounded_string, capacity_text: copy_string(capacity_text).ok_or(ParseError::OutOfMemory)?, string_capacity_text: copy_string(if string_bound_text.is_empty() { "0" } else { string_bound_text }).ok_or(ParseError::OutOfMemory)?, shape })
 }
 
 fn qualify_relative(type_name: &str, field_type: &str) -> Option<String> {
@@ -203,6 +204,34 @@ fn append_suffix(type_name: &str, suffix: &[u8]) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn synthetic_message(type_name: &str, fields: &str) -> Result<Message, ParseError> {
+    if fields.len() > MAX_TEXT_BYTES { return Err(ParseError::TextTooLong); }
+    parse_msg(type_name, fields)
+}
+
+fn normalize_idl_name(value: &str) -> Option<String> {
+    let mut parts = value.split("::");
+    let first = parts.next()?;
+    let mut bytes = Vec::new();
+    if !push_bytes(&mut bytes, first.as_bytes()) { return None; }
+    for part in parts {
+        if !valid_identifier(part) || !push_bytes(&mut bytes, b"/") || !push_bytes(&mut bytes, part.as_bytes()) { return None; }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn compact_idl_line(value: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut join = false;
+    for token in value.split_whitespace() {
+        let punctuation = token == "<" || token == ">" || token == "," || token == "[" || token == "]" || token == "::" || token.starts_with("<") || token.starts_with(",") || token.starts_with(">") || token.starts_with("]") || token.ends_with("<") || token.ends_with(",") || token.ends_with("[") || token.ends_with("::");
+        if !out.is_empty() && !join && !punctuation { out.try_push(' ').ok()?; }
+        if out.try_push_str(token).is_err() { return None; }
+        join = punctuation;
+    }
+    Some(out)
+}
+
 /// Parse a service with exactly one request/response divider.
 pub fn parse_srv(type_name: &str, input: &str) -> Result<(Message, Message), ParseError> {
     if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
@@ -226,6 +255,34 @@ pub fn parse_srv(type_name: &str, input: &str) -> Result<(Message, Message), Par
     let response_name = append_suffix(type_name, b"_Response").ok_or(ParseError::OutOfMemory)?;
     Ok((parse_msg(&request_name, &request)?, parse_msg(&response_name, &response)?))
 }
+
+/// Parse a service and synthesize the ROS 2 service, request, response, and
+/// event message records used by type descriptions.
+pub fn parse_srv_wrappers(type_name: &str, input: &str) -> Result<Vec<Message>, ParseError> {
+    let (request, response) = parse_srv(type_name, input)?;
+    let service_name = normalize_nested(type_name).ok_or(ParseError::InvalidType)?;
+    let event_name = append_suffix(&service_name, b"_Event").ok_or(ParseError::OutOfMemory)?;
+    let root_source = {
+        let mut value = String::new();
+        if value.try_push_str(&append_suffix(&service_name, b"_Request").ok_or(ParseError::OutOfMemory)?).is_err() || value.try_push_str(" request_message\n").is_err() || value.try_push_str(&append_suffix(&service_name, b"_Response").ok_or(ParseError::OutOfMemory)?).is_err() || value.try_push_str(" response_message\n").is_err() || value.try_push_str(&event_name).is_err() || value.try_push_str(" event_message\n").is_err() { return Err(ParseError::OutOfMemory); }
+        value
+    };
+    let event_source = {
+        let mut value = String::new();
+        if value.try_push_str("service_msgs/msg/ServiceEventInfo info\n").is_err() || value.try_push_str(&append_suffix(&service_name, b"_Request").ok_or(ParseError::OutOfMemory)?).is_err() || value.try_push_str("[<=1] request\n").is_err() || value.try_push_str(&append_suffix(&service_name, b"_Response").ok_or(ParseError::OutOfMemory)?).is_err() || value.try_push_str("[<=1] response\n").is_err() { return Err(ParseError::OutOfMemory); }
+        value
+    };
+    let root = synthetic_message(&service_name, &root_source)?;
+    let event = synthetic_message(&event_name, &event_source)?;
+    let mut messages = Vec::new();
+    messages.try_push(root).map_err(|_| ParseError::OutOfMemory)?;
+    messages.try_push(request).map_err(|_| ParseError::OutOfMemory)?;
+    messages.try_push(response).map_err(|_| ParseError::OutOfMemory)?;
+    messages.try_push(event).map_err(|_| ParseError::OutOfMemory)?;
+    Ok(messages)
+}
+
+pub fn parse_srv_wrappers_text(type_name: &str, input: &str) -> bool { parse_srv_wrappers(type_name, input).is_ok() }
 
 /// Parse an action into its Goal, Result, and Feedback message definitions.
 pub fn parse_action(type_name: &str, input: &str) -> Result<(Message, Message, Message), ParseError> {
@@ -252,32 +309,148 @@ pub fn parse_action(type_name: &str, input: &str) -> Result<(Message, Message, M
     Ok((parse_msg(&goal_name, &goal)?, parse_msg(&result_name, &result)?, parse_msg(&feedback_name, &feedback)?))
 }
 
+/// Parse an action and synthesize its root, goal/result/feedback, service
+/// wrappers, and feedback message records.
+pub fn parse_action_wrappers(type_name: &str, input: &str) -> Result<Vec<Message>, ParseError> {
+    let (goal, result, feedback) = parse_action(type_name, input)?;
+    let action_name = normalize_nested(type_name).ok_or(ParseError::InvalidType)?;
+    let goal_name = append_suffix(&action_name, b"_Goal").ok_or(ParseError::OutOfMemory)?;
+    let result_name = append_suffix(&action_name, b"_Result").ok_or(ParseError::OutOfMemory)?;
+    let feedback_name = append_suffix(&action_name, b"_Feedback").ok_or(ParseError::OutOfMemory)?;
+    let send_goal_name = append_suffix(&action_name, b"_SendGoal").ok_or(ParseError::OutOfMemory)?;
+    let get_result_name = append_suffix(&action_name, b"_GetResult").ok_or(ParseError::OutOfMemory)?;
+    let feedback_message_name = append_suffix(&action_name, b"_FeedbackMessage").ok_or(ParseError::OutOfMemory)?;
+    let send_goal_request_name = append_suffix(&send_goal_name, b"_Request").ok_or(ParseError::OutOfMemory)?;
+    let send_goal_response_name = append_suffix(&send_goal_name, b"_Response").ok_or(ParseError::OutOfMemory)?;
+    let send_goal_event_name = append_suffix(&send_goal_name, b"_Event").ok_or(ParseError::OutOfMemory)?;
+    let get_result_request_name = append_suffix(&get_result_name, b"_Request").ok_or(ParseError::OutOfMemory)?;
+    let get_result_response_name = append_suffix(&get_result_name, b"_Response").ok_or(ParseError::OutOfMemory)?;
+    let get_result_event_name = append_suffix(&get_result_name, b"_Event").ok_or(ParseError::OutOfMemory)?;
+    let root_source = {
+        let mut value = String::new();
+        for (name, field) in [(&goal_name, " goal\n"), (&result_name, " result\n"), (&feedback_name, " feedback\n"), (&send_goal_name, " send_goal_service\n"), (&get_result_name, " get_result_service\n"), (&feedback_message_name, " feedback_message\n")].iter() {
+            if value.try_push_str(name).is_err() || value.try_push_str(field).is_err() { return Err(ParseError::OutOfMemory); }
+        }
+        value
+    };
+    let send_goal_request_source = {
+        let mut value = String::new();
+        if value.try_push_str("unique_identifier_msgs/msg/UUID goal_id\n").is_err() || value.try_push_str(&goal_name).is_err() || value.try_push_str(" goal\n").is_err() { return Err(ParseError::OutOfMemory); }
+        value
+    };
+    let send_goal_response_source = "bool accepted\nbuiltin_interfaces/msg/Time stamp\n";
+    let send_goal_event_source = {
+        let mut value = String::new();
+        if value.try_push_str("service_msgs/msg/ServiceEventInfo info\n").is_err() || value.try_push_str(&send_goal_request_name).is_err() || value.try_push_str("[<=1] request\n").is_err() || value.try_push_str(&send_goal_response_name).is_err() || value.try_push_str("[<=1] response\n").is_err() { return Err(ParseError::OutOfMemory); }
+        value
+    };
+    let get_result_request_source = "unique_identifier_msgs/msg/UUID goal_id\n";
+    let get_result_response_source = {
+        let mut value = String::new();
+        if value.try_push_str("int8 status\n").is_err() || value.try_push_str(&result_name).is_err() || value.try_push_str(" result\n").is_err() { return Err(ParseError::OutOfMemory); }
+        value
+    };
+    let get_result_event_source = {
+        let mut value = String::new();
+        if value.try_push_str("service_msgs/msg/ServiceEventInfo info\n").is_err() || value.try_push_str(&get_result_request_name).is_err() || value.try_push_str("[<=1] request\n").is_err() || value.try_push_str(&get_result_response_name).is_err() || value.try_push_str("[<=1] response\n").is_err() { return Err(ParseError::OutOfMemory); }
+        value
+    };
+    let feedback_message_source = {
+        let mut value = String::new();
+        if value.try_push_str("unique_identifier_msgs/msg/UUID goal_id\n").is_err() || value.try_push_str(&feedback_name).is_err() || value.try_push_str(" feedback\n").is_err() { return Err(ParseError::OutOfMemory); }
+        value
+    };
+    let root = synthetic_message(&action_name, &root_source)?;
+    let send_goal = synthetic_message(&send_goal_name, &format_service_source(&send_goal_request_name, &send_goal_response_name, &send_goal_event_name)?)?;
+    let get_result = synthetic_message(&get_result_name, &format_service_source(&get_result_request_name, &get_result_response_name, &get_result_event_name)?)?;
+    let send_goal_request = synthetic_message(&send_goal_request_name, &send_goal_request_source)?;
+    let send_goal_response = synthetic_message(&send_goal_response_name, send_goal_response_source)?;
+    let send_goal_event = synthetic_message(&send_goal_event_name, &send_goal_event_source)?;
+    let get_result_request = synthetic_message(&get_result_request_name, get_result_request_source)?;
+    let get_result_response = synthetic_message(&get_result_response_name, &get_result_response_source)?;
+    let get_result_event = synthetic_message(&get_result_event_name, &get_result_event_source)?;
+    let feedback_message = synthetic_message(&feedback_message_name, &feedback_message_source)?;
+    let mut messages = Vec::new();
+    for message in [root, goal, result, feedback, send_goal, get_result, feedback_message, send_goal_request, send_goal_response, send_goal_event, get_result_request, get_result_response, get_result_event] {
+        messages.try_push(message).map_err(|_| ParseError::OutOfMemory)?;
+    }
+    Ok(messages)
+}
+
+fn format_service_source(request: &str, response: &str, event: &str) -> Result<String, ParseError> {
+    let mut value = String::new();
+    if value.try_push_str(request).is_err() || value.try_push_str(" request_message\n").is_err() || value.try_push_str(response).is_err() || value.try_push_str(" response_message\n").is_err() || value.try_push_str(event).is_err() || value.try_push_str(" event_message\n").is_err() { return Err(ParseError::OutOfMemory); }
+    Ok(value)
+}
+
+pub fn parse_action_wrappers_text(type_name: &str, input: &str) -> bool { parse_action_wrappers(type_name, input).is_ok() }
+
 pub fn parse_srv_text(type_name: &str, input: &str) -> bool { parse_srv(type_name, input).is_ok() }
 
 pub fn parse_action_text(type_name: &str, input: &str) -> bool { parse_action(type_name, input).is_ok() }
 
 /// Parse the bounded ROS IDL struct subset used by generated interfaces.
 /// Comments, module wrappers, and annotations are ignored at this boundary.
-pub fn parse_idl_text(type_name: &str, input: &str) -> bool {
-    if input.len() > MAX_INPUT_BYTES { return false; }
-    let body = match input.rsplit_once('{') { Some((_, rest)) => match rest.split_once('}') { Some((value, _)) => value, None => return false }, None => return false };
+pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
+    if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
+    let body = match input.rsplit_once('{') { Some((_, rest)) => match rest.split_once('}') { Some((value, _)) => value, None => return Err(ParseError::InvalidType) }, None => return Err(ParseError::InvalidType) };
     let mut msg = Vec::new();
     for raw in body.split(';') {
         let line = match raw.split("//").next() { Some(value) => value.trim(), None => continue };
         if line.is_empty() { continue; }
+        let line = compact_idl_line(line).ok_or(ParseError::OutOfMemory)?;
         let mut words = line.split_whitespace();
-        let idl_type = match words.next() { Some(value) => value, None => continue };
-        let name = match words.next() { Some(value) => value, None => return false };
-        if words.next().is_some() { return false; }
-        let ros_type = match idl_type {
-            "boolean" => "bool", "octet" => "uint8", "short" => "int16", "unsigned short" => "uint16",
-            "long" => "int32", "unsigned long" => "uint32", "long long" => "int64", "unsigned long long" => "uint64",
-            "float" => "float32", "double" => "float64", "string" => "string", _ => idl_type,
+        let first = match words.next() { Some(value) => value, None => continue };
+        let (idl_type, name) = if first == "unsigned" {
+            match words.next() {
+                Some("short") => (copy_string("uint16").ok_or(ParseError::OutOfMemory)?, words.next()),
+                Some("long") => (copy_string(if words.clone().next() == Some("long") { words.next(); "uint64" } else { "uint32" }).ok_or(ParseError::OutOfMemory)?, words.next()),
+                _ => return Err(ParseError::InvalidType),
+            }
+        } else if first == "long" {
+            (copy_string(if words.clone().next() == Some("long") { words.next(); "int64" } else { "int32" }).ok_or(ParseError::OutOfMemory)?, words.next())
+        } else if first.starts_with("sequence<") {
+            let inner = first.strip_prefix("sequence<").and_then(|value| value.strip_suffix('>')).ok_or(ParseError::InvalidType)?;
+            let (inner, bound) = if let Some((inner, bound)) = inner.split_once(',') { (inner, Some(bound)) } else { (inner, None) };
+            let base = match inner { "double" => "float64", "float" => "float32", "long" => "int32", "unsigned long" => "uint32", "octet" => "byte", _ => return Err(ParseError::InvalidType) };
+            let ros_type = if let Some(bound) = bound {
+                if parse_usize(bound.trim()).is_none() { return Err(ParseError::InvalidBound); }
+                let mut value = String::new();
+                if value.try_push_str(base).is_err() || value.try_push_str("[<=").is_err() || value.try_push_str(bound.trim()).is_err() || value.try_push(']').is_err() { return Err(ParseError::OutOfMemory); }
+                value
+            } else {
+                let mut value = String::new();
+                if value.try_push_str(base).is_err() || value.try_push_str("[]").is_err() { return Err(ParseError::OutOfMemory); }
+                value
+            };
+            (ros_type, words.next())
+        } else if first.starts_with("string<") || first.starts_with("wstring<") {
+            let (base, bound) = if let Some(value) = first.strip_prefix("string<") { ("string", value.strip_suffix('>').ok_or(ParseError::InvalidType)?) } else { ("wstring", first.strip_prefix("wstring<").and_then(|value| value.strip_suffix('>')).ok_or(ParseError::InvalidType)?) };
+            if parse_usize(bound).is_none() { return Err(ParseError::InvalidBound); }
+            let mut value = String::new();
+            if value.try_push_str(base).is_err() || value.try_push_str("<=").is_err() || value.try_push_str(bound).is_err() { return Err(ParseError::OutOfMemory); }
+            (value, words.next())
+        } else {
+            let primitive = match first { "boolean" => "bool", "octet" => "byte", "short" => "int16", "float" => "float32", "double" => "float64", "string" => "string", _ => "" };
+            let value = if primitive.is_empty() { normalize_idl_name(first).ok_or(ParseError::InvalidType)? } else { copy_string(primitive).ok_or(ParseError::OutOfMemory)? };
+            (value, words.next())
         };
-        if !push_bytes(&mut msg, ros_type.as_bytes()) || !push_bytes(&mut msg, b" ") || !push_bytes(&mut msg, name.as_bytes()) || !push_bytes(&mut msg, b"\n") { return false; }
+        let name = match name { Some(value) => value, None => return Err(ParseError::MissingName) };
+        if words.next().is_some() { return Err(ParseError::InvalidType); }
+        let (name, array_suffix) = if let Some((name, suffix)) = name.split_once('[') { (name, suffix) } else { (name, "") };
+        if !valid_identifier(name) { return Err(ParseError::InvalidIdentifier); }
+        if !push_bytes(&mut msg, idl_type.as_bytes()) { return Err(ParseError::OutOfMemory); }
+        if array_suffix.is_empty() {
+            if !push_bytes(&mut msg, b" ") || !push_bytes(&mut msg, name.as_bytes()) { return Err(ParseError::OutOfMemory); }
+        } else {
+            if !push_bytes(&mut msg, b"[") || !push_bytes(&mut msg, array_suffix.as_bytes()) || !push_bytes(&mut msg, b" ") || !push_bytes(&mut msg, name.as_bytes()) { return Err(ParseError::OutOfMemory); }
+        }
+        if !push_bytes(&mut msg, b"\n") { return Err(ParseError::OutOfMemory); }
     }
-    let msg = match String::from_utf8(msg) { Ok(value) => value, Err(_) => return false };
-    parse_msg(type_name, &msg).is_ok()
+    let msg = String::from_utf8(msg).map_err(|_| ParseError::InvalidType)?;
+    parse_msg(type_name, &msg)
 }
+
+pub fn parse_idl_text(type_name: &str, input: &str) -> bool { parse_idl(type_name, input).is_ok() }
 
 fn main() {}

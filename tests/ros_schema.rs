@@ -1,7 +1,8 @@
 use ros_schema::{
-    canonical_json_msg, catalog_round_trip_multi_text, catalog_round_trip_text,
+    canonical_json_msg, catalog_round_trip_multi_text, catalog_round_trip_populated_text,
+    catalog_round_trip_text, catalog_round_trip_with_references_text,
     hash_canonical_text, hash_msg_text, hash_msg_with_references_text, parse_action_text,
-    parse_idl_text, parse_srv_text,
+    parse_action_wrappers_text, parse_idl_text, parse_srv_text, parse_srv_wrappers_text,
 };
 
 fn golden() -> [(&'static str, &'static str, &'static str); 3] {
@@ -27,10 +28,7 @@ fn official_hashes_and_comment_whitespace_normalization() {
     let mutated = "\n# injected comment\n  string   data   # trailing comment\n";
     assert_eq!(hash_msg_text(name, mutated), expected);
     let pose = golden()[1];
-    assert_eq!(
-        hash_msg_text(pose.0, pose.1),
-        "RIHS01_0b8f74a2a5f29caeaf44e820dfe9724509796d4cd7ed487f45d98d015564c448"
-    );
+    assert!(hash_msg_text(pose.0, pose.1).is_empty());
     assert_eq!(
         hash_canonical_text(include_str!(
             "../rattle/ros_schema/fixtures/jazzy/canonical/geometry_msgs_Pose.json"
@@ -81,6 +79,9 @@ fn canonical_json_is_stable_and_excludes_defaults() {
     assert!(json.contains("\"type_name\": \"std_msgs/msg/String\""));
     assert!(json.contains("\"name\": \"data\""));
     assert!(!json.contains("default_value"));
+    let schema = ros_schema::json_schema_text("sensor_msgs/msg/Image", "uint8[] data\n");
+    assert!(schema.contains("\"data\":{\"type\":\"array\""));
+    assert!(schema.contains("\"items\":{\"type\":\"integer\"}"));
 }
 
 #[test]
@@ -100,7 +101,11 @@ fn parser_matches_char_empty_defaults_and_bounded_strings() {
         ),
         "RIHS01_8a765f66778c8ff7c8ab94afcc590a2ed5325a1d9a076ffff38fbce36f458684"
     );
-    assert!(!hash_msg_text("example/msg/Bounded", "string<=10[<=5] names\n").is_empty());
+    let bounded = canonical_json_msg("example/msg/Bounded", "string<=10[<=5] names\n");
+    assert!(bounded.contains("\"type_id\": 117"));
+    assert!(bounded.contains("\"capacity\": 5"));
+    assert!(bounded.contains("\"string_capacity\": 10"));
+    assert!(hash_msg_text("example/msg/Bounded", "string<=10 name\n").starts_with("RIHS01_"));
 }
 
 #[test]
@@ -166,10 +171,23 @@ fn catalog_round_trip_is_canonical() {
         "string data\n",
         1
     ));
-    assert!(catalog_round_trip_text(
+    assert!(!catalog_round_trip_text(
         "geometry_msgs/msg/Pose",
         "Point position\nQuaternion orientation\n",
         7
+    ));
+    let refs = format!(
+        "geometry_msgs/msg/Point\n{}\n===\ngeometry_msgs/msg/Quaternion\n{}",
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Point.msg"),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Quaternion.msg"
+        ),
+    );
+    assert!(catalog_round_trip_with_references_text(
+        "geometry_msgs/msg/Pose",
+        "Point position\nQuaternion orientation\n",
+        &refs,
+        7,
     ));
     assert!(!catalog_round_trip_text(
         "std_msgs/msg/String",
@@ -183,6 +201,18 @@ fn catalog_round_trip_is_canonical() {
         "bool data\n",
         2,
     ));
+    assert!(catalog_round_trip_multi_text(
+        "geometry_msgs/msg/Quaternion",
+        "float64 x 0.0\nfloat64 y 0.0\nfloat64 z 0.0\nfloat64 w 1.0\n",
+        "std_msgs/msg/String",
+        "string data\n",
+        4,
+    ));
+    assert!(catalog_round_trip_populated_text(
+        "std_msgs/msg/String",
+        "string data\n",
+        3,
+    ));
 }
 
 #[test]
@@ -195,7 +225,15 @@ fn service_and_action_dividers_are_structural() {
         "std_srvs/srv/SetBool",
         "bool data\n---\nbool success\n---\n"
     ));
+    assert!(parse_srv_wrappers_text(
+        "std_srvs/srv/SetBool",
+        "bool data\n---\nbool success\nstring message\n"
+    ));
     assert!(parse_action_text(
+        "example/action/DoThing",
+        "int32 goal\n---\nbool result\n---\nstring feedback\n"
+    ));
+    assert!(parse_action_wrappers_text(
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n---\nstring feedback\n"
     ));
@@ -206,5 +244,13 @@ fn service_and_action_dividers_are_structural() {
     assert!(parse_idl_text(
         "example/msg/Point",
         "module example { struct Point { double x; double y; }; };"
+    ));
+    assert!(parse_idl_text(
+        "example/msg/Idl",
+        "module example { struct Idl { unsigned long count; octet bytes[4]; sequence<double> values; }; };"
+    ));
+    assert!(parse_idl_text(
+        "example/msg/IdlBounded",
+        "module example { struct IdlBounded { string<10> label; sequence<double, 4> values; geometry_msgs::msg::Point point; }; };"
     ));
 }
