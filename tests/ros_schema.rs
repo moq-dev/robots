@@ -3,8 +3,8 @@ use ros_schema::{
     catalog_round_trip_populated_text, catalog_round_trip_text,
     catalog_round_trip_with_references_text, hash_action_text, hash_canonical_text, hash_msg_text,
     hash_msg_with_references_text, hash_srv_text, json_schema_with_references_text,
-    parse_action_text, parse_action_wrappers_text, parse_idl_text, parse_msg_text,
-    parse_srv_text, parse_srv_wrappers_text,
+    parse_action_text, parse_action_wrappers_text, parse_idl_text, parse_msg_text, parse_srv_text,
+    parse_srv_wrappers_text,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -90,10 +90,12 @@ fn official_hashes_and_comment_whitespace_normalization() {
             .is_empty()
     );
     let long_cycle_refs = "example/msg/A\nexample/msg/B b\n===\nexample/msg/B\nexample/msg/C c\n===\nexample/msg/C\nexample/msg/D d\n===\nexample/msg/D\nexample/msg/E e\n===\nexample/msg/E\nexample/msg/F f\n===\nexample/msg/F\nexample/msg/G g\n===\nexample/msg/G\nexample/msg/H h\n===\nexample/msg/H\nexample/msg/A a\n";
-    assert!(
-        hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", long_cycle_refs)
-            .is_empty()
-    );
+    assert!(hash_msg_with_references_text(
+        "example/msg/Root",
+        "example/msg/A a\n",
+        long_cycle_refs
+    )
+    .is_empty());
     let mut too_many_refs = String::new();
     for index in 0..513 {
         too_many_refs.push_str(&format!(
@@ -126,21 +128,17 @@ fn bounded_parser_fails_closed_when_allocator_refuses_memory() {
 
 #[test]
 fn malformed_and_bounds_fail_closed() {
-    assert!(
-        hash_msg_text(
-            "std_msgs/msg/String",
-            "string data\n".repeat(200_000).as_str()
-        )
-        .is_empty()
-    );
+    assert!(hash_msg_text(
+        "std_msgs/msg/String",
+        "string data\n".repeat(200_000).as_str()
+    )
+    .is_empty());
     assert!(hash_msg_text("std_msgs/msg/String", "string[<=] data\n").is_empty());
-    assert!(
-        hash_msg_text(
-            "std_srvs/srv/SetBool",
-            "bool data\n---\nbool success\n---\n"
-        )
-        .is_empty()
-    );
+    assert!(hash_msg_text(
+        "std_srvs/srv/SetBool",
+        "bool data\n---\nbool success\n---\n"
+    )
+    .is_empty());
 }
 
 #[test]
@@ -345,7 +343,10 @@ fn catalog_round_trip_is_canonical() {
     let full_catalog = "{\"version\":3,\"types\":[],\"topics\":[{\"name\":\"/cam\",\"type_name\":\"sensor_msgs/msg/Image\",\"type_hash\":\"RIHS01_x\",\"qos_profile\":\"reliable\"}],\"services\":[{\"name\":\"/svc\",\"request_type\":\"std_srvs/srv/SetBool_Request\",\"response_type\":\"std_srvs/srv/SetBool_Response\",\"request_hash\":\"RIHS01_r\",\"response_hash\":\"RIHS01_s\"}],\"actions\":[{\"name\":\"/act\",\"goal_type\":\"example/action/DoThing_Goal\",\"result_type\":\"example/action/DoThing_Result\",\"feedback_type\":\"example/action/DoThing_Feedback\",\"goal_hash\":\"RIHS01_g\",\"result_hash\":\"RIHS01_r\",\"feedback_hash\":\"RIHS01_f\"}],\"cameras\":[{\"name\":\"cam\",\"track\":\"/cam.hang\",\"codec\":\"h264\",\"width\":640,\"height\":480}],\"qos_profiles\":[\"reliable\"]}";
     let canonical = ros_schema::catalog_encode_full_text(full_catalog);
     assert!(canonical.contains("\"topics\":[{\"name\":\"/cam\""));
-    assert_eq!(ros_schema::catalog_decode_full_text(full_catalog), canonical);
+    assert_eq!(
+        ros_schema::catalog_decode_full_text(full_catalog),
+        canonical
+    );
 }
 
 #[test]
@@ -380,14 +381,12 @@ fn service_and_action_dividers_are_structural() {
         "int32 goal\n---\nbool result\n---\nstring feedback\n"
     ));
     let action_refs = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n===\nservice_msgs/msg/ServiceEventInfo\nuint8 event_type\nbuiltin_interfaces/msg/Time stamp\nuint8[16] client_gid\nint64 sequence_number\n===\nunique_identifier_msgs/msg/UUID\nuint8[16] uuid\n";
-    assert!(
-        !hash_action_text(
-            "example/action/DoThing",
-            "int32 goal\n---\nbool result\n---\nstring feedback\n",
-            action_refs,
-        )
-        .is_empty()
-    );
+    assert!(!hash_action_text(
+        "example/action/DoThing",
+        "int32 goal\n---\nbool result\n---\nstring feedback\n",
+        action_refs,
+    )
+    .is_empty());
     assert!(!parse_action_text(
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n"
