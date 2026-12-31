@@ -32,7 +32,6 @@ Implementation guidance:
 
 ## Related
 
-- [Shared build-time Rust bindings for Rattle crates (moq-ros-rattle)](/quest/m0/rust-rattle-bindings.md) - consumes `ros_bridge` in the Rust workspace
 - [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - Rust IO shell driving `ros_bridge`
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - browser consumer driving `ros_bridge` via `snek js`
 

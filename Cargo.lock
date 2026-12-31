@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "moq-ros"
 version = "0.1.0"
+
+[[package]]
+name = "moq-ros-rattle"
+version = "0.1.0"
