@@ -57,7 +57,6 @@ api.arena(() => {
 		7,
 	);
 
-	const origin = r.DemandOrigin.make("Local", {});
 	const demand = r.Demand.make({
 		remote_subscribers: 0n,
 		local_readers: 0n,
@@ -65,14 +64,13 @@ api.arena(() => {
 		remote_attached: false,
 		latched: false,
 		ring: false,
-		origin,
+		origin: r.DemandOrigin.make("Local", {}),
 		local_pub_advertised: false,
 	});
 	const actions = r.demand_actions(demand, 1n, 1n);
 	const fields = r.DemandActions.split(actions).fields;
 	assert.equal(fields.attach_local, true);
 	assert.equal(fields.subscribe_remote, false);
-	const remoteOrigin = r.DemandOrigin.make("Remote", {});
 	const mirrored = r.Demand.make({
 		remote_subscribers: 0n,
 		local_readers: 0n,
@@ -80,13 +78,35 @@ api.arena(() => {
 		remote_attached: false,
 		latched: false,
 		ring: false,
-		origin: remoteOrigin,
+		origin: r.DemandOrigin.make("Remote", {}),
 		local_pub_advertised: false,
 	});
 	const remoteFields = r.DemandActions.split(r.demand_actions(mirrored, 1n, 1n)).fields;
 	assert.equal(remoteFields.attach_local, false);
 	assert.equal(remoteFields.subscribe_remote, true);
 	assert.equal(remoteFields.advertise_local_pub, true);
+	const localAttached = r.Demand.make({
+		remote_subscribers: 0n,
+		local_readers: 0n,
+		local_attached: true,
+		remote_attached: false,
+		latched: false,
+		ring: false,
+		origin: r.DemandOrigin.make("Local", {}),
+		local_pub_advertised: false,
+	});
+	assert.equal(r.DemandActions.split(r.demand_actions(localAttached, 0n, 0n)).fields.detach_local, true);
+	const remoteAttached = r.Demand.make({
+		remote_subscribers: 0n,
+		local_readers: 0n,
+		local_attached: false,
+		remote_attached: true,
+		latched: false,
+		ring: false,
+		origin: r.DemandOrigin.make("Remote", {}),
+		local_pub_advertised: true,
+	});
+	assert.equal(r.DemandActions.split(r.demand_actions(remoteAttached, 0n, 0n)).fields.unsubscribe_remote, true);
 
 	const reliability = r.Reliability.make("Reliable", {});
 	const durability = r.Durability.make("Volatile", {});
@@ -114,7 +134,22 @@ api.arena(() => {
 		1n,
 		10n,
 	);
-	assert.equal(r.TrackPolicy.split(staticTf).fields.latched, true);
+	assert.equal(r.TrackPolicy.split(api.duplicate(staticTf)).fields.latched, true);
+	const highPriority = r.TrackPolicy.split(
+		r.policy_with_override(
+			staticTf,
+			r.PolicyOverride.make({
+				allowed: true,
+				max_age_ms: api.types.Option_u64.make("Some", { _0: 10n }),
+				max_rate_hz: api.types.Option_u64.make("Some", { _0: 20n }),
+				priority: api.types.Option_u8.make("Some", { _0: 200 }),
+				force_datagram: false,
+				force_reliable: false,
+			}),
+		),
+	).fields;
+	assert.equal(highPriority.priority, 126);
+	assert.equal(highPriority.max_rate_hz, 0n);
 	const added = r.snapshot_add(
 		r.SnapshotBounds.make({ writers: 1n, frames: 1n, bytes: 10n }),
 		2n,

@@ -29,6 +29,10 @@ pub fn demand_actions(state: Demand, remote_subscribers: u64, local_readers: u64
     ensures { specs.OriginLocal state.origin → result.subscribe_remote ≡ false }
     ensures { specs.OriginLocal state.origin → result.advertise_local_pub ≡ false }
     ensures { (specs.OriginLocal state.origin) × (state.local_attached ≡ true) → result.attach_local ≡ false }
+    ensures { result.attach_local ≡ true → state.local_attached ≡ false }
+    ensures { result.detach_local ≡ true → state.local_attached ≡ true }
+    ensures { result.subscribe_remote ≡ true → state.remote_attached ≡ false }
+    ensures { result.unsubscribe_remote ≡ true → state.remote_attached ≡ true }
     ensures { specs.OriginRemote state.origin → result.attach_local ≡ false }
     ensures { (specs.OriginRemote state.origin) × (state.remote_attached ≡ true) → result.subscribe_remote ≡ false }
 {

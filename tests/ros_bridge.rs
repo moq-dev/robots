@@ -100,6 +100,17 @@ fn demand_edges_conserve_subscriptions() {
     assert!(next.local_attached && remote.remote_attached);
     let (gone, _) = demand_step(next, 0, 0);
     assert!(!gone.local_attached && !gone.remote_attached);
+    let local_attached = Demand {
+        local_attached: true,
+        ..state
+    };
+    assert!(demand_actions(local_attached, 0, 0).detach_local);
+    let remote_attached = Demand {
+        origin: DemandOrigin::Remote,
+        remote_attached: true,
+        ..state
+    };
+    assert!(demand_actions(remote_attached, 0, 0).unsubscribe_remote);
 }
 
 #[test]
@@ -217,6 +228,19 @@ fn qos_preserves_control_priority_and_latching() {
     assert!(overridden.reliable && overridden.latched);
     assert_eq!(overridden.priority, 127);
     assert_eq!(overridden.max_rate_hz, 0);
+    let high_priority = policy_with_override(
+        tf,
+        PolicyOverride {
+            allowed: true,
+            max_age_ms: Some(10),
+            max_rate_hz: Some(20),
+            priority: Some(200),
+            force_datagram: false,
+            force_reliable: false,
+        },
+    );
+    assert_eq!(high_priority.priority, 126);
+    assert_eq!(high_priority.max_rate_hz, tf.max_rate_hz);
     assert!(
         !policy_with_override(
             lease,

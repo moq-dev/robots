@@ -25,7 +25,7 @@ pub fn policy(reliability: Reliability, durability: Durability, class: TopicClas
     if class == TopicClass::CmdVel { return TrackPolicy { allowed: true, kind: if payload_bytes <= 1200 { TrackKind::Datagram } else { TrackKind::Descending }, priority: 120, max_age_ms: 0, max_rate_hz: 0, history_depth, reliable: false, latched: false }; }
     if durability == Durability::TransientLocal {
         let priority = if class == TopicClass::Transform { 100 } else if class == TopicClass::PointCloud { 20 } else { 60 };
-        TrackPolicy { allowed: true, kind: TrackKind::LatchedSnapshot, priority, max_age_ms: 0, max_rate_hz: 0, history_depth, reliable: reliability == Reliability::Reliable, latched: true }
+        TrackPolicy { allowed: true, kind: TrackKind::LatchedSnapshot, priority, max_age_ms: 0, max_rate_hz: 0, history_depth, reliable: true, latched: true }
     } else if class == TopicClass::Transform { TrackPolicy { allowed: true, kind: TrackKind::Ascending, priority: 100, max_age_ms: 0, max_rate_hz: 0, history_depth, reliable: true, latched: false } }
     else if class == TopicClass::PointCloud { TrackPolicy { allowed: true, kind: TrackKind::Descending, priority: 20, max_age_ms: 1000, max_rate_hz: 0, history_depth, reliable: false, latched: false } }
     else if reliability == Reliability::Reliable { TrackPolicy { allowed: true, kind: TrackKind::Ascending, priority: 60, max_age_ms: 0, max_rate_hz: 0, history_depth, reliable: true, latched: false } }
@@ -61,6 +61,7 @@ pub fn policy_with_override(base: TrackPolicy, override_policy: PolicyOverride) 
     ensures { (result.allowed ≡ true) × (base.priority ≡ 127) → result.priority ≡ 127 }
     ensures { (result.allowed ≡ true) × (base.priority ≡ 127) → result.reliable ≡ true }
     ensures { (result.allowed ≡ true) × (base.priority ≡ 127) → result.latched ≡ true }
+    ensures { (result.allowed ≡ true) × ¬ (base.priority ≡ 127) → result.priority ≤ 126 }
     ensures { (result.allowed ≡ true) × (result.latched ≡ true) → specs.KindLatched result.kind }
     ensures { (result.allowed ≡ true) × (override_policy.force_datagram ≡ true) × ¬ (specs.KindLatched base.kind) × ¬ (base.priority ≡ 127) → specs.KindDatagram result.kind }
     ensures { (result.allowed ≡ true) × (override_policy.force_datagram ≡ true) × ¬ (specs.KindLatched base.kind) × ¬ (base.priority ≡ 127) → result.reliable ≡ false }
@@ -74,9 +75,11 @@ pub fn policy_with_override(base: TrackPolicy, override_policy: PolicyOverride) 
     let kind = if safety_critical { TrackKind::LatchedSnapshot } else if force_datagram { TrackKind::Datagram } else if force_reliable { TrackKind::Ascending } else { base.kind };
     let reliable = if safety_critical { true } else if force_datagram { false } else { base.reliable || force_reliable };
     let latched = if safety_critical { true } else if force_datagram { false } else { base.latched && base.kind == TrackKind::LatchedSnapshot };
-    let priority = if safety_critical { 127 } else { override_policy.priority.unwrap_or(base.priority) };
-    let max_age_ms = if safety_critical { base.max_age_ms } else { override_policy.max_age_ms.unwrap_or(base.max_age_ms) };
-    let max_rate_hz = if safety_critical { base.max_rate_hz } else { override_policy.max_rate_hz.unwrap_or(base.max_rate_hz) };
+    let priority_value = override_policy.priority.unwrap_or(base.priority);
+    let priority = if safety_critical { 127 } else if priority_value > 126 { 126 } else { priority_value };
+    let protected_stream = base.kind == TrackKind::Ascending || base.kind == TrackKind::LatchedSnapshot;
+    let max_age_ms = if safety_critical || protected_stream { base.max_age_ms } else { override_policy.max_age_ms.unwrap_or(base.max_age_ms) };
+    let max_rate_hz = if safety_critical || protected_stream { base.max_rate_hz } else { override_policy.max_rate_hz.unwrap_or(base.max_rate_hz) };
     TrackPolicy { allowed: true, kind, priority, max_age_ms, max_rate_hz, history_depth: base.history_depth, reliable, latched }
 }
 

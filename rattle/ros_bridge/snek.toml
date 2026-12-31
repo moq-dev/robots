@@ -37,8 +37,6 @@ exports = [
   "ros_bridge::lease::empty_lease",
   "ros_bridge::lease::max_rank",
   "ros_bridge::lease::clamp_rank",
-  "ros_bridge::lease::transition",
-  "ros_bridge::lease::claim_eligible",
   "ros_bridge::lease::claim",
   "ros_bridge::lease::heartbeat",
   "ros_bridge::lease::estop",
