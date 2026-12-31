@@ -27,10 +27,6 @@ Non-goals: GStreamer pipeline strings or `libwebrtc` dependencies, browser WebCo
   - Automated CI tests with synthetic raw `sensor_msgs/Image` (including mid-stream 320×240 → 640×480 resolution change), pre-encoded H.264 `CompressedVideo` verifying zero-copy byte identity end-to-end, on-demand idle test verifying 0 frames encoded at 0 subscribers, and `moq-audio` round-trip.
   - Documented hardware smoke target (`just test-video-hw`) for Jetson Orin NX / VAAPI / NVENC hosts.
 
-## Required
-
-- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - integrates video/audio tracks into `moq-ros up`, `moq-ros join`, and `ros/catalog`
-
 ## Related
 
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - plays these `.hang` camera broadcasts via `<moq-watch>`
