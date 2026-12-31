@@ -33,7 +33,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Using $ENGINE with $JAZZY_IMAGE and $HUMBLE_IMAGE"
-bash -lc "$MOQ_RELAY_COMMAND" >/tmp/moq-ros-interoperability-relay.log 2>&1 &
+env -u MOQ_RELAY_COMMAND -u MOQ_ROS_BIN bash -lc "$MOQ_RELAY_COMMAND" \
+    >/tmp/moq-ros-interoperability-relay.log 2>&1 &
 relay_pid=$!
 for _ in {1..30}; do
     if ! kill -0 "$relay_pid" 2>/dev/null; then
