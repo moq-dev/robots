@@ -1188,7 +1188,7 @@ where
     F: Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync + 'static,
 {
     let mut announced = consumer.clone().with_hidden(true).announced();
-    let mut replay = ReplayGuard::default();
+    let replay = Arc::new(Mutex::new(ReplayGuard::default()));
     loop {
         let Some(event) = announced.next().await else {
             return Ok(());
@@ -1205,22 +1205,22 @@ where
         }
         let path = path.to_owned();
         let dialer = dialer.to_owned();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            serve_one_moq_socket_callback(
-                &origin,
-                &consumer,
-                callback,
-                &path,
-                &dialer,
-                &handler,
-                &mut replay,
-            ),
-        )
-        .await;
-        if result.is_err() || result.ok().is_some_and(|value| value.is_err()) {
-            continue;
-        }
+        let replay = replay.clone();
+        let origin = origin.clone();
+        let consumer = consumer.clone();
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                serve_one_moq_socket_callback(
+                    &origin, &consumer, callback, &path, &dialer, &handler, replay,
+                ),
+            )
+            .await;
+            if result.is_err() || result.ok().is_some_and(|value| value.is_err()) {
+                return;
+            }
+        });
     }
 }
 
@@ -1231,7 +1231,7 @@ async fn serve_one_moq_socket_callback<F>(
     path: &str,
     dialer: &str,
     handler: &Arc<F>,
-    replay: &mut ReplayGuard,
+    replay: Arc<Mutex<ReplayGuard>>,
 ) -> Result<(), RpcError>
 where
     F: Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync + 'static,
@@ -1249,7 +1249,12 @@ where
     let Some((incarnation, frame)) = frames.into_iter().next() else {
         return Err(RpcError::Closed);
     };
-    if replay.accept(&callback, incarnation).is_err() {
+    if replay
+        .lock()
+        .map_err(|_| RpcError::Closed)?
+        .accept(&callback, incarnation)
+        .is_err()
+    {
         return Err(RpcError::Replay);
     }
     let context = RpcDialContext::new(path, dialer, incarnation)?;
