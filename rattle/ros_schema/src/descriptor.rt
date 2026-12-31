@@ -4,7 +4,7 @@
 //! It contains the already parsed field model, so consumers can compile a
 //! schema once and pass the resulting bytes to a codec for every frame.
 
-use crate::ast::{Field, FieldType, Message, Shape};
+use crate::ast::{Field, FieldType, Message, Shape, valid_identifier};
 
 pub const MAX_DESCRIPTOR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DESCRIPTOR_MESSAGES: usize = 513;
@@ -46,70 +46,99 @@ fn shape_tag(shape: &Shape) -> Option<(u8, usize)> {
     }
 }
 
-fn valid_identifier(value: &str) -> bool {
-    if value.is_empty() { return false; }
-    for (index, byte) in value.as_bytes().iter().enumerate() {
-        let alpha = (*byte >= b'a' && *byte <= b'z') || (*byte >= b'A' && *byte <= b'Z') || *byte == b'_';
-        let digit = *byte >= b'0' && *byte <= b'9';
-        if (index == 0 && !alpha) || (index != 0 && !alpha && !digit) { return false; }
-    }
-    true
+fn canonical_decimal(text: &str, value: usize) -> bool {
+    if text.len() > 1 && text.starts_with('0') { return false; }
+    for byte in text.as_bytes() { if *byte < b'0' || *byte > b'9' { return false; } }
+    text.parse::<usize>().ok() == Some(value)
 }
 
-fn canonical_decimal(value: &str) -> bool {
-    if value.is_empty() || (value.len() > 1 && value.starts_with('0')) { return false; }
-    for byte in value.as_bytes() { if *byte < b'0' || *byte > b'9' { return false; } }
-    true
-}
-fn normalized_nested(value: &str) -> bool {
+fn normalized_type_name(value: &str) -> bool {
+    if value.len() > crate::ast::MAX_TEXT_BYTES { return false; }
     let mut parts = value.split('/');
-    let first = match parts.next() { Some(value) => value, None => return false };
-    let second = match parts.next() { Some(value) => value, None => return false };
-    if !valid_identifier(first) { return false; }
-    if second == "msg" || second == "srv" || second == "action" {
-        let third = match parts.next() { Some(value) => value, None => return false };
-        valid_identifier(third) && parts.next().is_none()
-    } else { false }
-}
-
-fn local_field_valid(field: &Field) -> bool {
-    if field.name.len() > crate::ast::MAX_TEXT_BYTES || !valid_identifier(&field.name) || field.default_value.len() > crate::ast::MAX_TEXT_BYTES { return false; }
-    if field.ty.name.len() > crate::ast::MAX_TEXT_BYTES || field.ty.nested_type_name.len() > crate::ast::MAX_TEXT_BYTES { return false; }
-    let (tag, capacity) = match &field.ty.shape {
-        Shape::Scalar => (0, 0), Shape::Array(value) => (1, *value),
-        Shape::BoundedSequence(value) => (2, *value), Shape::Sequence => (3, 0),
+    let (package, kind, name) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(package), Some(kind), Some(name)) => (package, kind, name),
+        _ => return false,
     };
-    if capacity != field.ty.capacity { return false; }
-    if !canonical_decimal(&field.ty.capacity_text) || !canonical_decimal(&field.ty.string_capacity_text) { return false; }
-    if field.ty.capacity_text.parse::<usize>().ok() != Some(field.ty.capacity) || field.ty.string_capacity_text.parse::<usize>().ok() != Some(field.ty.string_capacity) { return false; }
-    if (tag == 0 && field.ty.capacity != 0) || ((tag == 1 || tag == 2) && field.ty.capacity == 0) { return false; }
-    if !field.ty.nested_type_name.is_empty() {
-        if field.ty.name != "nested_type" || field.ty.type_id != 1 + tag as u16 * 48 || !normalized_nested(&field.ty.nested_type_name) { return false; }
-    } else {
-        let base_id = match field.ty.name.as_str() { "int8" => 2, "uint8" | "char" => 3, "int16" => 4, "uint16" => 5, "int32" => 6, "uint32" => 7, "int64" => 8, "uint64" => 9, "float32" => 10, "float64" => 11, "wchar" => 14, "bool" => 15, "byte" => 16, "string" => if field.ty.string_capacity > 0 { 21 } else { 17 }, "wstring" => if field.ty.string_capacity > 0 { 22 } else { 18 }, _ => return false };
-        if field.ty.type_id != base_id + tag as u16 * 48 && !(field.ty.name == "char" && field.ty.type_id == 13 + tag as u16 * 48) { return false; }
-    }
-    true
+    parts.next().is_none()
+        && (kind == "msg" || kind == "srv" || kind == "action")
+        && valid_identifier(package)
+        && valid_identifier(name)
 }
 
+/// Return whether `id` is the scalar REP-2011 id that the parsers assign to
+/// this name. `.msg` and IDL `char` differ, so both of its ids are accepted.
+fn scalar_id_matches(name: &str, bounded: bool, id: u16) -> bool {
+    match name {
+        "int8" => id == 2, "uint8" => id == 3, "int16" => id == 4, "uint16" => id == 5,
+        "int32" => id == 6, "uint32" => id == 7, "int64" => id == 8, "uint64" => id == 9,
+        "float32" => id == 10, "float64" => id == 11, "char" => id == 3 || id == 13,
+        "wchar" => id == 14, "bool" => id == 15, "byte" => id == 16,
+        "string" => id == if bounded { 21 } else { 17 },
+        "wstring" => id == if bounded { 22 } else { 18 },
+        _ => false,
+    }
+}
+
+fn local_type_valid(ty: &FieldType) -> bool {
+    let (shape_offset, capacity) = match &ty.shape {
+        Shape::Scalar => (0u16, 0usize),
+        Shape::Array(size) => (48, *size),
+        Shape::BoundedSequence(size) => (96, *size),
+        Shape::Sequence => (144, 0),
+    };
+    let sized = matches!(&ty.shape, Shape::Array(_) | Shape::BoundedSequence(_));
+    if ty.capacity != capacity || sized != (capacity > 0) { return false; }
+    if !canonical_decimal(&ty.capacity_text, capacity) || !canonical_decimal(&ty.string_capacity_text, ty.string_capacity) { return false; }
+    let scalar_id = match ty.type_id.checked_sub(shape_offset) { Some(id) => id, None => return false };
+    let bounded = ty.string_capacity > 0;
+    if bounded && ty.name != "string" && ty.name != "wstring" { return false; }
+    if ty.name == "nested_type" { return scalar_id == 1 && normalized_type_name(&ty.nested_type_name); }
+    ty.nested_type_name.is_empty() && scalar_id_matches(&ty.name, bounded, scalar_id)
+}
+
+/// Check every invariant visible without the reference graph, in O(bytes).
 fn local_message_valid(message: &Message) -> bool {
-    if message.type_name.len() > crate::ast::MAX_TEXT_BYTES || message.fields.len() > crate::ast::MAX_FIELDS || !normalized_nested(&message.type_name) { return false; }
-    for (index, field) in message.fields.iter().enumerate() {
-        if !local_field_valid(field) { return false; }
+    if message.fields.len() > crate::ast::MAX_FIELDS || !normalized_type_name(&message.type_name) { return false; }
+    for field in message.fields.iter() {
+        if field.name.len() > crate::ast::MAX_TEXT_BYTES || field.default_value.len() > crate::ast::MAX_TEXT_BYTES { return false; }
+        if !valid_identifier(&field.name) || !local_type_valid(&field.ty) { return false; }
     }
     true
 }
 
-/// Validate a descriptor at schema setup time. This includes local invariants
-/// and the complete resolved, unique, acyclic reference graph.
-pub fn validate(root: &Message, references: &[Message]) -> bool {
-    if references.len() >= MAX_DESCRIPTOR_MESSAGES || !local_message_valid(root) { return false; }
-    for reference in references.iter() {
-        if !local_message_valid(reference) { return false; }
-        for field in reference.fields.iter() { let mut count = 0usize; for candidate in reference.fields.iter() { if candidate.name == field.name { count = match count.checked_add(1) { Some(value) => value, None => return false }; } } if count > 1 { return false; } }
+fn field_names_are_unique(message: &Message) -> bool {
+    for (index, field) in message.fields.iter().enumerate() {
+        for (other, candidate) in message.fields.iter().enumerate() {
+            if index != other && field.name == candidate.name { return false; }
+        }
     }
-    for field in root.fields.iter() { let mut count = 0usize; for candidate in root.fields.iter() { if candidate.name == field.name { count = match count.checked_add(1) { Some(value) => value, None => return false }; } } if count > 1 { return false; } }
+    true
+}
+
+/// Validate a schema once at setup time: local invariants, unique field names,
+/// and a resolved, unique, acyclic reference graph. References may come in any
+/// order and may include entries the root does not reach.
+pub fn validate(root: &Message, references: &[Message]) -> bool {
+    if references.len() >= MAX_DESCRIPTOR_MESSAGES || !local_message_valid(root) || !field_names_are_unique(root) { return false; }
+    for reference in references.iter() {
+        if !local_message_valid(reference) || !field_names_are_unique(reference) { return false; }
+    }
     crate::rihs01::references_are_resolved(root, references)
+}
+
+/// Decode descriptor bytes from an untrusted source and run [`validate`].
+pub fn validate_bytes(bytes: &[u8]) -> bool {
+    match decode(bytes) { Some((root, references)) => validate(&root, &references), None => false }
+}
+
+/// Return whether the per-frame [`decode`] accepts these bytes.
+pub fn decodes(bytes: &[u8]) -> bool { decode(bytes).is_some() }
+
+/// Parse and encode a root and its `\n===\n`-separated reference records.
+pub fn encode_text(type_name: &str, input: &str, references_text: &str) -> Vec<u8> {
+    let root = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return Vec::new() };
+    let references = match crate::ast::parse_reference_text(references_text) { Ok(value) => value, Err(_) => return Vec::new() };
+    encode(&root, &references)
 }
 
 fn push_field_type(out: &mut Vec<u8>, ty: &FieldType) -> bool {
@@ -150,8 +179,9 @@ fn push_message(out: &mut Vec<u8>, message: &Message) -> bool {
 }
 
 /// Encode a parsed root message and its parsed references into a bounded ABI.
-/// An empty result means that the descriptor would exceed the resource cap.
+/// An empty result means that the schema is invalid or exceeds the resource cap.
 pub fn encode(root: &Message, references: &[Message]) -> Vec<u8> {
+    // `validate` rechecks this count; stated here it bounds the header below.
     if references.len() >= MAX_DESCRIPTOR_MESSAGES || !validate(root, references) {
         return Vec::new();
     }
@@ -242,7 +272,9 @@ fn read_message(bytes: &[u8], offset: &mut usize) -> Option<Message> {
     Some(Message { type_name, fields })
 }
 
-/// Decode and validate a descriptor produced by [`encode`].
+/// Decode a descriptor produced by [`encode`], checking local invariants only.
+/// This runs per frame, so it stays O(bytes); call [`validate`] at setup time to
+/// also check the reference graph.
 pub fn decode(bytes: &[u8]) -> Option<(Message, Vec<Message>)> {
     if bytes.len() > MAX_DESCRIPTOR_BYTES || bytes.len() < MAGIC.len() + 4 { return None; }
     if bytes.get(..MAGIC.len())? != MAGIC { return None; }

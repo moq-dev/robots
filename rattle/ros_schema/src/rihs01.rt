@@ -12,59 +12,74 @@ fn append(out: &mut String, value: &str) -> bool {
 
 fn id_text(value: u16) -> &'static str { match value { 0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", 9 => "9", 10 => "10", 11 => "11", 12 => "12", 13 => "13", 14 => "14", 15 => "15", 16 => "16", 17 => "17", 18 => "18", 19 => "19", 20 => "20", 21 => "21", 22 => "22", 49 => "49", 50 => "50", 51 => "51", 52 => "52", 53 => "53", 54 => "54", 55 => "55", 56 => "56", 57 => "57", 58 => "58", 59 => "59", 60 => "60", 61 => "61", 62 => "62", 63 => "63", 64 => "64", 65 => "65", 66 => "66", 67 => "67", 68 => "68", 69 => "69", 70 => "70", 97 => "97", 98 => "98", 99 => "99", 100 => "100", 101 => "101", 102 => "102", 103 => "103", 104 => "104", 105 => "105", 106 => "106", 107 => "107", 108 => "108", 109 => "109", 110 => "110", 111 => "111", 112 => "112", 113 => "113", 114 => "114", 115 => "115", 116 => "116", 117 => "117", 118 => "118", 145 => "145", 146 => "146", 147 => "147", 148 => "148", 149 => "149", 150 => "150", 151 => "151", 152 => "152", 153 => "153", 154 => "154", 155 => "155", 156 => "156", 157 => "157", 158 => "158", 159 => "159", 160 => "160", 161 => "161", 162 => "162", 163 => "163", 164 => "164", 165 => "165", 166 => "166", _ => "0" } }
 
-fn append_number(out: &mut String, value: &str) -> bool { append(out, value) }
-
 fn bounded_digest(text: &str) -> Option<[u8; 32]> {
     if text.len() > MAX_HASH_BYTES { return None; }
     Some(sha256::sha256_borrowed(text.as_bytes()))
 }
 
-/// Append a JSON string. The caller has a bounded reserve and receives false on OOM.
-pub fn json_escape(value: &str, out: &mut String) -> bool {
-    if !append(out, "\"") { return false; }
+/// Append within the canonical-document cap, refusing before allocation.
+pub fn append_capped(out: &mut String, value: &str) -> bool { append_within(out, value, true) }
+
+fn fits(out: &String, added: usize, capped: bool) -> bool {
+    !capped || out.len().checked_add(added).map_or(false, |size| size <= MAX_HASH_BYTES)
+}
+
+fn append_within(out: &mut String, value: &str, capped: bool) -> bool {
+    fits(out, value.len(), capped) && append(out, value)
+}
+
+/// Append a JSON string and return false on OOM. The caller owns the output
+/// cap: `ros_cdr` documents may exceed `MAX_HASH_BYTES`.
+pub fn json_escape(value: &str, out: &mut String) -> bool { json_escape_within(value, out, false) }
+
+/// Append a JSON string within the canonical-document cap.
+pub fn json_escape_capped(value: &str, out: &mut String) -> bool { json_escape_within(value, out, true) }
+
+fn json_escape_within(value: &str, out: &mut String, capped: bool) -> bool {
+    if !append_within(out, "\"", capped) { return false; }
     for character in value.chars() {
         let ok = match character {
-            '"' => append(out, "\\\""), '\\' => append(out, "\\\\"),
-            '\n' => append(out, "\\n"), '\r' => append(out, "\\r"), '\t' => append(out, "\\t"),
-            character if (character as u32) < 32 => append_control(character, out),
-            character => out.try_push(character).is_ok(),
+            '"' => append_within(out, "\\\"", capped), '\\' => append_within(out, "\\\\", capped),
+            '\n' => append_within(out, "\\n", capped), '\r' => append_within(out, "\\r", capped), '\t' => append_within(out, "\\t", capped),
+            character if (character as u32) < 32 => append_within(out, control_escape(character), capped),
+            character => fits(out, character.len_utf8(), capped) && out.try_push(character).is_ok(),
         };
         if !ok { return false; }
     }
-    append(out, "\"")
+    append_within(out, "\"", capped)
 }
 
-fn append_control(character: char, out: &mut String) -> bool {
+fn control_escape(character: char) -> &'static str {
     match character as u32 {
-        0 => append(out, "\\u0000"), 1 => append(out, "\\u0001"), 2 => append(out, "\\u0002"),
-        3 => append(out, "\\u0003"), 4 => append(out, "\\u0004"), 5 => append(out, "\\u0005"),
-        6 => append(out, "\\u0006"), 7 => append(out, "\\u0007"), 8 => append(out, "\\u0008"),
-        9 => append(out, "\\u0009"), 10 => append(out, "\\u000a"), 11 => append(out, "\\u000b"),
-        12 => append(out, "\\u000c"), 13 => append(out, "\\u000d"), 14 => append(out, "\\u000e"),
-        15 => append(out, "\\u000f"), 16 => append(out, "\\u0010"), 17 => append(out, "\\u0011"),
-        18 => append(out, "\\u0012"), 19 => append(out, "\\u0013"), 20 => append(out, "\\u0014"),
-        21 => append(out, "\\u0015"), 22 => append(out, "\\u0016"), 23 => append(out, "\\u0017"),
-        24 => append(out, "\\u0018"), 25 => append(out, "\\u0019"), 26 => append(out, "\\u001a"),
-        27 => append(out, "\\u001b"), 28 => append(out, "\\u001c"), 29 => append(out, "\\u001d"),
-        30 => append(out, "\\u001e"), 31 => append(out, "\\u001f"), _ => false,
+        0 => "\\u0000", 1 => "\\u0001", 2 => "\\u0002",
+        3 => "\\u0003", 4 => "\\u0004", 5 => "\\u0005",
+        6 => "\\u0006", 7 => "\\u0007", 8 => "\\u0008",
+        9 => "\\u0009", 10 => "\\u000a", 11 => "\\u000b",
+        12 => "\\u000c", 13 => "\\u000d", 14 => "\\u000e",
+        15 => "\\u000f", 16 => "\\u0010", 17 => "\\u0011",
+        18 => "\\u0012", 19 => "\\u0013", 20 => "\\u0014",
+        21 => "\\u0015", 22 => "\\u0016", 23 => "\\u0017",
+        24 => "\\u0018", 25 => "\\u0019", 26 => "\\u001a",
+        27 => "\\u001b", 28 => "\\u001c", 29 => "\\u001d",
+        30 => "\\u001e", 31 => "\\u001f", _ => "",
     }
 }
 
 /// Append the ROS TypeDescription field-type object.
 pub fn append_type(ty: &FieldType, out: &mut String) -> bool {
-    if !append(out, "{\"type_id\": ") || !append(out, id_text(ty.type_id)) { return false; }
-    if !append(out, ", \"capacity\": ") || !append_number(out, &ty.capacity_text) { return false; }
-    if !append(out, ", \"string_capacity\": ") || !append_number(out, &ty.string_capacity_text) { return false; }
-    if !append(out, ", \"nested_type_name\": ") || !json_escape(&ty.nested_type_name, out) { return false; }
-    append(out, "}")
+    if !append_capped(out, "{\"type_id\": ") || !append_capped(out, id_text(ty.type_id)) { return false; }
+    if !append_capped(out, ", \"capacity\": ") || !append_capped(out, &ty.capacity_text) { return false; }
+    if !append_capped(out, ", \"string_capacity\": ") || !append_capped(out, &ty.string_capacity_text) { return false; }
+    if !append_capped(out, ", \"nested_type_name\": ") || !json_escape_capped(&ty.nested_type_name, out) { return false; }
+    append_capped(out, "}")
 }
 
 /// The exact hashable JSON form emitted by rosidl_generator_type_description.
 pub fn canonical_json(message: &Message) -> String {
     if !references_are_resolved(message, &Vec::new()) { return String::new(); }
     let mut out = String::new();
-    if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": []}") { return String::new(); }
-    if out.len() > MAX_HASH_BYTES { String::new() } else { out }
+    if !append_capped(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append_capped(&mut out, ", \"referenced_type_descriptions\": []}") { return String::new(); }
+    out
 }
 
 fn has_reference_name(name: &str, references: &[Message]) -> bool {
@@ -198,12 +213,12 @@ pub fn references_are_resolved(message: &Message, references: &[Message]) -> boo
 }
 
 fn append_description(message: &Message, out: &mut String) -> bool {
-    if !append(out, "{\"type_name\": ") || !json_escape(&message.type_name, out) || !append(out, ", \"fields\": [") { return false; }
+    if !append_capped(out, "{\"type_name\": ") || !json_escape_capped(&message.type_name, out) || !append_capped(out, ", \"fields\": [") { return false; }
     for (index, field) in message.fields.iter().enumerate() {
-        if index != 0 && !append(out, ", ") { return false; }
-        if !append(out, "{\"name\": ") || !json_escape(&field.name, out) || !append(out, ", \"type\": ") || !append_type(&field.ty, out) || !append(out, "}") { return false; }
+        if index != 0 && !append_capped(out, ", ") { return false; }
+        if !append_capped(out, "{\"name\": ") || !json_escape_capped(&field.name, out) || !append_capped(out, ", \"type\": ") || !append_type(&field.ty, out) || !append_capped(out, "}") { return false; }
     }
-    append(out, "]}")
+    append_capped(out, "]}")
 }
 
 /// Emit the hashable TypeDescription document with a caller-supplied, already
@@ -222,12 +237,12 @@ pub fn canonical_json_with_references(message: &Message, references: &[Message])
         if !incoming { return String::new(); }
     }
     let mut out = String::new();
-    if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": [") { return String::new(); }
+    if !append_capped(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append_capped(&mut out, ", \"referenced_type_descriptions\": [") { return String::new(); }
     for (index, reference) in references.iter().enumerate() {
-        if index != 0 && !append(&mut out, ", ") { return String::new(); }
+        if index != 0 && !append_capped(&mut out, ", ") { return String::new(); }
         if !append_description(reference, &mut out) { return String::new(); }
     }
-    if !append(&mut out, "]}") || out.len() > MAX_HASH_BYTES { return String::new(); }
+    if !append_capped(&mut out, "]}") { return String::new(); }
     out
 }
 
