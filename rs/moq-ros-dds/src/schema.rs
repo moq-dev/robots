@@ -211,18 +211,28 @@ impl SchemaCatalog {
             .values()
             .filter(|entry| entry.type_name.contains("/srv/"))
             .filter_map(|entry| {
-                let (request, response) = entry.definition.split_once("---")?;
+                let sections = split_interface_sections(&entry.definition, 2);
+                let [request, response] = sections.as_slice() else {
+                    return None;
+                };
                 let base = entry.type_name.as_str();
                 let service_name = base.replace("/srv/", "/");
                 let package = base.split('/').next()?;
                 let name = base.rsplit('/').next()?;
-                let request_name = format!("{package}/msg/{name}_Request");
-                let response_name = format!("{package}/msg/{name}_Response");
-                let refs = references_for(&entry.type_name, &entry.definition, &definitions);
-                let request_hash =
-                    ros_schema::hash_msg_with_references_text(&request_name, request, &refs);
-                let response_hash =
-                    ros_schema::hash_msg_with_references_text(&response_name, response, &refs);
+                let request_name = format!("{package}/srv/{name}_Request");
+                let response_name = format!("{package}/srv/{name}_Response");
+                let request_refs = references_for(&request_name, request, &definitions);
+                let response_refs = references_for(&response_name, response, &definitions);
+                let request_hash = ros_schema::hash_msg_with_references_text(
+                    &request_name,
+                    request,
+                    &request_refs,
+                );
+                let response_hash = ros_schema::hash_msg_with_references_text(
+                    &response_name,
+                    response,
+                    &response_refs,
+                );
                 if request_hash.is_empty() || response_hash.is_empty() {
                     return None;
                 }
@@ -232,7 +242,6 @@ impl SchemaCatalog {
                     response_type: response_name,
                     request_hash,
                     response_hash,
-                    track: String::new(),
                 })
             })
             .collect()
@@ -254,10 +263,10 @@ impl SchemaCatalog {
             .values()
             .filter(|entry| entry.type_name.contains("/action/"))
             .filter_map(|entry| {
-                let mut parts = entry.definition.split("---");
-                let goal = parts.next()?;
-                let result = parts.next()?;
-                let feedback = parts.next()?;
+                let sections = split_interface_sections(&entry.definition, 3);
+                let [goal, result, feedback] = sections.as_slice() else {
+                    return None;
+                };
                 let base = entry
                     .type_name
                     .strip_suffix("_Goal")
@@ -268,15 +277,21 @@ impl SchemaCatalog {
                 let package = base.split('/').next()?;
                 let name = base.rsplit('/').next()?;
                 let action_name = base.replace("/action/", "/");
-                let goal_name = format!("{package}/msg/{name}_Goal");
-                let result_name = format!("{package}/msg/{name}_Result");
-                let feedback_name = format!("{package}/msg/{name}_Feedback");
-                let refs = references_for(&entry.type_name, &entry.definition, &definitions);
-                let goal_hash = ros_schema::hash_msg_with_references_text(&goal_name, goal, &refs);
+                let goal_name = format!("{package}/action/{name}_Goal");
+                let result_name = format!("{package}/action/{name}_Result");
+                let feedback_name = format!("{package}/action/{name}_Feedback");
+                let goal_refs = references_for(&goal_name, goal, &definitions);
+                let result_refs = references_for(&result_name, result, &definitions);
+                let feedback_refs = references_for(&feedback_name, feedback, &definitions);
+                let goal_hash =
+                    ros_schema::hash_msg_with_references_text(&goal_name, goal, &goal_refs);
                 let result_hash =
-                    ros_schema::hash_msg_with_references_text(&result_name, result, &refs);
-                let feedback_hash =
-                    ros_schema::hash_msg_with_references_text(&feedback_name, feedback, &refs);
+                    ros_schema::hash_msg_with_references_text(&result_name, result, &result_refs);
+                let feedback_hash = ros_schema::hash_msg_with_references_text(
+                    &feedback_name,
+                    feedback,
+                    &feedback_refs,
+                );
                 if goal_hash.is_empty() || result_hash.is_empty() || feedback_hash.is_empty() {
                     return None;
                 }
@@ -288,10 +303,74 @@ impl SchemaCatalog {
                     goal_hash,
                     result_hash,
                     feedback_hash,
-                    track: String::new(),
                 })
             })
             .collect()
+    }
+
+    /// Materialize request/response and action wrapper message definitions for
+    /// catalog clients that do not have a ROS installation available.
+    pub fn catalog_rpc_types(&self) -> Result<Vec<CatalogType>, SchemaError> {
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut result = Vec::new();
+        for entry in self.entries.values() {
+            let (suffixes, sections): (&[&str], Vec<String>) = if entry.type_name.contains("/srv/")
+            {
+                (
+                    &["_Request", "_Response"],
+                    split_interface_sections(&entry.definition, 2),
+                )
+            } else if entry.type_name.contains("/action/") {
+                (
+                    &["_Goal", "_Result", "_Feedback"],
+                    split_interface_sections(&entry.definition, 3),
+                )
+            } else {
+                continue;
+            };
+            let Some(name) = entry.type_name.rsplit('/').next() else {
+                continue;
+            };
+            for (suffix, section) in suffixes.iter().zip(sections) {
+                let type_name = format!(
+                    "{}/{}{}",
+                    entry
+                        .type_name
+                        .rsplit_once('/')
+                        .map(|(head, _)| head)
+                        .unwrap_or_default(),
+                    name,
+                    suffix
+                );
+                let refs = references_for(&type_name, &section, &definitions);
+                let text =
+                    ros_schema::canonical_json_with_references_text(&type_name, &section, &refs);
+                if text.is_empty() {
+                    continue;
+                }
+                let definition =
+                    serde_json::from_str(&text).map_err(|_| SchemaError::InvalidDefinition {
+                        path: entry.source.clone(),
+                    })?;
+                let type_hash =
+                    ros_schema::hash_msg_with_references_text(&type_name, &section, &refs);
+                result.push(CatalogType {
+                    type_name,
+                    type_hash,
+                    definition,
+                });
+            }
+        }
+        Ok(result)
     }
 
     /// Materialize the proven RIHS01 TypeDescription documents needed by the
@@ -361,6 +440,25 @@ impl SchemaCatalog {
             });
         }
         Ok(types)
+    }
+}
+
+fn split_interface_sections(definition: &str, expected: usize) -> Vec<String> {
+    let mut sections = Vec::with_capacity(expected);
+    let mut current = String::new();
+    for line in definition.lines() {
+        if line.trim() == "---" {
+            sections.push(std::mem::take(&mut current));
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    sections.push(current);
+    if sections.len() == expected {
+        sections
+    } else {
+        Vec::new()
     }
 }
 

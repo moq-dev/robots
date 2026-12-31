@@ -5,7 +5,8 @@ use bytes::Bytes;
 use moq_ros_dds::{
     BridgeConfig, CatalogDocument, CatalogTopic, CatalogType, CmdVelFrame, CommandKind,
     CommandMessage, DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, PublishTarget, RawCdrAdapter,
-    SchemaCatalog, dds_topic_name, dds_type_name, ros_topic_name, ros_type_name,
+    SchemaCatalog, dds_topic_name, dds_type_name, ros_action_type_name, ros_service_type_name,
+    ros_topic_name, ros_type_name,
 };
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
 use moq_ros_dds::{action_endpoint, service_endpoint};
@@ -278,21 +279,25 @@ pub enum Command {
     },
     ServiceList {
         url: RelayUrl,
+        token: Option<String>,
     },
     ServiceCall {
         url: RelayUrl,
         service: String,
         json: Option<String>,
         lease_epoch: Option<u64>,
+        token: Option<String>,
     },
     ActionList {
         url: RelayUrl,
+        token: Option<String>,
     },
     ActionSendGoal {
         url: RelayUrl,
         action: String,
         json: String,
         lease_epoch: Option<u64>,
+        token: Option<String>,
     },
     Help,
     Version,
@@ -434,25 +439,34 @@ where
             let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
             match (kind.as_str(), operation.as_str()) {
                 ("service", "list") => {
-                    if args.next().is_some() {
-                        return Err(CliError::UnknownArgument(
-                            "extra arguments after service list".into(),
-                        ));
+                    let mut token = None;
+                    while let Some(value) = args.next() {
+                        if value != "--token" {
+                            return Err(CliError::UnknownArgument(
+                                "unexpected service list option".into(),
+                            ));
+                        }
+                        token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
                     }
-                    Ok(Command::ServiceList { url })
+                    Ok(Command::ServiceList { url, token })
                 }
                 ("action", "list") => {
-                    if args.next().is_some() {
-                        return Err(CliError::UnknownArgument(
-                            "extra arguments after action list".into(),
-                        ));
+                    let mut token = None;
+                    while let Some(value) = args.next() {
+                        if value != "--token" {
+                            return Err(CliError::UnknownArgument(
+                                "unexpected action list option".into(),
+                            ));
+                        }
+                        token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
                     }
-                    Ok(Command::ActionList { url })
+                    Ok(Command::ActionList { url, token })
                 }
                 ("service", "call") => {
                     let service = args.next().ok_or(CliError::MissingValue("<srv>"))?;
                     let mut json = None;
                     let mut lease_epoch = None;
+                    let mut token = None;
                     while let Some(value) = args.next() {
                         if value == "--lease-epoch" {
                             lease_epoch = Some(
@@ -463,7 +477,9 @@ where
                                         CliError::UnknownArgument("invalid --lease-epoch".into())
                                     })?,
                             );
-                        } else if json.is_none() {
+                        } else if value == "--token" {
+                            token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                        } else if json.is_none() && !value.starts_with("--") {
                             json = Some(value);
                         } else {
                             return Err(CliError::UnknownArgument(value));
@@ -474,13 +490,19 @@ where
                         service,
                         json,
                         lease_epoch,
+                        token,
                     })
                 }
                 ("action", "send_goal") => {
                     let action = args.next().ok_or(CliError::MissingValue("<act>"))?;
                     let json = args.next().ok_or(CliError::MissingValue("<json>"))?;
                     let mut lease_epoch = None;
+                    let mut token = None;
                     while let Some(value) = args.next() {
+                        if value == "--token" {
+                            token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                            continue;
+                        }
                         if value != "--lease-epoch" {
                             return Err(CliError::UnknownArgument(value));
                         }
@@ -498,6 +520,7 @@ where
                         action,
                         json,
                         lease_epoch,
+                        token,
                     })
                 }
                 _ => Err(CliError::UnknownArgument(format!(
@@ -564,12 +587,15 @@ pub fn execute(command: Command) -> Result<String, CliError> {
                 config_file.is_some()
             ))
         }
-        Command::ServiceList { url } => Ok(format!("moq-ros service list {}", url.redacted())),
+        Command::ServiceList { url, token: _ } => {
+            Ok(format!("moq-ros service list {}", url.redacted()))
+        }
         Command::ServiceCall {
             url,
             service,
             json,
             lease_epoch,
+            token: _,
         } => {
             if service.is_empty() || service.len() > 4096 || service.contains("..") {
                 return Err(CliError::Session("invalid service name".into()));
@@ -585,12 +611,15 @@ pub fn execute(command: Command) -> Result<String, CliError> {
                 json.unwrap_or_else(|| "{}".into())
             ))
         }
-        Command::ActionList { url } => Ok(format!("moq-ros action list {}", url.redacted())),
+        Command::ActionList { url, token: _ } => {
+            Ok(format!("moq-ros action list {}", url.redacted()))
+        }
         Command::ActionSendGoal {
             url,
             action,
             json,
             lease_epoch,
+            token: _,
         } => {
             if action.is_empty() || action.len() > 4096 || action.contains("..") {
                 return Err(CliError::Session("invalid action name".into()));
@@ -914,54 +943,39 @@ fn merge_discovered_rpc_catalog(
         .collect::<BTreeSet<_>>();
     let discovered = rtps.discovered_topics();
     for topic in discovered {
-        let Some(ros_type) = ros_type_name(topic.type_name()) else {
-            continue;
-        };
-        let Some(schema) = schemas.get(&ros_type) else {
-            continue;
-        };
-        if let Some(endpoint) = service_endpoint(topic.topic_name(), &ros_type, &schema.type_hash)
-            && service_names.insert(endpoint.name.clone())
-        {
-            let base = endpoint.name.trim_start_matches('/');
-            let (package, name) = base.split_once('/').unwrap_or((base, base));
-            let request_hash = schemas
-                .get(&format!("{package}/msg/{name}_Request"))
-                .map(|v| v.type_hash.clone())
-                .unwrap_or(schema.type_hash.clone());
-            let response_hash = schemas
-                .get(&format!("{package}/msg/{name}_Response"))
-                .map(|v| v.type_hash.clone())
-                .unwrap_or(schema.type_hash.clone());
-            services.push(moq_ros_dds::CatalogService {
-                name: endpoint.name.clone(),
-                request_type: format!("{package}/msg/{name}_Request"),
-                response_type: format!("{package}/msg/{name}_Response"),
-                request_hash,
-                response_hash,
-                track: String::new(),
-            });
-        }
-        if let Some(endpoint) = action_endpoint(topic.topic_name(), &ros_type, &schema.type_hash)
+        if let Some(endpoint) = action_endpoint(topic.topic_name(), topic.type_name(), "")
+            && let Some(action_type) = ros_action_type_name(topic.type_name())
             && action_names.insert(endpoint.name.clone())
         {
-            let base = endpoint.name.trim_start_matches('/');
-            let (package, name) = base.split_once('/').unwrap_or((base, base));
-            let hash = |suffix: &str| {
-                schemas
-                    .get(&format!("{package}/msg/{name}_{suffix}"))
-                    .map(|v| v.type_hash.clone())
-                    .unwrap_or(schema.type_hash.clone())
+            let action_name = action_type.replace("/action/", "/");
+            let Some(action) = schemas
+                .actions()
+                .into_iter()
+                .find(|value| value.name == action_name)
+            else {
+                continue;
             };
             actions.push(moq_ros_dds::CatalogAction {
-                name: endpoint.name.clone(),
-                goal_type: format!("{package}/msg/{name}_Goal"),
-                result_type: format!("{package}/msg/{name}_Result"),
-                feedback_type: format!("{package}/msg/{name}_Feedback"),
-                goal_hash: hash("Goal"),
-                result_hash: hash("Result"),
-                feedback_hash: hash("Feedback"),
-                track: String::new(),
+                name: endpoint.name,
+                ..action
+            });
+            continue;
+        }
+        if let Some(endpoint) = service_endpoint(topic.topic_name(), topic.type_name(), "")
+            && let Some(service_type) = ros_service_type_name(topic.type_name())
+            && service_names.insert(endpoint.name.clone())
+        {
+            let service_name = service_type.replace("/srv/", "/");
+            let Some(service) = schemas
+                .services()
+                .into_iter()
+                .find(|value| value.name == service_name)
+            else {
+                continue;
+            };
+            services.push(moq_ros_dds::CatalogService {
+                name: endpoint.name,
+                ..service
             });
         }
     }
@@ -1485,8 +1499,8 @@ async fn run_up(
         .map_err(session_error)?;
     let mut live_topics = BTreeMap::<String, LiveTopic>::new();
     let mut catalog_topics = Vec::<CatalogTopic>::new();
-    let mut catalog_services = schemas.services();
-    let mut catalog_actions = schemas.actions();
+    let mut catalog_services = Vec::<moq_ros_dds::CatalogService>::new();
+    let mut catalog_actions = Vec::<moq_ros_dds::CatalogAction>::new();
     let mut qos_profiles = BTreeSet::<String>::new();
     let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
     let mut lease_producer = moq_json::snapshot::Producer::new(lease_track, Default::default());
@@ -1621,9 +1635,9 @@ async fn run_up(
                     })?;
                     if config_file
                         .as_ref()
-                        .is_none_or(|file| !file.allows_publish(&target.topic))
+                        .is_some_and(|file| !file.allows_topic(&target.topic))
                     {
-                        return Err(CliError::Session("TOPIC_NOT_PUBLISHABLE".into()));
+                        return Err(CliError::Session("topic is excluded by policy".into()));
                     }
                     let Some(schema) = schemas.get(&target.type_name) else {
                         return Err(CliError::Session(format!(
@@ -1832,15 +1846,15 @@ async fn run_up(
                 },
             );
         }
+        let service_count = catalog_services.len();
+        let action_count = catalog_actions.len();
+        merge_discovered_rpc_catalog(&rtps, &schemas, &mut catalog_services, &mut catalog_actions);
+        catalog_dirty |=
+            service_count != catalog_services.len() || action_count != catalog_actions.len();
         if catalog_dirty {
-            let catalog_types = schemas
+            let mut catalog_types = schemas
                 .catalog_types_for(catalog_topics.iter().map(|topic| topic.type_name.as_str()))?;
-            merge_discovered_rpc_catalog(
-                &rtps,
-                &schemas,
-                &mut catalog_services,
-                &mut catalog_actions,
-            );
+            catalog_types.extend(schemas.catalog_rpc_types()?);
             let catalog_document = catalog_value(
                 &catalog_types,
                 &catalog_topics,

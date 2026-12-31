@@ -7,7 +7,7 @@
 //! ROS framing.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -224,10 +224,22 @@ impl RpcFrame {
         })
     }
     pub fn status(kind: RpcKind, fence: CausalFence, status: RpcStatus) -> Self {
+        Self::status_with_hash(
+            kind,
+            "RIHS01_0000000000000000000000000000000000000000000000000000000000000000",
+            fence,
+            status,
+        )
+    }
+    pub fn status_with_hash(
+        kind: RpcKind,
+        type_hash: impl Into<String>,
+        fence: CausalFence,
+        status: RpcStatus,
+    ) -> Self {
         Self {
             kind,
-            type_hash: "RIHS01_0000000000000000000000000000000000000000000000000000000000000000"
-                .into(),
+            type_hash: type_hash.into(),
             fence,
             payload: Vec::new(),
             status: Some(status),
@@ -324,25 +336,37 @@ pub fn escape_path_component(value: &str) -> Result<String, RpcError> {
     Ok(out)
 }
 pub fn service_track_path(prefix: &str, service: &str) -> Result<String, RpcError> {
-    Ok(format!(
-        "{}/.ros/srv/{}",
-        prefix.trim_end_matches('/'),
-        escape_path_component(service.trim_start_matches('/'))?
-    ))
+    let path = moq_ros_dds::ros_bridge::service_path(
+        prefix.trim_end_matches('/').as_bytes(),
+        service.as_bytes(),
+    );
+    if path.is_empty() {
+        Err(RpcError::InvalidPath)
+    } else {
+        Ok(path)
+    }
 }
 pub fn action_track_path(prefix: &str, action: &str) -> Result<String, RpcError> {
-    Ok(format!(
-        "{}/.ros/act/{}",
-        prefix.trim_end_matches('/'),
-        escape_path_component(action.trim_start_matches('/'))?
-    ))
+    let path = moq_ros_dds::ros_bridge::action_path(
+        prefix.trim_end_matches('/').as_bytes(),
+        action.as_bytes(),
+    );
+    if path.is_empty() {
+        Err(RpcError::InvalidPath)
+    } else {
+        Ok(path)
+    }
 }
 pub fn publish_track_path(prefix: &str, topic: &str) -> Result<String, RpcError> {
-    Ok(format!(
-        "{}/.ros/pub/{}",
-        prefix.trim_end_matches('/'),
-        escape_path_component(topic.trim_start_matches('/'))?
-    ))
+    let path = moq_ros_dds::ros_bridge::publish_path(
+        prefix.trim_end_matches('/').as_bytes(),
+        topic.as_bytes(),
+    );
+    if path.is_empty() {
+        Err(RpcError::InvalidPath)
+    } else {
+        Ok(path)
+    }
 }
 pub fn server_namespace(path: &str) -> Result<String, RpcError> {
     if path.is_empty() || path.len() > MAX_RPC_PATH_BYTES || !path.starts_with('/') {
@@ -360,7 +384,7 @@ pub fn client_namespace(path: &str, dialer: &str) -> Result<String, RpcError> {
 #[derive(Clone, Debug, Default)]
 pub struct ReplayGuard {
     accepted: BTreeSet<(String, u64)>,
-    order: VecDeque<(String, u64)>,
+    high_water: BTreeMap<String, u64>,
 }
 impl ReplayGuard {
     pub fn accept(&mut self, identity: &str, incarnation: u64) -> Result<(), RpcError> {
@@ -373,14 +397,15 @@ impl ReplayGuard {
         {
             return Err(RpcError::Replay);
         }
-        if self.accepted.len() >= MAX_RPC_ACCEPTED_INCARNATIONS {
-            let Some(oldest) = self.order.pop_front() else {
-                return Err(RpcError::Busy);
-            };
-            self.accepted.remove(&oldest);
+        if !self.high_water.contains_key(identity)
+            && self.high_water.len() >= MAX_RPC_ACCEPTED_INCARNATIONS
+        {
+            return Err(RpcError::Busy);
         }
-        self.accepted.insert(key.clone());
-        self.order.push_back(key);
+        if let Some(previous) = self.high_water.insert(identity.to_owned(), incarnation) {
+            self.accepted.remove(&(identity.to_owned(), previous));
+        }
+        self.accepted.insert(key);
         Ok(())
     }
     pub fn len(&self) -> usize {
@@ -467,13 +492,54 @@ pub struct FenceGate {
 #[derive(Clone, Debug)]
 struct GateState {
     snapshot: LeaseSnapshot,
-    active_actions: BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>,
+    active_actions: BTreeMap<u64, (String, Arc<std::sync::atomic::AtomicBool>)>,
     next_action: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FenceRejection {
     pub code: RpcStatusCode,
     pub lease: LeaseSnapshot,
+}
+fn fence_check(
+    snapshot: &LeaseSnapshot,
+    dialer: &str,
+    fence: Option<&CausalFence>,
+) -> Result<(), FenceRejection> {
+    let Some(fence) = fence else {
+        return Err(FenceRejection {
+            code: RpcStatusCode::MissingFence,
+            lease: snapshot.clone(),
+        });
+    };
+    if snapshot.estop {
+        return Err(FenceRejection {
+            code: RpcStatusCode::EstopActive,
+            lease: snapshot.clone(),
+        });
+    }
+    if snapshot
+        .owner
+        .as_deref()
+        .is_some_and(|owner| owner != dialer)
+    {
+        return Err(FenceRejection {
+            code: RpcStatusCode::LeaseHeld,
+            lease: snapshot.clone(),
+        });
+    }
+    if snapshot.broadcast_identity != fence.expected_broadcast_identity {
+        return Err(FenceRejection {
+            code: RpcStatusCode::RobotRestarted,
+            lease: snapshot.clone(),
+        });
+    }
+    if snapshot.lease_epoch != fence.expected_lease_epoch {
+        return Err(FenceRejection {
+            code: RpcStatusCode::StaleFence,
+            lease: snapshot.clone(),
+        });
+    }
+    Ok(())
 }
 impl FenceGate {
     pub fn new(snapshot: LeaseSnapshot) -> Self {
@@ -492,51 +558,44 @@ impl FenceGate {
         let mut state = self.state.lock().expect("fence gate lock");
         let takeover = state.snapshot.owner != snapshot.owner && snapshot.owner.is_some();
         let estop_latched = !state.snapshot.estop && snapshot.estop;
-        state.snapshot = snapshot;
-        if takeover || estop_latched {
-            for cancelled in state.active_actions.values() {
+        state.snapshot = snapshot.clone();
+        if estop_latched {
+            for (_, cancelled) in state.active_actions.values() {
                 cancelled.store(true, std::sync::atomic::Ordering::Release);
+            }
+        } else if takeover {
+            for (owner, cancelled) in state.active_actions.values() {
+                if snapshot.owner.as_deref() != Some(owner) {
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                }
             }
         }
     }
     pub fn check(&self, dialer: &str, fence: Option<&CausalFence>) -> Result<(), FenceRejection> {
         let state = self.state.lock().expect("fence gate lock");
+        fence_check(&state.snapshot, dialer, fence)
+    }
+    pub fn check_and_register_action(
+        &self,
+        dialer: &str,
+        fence: Option<&CausalFence>,
+    ) -> Result<(u64, Arc<std::sync::atomic::AtomicBool>), FenceRejection> {
+        let mut state = self.state.lock().expect("fence gate lock");
         let snapshot = state.snapshot.clone();
-        let Some(fence) = fence else {
+        fence_check(&snapshot, dialer, fence)?;
+        if state.active_actions.len() >= MAX_RPC_ACCEPTED_INCARNATIONS {
             return Err(FenceRejection {
-                code: RpcStatusCode::MissingFence,
-                lease: snapshot,
-            });
-        };
-        if snapshot.broadcast_identity != fence.expected_broadcast_identity {
-            return Err(FenceRejection {
-                code: RpcStatusCode::RobotRestarted,
+                code: RpcStatusCode::Timeout,
                 lease: snapshot,
             });
         }
-        if snapshot.lease_epoch != fence.expected_lease_epoch {
-            return Err(FenceRejection {
-                code: RpcStatusCode::StaleFence,
-                lease: snapshot,
-            });
-        }
-        if snapshot.estop {
-            return Err(FenceRejection {
-                code: RpcStatusCode::EstopActive,
-                lease: snapshot,
-            });
-        }
-        if snapshot
-            .owner
-            .as_deref()
-            .is_some_and(|owner| owner != dialer)
-        {
-            return Err(FenceRejection {
-                code: RpcStatusCode::LeaseHeld,
-                lease: snapshot,
-            });
-        }
-        Ok(())
+        let id = state.next_action;
+        state.next_action = state.next_action.saturating_add(1);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state
+            .active_actions
+            .insert(id, (dialer.to_owned(), cancelled.clone()));
+        Ok((id, cancelled))
     }
     pub fn register_action(&self) -> Result<(u64, Arc<std::sync::atomic::AtomicBool>), RpcError> {
         let mut state = self.state.lock().map_err(|_| RpcError::Closed)?;
@@ -546,7 +605,9 @@ impl FenceGate {
         let id = state.next_action;
         state.next_action = state.next_action.saturating_add(1);
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        state.active_actions.insert(id, cancelled.clone());
+        state
+            .active_actions
+            .insert(id, (String::new(), cancelled.clone()));
         Ok((id, cancelled))
     }
     pub fn finish_action(&self, id: u64) {
@@ -641,12 +702,21 @@ impl RpcSession {
             ));
         }
         self.state = RpcSessionState::Closed;
-        let kind = if self.mode == RpcSessionMode::Publish {
-            RpcKind::Status
+        if self.mode == RpcSessionMode::Publish {
+            Ok(RpcFrame::status_with_hash(
+                RpcKind::Status,
+                self.type_hash.clone(),
+                self.fence.clone(),
+                RpcStatus::ok(),
+            ))
         } else {
-            RpcKind::ServiceResponse
-        };
-        RpcFrame::new(kind, self.type_hash.clone(), self.fence.clone(), payload)
+            RpcFrame::new(
+                RpcKind::ServiceResponse,
+                self.type_hash.clone(),
+                self.fence.clone(),
+                payload,
+            )
+        }
     }
     pub fn accepted(&mut self) -> Result<RpcFrame, RpcError> {
         if self.mode != RpcSessionMode::Action || self.state != RpcSessionState::ActionAccepted {
@@ -691,8 +761,9 @@ impl RpcSession {
             return Err(RpcError::InvalidFrame("action is not in flight"));
         }
         self.state = RpcSessionState::Closed;
-        Ok(RpcFrame::status(
+        Ok(RpcFrame::status_with_hash(
             RpcKind::ActionCancel,
+            self.type_hash.clone(),
             self.fence.clone(),
             RpcStatus::error(RpcStatusCode::Cancelled, "client cancelled", None),
         ))
@@ -823,8 +894,8 @@ mod tests {
     #[test]
     fn paths_escape_peer_names() {
         assert_eq!(
-            service_track_path("/robot", "/foo/bar").unwrap(),
-            "/robot/.ros/srv/foo%2Fbar"
+            service_track_path("", "/foo/bar").unwrap(),
+            ".ros/srv/%2Ffoo%2Fbar"
         );
     }
 }

@@ -61,7 +61,18 @@ pub fn service_endpoint(topic: &str, type_name: &str, type_hash: &str) -> Option
 
 pub fn action_endpoint(topic: &str, type_name: &str, type_hash: &str) -> Option<ActionEndpoint> {
     let topic = topic.strip_prefix("rt/").unwrap_or(topic);
-    let (name, operation) = topic.rsplit_once("/_action/")?;
+    let topic = topic
+        .strip_prefix("rq/")
+        .or_else(|| topic.strip_prefix("rr/"))
+        .unwrap_or(topic);
+    let (name, operation) = topic.split_once("/_action/")?;
+    let operation = if matches!(operation, "feedback" | "status") {
+        operation
+    } else {
+        operation
+            .strip_suffix("Request")
+            .or_else(|| operation.strip_suffix("Reply"))?
+    };
     if name.is_empty() || name.contains("..") {
         return None;
     }
@@ -197,13 +208,13 @@ mod tests {
         assert_eq!(service.name, "/demoReset");
         assert_eq!(service.kind, ServiceEndpointKind::Request);
         let action = action_endpoint(
-            "rt/turtle1/rotate_absolute/_action/feedback",
+            "rt/rq/turtle1/rotate_absolute/_action/send_goalRequest",
             "demo/action/Rotate_Feedback",
             "hash",
         )
         .unwrap();
         assert_eq!(action.name, "/turtle1/rotate_absolute");
-        assert_eq!(action.kind, ActionEndpointKind::Feedback);
+        assert_eq!(action.kind, ActionEndpointKind::SendGoal);
         assert!(action_endpoint("rt/foo/_action/unknown", "demo/action/Foo", "hash").is_none());
     }
 }

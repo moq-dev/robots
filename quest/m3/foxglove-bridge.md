@@ -34,4 +34,5 @@ Implementation guidance:
 
 ## Related
 
+- [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - provides `RpcTransport` backing Foxglove `callService`
 - [On-robot flight recorder and lossless MCAP export (moq-archive)](/quest/m3/flight-recorder-and-mcap.md) - handles offline `.mcap` export and `moq-ros replay` timelines

@@ -278,7 +278,9 @@ pub fn ros_action_type_name(dds_name: &str) -> Option<String> {
     let type_name = type_name.strip_suffix('_')?;
     let type_name = type_name
         .strip_suffix("_SendGoal_Request")
+        .or_else(|| type_name.strip_suffix("_SendGoal_Response"))
         .or_else(|| type_name.strip_suffix("_GetResult_Request"))
+        .or_else(|| type_name.strip_suffix("_GetResult_Response"))
         .or_else(|| type_name.strip_suffix("_CancelGoal_Request"))
         .or_else(|| type_name.strip_suffix("_FeedbackMessage"))
         .or_else(|| type_name.strip_suffix("_Goal"))

@@ -42,7 +42,7 @@ pub struct CatalogTopic {
     pub qos_profile: String,
     /// Whether the robot accepts acknowledged fenced writes on `.ros/pub`.
     /// Read-only topic entries remain the default when this field is absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub publishable: bool,
 }
 
@@ -54,8 +54,6 @@ pub struct CatalogService {
     pub response_type: String,
     pub request_hash: String,
     pub response_hash: String,
-    #[serde(default)]
-    pub track: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -68,8 +66,6 @@ pub struct CatalogAction {
     pub goal_hash: String,
     pub result_hash: String,
     pub feedback_hash: String,
-    #[serde(default)]
-    pub track: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -248,6 +244,10 @@ fn validate_text(value: &str) -> Result<(), CatalogError> {
     } else {
         Ok(())
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_name(value: &str) -> Result<(), CatalogError> {
