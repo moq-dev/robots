@@ -17,7 +17,10 @@ fn paths_are_bounded_and_fail_closed() {
     assert_eq!(track_path(b"/bad", b"/scan"), "");
     assert_eq!(service_path(b"", b"/srv"), ".ros/srv/%2Fsrv");
     assert_eq!(camera_path(b"", b"front"), "cam/front.hang");
-    assert_eq!(command_path(b"", 7, b"operator"), ".ros/cmd/rank-7/operator");
+    assert_eq!(
+        command_path(b"", 7, b"operator"),
+        ".ros/cmd/rank-7/operator"
+    );
     assert_eq!(unranked_command_path(b"", b"operator"), ".ros/cmd/operator");
     assert_eq!(unranked_command_path(b"fleet/bot-42", b"rank-255"), "");
     assert_eq!(parse_command_path(b"rank-7/operator").rank, 7);
