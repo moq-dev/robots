@@ -452,4 +452,29 @@ mod tests {
         assert!(relay.publish_frame(frame).unwrap());
         assert!(subscription.poll().unwrap().is_some());
     }
+
+    #[test]
+    fn subscription_recovers_after_track_eviction() {
+        let relay = relay();
+        let mut subscription = relay.subscribe("/scan").unwrap();
+        for sequence in 0..(MAX_FRAMES_PER_TOPIC + 2) {
+            assert!(
+                relay
+                    .publish_frame(TopicFrame {
+                        group_id: 1,
+                        frame_id: sequence as u64,
+                        topic: "/scan".into(),
+                        type_hash: "a".repeat(64),
+                        writer_gid: 1,
+                        sequence: sequence as u64,
+                        payload: vec![sequence as u8],
+                        reliable: false,
+                        source_bridge: 1,
+                    })
+                    .unwrap()
+            );
+        }
+        assert_eq!(subscription.poll().unwrap().unwrap().payload, vec![2]);
+        assert!(subscription.poll().unwrap().is_some());
+    }
 }

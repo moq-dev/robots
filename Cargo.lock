@@ -1554,6 +1554,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "moq-json"
+version = "0.22.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f2ddd51398f6a932b09b13923e1b73bc90fc5fc4d8b73ed043f0a1c7d61a070"
+dependencies = [
+ "bytes",
+ "kio",
+ "moq-net",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.28",
+ "tracing",
+]
+
+[[package]]
 name = "moq-net"
 version = "0.22.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1580,11 +1596,12 @@ dependencies = [
 name = "moq-ros"
 version = "0.1.0"
 dependencies = [
- "bytes",
+ "moq-json",
  "moq-net",
  "moq-ros-dds",
  "moq-tokio",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "url",
@@ -2519,6 +2536,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

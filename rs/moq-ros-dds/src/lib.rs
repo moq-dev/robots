@@ -22,7 +22,7 @@ pub use bridge::{
 };
 pub use dds::{
     DdsConfig, DdsError, DdsParticipant, DdsQos, DdsReader, DdsSample, DdsTopic, DdsWriter,
-    Durability, Reliability,
+    Durability, Reliability, open_rtps_participant,
 };
 pub use discovery::{
     DiscoveryMonitor, DiscoveryObservation, EndpointLocator, FASTDDS_UDP_HINT, FastDdsDiagnostic,

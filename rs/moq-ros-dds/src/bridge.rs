@@ -22,7 +22,7 @@ pub struct BridgeConfig {
 impl Default for BridgeConfig {
     fn default() -> Self {
         Self {
-            prefix: "ros".into(),
+            prefix: "/".into(),
             lease_ttl_ms: 5000,
             max_latched_bytes: 64 * 1024 * 1024,
             authorized_operators: BTreeMap::new(),
@@ -288,6 +288,20 @@ impl fmt::Debug for LocalMirror {
 }
 
 impl JoinBridge {
+    fn local_topic_name(&self, remote: &str) -> Result<String, BridgeError> {
+        if !self.config.prefix.starts_with('/') || self.config.prefix.contains("..") {
+            return Err(BridgeError::InvalidCommand);
+        }
+        if self.config.prefix == "/" {
+            return Ok(remote.to_owned());
+        }
+        Ok(format!(
+            "{}/{}",
+            self.config.prefix.trim_end_matches('/'),
+            remote.trim_start_matches('/')
+        ))
+    }
+
     pub fn new(
         participant: DdsParticipant,
         relay: MockRelay,
@@ -306,8 +320,9 @@ impl JoinBridge {
     pub fn import_catalog(&mut self) -> Result<usize, BridgeError> {
         let entries = self.relay.catalog()?;
         for entry in &entries {
+            let local_name = self.local_topic_name(&entry.topic)?;
             let topic = DdsTopic::new(
-                entry.topic.clone(),
+                local_name,
                 entry.type_name.clone(),
                 entry.type_hash.clone(),
                 DdsQos {
@@ -318,7 +333,7 @@ impl JoinBridge {
             )?;
             self.participant.declare_topic(topic.clone())?;
             self.topics.insert(
-                topic.name.clone(),
+                entry.topic.clone(),
                 BridgeTopic {
                     topic,
                     class: TopicClass::Other,
@@ -351,7 +366,9 @@ impl JoinBridge {
     }
 
     pub fn local_reader_count(&self, topic: &str) -> usize {
-        self.participant.reader_count(topic)
+        self.local_topic_name(topic)
+            .map(|name| self.participant.reader_count(&name))
+            .unwrap_or(0)
     }
 }
 
@@ -369,12 +386,15 @@ impl LocalMirror {
         let payload = frame.payload;
         let _local_sample = self.writer.publish(payload.clone())?;
         Ok(Some(DdsSample {
-            topic: frame.topic,
+            topic: self.writer_topic().to_owned(),
             writer_gid: frame.writer_gid,
             sequence: frame.sequence,
             type_hash: frame.type_hash,
             payload,
         }))
+    }
+    fn writer_topic(&self) -> &str {
+        self._local_reader.topic()
     }
     pub fn close(&mut self) {
         self.subscription.close();

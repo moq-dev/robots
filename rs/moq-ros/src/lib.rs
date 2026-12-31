@@ -1,6 +1,5 @@
 //! Command-line surface for the zero-config ROS bridge.
 
-use bytes::Bytes;
 use moq_ros_dds::{DdsConfig, SchemaCatalog};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -329,25 +328,29 @@ pub async fn run(command: Command) -> Result<(), CliError> {
         }
         Command::Up { url, token, config } => {
             let (dds, schemas, config_loaded) = load_runtime(config)?;
+            let _rtps = moq_ros_dds::open_rtps_participant(&dds)?;
             let origin = moq_tokio::origin::spawn();
             let route = origin
                 .route("ros", moq_net::origin::RouteOptions::default())
                 .map_err(session_error)?;
-            let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
-            let mut catalog = route
+            let info = moq_net::track::Info::default()
+                .with_timescale(moq_net::Timescale::MILLI)
+                .with_compression(moq_net::track::Compression::Deflate);
+            let track = route
                 .broadcast()
                 .create_track("catalog", info)
                 .ok_or_else(|| CliError::Session("catalog track already exists".into()))?;
             let timestamp = now_millis()?;
-            let catalog_payload = format!(
-                "{{\"domain_id\":{},\"schemas\":{},\"config\":{}}}",
-                dds.domain_id, schemas, config_loaded
-            );
+            let mut catalog = moq_json::snapshot::Producer::new(track, Default::default());
             catalog
-                .write_frame(moq_net::frame::Frame::new(
+                .update(
+                    &serde_json::json!({
+                        "domain_id": dds.domain_id,
+                        "schemas": schemas,
+                        "config": config_loaded,
+                    }),
                     timestamp,
-                    Bytes::from(catalog_payload),
-                ))
+                )
                 .map_err(session_error)?;
             let mut client = moq_tokio::connect::Config::default()
                 .init(Default::default())
@@ -375,6 +378,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             config,
         } => {
             let (dds, schemas, _config_loaded) = load_runtime(config)?;
+            let _rtps = moq_ros_dds::open_rtps_participant(&dds)?;
             let origin = moq_tokio::origin::spawn();
             let client = moq_tokio::connect::Config::default()
                 .init(Default::default())

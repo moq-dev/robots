@@ -94,6 +94,7 @@ pub enum DdsError {
     QueueFull,
     Closed,
     Poisoned,
+    Runtime(String),
 }
 
 impl fmt::Display for DdsError {
@@ -105,11 +106,23 @@ impl fmt::Display for DdsError {
             Self::QueueFull => f.write_str("DDS reader queue is full"),
             Self::Closed => f.write_str("DDS endpoint is closed"),
             Self::Poisoned => f.write_str("DDS domain lock is poisoned"),
+            Self::Runtime(error) => write!(f, "RTPS participant failed to start: {error}"),
         }
     }
 }
 
 impl std::error::Error for DdsError {}
+
+/// Start the published RustDDS participant used by the CLI session. The
+/// bounded reducer in this module remains the deterministic raw-sample edge
+/// used by tests, while this participant owns SPDP/SEDP and RTPS sockets.
+pub fn open_rtps_participant(config: &DdsConfig) -> Result<rustdds::DomainParticipant, DdsError> {
+    rustdds::DomainParticipant::new(
+        u16::try_from(config.domain_id)
+            .map_err(|_| DdsError::InvalidEnvironment("ROS_DOMAIN_ID"))?,
+    )
+    .map_err(|error| DdsError::Runtime(error.to_string()))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DdsTopic {

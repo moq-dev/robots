@@ -52,6 +52,35 @@ fn volatile_topics_are_lazy_and_detach_immediately() {
 }
 
 #[test]
+fn join_prefix_names_local_demand_without_changing_remote_track() {
+    let relay = MockRelay::new();
+    let mut up = UpBridge::new(
+        DdsParticipant::new(DdsConfig::default()),
+        relay.clone(),
+        BridgeConfig::default(),
+        11,
+    );
+    up.register_topic(topic("/scan", Durability::Volatile), TopicClass::Other)
+        .unwrap();
+    let mut join = JoinBridge::new(
+        DdsParticipant::new(DdsConfig::default()),
+        relay,
+        BridgeConfig {
+            prefix: "/bot42".into(),
+            ..BridgeConfig::default()
+        },
+        22,
+    );
+    join.import_catalog().unwrap();
+    let mut mirror = join.attach_local_reader("/scan").unwrap();
+    assert_eq!(join.local_reader_count("/scan"), 1);
+    let mut writer = up.create_writer("/scan").unwrap();
+    let sample = writer.publish(vec![9]).unwrap();
+    assert!(up.forward_sample(sample).unwrap());
+    assert_eq!(mirror.poll().unwrap().unwrap().topic, "/bot42/scan");
+}
+
+#[test]
 fn multi_megabyte_latched_group_reaches_late_joiner_from_two_writers() {
     let relay = MockRelay::new();
     let participant = DdsParticipant::new(DdsConfig::default());
@@ -102,7 +131,8 @@ fn lease_is_reliable_when_datagrams_are_lost_and_zero_twist_is_emitted() {
         .unwrap();
     let claim =
         CommandMessage::new("robot/.ros/cmd/rank-4/operator", CommandKind::Claim, []).unwrap();
-    assert!(bridge.apply(claim, 10).unwrap().accepted);
+    relay.publish_command(claim).unwrap();
+    assert!(bridge.process_pending(10).unwrap()[0].accepted);
     let epoch = bridge.lease().lease_epoch;
     let twist = CommandMessage::new(
         "robot/.ros/cmd/rank-4/operator",
@@ -111,10 +141,12 @@ fn lease_is_reliable_when_datagrams_are_lost_and_zero_twist_is_emitted() {
     )
     .unwrap()
     .with_expected_epoch(epoch);
-    assert!(bridge.apply(twist, 11).unwrap().accepted);
+    relay.publish_command(twist).unwrap();
+    assert!(bridge.process_pending(11).unwrap()[0].accepted);
     let release =
         CommandMessage::new("robot/.ros/cmd/rank-4/operator", CommandKind::Release, []).unwrap();
-    let result = bridge.apply(release, 12).unwrap();
+    relay.publish_command(release).unwrap();
+    let result = bridge.process_pending(12).unwrap()[0].clone();
     assert!(result.emitted_zero_twist);
     assert_eq!(bridge.zero_twist_count(), 1);
     assert_eq!(zero_twist_payload().len(), 52);
