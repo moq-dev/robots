@@ -21,6 +21,8 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+mod cli;
+
 pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
 
 Usage: moq-ros [command]
@@ -237,7 +239,7 @@ fn validate_qos_override(
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Up {
         url: RelayUrl,
@@ -251,6 +253,7 @@ pub enum Command {
         config: Option<PathBuf>,
         msg_paths: Vec<PathBuf>,
     },
+    Remote(cli::Command),
     Help,
     Version,
 }
@@ -316,6 +319,9 @@ where
     let Some(command) = args.next() else {
         return Ok(Command::Help);
     };
+    if command == "topic" || command == "graph" {
+        return cli::parse(std::iter::once(command).chain(args)).map(Command::Remote);
+    }
     if command == "--help" {
         return Ok(Command::Help);
     }
@@ -392,6 +398,9 @@ where
 pub fn execute(command: Command) -> Result<String, CliError> {
     match command {
         Command::Help => Ok(HELP.to_owned()),
+        Command::Remote(_) => Err(CliError::Session(
+            "remote command requires an async session".into(),
+        )),
         Command::Version => Ok(format!("moq-ros {}", env!("CARGO_PKG_VERSION"))),
         Command::Up {
             url,
@@ -1123,14 +1132,22 @@ async fn consume_cmd_vel_track(
     trusted_path: String,
 ) {
     let mut last_timestamp = None;
+    let mut next_datagram_lookup = Instant::now();
     loop {
         if broadcast.is_closed() {
             return;
         }
+        if Instant::now() < next_datagram_lookup {
+            tokio::time::sleep(next_datagram_lookup.saturating_duration_since(Instant::now()))
+                .await;
+        }
         let Ok(mut datagrams) = broadcast.datagrams("cmd_vel") else {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            // Non-motion command broadcasts intentionally have no cmd_vel track.
+            // Avoid a tight NotFound loop while still revisiting the lazy handle.
+            next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
             continue;
         };
+        next_datagram_lookup = Instant::now();
         loop {
             let datagram = match datagrams.recv().await {
                 Ok(Some(datagram)) => datagram,
@@ -1895,6 +1912,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             }
             Ok(())
         }
+        Command::Remote(command) => cli::run(command).await,
     }
 }
 

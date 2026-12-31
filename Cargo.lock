@@ -1601,6 +1601,7 @@ dependencies = [
  "moq-json",
  "moq-net",
  "moq-ros-dds",
+ "moq-ros-rattle",
  "moq-tokio",
  "rustdds",
  "serde",
