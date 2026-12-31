@@ -560,12 +560,6 @@ struct CommandWire {
     payload: Vec<u8>,
 }
 
-#[derive(Debug, Deserialize)]
-struct BridgeOriginWire {
-    topic: String,
-    writer_guid: Vec<u8>,
-}
-
 fn command_kind(value: &str) -> Option<CommandKind> {
     match value {
         "claim" => Some(CommandKind::Claim),
@@ -599,14 +593,11 @@ fn writer_guid_bytes(guid: rustdds::GUID) -> Vec<u8> {
     guid.to_bytes().to_vec()
 }
 
-fn is_bridge_marker(value: &[u8]) -> Option<(String, rustdds::GUID)> {
-    let marker: BridgeOriginWire = serde_json::from_slice(value).ok()?;
-    if marker.topic.len() > 4096 || marker.writer_guid.len() != 16 {
-        return None;
-    }
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&marker.writer_guid);
-    Some((marker.topic, rustdds::GUID::from_bytes(bytes)))
+fn is_bridge_marker(value: &[u8]) -> Option<rustdds::GUID> {
+    let bytes = value.get(..16)?;
+    let mut guid = [0u8; 16];
+    guid.copy_from_slice(bytes);
+    Some(rustdds::GUID::from_bytes(guid))
 }
 
 fn publish_lease_snapshot(
@@ -731,11 +722,7 @@ async fn forward_remote_topic(
         let writer = publisher
             .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos.clone()))
             .map_err(session_error)?;
-        let marker_value = serde_json::to_vec(&serde_json::json!({
-            "topic": dds_name.clone(),
-            "writer_guid": writer_guid_bytes(writer.guid()),
-        }))
-        .map_err(session_error)?;
+        let marker_value = writer_guid_bytes(writer.guid());
         marker
             .lock()
             .await
@@ -949,7 +936,7 @@ async fn run_up(
             command_paths.remove(&path);
         }
         while let Some(sample) = marker_reader.take_next_sample().map_err(session_error)? {
-            if let Some((_, writer)) = is_bridge_marker(&sample.into_value()) {
+            if let Some(writer) = is_bridge_marker(&sample.into_value()) {
                 ignored_bridge_writers.insert(writer);
             }
         }
