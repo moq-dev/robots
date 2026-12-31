@@ -65,7 +65,8 @@ fn json_type(ty: &crate::ast::FieldType) -> &'static str {
     match ty.name.as_str() {
         "bool" => "boolean",
         "float32" | "float64" => "number",
-        "int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "int64" | "uint64" | "byte" | "char" => "integer",
+        "int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "byte" | "char" => "integer",
+        "int64" | "uint64" => "string",
         "string" | "wstring" => "string",
         _ => "object",
     }

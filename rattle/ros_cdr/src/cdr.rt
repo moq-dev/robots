@@ -8,6 +8,8 @@ use core::slice::copy_chunk_at;
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SEQUENCE: usize = 1_048_576;
+pub const MAX_FLOAT_SEQUENCE: usize = 4096;
+pub const MAX_FLOAT64_SEQUENCE: usize = 256;
 pub const MAX_NESTING: usize = 64;
 pub const MAX_REFERENCES: usize = 512;
 
@@ -20,6 +22,9 @@ pub enum CdrError {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Encoding { Plain, Delimited }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinaryMode { Numbers, Base64, Metadata }
 
 #[derive(Clone, Copy)]
 struct Header { little: bool, max_align: usize, encoding: Encoding }
@@ -203,6 +208,32 @@ fn append_hex(out: &mut String, value: &[u8]) -> bool {
     true
 }
 
+fn base64_char(value: u8) -> char {
+    match value { 0 => 'A', 1 => 'B', 2 => 'C', 3 => 'D', 4 => 'E', 5 => 'F', 6 => 'G', 7 => 'H', 8 => 'I', 9 => 'J', 10 => 'K', 11 => 'L', 12 => 'M', 13 => 'N', 14 => 'O', 15 => 'P', 16 => 'Q', 17 => 'R', 18 => 'S', 19 => 'T', 20 => 'U', 21 => 'V', 22 => 'W', 23 => 'X', 24 => 'Y', 25 => 'Z', 26 => 'a', 27 => 'b', 28 => 'c', 29 => 'd', 30 => 'e', 31 => 'f', 32 => 'g', 33 => 'h', 34 => 'i', 35 => 'j', 36 => 'k', 37 => 'l', 38 => 'm', 39 => 'n', 40 => 'o', 41 => 'p', 42 => 'q', 43 => 'r', 44 => 's', 45 => 't', 46 => 'u', 47 => 'v', 48 => 'w', 49 => 'x', 50 => 'y', 51 => 'z', 52 => '0', 53 => '1', 54 => '2', 55 => '3', 56 => '4', 57 => '5', 58 => '6', 59 => '7', 60 => '8', 61 => '9', 62 => '+', _ => '/' }
+}
+
+fn append_base64(out: &mut String, value: &[u8]) -> bool {
+    let mut index = 0usize;
+    while index < value.len() {
+        let first = match value.get(index) { Some(value) => *value, None => return false };
+        let second_index = match index.checked_add(1) { Some(value) => value, None => return false };
+        let third_index = match index.checked_add(2) { Some(value) => value, None => return false };
+        let second = match value.get(second_index) { Some(value) => *value, None => 0 };
+        let third = match value.get(third_index) { Some(value) => *value, None => 0 };
+        let remaining = value.len() - index;
+        if out.try_push(base64_char(first >> 2)).is_err() || out.try_push(base64_char(((first & 3) << 4) | (second >> 4))).is_err() { return false; }
+        if remaining > 1 { if out.try_push(base64_char(((second & 15) << 2) | (third >> 6))).is_err() { return false; } } else if out.try_push('=').is_err() { return false; }
+        if remaining > 2 { if out.try_push(base64_char(third & 63)).is_err() { return false; } } else if out.try_push('=').is_err() { return false; }
+        let step = if remaining > 2 { 3 } else { remaining };
+        index = match index.checked_add(step) { Some(value) => value, None => return false };
+    }
+    true
+}
+
+fn base64_value(value: u8) -> Option<u8> {
+    Some(match value { b'A'..=b'Z' => value - b'A', b'a'..=b'z' => value - b'a' + 26, b'0'..=b'9' => value - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None })
+}
+
 fn header(bytes: &[u8]) -> Option<Header> {
     if bytes.len() < 4 { return None; }
     let kind = u16::from_be_bytes([bytes[0], bytes[1]]);
@@ -317,26 +348,36 @@ fn find_message<'a>(name: &str, root: &'a Message, references: &'a [Message]) ->
     None
 }
 
-fn append_value(ty: &FieldType, root: &Message, references: &[Message], bytes: &[u8], offset: &mut usize, header: Header, out: &mut String, depth: usize) -> bool {
+fn append_value(ty: &FieldType, root: &Message, references: &[Message], bytes: &[u8], offset: &mut usize, header: Header, out: &mut String, depth: usize, binary_mode: BinaryMode) -> bool {
     if depth >= MAX_NESTING { return false; }
     match ty.shape {
         Shape::Scalar => {
             if ty.nested_type_name.is_empty() { primitive_json(ty, bytes, offset, header, out) }
-            else { let message = match find_message(&ty.nested_type_name, root, references) { Some(v) => v, None => return false }; append_message(message, root, references, bytes, offset, header, out, depth + 1) }
+            else { let message = match find_message(&ty.nested_type_name, root, references) { Some(v) => v, None => return false }; append_message(message, root, references, bytes, offset, header, out, depth + 1, binary_mode) }
         },
         Shape::Array(_) | Shape::BoundedSequence(_) | Shape::Sequence => {
             let byte_sequence = ty.name == "uint8" || ty.name == "int8" || ty.name == "byte" || ty.name == "char";
-            let count = match ty.shape { Shape::Array(value) => value, Shape::BoundedSequence(_) | Shape::Sequence => match read_u32(bytes, offset, header) { Some(value) if (byte_sequence && value as usize <= MAX_PAYLOAD_BYTES) || (!byte_sequence && value as usize <= MAX_SEQUENCE) => value as usize, _ => return false }, Shape::Scalar => return false };
+            let float_sequence = ty.name == "float32" || ty.name == "float64";
+            let float_limit = if ty.name == "float64" { MAX_FLOAT64_SEQUENCE } else { MAX_FLOAT_SEQUENCE };
+            let count = match ty.shape { Shape::Array(value) => value, Shape::BoundedSequence(_) | Shape::Sequence => match read_u32(bytes, offset, header) { Some(value) if (byte_sequence && value as usize <= MAX_PAYLOAD_BYTES) || (!byte_sequence && (!float_sequence || value as usize <= float_limit) && value as usize <= MAX_SEQUENCE) => value as usize, _ => return false }, Shape::Scalar => return false };
             if let Shape::BoundedSequence(bound) = ty.shape { if count > bound { return false; } }
-            if (!byte_sequence && count > MAX_SEQUENCE) || (byte_sequence && count > MAX_PAYLOAD_BYTES) { return false; }
+            if (!byte_sequence && count > MAX_SEQUENCE) || (float_sequence && count > float_limit) || (byte_sequence && count > MAX_PAYLOAD_BYTES) { return false; }
+            if byte_sequence && binary_mode != BinaryMode::Numbers {
+                let start = *offset;
+                let data = match take(bytes, offset, count) { Some(value) => value, None => return false };
+                if binary_mode == BinaryMode::Base64 {
+                    if !out.try_push('"').is_ok() || !append_base64(out, data) || !out.try_push('"').is_ok() { return false; }
+                } else if !append(out, "{\"offset\":") || !append_u64(out, start as u64) || !append(out, ",\"length\":") || !append_u64(out, count as u64) || !out.try_push('}').is_ok() { return false; }
+                return true;
+            }
             if !out.try_push('[').is_ok() { return false; }
-            for index in 0..count { if index != 0 && !out.try_push(',').is_ok() { return false; } if ty.nested_type_name.is_empty() { if !primitive_json(ty, bytes, offset, header, out) { return false; } } else { let message = match find_message(&ty.nested_type_name, root, references) { Some(v) => v, None => return false }; if !append_message(message, root, references, bytes, offset, header, out, depth + 1) { return false; } } }
+            for index in 0..count { if index != 0 && !out.try_push(',').is_ok() { return false; } if ty.nested_type_name.is_empty() { if !primitive_json(ty, bytes, offset, header, out) { return false; } } else { let message = match find_message(&ty.nested_type_name, root, references) { Some(v) => v, None => return false }; if !append_message(message, root, references, bytes, offset, header, out, depth + 1, binary_mode) { return false; } } }
             out.try_push(']').is_ok()
         }
     }
 }
 
-fn append_message(message: &Message, root: &Message, references: &[Message], bytes: &[u8], offset: &mut usize, header: Header, out: &mut String, depth: usize) -> bool {
+fn append_message(message: &Message, root: &Message, references: &[Message], bytes: &[u8], offset: &mut usize, header: Header, out: &mut String, depth: usize, binary_mode: BinaryMode) -> bool {
     if depth >= MAX_NESTING || out.len() >= MAX_JSON_BYTES { return false; }
     if !out.try_push('{').is_ok() { return false; }
     if message.fields.len() == 1 && message.fields[0].name == "structure_needs_at_least_one_member" {
@@ -346,7 +387,7 @@ fn append_message(message: &Message, root: &Message, references: &[Message], byt
     for (index, field) in message.fields.iter().enumerate() {
         if index != 0 && !out.try_push(',').is_ok() { return false; }
         if !json_escape(&field.name, out) || !out.try_push(':').is_ok() { return false; }
-        if !append_value(&field.ty, root, references, bytes, offset, header, out, depth + 1) { return false; }
+        if !append_value(&field.ty, root, references, bytes, offset, header, out, depth + 1, binary_mode) { return false; }
     }
     out.try_push('}').is_ok()
 }
@@ -364,10 +405,15 @@ fn parse_references(text: &str) -> Option<Vec<Message>> {
     Some(result)
 }
 
-pub fn cdr_to_json_bytes(type_name: &str, definition: &str, bytes: &[u8], references: &[Message]) -> String {
+fn cdr_to_json_bytes_mode(type_name: &str, definition: &str, bytes: &[u8], references: &[Message], binary_mode: BinaryMode) -> String {
     if bytes.len() > MAX_PAYLOAD_BYTES { return String::new(); }
     let root = match ros_schema::ast::parse_msg(type_name, definition) { Ok(value) => value, Err(_) => return String::new() };
     let header = match header(bytes) { Some(value) => value, None => return String::new() };
+    if header.encoding == Encoding::Delimited {
+        if root.fields.len() != 1 { return String::new(); }
+        let field = match root.fields.get(0) { Some(value) => value, None => return String::new() };
+        if !field.ty.nested_type_name.is_empty() || !matches!(field.ty.shape, Shape::Scalar) { return String::new(); }
+    }
     let payload = if header.encoding == Encoding::Delimited {
         let mut length_offset = 4usize;
         let length = match read_u32(bytes, &mut length_offset, header) { Some(value) => value as usize, None => return String::new() };
@@ -377,8 +423,20 @@ pub fn cdr_to_json_bytes(type_name: &str, definition: &str, bytes: &[u8], refere
     } else { bytes };
     let mut offset = if header.encoding == Encoding::Delimited { 8 } else { 4 };
     let mut out = String::new();
-    if !append_message(&root, &root, references, payload, &mut offset, header, &mut out, 0) || out.len() > MAX_JSON_BYTES { return String::new(); }
+    if !append_message(&root, &root, references, payload, &mut offset, header, &mut out, 0, binary_mode) || out.len() > MAX_JSON_BYTES { return String::new(); }
     out
+}
+
+pub fn cdr_to_json_bytes(type_name: &str, definition: &str, bytes: &[u8], references: &[Message]) -> String {
+    cdr_to_json_bytes_mode(type_name, definition, bytes, references, BinaryMode::Numbers)
+}
+
+pub fn cdr_to_json_bytes_base64(type_name: &str, definition: &str, bytes: &[u8], references: &[Message]) -> String {
+    cdr_to_json_bytes_mode(type_name, definition, bytes, references, BinaryMode::Base64)
+}
+
+pub fn cdr_to_json_bytes_metadata(type_name: &str, definition: &str, bytes: &[u8], references: &[Message]) -> String {
+    cdr_to_json_bytes_mode(type_name, definition, bytes, references, BinaryMode::Metadata)
 }
 
 pub fn cdr_to_json(type_name: &str, definition: &str, bytes: &[u8]) -> String {
@@ -389,6 +447,18 @@ pub fn cdr_to_json(type_name: &str, definition: &str, bytes: &[u8]) -> String {
 pub fn cdr_to_json_text(type_name: &str, definition: &str, frame_hex: &str) -> String {
     let bytes = match parse_hex(frame_hex) { Some(value) => value, None => return String::new() };
     cdr_to_json(type_name, definition, &bytes)
+}
+
+pub fn cdr_to_json_base64_text(type_name: &str, definition: &str, frame_hex: &str, references_text: &str) -> String {
+    let bytes = match parse_hex(frame_hex) { Some(value) => value, None => return String::new() };
+    let references = match parse_references(references_text) { Some(value) => value, None => return String::new() };
+    cdr_to_json_bytes_base64(type_name, definition, &bytes, &references)
+}
+
+pub fn cdr_to_json_metadata_text(type_name: &str, definition: &str, frame_hex: &str, references_text: &str) -> String {
+    let bytes = match parse_hex(frame_hex) { Some(value) => value, None => return String::new() };
+    let references = match parse_references(references_text) { Some(value) => value, None => return String::new() };
+    cdr_to_json_bytes_metadata(type_name, definition, &bytes, &references)
 }
 
 pub fn cdr_to_json_with_references_text(type_name: &str, definition: &str, frame_hex: &str, references_text: &str) -> String {
@@ -441,7 +511,6 @@ fn json_field<'a>(value: &'a str, name: &str) -> Option<&'a str> {
     if offset >= bytes.len() || bytes[offset] != b'{' { return None; }
     offset = json_ws(bytes, offset + 1);
     if offset < bytes.len() && bytes[offset] == b'}' { return None; }
-    let mut found = None;
     while offset < bytes.len() {
         let previous = offset;
         offset = json_ws(bytes, offset);
@@ -454,14 +523,23 @@ fn json_field<'a>(value: &'a str, name: &str) -> Option<&'a str> {
         if offset >= bytes.len() || bytes[offset] != b':' { return None; }
         let start = json_ws(bytes, offset + 1); if start <= previous { return None; } let end = json_value_end(bytes, start)?;
         if end <= previous { return None; }
-        if matches { found = Some(value.get(start..end)?.trim()); }
+        if matches {
+            let tail = json_ws(bytes, end);
+            if tail >= bytes.len() || (bytes[tail] != b',' && bytes[tail] != b'}') { return None; }
+            if bytes[tail] == b',' {
+                let after = json_ws(bytes, tail.checked_add(1)?);
+                if after >= bytes.len() || bytes[after] == b'}' { return None; }
+            }
+            return Some(value.get(start..end)?.trim());
+        }
         if end <= offset { return None; }
-        offset = end;
+        offset = json_ws(bytes, end);
+        if offset <= previous { return None; }
         if offset < bytes.len() && bytes[offset] == b',' { offset = offset.checked_add(1)?; continue; }
         if offset < bytes.len() && bytes[offset] == b'}' { break; }
         return None;
     }
-    found
+    None
 }
 
 fn parse_unsigned(value: &str) -> Option<u64> {
@@ -539,6 +617,29 @@ fn json_string(value: &str) -> Option<String> {
     Some(out)
 }
 
+fn parse_base64(value: &str) -> Option<Vec<u8>> {
+    let text = json_string(value)?;
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_PAYLOAD_BYTES.checked_mul(2)? || bytes.len() % 4 != 0 { return None; }
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let a = base64_value(*bytes.get(offset)?)?;
+        let b = base64_value(*bytes.get(offset.checked_add(1)?)?)?;
+        let c_byte = *bytes.get(offset.checked_add(2)?)?;
+        let d_byte = *bytes.get(offset.checked_add(3)?)?;
+        let c = if c_byte == b'=' { 0 } else { base64_value(c_byte)? };
+        let d = if d_byte == b'=' { 0 } else { base64_value(d_byte)? };
+        if c_byte == b'=' && d_byte != b'=' { return None; }
+        if !append_bytes(&mut out, &[a << 2 | b >> 4]) { return None; }
+        if c_byte != b'=' && !append_bytes(&mut out, &[(b << 4) | (c >> 2)]) { return None; }
+        if d_byte != b'=' && !append_bytes(&mut out, &[(c << 6) | d]) { return None; }
+        if out.len() > MAX_PAYLOAD_BYTES { return None; }
+        offset = offset.checked_add(4)?;
+    }
+    Some(out)
+}
+
 fn write_primitive(ty: &FieldType, value: &str, out: &mut Vec<u8>, little: bool, max_align: usize) -> bool {
     let value = value.trim();
     match ty.name.as_str() {
@@ -559,15 +660,24 @@ fn write_primitive(ty: &FieldType, value: &str, out: &mut Vec<u8>, little: bool,
     }
 }
 
-fn encode_value(ty: &FieldType, root: &Message, references: &[Message], value: &str, out: &mut Vec<u8>, little: bool, max_align: usize, depth: usize) -> bool {
+fn encode_value(ty: &FieldType, root: &Message, references: &[Message], value: &str, out: &mut Vec<u8>, little: bool, max_align: usize, depth: usize, binary_mode: BinaryMode) -> bool {
     if depth >= MAX_NESTING { return false; }
     match ty.shape {
         Shape::Scalar => {
             if ty.nested_type_name.is_empty() { write_primitive(ty, value, out, little, max_align) }
-            else { let message = match find_message(&ty.nested_type_name, root, references) { Some(v) => v, None => return false }; encode_message(message, root, references, value, out, little, max_align, depth + 1) }
+            else { let message = match find_message(&ty.nested_type_name, root, references) { Some(v) => v, None => return false }; encode_message(message, root, references, value, out, little, max_align, depth + 1, binary_mode) }
         },
         Shape::Array(_) | Shape::BoundedSequence(_) | Shape::Sequence => {
-            let raw = value.trim(); let bytes = raw.as_bytes(); if bytes.len() < 2 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' { return false; }
+            let raw = value.trim();
+            let byte_sequence = ty.name == "uint8" || ty.name == "int8" || ty.name == "byte" || ty.name == "char";
+            if byte_sequence && binary_mode == BinaryMode::Base64 {
+                let decoded = match parse_base64(raw) { Some(value) => value, None => return false };
+                let count = decoded.len();
+                match ty.shape { Shape::Array(expected) if count != expected => return false, Shape::BoundedSequence(bound) if count > bound => return false, Shape::Scalar => return false, _ => {} }
+                if count > MAX_PAYLOAD_BYTES || (!matches!(ty.shape, Shape::Array(_)) && !write_u32(out, count as u32, little, max_align)) { return false; }
+                return append_bytes(out, &decoded);
+            }
+            let bytes = raw.as_bytes(); if bytes.len() < 2 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' { return false; }
             let mut values = Vec::new(); let mut offset = json_ws(bytes, 1);
             if offset < bytes.len() && bytes[offset] != b']' {
                 while offset < bytes.len() - 1 {
@@ -590,7 +700,9 @@ fn encode_value(ty: &FieldType, root: &Message, references: &[Message], value: &
             if offset >= bytes.len() || bytes[offset] != b']' || offset + 1 != bytes.len() { return false; }
             let actual = values.len(); match ty.shape { Shape::Array(expected) if actual != expected => return false, Shape::BoundedSequence(bound) if actual > bound => return false, Shape::Sequence | Shape::BoundedSequence(_) | Shape::Array(_) => {} Shape::Scalar => return false }
             let byte_sequence = ty.name == "uint8" || ty.name == "int8" || ty.name == "byte" || ty.name == "char";
-            if (!byte_sequence && actual > MAX_SEQUENCE) || (byte_sequence && actual > MAX_PAYLOAD_BYTES) { return false; }
+            let float_sequence = ty.name == "float32" || ty.name == "float64";
+            let float_limit = if ty.name == "float64" { MAX_FLOAT64_SEQUENCE } else { MAX_FLOAT_SEQUENCE };
+            if (!byte_sequence && actual > MAX_SEQUENCE) || (float_sequence && actual > float_limit) || (byte_sequence && actual > MAX_PAYLOAD_BYTES) { return false; }
             if !matches!(ty.shape, Shape::Array(_)) && !write_u32(out, actual as u32, little, max_align) { return false; }
             let mut index = 0usize;
             while index < values.len() {
@@ -598,7 +710,7 @@ fn encode_value(ty: &FieldType, root: &Message, references: &[Message], value: &
                 if start > end || end > raw.len() { return false; }
                 let segment = match raw.get(start..end) { Some(value) => value, None => return false };
                 if ty.nested_type_name.is_empty() { if !write_primitive(ty, segment, out, little, max_align) { return false; } }
-                else { let message = match find_message(&ty.nested_type_name, root, references) { Some(v) => v, None => return false }; if !encode_message(message, root, references, segment, out, little, max_align, depth + 1) { return false; } }
+                else { let message = match find_message(&ty.nested_type_name, root, references) { Some(v) => v, None => return false }; if !encode_message(message, root, references, segment, out, little, max_align, depth + 1, binary_mode) { return false; } }
                 index = match index.checked_add(1) { Some(value) => value, None => return false };
             }
             true
@@ -606,26 +718,36 @@ fn encode_value(ty: &FieldType, root: &Message, references: &[Message], value: &
     }
 }
 
-fn encode_message(message: &Message, root: &Message, references: &[Message], value: &str, out: &mut Vec<u8>, little: bool, max_align: usize, depth: usize) -> bool {
+fn encode_message(message: &Message, root: &Message, references: &[Message], value: &str, out: &mut Vec<u8>, little: bool, max_align: usize, depth: usize, binary_mode: BinaryMode) -> bool {
     if depth >= MAX_NESTING || value.len() > MAX_JSON_BYTES { return false; }
     let object = value.trim();
     if object.len() < 2 || !object.starts_with('{') || !object.ends_with('}') { return false; }
+    if json_value_end(object.as_bytes(), 0) != Some(object.len()) { return false; }
     if message.fields.len() == 1 && message.fields[0].name == "structure_needs_at_least_one_member" {
         return append_bytes(out, &[0]);
     }
-    for field in message.fields.iter() { let field_value = match json_field(value, &field.name) { Some(v) => v, None => return false }; if !encode_value(&field.ty, root, references, field_value, out, little, max_align, depth + 1) { return false; } }
+    for field in message.fields.iter() { let field_value = match json_field(value, &field.name) { Some(v) => v, None => return false }; if !encode_value(&field.ty, root, references, field_value, out, little, max_align, depth + 1, binary_mode) { return false; } }
     true
 }
 
-pub fn json_to_cdr_bytes(type_name: &str, definition: &str, value: &str, references: &[Message]) -> Vec<u8> {
+fn json_to_cdr_bytes_mode(type_name: &str, definition: &str, value: &str, references: &[Message], binary_mode: BinaryMode) -> Vec<u8> {
     if value.len() > MAX_JSON_BYTES { return Vec::new(); }
     let root = match ros_schema::ast::parse_msg(type_name, definition) { Ok(value) => value, Err(_) => return Vec::new() };
     let mut out = Vec::new();
-    if !append_bytes(&mut out, &[0, 1, 0, 0]) || !encode_message(&root, &root, references, value, &mut out, true, 8, 0) || out.len() > MAX_PAYLOAD_BYTES { return Vec::new(); }
+    if !append_bytes(&mut out, &[0, 1, 0, 0]) || !encode_message(&root, &root, references, value, &mut out, true, 8, 0, binary_mode) || out.len() > MAX_PAYLOAD_BYTES { return Vec::new(); }
     out
+}
+
+pub fn json_to_cdr_bytes(type_name: &str, definition: &str, value: &str, references: &[Message]) -> Vec<u8> {
+    json_to_cdr_bytes_mode(type_name, definition, value, references, BinaryMode::Numbers)
+}
+
+pub fn json_to_cdr_bytes_base64(type_name: &str, definition: &str, value: &str, references: &[Message]) -> Vec<u8> {
+    json_to_cdr_bytes_mode(type_name, definition, value, references, BinaryMode::Base64)
 }
 
 pub fn json_to_cdr(type_name: &str, definition: &str, value: &str) -> Vec<u8> { let references = Vec::new(); json_to_cdr_bytes(type_name, definition, value, &references) }
 pub fn json_to_cdr_text(type_name: &str, definition: &str, value: &str) -> String { let bytes = json_to_cdr(type_name, definition, value); if bytes.is_empty() { return String::new(); } let mut out = String::new(); if !append_hex(&mut out, &bytes) { String::new() } else { out } }
 pub fn json_to_cdr_with_references_text(type_name: &str, definition: &str, value: &str, references_text: &str) -> String { let references = match parse_references(references_text) { Some(value) => value, None => return String::new() }; let bytes = json_to_cdr_bytes(type_name, definition, value, &references); if bytes.is_empty() { return String::new(); } let mut out = String::new(); if !append_hex(&mut out, &bytes) { String::new() } else { out } }
 pub fn json_to_cdr_bytes_with_references_text(type_name: &str, definition: &str, value: &str, references_text: &str) -> Vec<u8> { let references = match parse_references(references_text) { Some(value) => value, None => return Vec::new() }; json_to_cdr_bytes(type_name, definition, value, &references) }
+pub fn json_to_cdr_base64_text(type_name: &str, definition: &str, value: &str, references_text: &str) -> String { let references = match parse_references(references_text) { Some(value) => value, None => return String::new() }; let bytes = json_to_cdr_bytes_base64(type_name, definition, value, &references); if bytes.is_empty() { return String::new(); } let mut out = String::new(); if !append_hex(&mut out, &bytes) { String::new() } else { out } }

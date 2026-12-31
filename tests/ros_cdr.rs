@@ -1,4 +1,7 @@
-use ros_cdr::{cdr_to_json_text, cdr_to_json_with_references_text, json_to_cdr_text};
+use ros_cdr::{
+    cdr_to_json_base64_text, cdr_to_json_metadata_text, cdr_to_json_text,
+    cdr_to_json_with_references_text, json_to_cdr_base64_text, json_to_cdr_text,
+};
 
 fn references(records: &[(&str, &str)]) -> String {
     records
@@ -68,6 +71,14 @@ fn delimited_xcdr2_frame_is_bounded() {
         )
         .is_empty()
     );
+    assert!(
+        cdr_to_json_text(
+            "example/msg/Nested",
+            "std_msgs/msg/String value\n",
+            "000900000a0000000600000068656c6c6f00",
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -119,6 +130,39 @@ fn strict_scalars_unicode_and_json_boundaries() {
         json_to_cdr_text("std_msgs/msg/String", "string data\n", "{\"data\":\"\n\"}").is_empty()
     );
     assert!(json_to_cdr_text("example/msg/Wide", "wstring data\n", r#"{"data":"x"}"#).is_empty());
+}
+
+#[test]
+fn pretty_json_binary_modes_and_whole_object_validation() {
+    let pretty = "{\n  \"data\": \"hello\"\n}";
+    assert_eq!(
+        json_to_cdr_text("std_msgs/msg/String", "string data\n", pretty),
+        "000100000600000068656c6c6f00"
+    );
+    assert!(
+        json_to_cdr_text(
+            "std_msgs/msg/String",
+            "string data\n",
+            "{\"data\":\"x\"} {\"data\":\"y\"}"
+        )
+        .is_empty()
+    );
+
+    let definition = "uint8[] data\n";
+    let frame = "0001000003000000010203";
+    assert_eq!(
+        cdr_to_json_base64_text("example/msg/Bytes", definition, frame, ""),
+        r#"{"data":"AQID"}"#
+    );
+    assert_eq!(
+        cdr_to_json_metadata_text("example/msg/Bytes", definition, frame, ""),
+        r#"{"data":{"offset":8,"length":3}}"#
+    );
+    assert_eq!(
+        json_to_cdr_base64_text("example/msg/Bytes", definition, r#"{"data":"AQID"}"#, ""),
+        frame
+    );
+    assert!(json_to_cdr_text("example/msg/Bytes", definition, r#"{"data":"AQID"}"#).is_empty());
 }
 
 #[test]

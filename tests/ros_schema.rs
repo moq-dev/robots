@@ -161,6 +161,12 @@ fn canonical_json_is_stable_and_excludes_defaults() {
     let schema = ros_schema::json_schema_text("sensor_msgs/msg/Image", "uint8[] data\n");
     assert!(schema.contains("\"data\":{\"type\":\"array\""));
     assert!(schema.contains("\"items\":{\"type\":\"integer\"}"));
+    let wide_integer_schema = ros_schema::json_schema_text(
+        "example/msg/WideIntegers",
+        "int64 signed\nuint64 unsigned\n",
+    );
+    assert!(wide_integer_schema.contains("\"signed\":{\"type\":\"string\"}"));
+    assert!(wide_integer_schema.contains("\"unsigned\":{\"type\":\"string\"}"));
     let pose_refs = "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n===\ngeometry_msgs/msg/Quaternion\nfloat64 x\nfloat64 y\nfloat64 z\nfloat64 w\n";
     let pose_schema = json_schema_with_references_text(
         "geometry_msgs/msg/Pose",
