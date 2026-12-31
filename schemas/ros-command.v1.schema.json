@@ -42,11 +42,13 @@
 			"pattern": "^RIHS01_[0-9a-fA-F]{64}$"
 		}
 	},
-	"allOf": [{
-		"if": {"properties": {"kind": {"const": "publish"}}},
-		"then": {
-			"required": ["topic", "type", "type_hash"],
-			"anyOf": [{"required": ["payload"]}, {"required": ["payload_base64"]}]
+	"allOf": [
+		{
+			"if": { "properties": { "kind": { "const": "publish" } } },
+			"then": {
+				"required": ["topic", "type", "type_hash"],
+				"anyOf": [{ "required": ["payload"] }, { "required": ["payload_base64"] }]
+			}
 		}
-	}]
+	]
 }
