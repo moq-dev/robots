@@ -1,7 +1,6 @@
 from RattleGenerated.Prelude use ThisTarget
 from Rattle.ros_schema.crate.needs use rihs01-reachable-loop-budget-smaller-goal
 from Rattle.ros_schema.crate.needs use rihs01-reachable-loop-budget-smaller-2-goal
-from Rattle.ros_schema.crate.needs use catalog-catalog_round_trip-returns-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
@@ -10,8 +9,3 @@ rihs01-reachable-loop-budget-smaller known = omega
 
 pub rihs01-reachable-loop-budget-smaller-2 {𝓁} : rihs01-reachable-loop-budget-smaller-2-goal {𝓁}
 rihs01-reachable-loop-budget-smaller-2 known = omega
-
-pub catalog-catalog_round_trip-returns {𝓁} : catalog-catalog_round_trip-returns-goal {𝓁}
-catalog-catalog_round_trip-returns known = omega
-
-

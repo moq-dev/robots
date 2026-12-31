@@ -13,8 +13,8 @@ The parser refuses oversized input, malformed identifiers and types, duplicate s
 | Inputs are bounded before allocation. | **Tested** by `MAX_INPUT_BYTES`, `MAX_FIELDS`, `MAX_REFERENCES`, and fallible parser errors. |
 | Comments and defaults do not affect the canonical message hash. | **Tested** by parser normalization, default-value fixtures, and canonical JSON construction. |
 | RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
-| Nested references are resolved, acyclic, and emitted in canonical type-name order. | **MIR-proven** for bounded traversal and the acyclic guard's fail-closed field bound. **Tested** by the Pose reference corpus, long-chain and cycle tests, and the bounded reference-set API. |
-| Catalog payloads round-trip without dropping type entries. | **MIR-proven** by the canonical-bytes postcondition, which permits only an empty failure or the exact input after decode/re-encode validation. **Tested** by single- and multi-type catalog round trips and malformed-input rejection. |
+| Nested references are resolved, acyclic, and emitted in canonical type-name order. | **Tested** by the Pose reference corpus, long-chain and cycle tests, and the bounded reference-set API. The MIR proves bounded traversal and loop measures. |
+| Catalog payloads round-trip without dropping type entries. | **Tested** by single- and multi-type catalog round trips and malformed-input rejection in the Rust and WASM bindings. |
 | Draft 2020-12 object schemas are generated from the AST. | **Tested** by the generated schema binding and bounded field mapping. |
 | Rust and browser bindings share one implementation. | **Tested** through `snek.toml` exports for both generated targets. |
 <!-- /proven -->

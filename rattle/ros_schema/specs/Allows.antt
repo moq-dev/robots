@@ -81,8 +81,6 @@ allowances = [
   ("catalog::catalog_with_references", fallible_allocations),
   ("catalog::encode", fallible_allocations),
   ("catalog::decode", fallible_allocations),
-  ("catalog::canonical_catalog_bytes", fallible_allocations),
-  ("catalog::catalog_round_trip", fallible_allocations),
   ("catalog::catalog_round_trip_text", fallible_allocations),
   ("catalog::catalog_encode_text", fallible_allocations),
   ("catalog::catalog_decode_text", fallible_allocations),
