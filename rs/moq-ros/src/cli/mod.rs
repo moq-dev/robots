@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::{
-    CliError, RelayUrl, decode_remote_catalog, session_error, token_credentials, topic_track_name,
+    CliError, RelayUrl, decode_remote_catalog, now_micros, session_error, token_credentials,
+    topic_track_name,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,7 +291,14 @@ where
             if !valid_topic(&topic) || type_name.len() > 4096 {
                 return Err(CliError::UnknownArgument("invalid topic or type".into()));
             }
-            if rate.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            if rate.is_some_and(|v| {
+                !v.is_finite()
+                    || v <= 0.0
+                    || match std::time::Duration::try_from_secs_f64(1.0 / v) {
+                        Ok(duration) => duration.is_zero(),
+                        Err(_) => true,
+                    }
+            }) {
                 return Err(CliError::UnknownArgument("invalid rate".into()));
             }
             Ok(Command::TopicPub {
@@ -321,7 +329,20 @@ fn connect(
     async move {
         let origin = moq_tokio::origin::spawn();
         let consumer = origin.clone().consume();
-        let mut cfg = moq_tokio::connect::Config::default()
+        let client_config = {
+            let config = moq_tokio::connect::Config::default();
+            #[cfg(test)]
+            {
+                let mut config = config;
+                config.tls.insecure = Some(true);
+                config
+            }
+            #[cfg(not(test))]
+            {
+                config
+            }
+        };
+        let mut cfg = client_config
             .init(Default::default())
             .map_err(session_error)?;
         if let Some(c) = token_credentials(token)? {
@@ -504,31 +525,28 @@ pub async fn run(command: Command) -> Result<(), CliError> {
         Command::Graph { url, token, json } => {
             let (_connection, consumer) = connect(&url, token).await?;
             let mut announced = consumer.clone().announced();
-            let first = tokio::time::timeout(Duration::from_secs(5), announced.next())
-                .await
-                .map_err(|_| CliError::Session("fleet announcement sync timed out".into()))?
-                .ok_or_else(|| CliError::Session("fleet announcement stream ended".into()))?;
             let mut paths = std::collections::BTreeSet::new();
-            if let moq_net::announce::Event::Present(announce) = first {
-                let path = announce.prefix.as_str();
-                if path == "ros" || path.ends_with("/ros") {
-                    paths.insert(path.to_owned());
-                }
-            }
             tokio::time::timeout(
                 Duration::from_secs(5),
-                kio::wait(|waiter| announced.poll_synced(waiter)),
+                kio::wait(|waiter| {
+                    loop {
+                        match announced.poll_next(waiter) {
+                            std::task::Poll::Ready(Some(event)) => {
+                                if let moq_net::announce::Event::Present(announce) = event {
+                                    let path = announce.prefix.as_str();
+                                    if path == "ros" || path.ends_with("/ros") {
+                                        paths.insert(path.to_owned());
+                                    }
+                                }
+                            }
+                            std::task::Poll::Ready(None) => return std::task::Poll::Ready(()),
+                            std::task::Poll::Pending => return announced.poll_synced(waiter),
+                        }
+                    }
+                }),
             )
             .await
             .map_err(|_| CliError::Session("fleet announcement sync timed out".into()))?;
-            while let Some(event) = announced.try_next() {
-                if let moq_net::announce::Event::Present(announce) = event {
-                    let path = announce.prefix.as_str();
-                    if path == "ros" || path.ends_with("/ros") {
-                        paths.insert(path.to_owned());
-                    }
-                }
-            }
             let mut robots = Vec::new();
             for path in paths {
                 let result = tokio::time::timeout(Duration::from_secs(5), async {
@@ -588,6 +606,9 @@ fn local_schemas(paths: &[PathBuf]) -> Result<SchemaCatalog, CliError> {
         SchemaCatalog::new()
     };
     for p in paths {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
         s.scan_prefix(p)?;
     }
     Ok(s)
@@ -814,19 +835,26 @@ async fn run_echo(
         .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
         .await
         .map_err(session_error)?;
-    let track = broadcast
+    let mut track = broadcast
         .track(&topic_track_name(&topic))
         .map_err(session_error)?;
+    let stale_group = if once && max_delay.is_none() {
+        track.largest().await.map(|position| position.group)
+    } else {
+        None
+    };
+    let start = if once && max_delay.is_none() {
+        moq_net::track::Start::Time(now_micros().map_err(session_error)?.value())
+    } else {
+        moq_net::track::Start::Live {
+            min: Some(Duration::ZERO),
+            max: max_delay,
+        }
+    };
     let mut ordered = track
-        .subscribe(
-            moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-                moq_net::track::Start::Live {
-                    min: Some(Duration::ZERO),
-                    max: max_delay,
-                },
-            )
-            .with_order(moq_net::track::Order::Ascending)]),
-        )
+        .subscribe(moq_net::track::Subscription::default().with_ranges([
+            moq_net::track::Range::from(start).with_order(moq_net::track::Order::Ascending),
+        ]))
         .await
         .map_err(session_error)?
         .ordered();
@@ -837,6 +865,9 @@ async fn run_echo(
             Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
             Err(error) => return Err(session_error(error)),
         };
+        if stale_group.is_some_and(|start| group.start <= start) {
+            continue;
+        }
         loop {
             let Some(frame) = (match group.read_frame().await {
                 Ok(frame) => frame,
@@ -848,14 +879,16 @@ async fn run_echo(
             let value = if let Some(schema) = &schema {
                 let text = schema.decode_base64(&frame.payload);
                 if text.is_empty() {
-                    eprintln!("moq-ros: skipping a frame that could not be decoded");
-                    continue;
+                    return Err(CliError::Session(format!(
+                        "CDR decode failed for topic {topic}"
+                    )));
                 }
                 match serde_json::from_str::<serde_json::Value>(&text) {
                     Ok(value) => value,
-                    Err(_) => {
-                        eprintln!("moq-ros: skipping a frame that did not decode to JSON");
-                        continue;
+                    Err(error) => {
+                        return Err(CliError::Session(format!(
+                            "CDR decode produced invalid JSON for topic {topic}: {error}"
+                        )));
                     }
                 }
             } else {
@@ -894,10 +927,7 @@ async fn run_hz(
         .map_err(session_error)?;
     let subscription =
         moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-            moq_net::track::Start::Live {
-                min: Some(Duration::ZERO),
-                max: None,
-            },
+            moq_net::track::Start::Time(now_micros().map_err(session_error)?.value()),
         )
         .with_order(moq_net::track::Order::Ascending)]);
     let mut arrivals = Vec::new();
@@ -1044,7 +1074,18 @@ async fn run_pub(
             entry.type_hash.clone(),
         )
     };
-    let cdr = schema.encode(&value);
+    if topic == "/cmd_vel" && type_name != "geometry_msgs/msg/Twist" {
+        return Err(CliError::Session(
+            "/cmd_vel requires geometry_msgs/msg/Twist".into(),
+        ));
+    }
+    // Echo emits byte sequences as base64 strings while the regular encoder
+    // accepts numeric JSON arrays. Try both representations so an echoed
+    // sample can be published unchanged.
+    let mut cdr = schema.encode(&value);
+    if cdr.is_empty() {
+        cdr = schema.encode_base64(&value);
+    }
     if cdr.is_empty() {
         return Err(CliError::Session("JSON could not be encoded as CDR".into()));
     }
@@ -1092,7 +1133,20 @@ async fn run_pub(
     };
     route.announce().map_err(session_error)?;
     let subscriber_origin = moq_tokio::origin::spawn();
-    let mut config = moq_tokio::connect::Config::default()
+    let client_config = {
+        let config = moq_tokio::connect::Config::default();
+        #[cfg(test)]
+        {
+            let mut config = config;
+            config.tls.insecure = Some(true);
+            config
+        }
+        #[cfg(not(test))]
+        {
+            config
+        }
+    };
+    let mut config = client_config
         .init(Default::default())
         .map_err(session_error)?;
     if let Some(credentials) = token_credentials(token)? {
@@ -1112,6 +1166,7 @@ async fn run_pub(
     let mut lease_initial_owner = 0u64;
     let mut lease_initial_rank = 0u8;
     let mut interrupted = false;
+    let mut claim_sent = false;
     let signal = shutdown_signal();
     tokio::pin!(signal);
     let mut lease_reader = if needs_lease {
@@ -1168,6 +1223,50 @@ async fn run_pub(
         }
     }
     let mut clock = crate::MonotonicTimestamp::default();
+    if !interrupted {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if demand.wanted() {
+                return Ok::<(), CliError>(());
+            }
+            loop {
+                tokio::select! {
+                    changed = demand.wanted_changed() => {
+                        if changed.map_err(session_error)? {
+                            return Ok::<(), CliError>(());
+                        }
+                    }
+                    _ = &mut signal => {
+                        interrupted = true;
+                        return Ok(());
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| CliError::Session("robot did not subscribe to the command track".into()))??;
+    }
+    if !interrupted && let Some(datagrams) = cmd_vel.as_mut() {
+        let subscribed = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut signal => {
+                    interrupted = true;
+                    false
+                }
+                _ = kio::wait(|waiter| {
+                    if datagrams.priority().is_some() {
+                        std::task::Poll::Ready(())
+                    } else {
+                        datagrams.poll_priority_changed(waiter).map(|_| ())
+                    }
+                }) => true,
+            }
+        })
+        .await
+        .map_err(|_| CliError::Session("robot did not subscribe to cmd_vel datagrams".into()))?;
+        if !subscribed {
+            interrupted = true;
+        }
+    }
     let mut send = |kind: &str, epoch: u64| -> Result<(), CliError> {
         if kind == "publish"
             && let Some(datagrams) = cmd_vel.as_mut()
@@ -1192,28 +1291,6 @@ async fn run_pub(
             .map_err(session_error)?;
         Ok(())
     };
-    if !interrupted {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            if demand.wanted() {
-                return Ok::<(), CliError>(());
-            }
-            loop {
-                tokio::select! {
-                    changed = demand.wanted_changed() => {
-                        if changed.map_err(session_error)? {
-                            return Ok::<(), CliError>(());
-                        }
-                    }
-                    _ = &mut signal => {
-                        interrupted = true;
-                        return Ok(());
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|_| CliError::Session("robot did not subscribe to the command track".into()))??;
-    }
     let mut lease_owned = false;
     let run_result: Result<(), CliError> = async {
         if interrupted {
@@ -1248,6 +1325,7 @@ async fn run_pub(
                 ));
             }
             send("claim", lease_epoch)?;
+            claim_sent = true;
             let old_epoch = lease_epoch;
             let reader = lease_reader
                 .as_mut()
@@ -1331,17 +1409,17 @@ async fn run_pub(
         Ok(())
     }
     .await;
-    if needs_lease && (lease_owned || interrupted) {
+    if needs_lease && (lease_owned || claim_sent || interrupted) {
         let _ = send("release", lease_epoch);
-    }
-    if let Some(track) = cmd_vel.take() {
-        track.finish();
     }
     let _ = track.finish().map_err(session_error)?;
     connection
         .drain(Duration::from_secs(2))
         .await
         .map_err(session_error)?;
+    if let Some(track) = cmd_vel.take() {
+        track.finish();
+    }
     run_result?;
     if json {
         println!(
@@ -1359,41 +1437,88 @@ mod tests {
     fn test_catalog() -> (CatalogDocument, String, Vec<u8>) {
         let definition = CatalogDefinition {
             type_description: CatalogDescription {
-                type_name: "std_msgs/msg/String".into(),
-                fields: vec![moq_ros_dds::CatalogField {
-                    name: "data".into(),
-                    field_type: CatalogFieldType {
-                        type_id: 17,
-                        capacity: 0,
-                        string_capacity: 0,
-                        nested_type_name: String::new(),
+                type_name: "geometry_msgs/msg/Twist".into(),
+                fields: vec![
+                    moq_ros_dds::CatalogField {
+                        name: "linear".into(),
+                        field_type: CatalogFieldType {
+                            type_id: 1,
+                            capacity: 0,
+                            string_capacity: 0,
+                            nested_type_name: "geometry_msgs/msg/Vector3".into(),
+                        },
                     },
-                }],
+                    moq_ros_dds::CatalogField {
+                        name: "angular".into(),
+                        field_type: CatalogFieldType {
+                            type_id: 1,
+                            capacity: 0,
+                            string_capacity: 0,
+                            nested_type_name: "geometry_msgs/msg/Vector3".into(),
+                        },
+                    },
+                ],
             },
-            referenced_type_descriptions: vec![],
+            referenced_type_descriptions: vec![CatalogDescription {
+                type_name: "geometry_msgs/msg/Vector3".into(),
+                fields: vec![
+                    moq_ros_dds::CatalogField {
+                        name: "x".into(),
+                        field_type: CatalogFieldType {
+                            type_id: 11,
+                            capacity: 0,
+                            string_capacity: 0,
+                            nested_type_name: String::new(),
+                        },
+                    },
+                    moq_ros_dds::CatalogField {
+                        name: "y".into(),
+                        field_type: CatalogFieldType {
+                            type_id: 11,
+                            capacity: 0,
+                            string_capacity: 0,
+                            nested_type_name: String::new(),
+                        },
+                    },
+                    moq_ros_dds::CatalogField {
+                        name: "z".into(),
+                        field_type: CatalogFieldType {
+                            type_id: 11,
+                            capacity: 0,
+                            string_capacity: 0,
+                            nested_type_name: String::new(),
+                        },
+                    },
+                ],
+            }],
         };
-        let root = "string data\n";
-        let hash =
-            moq_ros_dds::ros_schema::hash_msg_with_references_text("std_msgs/msg/String", root, "");
-        let schema = CompiledSchema::new("std_msgs/msg/String", root, "").unwrap();
-        let cdr = schema.encode(r#"{"data":"hello"}"#);
+        let root = "geometry_msgs/msg/Vector3 linear\ngeometry_msgs/msg/Vector3 angular\n";
+        let references = "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n";
+        let hash = moq_ros_dds::ros_schema::hash_msg_with_references_text(
+            "geometry_msgs/msg/Twist",
+            root,
+            references,
+        );
+        let schema = CompiledSchema::new("geometry_msgs/msg/Twist", root, references).unwrap();
+        let cdr = schema
+            .encode(r#"{"linear":{"x":0.25,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.1}}"#);
         let document = CatalogDocument {
             version: 1,
             types: vec![CatalogType {
-                type_name: "std_msgs/msg/String".into(),
+                type_name: "geometry_msgs/msg/Twist".into(),
                 type_hash: hash.clone(),
                 definition,
             }],
             topics: vec![
                 CatalogTopic {
                     name: "/chatter".into(),
-                    type_name: "std_msgs/msg/String".into(),
+                    type_name: "geometry_msgs/msg/Twist".into(),
                     type_hash: hash.clone(),
                     qos_profile: "default".into(),
                 },
                 CatalogTopic {
                     name: "/cmd_vel".into(),
-                    type_name: "std_msgs/msg/String".into(),
+                    type_name: "geometry_msgs/msg/Twist".into(),
                     type_hash: hash.clone(),
                     qos_profile: "default".into(),
                 },
@@ -1467,9 +1592,16 @@ mod tests {
             test_robot_route(&robot_origin, "ros", &document, &cdr);
 
         let mut listen = moq_tokio::listen::Config::default();
+        listen.bind = Some("127.0.0.1:0".parse().unwrap());
         listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-        let mut listener = listen.init_streams().unwrap().listen().await.unwrap();
-        let port = listener.tcp_local_addr().unwrap().port();
+        listen.tls.generate = vec!["localhost".into()];
+        let mut listener = listen
+            .init(Default::default())
+            .unwrap()
+            .listen()
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
         let command_origin = moq_tokio::origin::spawn();
         let command_consumer = command_origin.clone().consume();
         let publisher = robot_origin.clone();
@@ -1537,6 +1669,8 @@ mod tests {
                 .await
                 .unwrap()
                 .ordered();
+            let mut got_datagram = false;
+            let mut got_release = false;
             loop {
                 tokio::select! {
                     group = reader.next_group() => {
@@ -1552,19 +1686,25 @@ mod tests {
                                 .unwrap();
                         }
                         if value["kind"] == "release" {
-                            return serde_json::json!({"type_hash": command_type_hash.clone()});
+                            got_release = true;
+                            if got_datagram {
+                                return serde_json::json!({"type_hash": command_type_hash.clone()});
+                            }
                         }
                     }
                     datagram = datagrams.recv() => {
                         let datagram = datagram.unwrap().expect("cmd_vel datagram track ended");
                         let frame = moq_ros_dds::CmdVelFrame::decode(&datagram.payload).unwrap();
                         assert_eq!(frame.lease_epoch, 1);
-                        return serde_json::json!({"type_hash": command_type_hash.clone()});
+                        got_datagram = true;
+                        if got_release {
+                            return serde_json::json!({"type_hash": command_type_hash.clone()});
+                        }
                     }
                 }
             }
         });
-        let url = RelayUrl::parse(&format!("tcp://127.0.0.1:{port}")).unwrap();
+        let url = RelayUrl::parse(&format!("moqt://127.0.0.1:{port}")).unwrap();
         run(Command::TopicList {
             url: url.clone(),
             token: None,
@@ -1606,8 +1746,9 @@ mod tests {
             url: url.clone(),
             token: None,
             topic: "/chatter".into(),
-            type_name: "std_msgs/msg/String".into(),
-            value: r#"{"data":"hello"}"#.into(),
+            type_name: "geometry_msgs/msg/Twist".into(),
+            value: r#"{"linear":{"x":0.25,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.1}}"#
+                .into(),
             rate: None,
             once: true,
             lease: false,
@@ -1648,8 +1789,9 @@ mod tests {
             url: url.clone(),
             token: None,
             topic: "/cmd_vel".into(),
-            type_name: "std_msgs/msg/String".into(),
-            value: r#"{"data":"hello"}"#.into(),
+            type_name: "geometry_msgs/msg/Twist".into(),
+            value: r#"{"linear":{"x":0.25,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.1}}"#
+                .into(),
             rate: None,
             once: false,
             lease: false,

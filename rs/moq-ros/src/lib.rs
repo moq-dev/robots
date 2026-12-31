@@ -35,7 +35,7 @@ Usage:
   moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt>]
   moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
   moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] --command-path <path> [--msg-path <dir>]... [--token <jwt>]
-  moq-ros graph <url> [--json] [--token <jwt>]
+  moq-ros graph [<url>] [--json] [--token <jwt>]
   moq-ros [--help | --version]
 
 Commands:
@@ -63,8 +63,10 @@ pub struct RelayUrl(String);
 impl RelayUrl {
     pub fn parse(value: &str) -> Result<Self, CliError> {
         let (scheme, rest) = value.split_once("://").ok_or(CliError::InvalidUrl)?;
-        if !matches!(scheme, "http" | "https" | "quic" | "moq" | "tcp" | "tls")
-            || rest.is_empty()
+        if !matches!(
+            scheme,
+            "http" | "https" | "quic" | "moq" | "moqt" | "tcp" | "tls"
+        ) || rest.is_empty()
             || rest.bytes().any(|byte| byte.is_ascii_whitespace())
         {
             return Err(CliError::InvalidUrl);
@@ -437,7 +439,9 @@ pub fn execute(command: Command) -> Result<String, CliError> {
                 SchemaCatalog::new()
             };
             for path in &msg_paths {
-                schemas.scan_prefix(path)?;
+                if !path.as_os_str().is_empty() {
+                    schemas.scan_prefix(path)?;
+                }
             }
             Ok(format!(
                 "moq-ros up {} domain={} schemas={} config={}",
@@ -461,7 +465,9 @@ pub fn execute(command: Command) -> Result<String, CliError> {
                 SchemaCatalog::new()
             };
             for path in &msg_paths {
-                schemas.scan_prefix(path)?;
+                if !path.as_os_str().is_empty() {
+                    schemas.scan_prefix(path)?;
+                }
             }
             Ok(format!(
                 "moq-ros join {} prefix={} domain={} schemas={} config={}",
@@ -533,7 +539,9 @@ fn load_runtime(
         SchemaCatalog::new()
     };
     for path in msg_paths {
-        schemas.scan_prefix(path)?;
+        if !path.as_os_str().is_empty() {
+            schemas.scan_prefix(path)?;
+        }
     }
     Ok((dds, schemas, config_file))
 }
