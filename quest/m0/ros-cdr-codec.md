@@ -26,10 +26,6 @@ Decided 2026-12-30 with the maintainer (`/quest-plan` after 24h audit):
   - Differential-test against official ROS 2 CDR byte captures from `rclcpp` (`Twist`, `Imu`, `LaserScan`, `Odometry`, `TFMessage`, `PointCloud2`, `OccupancyGrid`, `Empty`, nested arrays/strings, big-endian + little-endian).
   - Run Rust (`mir2rs`) ↔ browser WASM (`snek js`) parity, byte-mutation/truncation fuzzing, and OOM-injection tests.
 
-## Required
-
-- [Harden ros_schema, prune fixtures, and prove cycle-freedom](/quest/m0/ros-schema-hardening.md) - provides the hardened `ros_schema` AST and cleaned-up `snek` layout consumed by `ros_cdr`
-
 ## Related
 
 - [Zero-ROS remote CLI (topic list, echo, pub, hz)](/quest/m1/remote-cli.md) - first Rust consumer decoding live CDR tracks to JSON
