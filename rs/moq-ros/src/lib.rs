@@ -1018,7 +1018,7 @@ async fn forward_remote_topic(
     track: moq_net::track::Consumer,
     marker: Arc<tokio::sync::Mutex<RawCdrWriter>>,
 ) -> Result<(), CliError> {
-    loop {
+    'outer: loop {
         while !has_local_reader(&participant, &dds_name) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -1041,7 +1041,7 @@ async fn forward_remote_topic(
             .map_err(session_error)?;
         loop {
             if !has_local_reader(&participant, &dds_name) {
-                return Ok(());
+                continue 'outer;
             }
             match tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -1067,7 +1067,7 @@ async fn forward_remote_topic(
             tokio::select! {
                 group = ordered.next_group() => {
                     let Some(mut group) = group.map_err(session_error)? else {
-                        return Ok(());
+                        continue 'outer;
                     };
                     while let Some(frame) = group.read_frame().await.map_err(session_error)? {
                         writer
