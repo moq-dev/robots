@@ -16,7 +16,7 @@ pub struct Lease {
 pub enum LeaseEvent { Claim, Heartbeat, Estop, ClearEstop, Release, Takeover, Timeout, Disconnect, Rejected, Noop }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-/// Callers must retain `state` and emit the dead-man zero twist whenever `state_changed` is true, including rejected timeout claims.
+/// Callers must retain `state` whenever `state_changed` is true, and emit the dead-man zero twist whenever `emit_zero_twist` is true. Both apply to rejected timeout claims.
 pub struct LeaseResult { pub state: Lease, pub event: LeaseEvent, pub emit_zero_twist: bool, pub accepted: bool, pub state_changed: bool }
 
 pub fn empty_lease(ttl_ms: u64) -> Lease
