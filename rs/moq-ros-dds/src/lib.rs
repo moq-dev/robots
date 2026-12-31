@@ -29,8 +29,9 @@ pub use discovery::{
     LocatorKind, detect_fastdds,
 };
 pub use relay::{
-    CatalogEntry, CommandKind, CommandMessage, LeaseSnapshot, MockRelay, PublishTarget, RelayError,
-    RelayStats, RelaySubscription, TopicFrame,
+    CMD_VEL_FRAME_HEADER_BYTES, CatalogEntry, CmdVelFrame, CommandKind, CommandMessage,
+    CommandTrack, LeaseSnapshot, MAX_CMD_VEL_CDR_BYTES, MockRelay, PublishTarget, RelayError,
+    RelayStats, RelaySubscription, TopicFrame, command_track_path,
 };
 pub use schema::{SchemaCatalog, SchemaEntry, SchemaError};
 

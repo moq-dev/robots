@@ -21,6 +21,21 @@ command -v "$ENGINE" >/dev/null || {
 }
 command -v bash >/dev/null
 
+# Keep the integration fixture tied to the canonical command wire contract.
+# Lease JSON must never regain a twist variant. Motion uses the separate
+# lease_epoch || raw CDR cmd_vel track documented by the schema.
+python3 - "$PWD/schemas/ros-command.v1.schema.json" <<'PY'
+import json
+import sys
+
+schema = json.load(open(sys.argv[1], encoding="utf-8"))
+kinds = schema["properties"]["kind"]["enum"]
+assert "twist" not in kinds
+description = schema["description"]
+assert "8-byte little-endian" in description
+assert "raw CDR geometry_msgs/msg/Twist" in description
+PY
+
 relay_pid=""
 jazzy_container=""
 humble_container=""

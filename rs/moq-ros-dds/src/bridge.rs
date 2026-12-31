@@ -4,7 +4,7 @@ use crate::dds::{
     DdsError, DdsParticipant, DdsQos, DdsSample, DdsTopic, DdsWriter, Durability, Reliability,
 };
 use crate::relay::{
-    CatalogEntry, CommandKind, CommandMessage, LeaseSnapshot, MockRelay, RelayError,
+    CatalogEntry, CmdVelFrame, CommandKind, CommandMessage, LeaseSnapshot, MockRelay, RelayError,
     RelaySubscription, TopicFrame,
 };
 use crate::ros_bridge::{self as proven, Lease, LeaseEvent, LeaseResult, TopicClass};
@@ -156,6 +156,12 @@ impl LiveCommandBridge {
                 now,
             ),
             CommandKind::Twist => {
+                CmdVelFrame::new(
+                    command
+                        .expected_lease_epoch
+                        .ok_or(BridgeError::InvalidCommand)?,
+                    command.payload.clone(),
+                )?;
                 let expected_epoch = command
                     .expected_lease_epoch
                     .ok_or(BridgeError::InvalidCommand)?;
@@ -689,6 +695,12 @@ impl CommandBridge {
                 now,
             ),
             CommandKind::Twist => {
+                let frame = CmdVelFrame::new(
+                    command
+                        .expected_lease_epoch
+                        .ok_or(BridgeError::InvalidCommand)?,
+                    command.payload.clone(),
+                )?;
                 let expected_epoch = command
                     .expected_lease_epoch
                     .ok_or(BridgeError::InvalidCommand)?;
@@ -696,7 +708,7 @@ impl CommandBridge {
                     return Err(BridgeError::Unauthorized);
                 }
                 if let Some(writer) = self.cmd_writer.as_mut() {
-                    writer.publish(command.payload.clone())?;
+                    writer.publish(frame.cdr.clone())?;
                 }
                 LeaseResult {
                     state: self.lease,
@@ -791,7 +803,19 @@ impl CommandBridge {
     pub fn process_pending(&mut self, now: u64) -> Result<Vec<CommandResult>, BridgeError> {
         let mut results = Vec::new();
         let mut first_error = None;
+        // Lease commands are consumed in order and cannot be displaced by
+        // cmd_vel datagrams. The latter are drained separately below.
         for command in self.relay.take_commands()? {
+            match self.apply(command, now) {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        // The relay retains only the newest cmd_vel frame. This prevents a
+        // stale velocity from queueing behind loss on the reliable lease track.
+        for command in self.relay.take_cmd_vel_frames()? {
             match self.apply(command, now) {
                 Ok(result) => results.push(result),
                 Err(error) => {

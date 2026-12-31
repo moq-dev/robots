@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 const MAX_TOPICS: usize = 4096;
 const MAX_FRAMES_PER_TOPIC: usize = 4096;
 const MAX_CATALOG_ENTRIES: usize = 4096;
+/// Maximum raw CDR payload accepted on the newest-first cmd_vel track.
+pub const MAX_CMD_VEL_CDR_BYTES: usize = 64 * 1024;
+pub const CMD_VEL_FRAME_HEADER_BYTES: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogEntry {
@@ -72,6 +75,82 @@ pub enum CommandKind {
     /// Publish an arbitrary ROS CDR sample after the robot-side topic policy
     /// and E-stop gate have admitted it.
     Publish,
+}
+
+/// The two command tracks carried by every operator command broadcast.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandTrack {
+    /// Reliable ordered JSON commands described by ros-command.v1.schema.json.
+    Lease,
+    /// Newest-first datagram frames containing lease_epoch || raw CDR Twist.
+    CmdVel,
+}
+
+impl CommandTrack {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Lease => "lease",
+            Self::CmdVel => "cmd_vel",
+        }
+    }
+}
+
+/// Return the dedicated track name inside an operator command broadcast.
+pub fn command_track_path(command_path: &str, track: CommandTrack) -> String {
+    let mut path = String::with_capacity(command_path.len() + 1 + track.name().len());
+    path.push_str(command_path.trim_end_matches('/'));
+    path.push('/');
+    path.push_str(track.name());
+    path
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CmdVelFrame {
+    pub lease_epoch: u64,
+    pub cdr: Vec<u8>,
+}
+
+impl CmdVelFrame {
+    pub fn new(lease_epoch: u64, cdr: impl Into<Vec<u8>>) -> Result<Self, RelayError> {
+        let cdr = cdr.into();
+        if cdr.len() < 4 || cdr.len() > MAX_CMD_VEL_CDR_BYTES {
+            return Err(RelayError::InvalidCmdVelFrame);
+        }
+        // A CDR encapsulation is four bytes. An encapsulation without a body is
+        // rejected so an empty Twist can never pass the wire gate.
+        if cdr[0..4] != [0, 1, 0, 0]
+            && cdr[0..4] != [0, 0, 0, 0]
+            && cdr[0..4] != [0, 6, 0, 0]
+            && cdr[0..4] != [0, 7, 0, 0]
+        {
+            return Err(RelayError::InvalidCmdVelFrame);
+        }
+        if cdr.len() == 4 {
+            return Err(RelayError::InvalidCmdVelFrame);
+        }
+        Ok(Self { lease_epoch, cdr })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, RelayError> {
+        let mut output = Vec::with_capacity(CMD_VEL_FRAME_HEADER_BYTES + self.cdr.len());
+        output.extend_from_slice(&self.lease_epoch.to_le_bytes());
+        output.extend_from_slice(&self.cdr);
+        Ok(output)
+    }
+
+    pub fn decode(frame: &[u8]) -> Result<Self, RelayError> {
+        if frame.len() < CMD_VEL_FRAME_HEADER_BYTES + 5
+            || frame.len() > CMD_VEL_FRAME_HEADER_BYTES + MAX_CMD_VEL_CDR_BYTES
+        {
+            return Err(RelayError::InvalidCmdVelFrame);
+        }
+        let epoch = u64::from_le_bytes(
+            frame[..CMD_VEL_FRAME_HEADER_BYTES]
+                .try_into()
+                .map_err(|_| RelayError::InvalidCmdVelFrame)?,
+        );
+        Self::new(epoch, frame[CMD_VEL_FRAME_HEADER_BYTES..].to_vec())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,6 +246,35 @@ impl CommandMessage {
         self.publish = Some(target);
         self
     }
+
+    pub fn track(&self) -> CommandTrack {
+        if self.kind == CommandKind::Twist {
+            CommandTrack::CmdVel
+        } else {
+            CommandTrack::Lease
+        }
+    }
+
+    pub fn track_path(&self) -> String {
+        command_track_path(&self.path, self.track())
+    }
+
+    pub fn cmd_vel_frame(&self) -> Result<CmdVelFrame, RelayError> {
+        if self.kind != CommandKind::Twist {
+            return Err(RelayError::InvalidCmdVelFrame);
+        }
+        CmdVelFrame::new(
+            self.expected_lease_epoch
+                .ok_or(RelayError::InvalidCmdVelFrame)?,
+            self.payload.clone(),
+        )
+    }
+
+    pub fn from_cmd_vel_frame(path: impl Into<String>, frame: &[u8]) -> Result<Self, RelayError> {
+        let parsed = CmdVelFrame::decode(frame)?;
+        Self::new(path, CommandKind::Twist, parsed.cdr)
+            .map(|command| command.with_expected_epoch(parsed.lease_epoch))
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -185,6 +293,7 @@ pub enum RelayError {
     TooManyTopics,
     TooManyCatalogEntries,
     QueueFull,
+    InvalidCmdVelFrame,
     Poisoned,
 }
 impl fmt::Display for RelayError {
@@ -196,6 +305,7 @@ impl fmt::Display for RelayError {
             Self::TooManyTopics => "relay topic limit exceeded",
             Self::TooManyCatalogEntries => "relay catalog limit exceeded",
             Self::QueueFull => "relay track queue is full",
+            Self::InvalidCmdVelFrame => "invalid cmd_vel frame",
             Self::Poisoned => "relay state lock is poisoned",
         })
     }
@@ -210,7 +320,8 @@ struct RelayState {
     next_frame_id: u64,
     subscribers: BTreeMap<String, usize>,
     lease: Option<LeaseSnapshot>,
-    commands: VecDeque<CommandMessage>,
+    lease_commands: VecDeque<CommandMessage>,
+    cmd_vel_commands: VecDeque<CommandMessage>,
     stats: RelayStats,
     datagram_loss: bool,
 }
@@ -376,20 +487,35 @@ impl MockRelay {
 
     pub fn publish_command(&self, command: CommandMessage) -> Result<(), RelayError> {
         let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
-        if state.datagram_loss && command.kind == CommandKind::Twist {
-            state.stats.commands_dropped = state.stats.commands_dropped.saturating_add(1);
-            return Ok(());
+        if command.kind == CommandKind::Twist {
+            // The cmd_vel track is newest-first. Validate before enqueueing,
+            // while allowing simulated datagram loss to exercise lease safety.
+            if state.datagram_loss {
+                state.stats.commands_dropped = state.stats.commands_dropped.saturating_add(1);
+                return Ok(());
+            }
+            command.cmd_vel_frame()?;
+            state.cmd_vel_commands.clear();
+            state.cmd_vel_commands.push_back(command);
+        } else {
+            // Lease commands are reliable and ordered. A Twist can never be
+            // smuggled onto this JSON track.
+            if state.lease_commands.len() >= MAX_FRAMES_PER_TOPIC {
+                state.lease_commands.pop_front();
+            }
+            state.lease_commands.push_back(command);
         }
-        if state.commands.len() >= MAX_FRAMES_PER_TOPIC {
-            state.commands.pop_front();
-        }
-        state.commands.push_back(command);
         Ok(())
     }
 
     pub fn take_commands(&self) -> Result<Vec<CommandMessage>, RelayError> {
         let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
-        Ok(state.commands.drain(..).collect())
+        Ok(state.lease_commands.drain(..).collect())
+    }
+
+    pub fn take_cmd_vel_frames(&self) -> Result<Vec<CommandMessage>, RelayError> {
+        let mut state = self.state.lock().map_err(|_| RelayError::Poisoned)?;
+        Ok(state.cmd_vel_commands.drain(..).collect())
     }
 
     pub fn set_datagram_loss(&self, loss: bool) -> Result<(), RelayError> {
@@ -480,6 +606,50 @@ mod tests {
             }])
             .unwrap();
         relay
+    }
+
+    #[test]
+    fn cmd_vel_frame_is_epoch_prefixed_and_bounded() {
+        let frame = CmdVelFrame::new(0x0102_0304_0506_0708, [0, 1, 0, 0, 9]).unwrap();
+        assert_eq!(
+            frame.encode().unwrap(),
+            [8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 0, 0, 9]
+        );
+        assert_eq!(
+            CmdVelFrame::decode(&frame.encode().unwrap()).unwrap(),
+            frame
+        );
+        assert_eq!(
+            CmdVelFrame::decode(&[0; 8]),
+            Err(RelayError::InvalidCmdVelFrame)
+        );
+    }
+
+    #[test]
+    fn command_tracks_keep_lease_order_and_only_latest_velocity() {
+        let relay = MockRelay::new();
+        let path = "robot/.ros/cmd/rank-3/operator";
+        relay
+            .publish_command(CommandMessage::new(path, CommandKind::Claim, []).unwrap())
+            .unwrap();
+        relay
+            .publish_command(
+                CommandMessage::new(path, CommandKind::Twist, [0, 1, 0, 0, 1])
+                    .unwrap()
+                    .with_expected_epoch(1),
+            )
+            .unwrap();
+        relay
+            .publish_command(
+                CommandMessage::new(path, CommandKind::Twist, [0, 1, 0, 0, 2])
+                    .unwrap()
+                    .with_expected_epoch(1),
+            )
+            .unwrap();
+        assert_eq!(relay.take_commands().unwrap().len(), 1);
+        let latest = relay.take_cmd_vel_frames().unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].payload[4], 2);
     }
 
     #[test]

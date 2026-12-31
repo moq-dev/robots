@@ -9,10 +9,30 @@ The `MockRelay` is a deterministic producer/consumer model for tests. Production
 sessions use the published `moq-net` and `moq-tokio` crates with the same catalog,
 track, group, and demand contracts.
 
-The command track under an authorized `.ros/cmd` path carries bounded JSON objects
-defined by [`schemas/ros-command.v1.schema.json`](../../schemas/ros-command.v1.schema.json).
-The bridge validates the command kind, optional lease epoch, and byte-array payload
-before applying the shared lease reducer.
+Each authorized operator broadcast under `<prefix>/.ros/cmd/[rank-<n>/]<operator-id>`
+contains two dedicated tracks. `lease` is a reliable, ordered stream with priority
+127. It carries the bounded JSON objects defined by
+[`schemas/ros-command.v1.schema.json`](../../schemas/ros-command.v1.schema.json),
+which are limited to `claim`, `heartbeat`, `release`, `takeover`, `estop`,
+`clear_estop`, and non-motion `publish`. A `twist` JSON object is invalid on this
+track and cannot bypass the motion gate.
+
+`cmd_vel` is a separate priority-120 newest-first datagram track with `max_age = 0`.
+Its complete frame is exactly the following bytes, with no JSON envelope or length
+prefix.
+
+```
+offset 0..8   lease_epoch as unsigned u64 little-endian
+offset 8..N   raw CDR geometry_msgs/msg/Twist payload, including its 4-byte CDR
+              encapsulation and at least one payload byte
+```
+
+Frames are bounded to 64 KiB of CDR, rejected when shorter than 8 bytes, when the
+CDR body is empty, when E-stop is latched, or when
+`ros_bridge::lease::admit_cmd_at` rejects the epoch, operator, or dead-man window.
+The newest frame replaces older pending velocity frames, so loss never makes a
+stale velocity wait behind reliable lease history. Lease transitions still emit a
+zero-Twist CDR sample on ownership loss.
 
 <!-- proven -->
 | Invariant | MIR proves | Tests cover |
