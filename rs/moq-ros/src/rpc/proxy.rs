@@ -3,7 +3,7 @@ use super::{
     RpcTransport, action_payload_with_uuid, codec::*, dds_action_type_name, dds_service_type_name,
 };
 use crate::*;
-use moq_ros_dds::rpc::{Reader as RpcReader, RpcCdr, Writer as RpcWriter};
+use moq_ros_dds::rpc::{Reader as RpcReader, RequestId, RpcCdr, Writer as RpcWriter};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 type Marker = Arc<tokio::sync::Mutex<RawCdrWriter>>;
@@ -292,10 +292,10 @@ fn action_result_response(payload: &[u8], codec: &ActionResultCodec, status: i8)
 type Uuid = [u8; 16];
 
 struct Goal {
-    request: rustdds::SampleIdentity,
-    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    request: RequestId,
+    cancel: tokio::sync::mpsc::Sender<()>,
     status: u8,
-    waiting: BTreeSet<rustdds::SampleIdentity>,
+    waiting: BTreeSet<RequestId>,
     result: Option<(Vec<u8>, tokio::time::Instant)>,
 }
 
@@ -312,6 +312,8 @@ fn publish_status(writer: &RpcWriter, goals: &BTreeMap<Uuid, Goal>) {
         if goal.status == 0 {
             continue;
         }
+        // The UUID starts with an octet array (alignment 1). Only its
+        // following Time is 4-byte aligned, including after a prior status.
         data.extend_from_slice(uuid);
         data.resize(data.len().next_multiple_of(4) + 8, 0);
         data.push(goal.status);
@@ -323,10 +325,14 @@ fn publish_status(writer: &RpcWriter, goals: &BTreeMap<Uuid, Goal>) {
     }
 }
 
-fn reply(writer: &RpcWriter, id: rustdds::SampleIdentity, value: Vec<u8>) {
+fn reply(writer: &RpcWriter, id: RequestId, value: Vec<u8>) {
     let options = rustdds::WriteOptionsBuilder::new()
-        .related_sample_identity(id)
+        .related_sample_identity(id.identity)
         .build();
+    let Ok(value) = id.encapsulate(value) else {
+        eprintln!("moq-ros: invalid DDS reply payload");
+        return;
+    };
     if let Err(error) = writer.write_with_options(value, options) {
         eprintln!("moq-ros: DDS RPC reply failed: {error}");
     }
@@ -334,7 +340,7 @@ fn reply(writer: &RpcWriter, id: rustdds::SampleIdentity, value: Vec<u8>) {
 
 fn finish_cancellation(
     writer: &RpcWriter,
-    requests: &mut BTreeMap<rustdds::SampleIdentity, Cancellation>,
+    requests: &mut BTreeMap<RequestId, Cancellation>,
     uuid: Uuid,
     accepted: bool,
 ) {
@@ -386,16 +392,25 @@ async fn advance(
 // participant also owns the bridge marker writer, regardless of its namespace.
 fn bridge_request(
     participant: &rustdds::DomainParticipant,
-    id: rustdds::SampleIdentity,
+    id: RequestId,
     local_reply: &str,
 ) -> bool {
-    !moq_ros_dds::rpc::supports_identity_mapping(id.writer_guid)
-        || participant.discovered_writers().iter().any(|w| {
+    let writers = participant.discovered_writers();
+    let bridges: BTreeSet<_> = writers
+        .iter()
+        .filter(|w| w.publication_topic_data.topic_name == BRIDGE_MARKER_DDS_TOPIC)
+        .map(|w| w.publication_topic_data.key.prefix)
+        .collect();
+    // A native server always wins. Among multiple joined copies of the
+    // same endpoint, elect a single proxy by participant GUID prefix.
+    let local = participant.guid().prefix;
+    bridges.contains(&id.identity.writer_guid.prefix)
+        || writers.iter().any(|w| {
             let topic = &w.publication_topic_data;
-            (topic.topic_name == BRIDGE_MARKER_DDS_TOPIC
-                && topic.key.prefix == id.writer_guid.prefix)
-                || (topic.topic_name == local_reply
-                    && topic.key.prefix != participant.guid().prefix)
+            let peer = topic.key.prefix;
+            topic.topic_name == local_reply
+                && peer != local
+                && (!bridges.contains(&peer) || peer < local)
         })
 }
 
@@ -431,7 +446,7 @@ async fn forward_local_action_proxy(
     let mut result = proxy.get_result_reader.async_sample_stream();
     let mut goals = BTreeMap::<Uuid, Goal>::new();
     let mut calls = FuturesUnordered::new();
-    let mut cancellations = BTreeMap::<rustdds::SampleIdentity, Cancellation>::new();
+    let mut cancellations = BTreeMap::<RequestId, Cancellation>::new();
     let default_result =
         |status| action_result_response(&result_spec.default_payload, &result_spec.codec, status);
     loop {
@@ -448,11 +463,13 @@ async fn forward_local_action_proxy(
                         continue;
                     }
                 };
-                let id = sample.sample_info().sample_identity();
+                let Some((id, data)) = RequestId::from_request(sample) else {
+                    eprintln!("moq-ros: truncated DDS request header");
+                    continue;
+                };
                 if bridge_request(&participant, id, &local_reply) {
                     continue;
                 }
-                let data = sample.into_value();
                 let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else {
                     continue;
                 };
@@ -469,7 +486,7 @@ async fn forward_local_action_proxy(
                     reply(&proxy.send_goal_writer, id, action_rejected_response());
                     continue;
                 }
-                let mut call = match dial() {
+                let call = match dial() {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("moq-ros: could not send goal: {e}");
@@ -481,7 +498,7 @@ async fn forward_local_action_proxy(
                     uuid,
                     Goal {
                         request: id,
-                        cancel: call.cancel.take(),
+                        cancel: call.cancel.clone(),
                         status: 0,
                         waiting: Default::default(),
                         result: None,
@@ -497,11 +514,13 @@ async fn forward_local_action_proxy(
                         continue;
                     }
                 };
-                let id = sample.sample_info().sample_identity();
+                let Some((id, data)) = RequestId::from_request(sample) else {
+                    eprintln!("moq-ros: truncated DDS request header");
+                    continue;
+                };
                 if bridge_request(&participant, id, &local_reply) {
                     continue;
                 }
-                let data = sample.into_value();
                 let mut pending = Cancellation::default();
                 if cancellations.len() < rpc::MAX_RPC_CONCURRENCY
                     && let Some(target) = data.get(4..20)
@@ -509,8 +528,8 @@ async fn forward_local_action_proxy(
                     for (uuid, goal) in &mut goals {
                         if (target == uuid || target == [0; 16])
                             && goal.status == 2
-                            && let Some(tx) = goal.cancel.take()
-                            && tx.send(()).is_ok()
+                            && (cancellations.values().any(|r| r.pending.contains(uuid))
+                                || goal.cancel.try_send(()).is_ok())
                         {
                             pending.pending.insert(*uuid);
                         }
@@ -530,11 +549,13 @@ async fn forward_local_action_proxy(
                         continue;
                     }
                 };
-                let id = sample.sample_info().sample_identity();
+                let Some((id, data)) = RequestId::from_request(sample) else {
+                    eprintln!("moq-ros: truncated DDS request header");
+                    continue;
+                };
                 if bridge_request(&participant, id, &local_reply) {
                     continue;
                 }
-                let data = sample.into_value();
                 if let Some(uuid) = data.get(4..20)
                     && let Some(goal) = goals.get_mut(uuid)
                 {
@@ -704,7 +725,10 @@ async fn forward_local_service_proxy(
                         continue;
                     }
                 };
-                let id = sample.sample_info().sample_identity();
+                let Some((id, data)) = RequestId::from_request(sample) else {
+                    eprintln!("moq-ros: truncated DDS request header");
+                    continue;
+                };
                 if bridge_request(&participant, id, &local_reply) {
                     continue;
                 }
@@ -712,7 +736,7 @@ async fn forward_local_service_proxy(
                     &lease,
                     rpc::RpcKind::ServiceRequest,
                     &definition.request_hash,
-                    sample.into_value(),
+                    data,
                 );
                 match frame.and_then(|f| transport.dial(&path, f).map_err(session_error)) {
                     Ok(call) => calls.push(async move { (id, call.single().await) }),

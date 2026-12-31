@@ -4,6 +4,7 @@
 use super::*;
 use bytes::Bytes;
 use moq_net::{Prefixes, StreamError, Timestamp, announce, broadcast, frame, group, origin, track};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -238,7 +239,7 @@ impl MoqSocketTransport {
         path: String,
         request: RpcFrame,
         frames: mpsc::Sender<RpcFrame>,
-        mut cancel: oneshot::Receiver<()>,
+        mut cancel: mpsc::Receiver<()>,
     ) -> Result<(), RpcError> {
         let action = request.kind == RpcKind::ActionGoal;
         let (mut input, mut output, _finished, _route) = timeout(HANDSHAKE, async {
@@ -287,10 +288,9 @@ impl MoqSocketTransport {
             tokio::pin!(read);
             let frame = tokio::select! {
                 result = &mut read => result?,
-                _ = &mut cancel, if output.is_some() => {
-                    let mut writer = output.take().ok_or(RpcError::Closed)?;
+                Some(()) = cancel.recv(), if output.is_some() => {
+                    let writer = output.as_mut().ok_or(RpcError::Closed)?;
                     writer.send(&RpcFrame::new(RpcKind::ActionCancel, request.type_hash.clone(), request.fence.clone(), vec![])?)?;
-                    let _closed = writer.finish()?;
                     read.await?
                 }
             };
@@ -378,9 +378,13 @@ pub struct RpcRequest {
     pub frame: RpcFrame,
 }
 pub type RpcResponseSender = mpsc::Sender<RpcFrame>;
-pub type RpcDisconnect = Arc<AtomicBool>;
+#[derive(Debug, Default)]
+pub struct RpcControl {
+    pub disconnected: AtomicBool,
+    pub cancel: AtomicBool,
+}
 pub type Handler =
-    dyn Fn(RpcRequest, RpcResponseSender, RpcDisconnect) -> Result<(), RpcError> + Send + Sync;
+    dyn Fn(RpcRequest, RpcResponseSender, Arc<RpcControl>) -> Result<(), RpcError> + Send + Sync;
 
 struct Listener {
     _route: origin::Route,
@@ -397,11 +401,29 @@ pub struct RpcServer {
     shared: Arc<ServerState>,
     listeners: BTreeMap<String, Listener>,
 }
+#[derive(Default)]
+struct PendingDials(VecDeque<oneshot::Sender<()>>);
+
+impl PendingDials {
+    // Until the callback announcement the dialer name is untrusted. Keep
+    // only the newest dials without reserving operator or worker slots.
+    fn reserve(&mut self) -> oneshot::Receiver<()> {
+        let (evict, evicted) = oneshot::channel();
+        self.0.retain(|tx| !tx.is_closed());
+        if self.0.len() >= MAX_RPC_CONCURRENCY {
+            self.0.pop_front();
+        }
+        self.0.push_back(evict);
+        evicted
+    }
+}
+
 struct ServerState {
     remote: origin::Consumer,
     handler: Arc<Handler>,
     gate: FenceGate,
     permits: Arc<Semaphore>,
+    unverified: Mutex<PendingDials>,
     handshakes: Arc<Semaphore>,
     pending: Mutex<BTreeMap<String, std::sync::Weak<Semaphore>>>,
     admissions: Mutex<Admissions>,
@@ -423,6 +445,7 @@ impl RpcServer {
                 gate,
                 permits: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
                 admissions: Default::default(),
+                unverified: Default::default(),
                 handshakes: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
                 pending: Default::default(),
                 incarnation: format!("{:016x}", u64::from_be_bytes(random()?)),
@@ -466,43 +489,15 @@ impl RpcServer {
     }
 }
 
-struct Disconnect(RpcDisconnect);
+struct Disconnect(Arc<RpcControl>);
 impl Drop for Disconnect {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.0.disconnected.store(true, Ordering::Release);
     }
 }
 
 impl ServerState {
     fn accept(self: &Arc<Self>, path: &str, request: track::Request) {
-        let Ok(permit) = self.handshakes.clone().try_acquire_owned() else {
-            request.reject(StreamError::App(1).into());
-            return;
-        };
-        let Some(dialer) = request
-            .name()
-            .split('/')
-            .nth(1)
-            .filter(|d| operator(d).is_ok())
-        else {
-            request.reject(StreamError::NotFound.into());
-            return;
-        };
-        let quota = {
-            let mut pending = self.pending.lock().expect("handshake quotas");
-            pending.retain(|_, weak| weak.strong_count() > 0);
-            // Reserve room for at least four independent operators.
-            let slot = pending.entry(dialer.to_owned()).or_default();
-            let quota = slot
-                .upgrade()
-                .unwrap_or_else(|| Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY / 4)));
-            *slot = Arc::downgrade(&quota);
-            quota
-        };
-        let Ok(operator_permit) = quota.try_acquire_owned() else {
-            request.reject(StreamError::App(1).into());
-            return;
-        };
         let admission = self
             .admissions
             .lock()
@@ -523,16 +518,43 @@ impl ServerState {
                 return;
             }
         };
+        let evicted = self.unverified.lock().expect("pending dials").reserve();
         let state = self.clone();
         let path = path.to_owned();
         tokio::spawn(async move {
-            if let Err(error) = state
-                .serve(path, dialer, request, (permit, operator_permit))
-                .await
-            {
+            if let Err(error) = state.serve(path, dialer, request, evicted).await {
                 eprintln!("moq-ros: RPC failed: {error}");
             }
         });
+    }
+
+    fn handshake_slots(
+        &self,
+        dialer: &str,
+    ) -> Result<
+        (
+            tokio::sync::OwnedSemaphorePermit,
+            tokio::sync::OwnedSemaphorePermit,
+        ),
+        RpcError,
+    > {
+        let global = self
+            .handshakes
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RpcError::Busy)?;
+        let quota = {
+            let mut pending = self.pending.lock().map_err(|_| RpcError::Closed)?;
+            pending.retain(|_, weak| weak.strong_count() > 0);
+            let slot = pending.entry(dialer.to_owned()).or_default();
+            let quota = slot
+                .upgrade()
+                .unwrap_or_else(|| Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY / 4)));
+            *slot = Arc::downgrade(&quota);
+            quota
+        };
+        let individual = quota.try_acquire_owned().map_err(|_| RpcError::Busy)?;
+        Ok((global, individual))
     }
 
     async fn serve(
@@ -540,10 +562,7 @@ impl ServerState {
         path: String,
         dialer: String,
         request: track::Request,
-        handshake_permits: (
-            tokio::sync::OwnedSemaphorePermit,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
+        mut evicted: oneshot::Receiver<()>,
     ) -> Result<(), RpcError> {
         let callback = format!("{path}/.client/{dialer}");
         let mut following = self
@@ -554,23 +573,21 @@ impl ServerState {
             // A subscriber without a matching publish grant cannot occupy a
             // replay slot. Admit atomically before the callback SUBSCRIBE,
             // after the pinned client announcement resolves.
-            let mut admitted = false;
+            let mut peer = tokio::select! {
+                biased;
+                _ = &mut evicted => return Err(RpcError::Busy),
+                result = next_callback(&mut following) => result?,
+            };
+            evicted.close();
+            let _slots = self.handshake_slots(&dialer)?;
+            self.admissions
+                .lock()
+                .map_err(|_| RpcError::Closed)?
+                .admit(request.name(), &self.incarnation, now())?;
             let mut input = loop {
-                let peer = match following.available().await {
-                    Ok(Some(peer)) => peer,
-                    Ok(None) | Err(moq_net::Error::Stream(StreamError::Unroutable)) => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if !admitted {
-                    self.admissions
-                        .lock()
-                        .map_err(|_| RpcError::Closed)?
-                        .admit(request.name(), &self.incarnation, now())?;
-                    admitted = true;
-                }
                 match Reader::subscribe(&peer, request.name()).await {
                     Ok(input) => break input,
-                    Err(RpcError::Unroutable) => continue,
+                    Err(RpcError::Unroutable) => peer = next_callback(&mut following).await?,
                     Err(error) => return Err(error),
                 }
             };
@@ -589,11 +606,15 @@ impl ServerState {
         let (mut input, frame) = match result {
             Ok(pair) => pair,
             Err(e) => {
-                request.reject(StreamError::App(3).into());
+                let code = match e {
+                    RpcError::Busy => 1,
+                    RpcError::Replay => 2,
+                    _ => 3,
+                };
+                request.reject(StreamError::App(code).into());
                 return Err(e);
             }
         };
-        drop(handshake_permits);
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             request.reject(StreamError::App(1).into());
             return Ok(());
@@ -629,7 +650,7 @@ impl ServerState {
         }
         let action = frame.kind == RpcKind::ActionGoal;
         let (sender, mut receiver) = mpsc::channel(1);
-        let disconnected = Disconnect(Arc::new(AtomicBool::new(false)));
+        let disconnected = Disconnect(Arc::default());
         let flag = disconnected.0.clone();
         let handler = self.handler.clone();
         let worker = tokio::task::spawn_blocking(move || {
@@ -654,12 +675,11 @@ impl ServerState {
         };
         let watch = async {
             if action {
-                match input.next().await? {
-                    Some(frame) if frame.kind == RpcKind::ActionCancel => {
-                        disconnected.0.store(true, Ordering::Release)
+                while let Some(frame) = input.next().await? {
+                    if frame.kind != RpcKind::ActionCancel || frame.status.is_some() {
+                        return Err(RpcError::InvalidFrame("expected action cancel"));
                     }
-                    Some(_) => return Err(RpcError::InvalidFrame("expected action cancel")),
-                    None => {}
+                    disconnected.0.cancel.store(true, Ordering::Release);
                 }
             }
             std::future::pending::<()>().await;
@@ -673,6 +693,16 @@ impl ServerState {
         }
     }
 }
+async fn next_callback(following: &mut origin::Following) -> Result<broadcast::Consumer, RpcError> {
+    loop {
+        match following.available().await {
+            Ok(Some(peer)) => return Ok(peer),
+            Ok(None) | Err(moq_net::Error::Stream(StreamError::Unroutable)) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 async fn lost(demand: &mut track::Demand) {
     while matches!(demand.wanted_changed().await, Ok(true)) {}
 }

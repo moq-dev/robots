@@ -215,7 +215,7 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
     let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
     let node_task = accept_and_check_cancellation(&node, &action);
     let client_task = async {
-        for i in 0..5 {
+        for i in 0..7 {
             gate.update(lease());
             let mut goal = frame(RpcKind::ActionGoal, i);
             goal.payload = vec![0, 1, 0, 0, i];
@@ -223,7 +223,7 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
             let accepted = call.next().await.unwrap().unwrap();
             assert_eq!(accepted.kind, RpcKind::ActionAccepted, "{accepted:?}");
             match i {
-                0 | 4 => call.cancel(),
+                0 | 4..=6 => call.cancel(),
                 1 => {
                     drop(call);
                     continue;
@@ -243,12 +243,27 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
             assert_eq!(ack.kind, RpcKind::ActionCancel);
             assert_eq!(
                 ack.status.unwrap().code,
-                if i == 4 {
+                if i >= 4 {
                     RpcStatusCode::Rejected
                 } else {
                     RpcStatusCode::Ok
                 }
             );
+            if i >= 5 {
+                // A refusal is not terminal. A safety transition or another
+                // user request must reach the still-active goal.
+                if i == 5 {
+                    gate.update(LeaseSnapshot {
+                        estop: true,
+                        ..lease()
+                    });
+                } else {
+                    call.cancel();
+                }
+                let ack = call.next().await.unwrap().unwrap();
+                assert_eq!(ack.kind, RpcKind::ActionCancel);
+                assert_eq!(ack.status.unwrap().code, RpcStatusCode::Ok);
+            }
             let result = call.single().await.unwrap();
             assert_eq!(result.kind, RpcKind::ActionResult);
             assert_eq!(result.payload, [0, 1, 0, 0, 42]);
@@ -429,9 +444,28 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
         name: topic_name,
         type_name: "std_msgs/msg/Bool".into(),
         type_hash: HASH.into(),
-        qos_profile: "reliable|transient_local|8".into(),
+        qos_profile: "best_effort|transient_local|8".into(),
         publishable: false,
     };
+    // The bridge's own topic reader must not count as an external match.
+    let local = CatalogTopic {
+        name: format!("{}_local", lamp.name),
+        publishable: true,
+        ..lamp.clone()
+    };
+    let local_topic = dds
+        .create_topic(
+            format!("rt{}", local.name),
+            "std_msgs::msg::dds_::Bool_".into(),
+            &qos,
+            rustdds::TopicKind::NoKey,
+        )
+        .unwrap();
+    let local_sub = dds.create_subscriber(&qos).unwrap();
+    let mut local_reader = local_sub
+        .create_datareader_no_key::<Vec<u8>, RpcCdr>(&local_topic, Some(qos))
+        .unwrap();
+    let local_path = publish_track_path("", &local.name).unwrap();
     let service = CatalogService {
         name: "/rpc_no_server".into(),
         request_type: "std_srvs/srv/Empty_Request".into(),
@@ -458,7 +492,7 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
         .replace(
             std::slice::from_ref(&service),
             &[],
-            std::slice::from_ref(&lamp),
+            &[lamp.clone(), local.clone()],
             &[],
         )
         .unwrap();
@@ -483,7 +517,10 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
     );
     assert!(reader.take_next_sample().unwrap().is_none());
     lamp.publishable = true;
-    dispatch.replace(&[service], &[], &[lamp], &[]).unwrap();
+    dispatch
+        .replace(&[service], &[], &[lamp, local], &[])
+        .unwrap();
+    let only_self = status(&local_path, RpcKind::TopicPublish);
     assert_eq!(
         status(&path, RpcKind::TopicPublish).await,
         RpcStatusCode::Ok
@@ -493,6 +530,8 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
         RpcStatusCode::TopicNotPublishable
     );
     assert_eq!(pending.await, RpcStatusCode::Timeout);
+    assert_eq!(only_self.await, RpcStatusCode::Timeout);
+    assert!(local_reader.take_next_sample().unwrap().is_none());
     assert_eq!(
         reader.take_next_sample().unwrap().unwrap().into_value(),
         // RTPS rounds the one-byte boolean up to a four-byte boundary.
@@ -533,4 +572,21 @@ fn oversized_rpc_catalog_preserves_ordinary_topics() {
     assert!(document.services.is_empty());
     assert_eq!(document.topics.len(), 1);
     document.to_json_bytes().unwrap();
+}
+
+#[test]
+fn pending_queue_reclaims_resolved_callbacks_then_evicts_oldest() {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let mut pending = PendingDials::default();
+    let mut unresolved: Vec<_> = (0..MAX_RPC_CONCURRENCY)
+        .map(|_| pending.reserve())
+        .collect();
+    unresolved.pop().unwrap().close();
+    let mut next = pending.reserve();
+    assert_eq!(unresolved[0].try_recv(), Err(TryRecvError::Empty));
+    let mut last = pending.reserve();
+    assert_eq!(unresolved[0].try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(next.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(last.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(pending.0.len(), MAX_RPC_CONCURRENCY);
 }

@@ -16,7 +16,7 @@ pub use socket::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 pub const MAX_RPC_FRAME_BYTES: usize = moq_ros_dds::rpc::MAX_RPC_BYTES;
 pub const MAX_RPC_PATH_BYTES: usize = 4096;
@@ -358,30 +358,28 @@ pub trait RpcTransport {
 #[derive(Debug)]
 pub struct RpcCall {
     incoming: mpsc::Receiver<RpcFrame>,
-    cancel: Option<oneshot::Sender<()>>,
+    cancel: mpsc::Sender<()>,
     task: Option<tokio::task::JoinHandle<Result<(), RpcError>>>,
 }
 
 impl RpcCall {
-    /// Start an exchange with one frame of backpressure and one cancellation.
+    /// Start an exchange with one queued frame in each direction.
     pub fn spawn<F, T>(start: F) -> Self
     where
-        F: FnOnce(mpsc::Sender<RpcFrame>, oneshot::Receiver<()>) -> T,
+        F: FnOnce(mpsc::Sender<RpcFrame>, mpsc::Receiver<()>) -> T,
         T: std::future::Future<Output = Result<(), RpcError>> + Send + 'static,
     {
         let (tx, incoming) = mpsc::channel(1);
-        let (cancel, rx) = oneshot::channel();
+        let (cancel, rx) = mpsc::channel(1);
         Self {
             incoming,
-            cancel: Some(cancel),
+            cancel,
             task: Some(tokio::spawn(start(tx, rx))),
         }
     }
 
     pub fn cancel(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
+        let _ = self.cancel.try_send(());
     }
     pub async fn next(&mut self) -> Result<Option<RpcFrame>, RpcError> {
         if let Some(frame) = self.incoming.recv().await {

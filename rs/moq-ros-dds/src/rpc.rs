@@ -61,9 +61,59 @@ impl SerializerAdapter<Vec<u8>> for RpcCdr {
     }
 }
 
-/// CycloneDDS (OMG vendor 01:10) uses an in-band request header in its
-/// ROS RMW. It cannot be mixed with the RTPS related-sample-identity mapping.
-/// This checks the vendor portion of its generated GUID, never a node id.
-pub fn supports_identity_mapping(endpoint: rustdds::GUID) -> bool {
-    !endpoint.to_bytes().starts_with(&[0x01, 0x10])
+/// ROS 2 rmw_cyclonedds_cpp echoes an in-band 64-bit client handle and
+/// 64-bit sequence (cdds_request_header_t). Fast DDS uses RTPS metadata.
+/// Both leave the CDR alignment of the message body unchanged.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RequestId {
+    pub identity: rustdds::SampleIdentity,
+    pub header: Option<[u8; 16]>,
+}
+
+pub fn in_band_header(endpoint: rustdds::GUID) -> bool {
+    // Vendor portion of generated Cyclone DDS GUIDs (OMG vendor 01:10).
+    endpoint.to_bytes().starts_with(&[0x01, 0x10])
+}
+
+impl RequestId {
+    pub fn from_request(sample: rustdds::no_key::DataSample<Vec<u8>>) -> Option<(Self, Vec<u8>)> {
+        let identity = sample.sample_info().sample_identity();
+        let mut data = sample.into_value();
+        let header = if in_band_header(identity.writer_guid) {
+            let bytes = data.get(4..20)?.try_into().ok()?;
+            data.drain(4..20);
+            Some(bytes)
+        } else {
+            None
+        };
+        Some((Self { identity, header }, data))
+    }
+
+    pub fn response(&self, sample: rustdds::no_key::DataSample<Vec<u8>>) -> Option<Vec<u8>> {
+        if let Some(header) = self.header {
+            let mut data = sample.into_value();
+            if data.get(4..20)? != header {
+                return None;
+            }
+            data.drain(4..20);
+            Some(data)
+        } else if sample.sample_info().related_sample_identity() == Some(self.identity) {
+            Some(sample.into_value())
+        } else {
+            None
+        }
+    }
+
+    pub fn encapsulate(&self, mut data: Vec<u8>) -> Result<Vec<u8>, RawCdrError> {
+        if let Some(header) = self.header {
+            if !data.starts_with(HEADER) || data.len() > MAX_RPC_BYTES - header.len() {
+                return Err(RawCdrError);
+            }
+            if data.len() == HEADER.len() {
+                data.push(0);
+            }
+            data.splice(4..4, header);
+        }
+        Ok(data)
+    }
 }

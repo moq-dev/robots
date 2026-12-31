@@ -11,7 +11,7 @@ use crate::{
 use RpcStatusCode as Code;
 use moq_ros_dds::{
     CatalogAction, CatalogService, CatalogTopic, CatalogType,
-    rpc::{Reader, RpcCdr, Writer},
+    rpc::{Reader, RequestId, RpcCdr, Writer, in_band_header},
 };
 use rustdds::RTPSEntity;
 use rustdds::dds::statusevents::{DataReaderStatus, DataWriterStatus, StatusEvented};
@@ -32,17 +32,26 @@ pub(crate) struct Dispatch {
 
 struct Publication {
     writer: Writer,
-    matched: i32,
+    matched: BTreeSet<rustdds::GUID>,
 }
 
 impl Publication {
     fn connected(&mut self) -> bool {
         while let Some(event) = self.writer.try_recv_status() {
-            if let DataWriterStatus::PublicationMatched { current, .. } = event {
-                self.matched = current.count();
+            if let DataWriterStatus::PublicationMatched {
+                reader, current, ..
+            } = event
+            {
+                if current.count() == 0 {
+                    self.matched.clear();
+                } else if current.count_change() < 0 {
+                    self.matched.remove(&reader);
+                } else if reader.prefix != self.writer.guid().prefix {
+                    self.matched.insert(reader);
+                }
             }
         }
-        self.matched > 0
+        !self.matched.is_empty()
     }
 }
 
@@ -94,7 +103,7 @@ impl Dispatch {
         gate: FenceGate,
     ) -> Arc<Handler> {
         let endpoints = self.clone();
-        Arc::new(move |request, tx, disconnected| {
+        Arc::new(move |request, tx, control| {
             let endpoint = endpoints
                 .endpoints
                 .lock()
@@ -107,7 +116,7 @@ impl Dispatch {
                 request,
                 gate: &gate,
                 tx,
-                disconnected,
+                control,
             };
             let response = match call.dispatch(endpoint.as_deref()) {
                 Ok(response) => response,
@@ -130,7 +139,7 @@ struct Call<'a> {
     request: RpcRequest,
     gate: &'a FenceGate,
     tx: RpcResponseSender,
-    disconnected: RpcDisconnect,
+    control: Arc<RpcControl>,
 }
 
 fn dds_error(e: impl fmt::Display) -> Code {
@@ -150,16 +159,12 @@ fn wait_match(writer: &Writer, deadline: Instant) -> Result<(), Code> {
     Err(Code::Timeout)
 }
 
-fn response(
-    reader: &mut Reader,
-    id: rustdds::SampleIdentity,
-    deadline: Instant,
-) -> Result<Vec<u8>, Code> {
+fn response(reader: &mut Reader, id: RequestId, deadline: Instant) -> Result<Vec<u8>, Code> {
     while Instant::now() < deadline {
         if let Some(sample) = reader.take_next_sample().map_err(dds_error)?
-            && sample.sample_info().related_sample_identity() == Some(id)
+            && let Some(data) = id.response(sample)
         {
-            return Ok(sample.into_value());
+            return Ok(data);
         }
         std::thread::park_timeout(Duration::from_millis(2));
     }
@@ -169,16 +174,41 @@ fn response(
 struct Service {
     writer: Writer,
     reader: Reader,
+    in_band: bool,
 }
 
 impl Service {
-    fn ready(&self, deadline: Instant) -> Result<(), Code> {
+    fn prepare(&self, payload: Vec<u8>) -> Result<(RequestId, Vec<u8>), Code> {
+        let mut id = RequestId::default();
+        if self.in_band {
+            // A fresh pair also distinguishes subsequent CancelGoal requests
+            // using the same writer from late responses to earlier requests.
+            let mut token = [0; 16];
+            getrandom::fill(&mut token).map_err(dds_error)?;
+            id.header = Some(token);
+        }
+        let data = id.encapsulate(payload).map_err(dds_error)?;
+        Ok((id, data))
+    }
+
+    fn control(&self, payload: Vec<u8>) -> Result<RequestId, Code> {
+        let (mut id, data) = self.prepare(payload)?;
+        id.identity = self
+            .writer
+            .write_with_options(data, rustdds::WriteOptions::default())
+            .map_err(dds_error)?;
+        Ok(id)
+    }
+
+    fn ready(&mut self, deadline: Instant) -> Result<(), Code> {
         wait_match(&self.writer, deadline)?;
         while Instant::now() < deadline {
-            if let Some(DataReaderStatus::SubscriptionMatched { current, .. }) =
-                self.reader.try_recv_status()
+            if let Some(DataReaderStatus::SubscriptionMatched {
+                current, writer, ..
+            }) = self.reader.try_recv_status()
                 && current.count() > 0
             {
+                self.in_band = in_band_header(writer);
                 return Ok(());
             }
             std::thread::park_timeout(Duration::from_millis(2));
@@ -231,13 +261,19 @@ impl Call<'_> {
         // Install the reply reader first to catch even an immediate response.
         let reader = self.reader(format!("rr{name}Reply"), reply)?;
         let writer = self.writer(format!("rq{name}Request"), request)?;
-        Ok(Service { writer, reader })
+        Ok(Service {
+            writer,
+            reader,
+            in_band: false,
+        })
     }
 
     fn write(&self, writer: &Writer, payload: Vec<u8>) -> Result<rustdds::SampleIdentity, Code> {
         self.gate
             .dispatch(&self.request.operator_id, &self.request.frame.fence, || {
-                if self.disconnected.load(Ordering::Acquire) {
+                if self.control.disconnected.load(Ordering::Acquire)
+                    || self.control.cancel.load(Ordering::Acquire)
+                {
                     return Err(Code::Cancelled);
                 }
                 writer
@@ -262,7 +298,8 @@ impl Call<'_> {
                         .ok_or(Code::TypeMismatch)?,
                 )?;
                 service.ready(deadline)?;
-                let id = self.write(&service.writer, frame.payload.clone())?;
+                let (mut id, data) = service.prepare(frame.payload.clone())?;
+                id.identity = self.write(&service.writer, data)?;
                 self.frame(
                     RpcKind::ServiceResponse,
                     &s.response_hash,
@@ -277,10 +314,10 @@ impl Call<'_> {
                 // writer also withdraws its keyed history from late readers.
                 let mut slot = slot.try_lock().map_err(|_| Code::Busy)?;
                 if slot.is_none() {
-                    // The catalog profile already includes configured topic
-                    // overrides. Use the same effective policy for injection.
-                    let (durability, reliability, depth) = crate::parse_qos_profile(&t.qos_profile);
-                    let qos = remote_topic_qos(durability, reliability, depth);
+                    // Always offer reliable delivery to both kinds of reader,
+                    // even when discovery saw a best-effort reader first.
+                    let (durability, _, depth) = crate::parse_qos_profile(&t.qos_profile);
+                    let qos = remote_topic_qos(durability, Some("reliable"), depth);
                     let topic = self
                         .participant
                         .create_topic(
@@ -303,7 +340,10 @@ impl Call<'_> {
                             .write(crate::writer_guid_bytes(writer.guid()), None)
                             .map_err(dds_error)?;
                     }
-                    *slot = Some(Box::new(Publication { writer, matched: 0 }));
+                    *slot = Some(Box::new(Publication {
+                        writer,
+                        matched: BTreeSet::new(),
+                    }));
                 }
                 let publication = slot.as_mut().ok_or(Code::Timeout)?;
                 while !publication.connected() {
@@ -346,7 +386,7 @@ impl Call<'_> {
         &self,
         action: &CatalogAction,
         codec: &ActionResultCodec,
-        cancelled: &RpcDisconnect,
+        cancelled: &std::sync::atomic::AtomicBool,
         deadline: Instant,
     ) -> Result<RpcFrame, Code> {
         let base = format!("{}/_action", action.name);
@@ -367,11 +407,12 @@ impl Call<'_> {
             "action_msgs::srv::dds_::CancelGoal_Response_".into(),
         )?;
         let mut feedback = self.reader(format!("rt{base}/feedback"), ty("_FeedbackMessage")?)?;
-        for service in [&send, &result, &cancel] {
+        for service in [&mut send, &mut result, &mut cancel] {
             service.ready(deadline)?;
         }
-        let stopped =
-            || cancelled.load(Ordering::Acquire) || self.disconnected.load(Ordering::Acquire);
+        let stopped = || {
+            cancelled.load(Ordering::Acquire) || self.control.disconnected.load(Ordering::Acquire)
+        };
         if stopped() {
             return Err(Code::Cancelled);
         }
@@ -379,17 +420,12 @@ impl Call<'_> {
         getrandom::fill(&mut uuid).map_err(dds_error)?;
         let goal =
             action_payload_with_uuid(&self.request.frame.payload, &uuid).map_err(dds_error)?;
-        let goal_id = self.write(&send.writer, goal)?;
+        let (mut goal_id, goal) = send.prepare(goal)?;
+        goal_id.identity = self.write(&send.writer, goal)?;
         // An early reset must not race ahead of SendGoal on the other DDS
         // writer. Await acceptance first, then cancel even if the socket is gone.
         let cancel_goal = |service: &mut Service| -> Result<bool, Code> {
-            let id = service
-                .writer
-                .write_with_options(
-                    action_cancel_request(&uuid),
-                    rustdds::WriteOptions::default(),
-                )
-                .map_err(dds_error)?;
+            let id = service.control(action_cancel_request(&uuid))?;
             let reply = response(&mut service.reader, id, Instant::now() + MAX_DDS_RPC_WAIT)?;
             // CancelGoal_Response is int8 return_code, alignment, then
             // sequence<GoalInfo>. A zero code alone need not cancel our UUID.
@@ -411,7 +447,8 @@ impl Call<'_> {
                     .iter()
                     .any(|goal| goal[..16] == uuid))
         };
-        let mut cancellation_sent = false;
+        let mut cancellation_accepted = false;
+        let mut next_safety_cancel = Instant::now();
         let mut run = || -> Result<Vec<u8>, Code> {
             let answer = response(&mut send.reader, goal_id, Instant::now() + MAX_DDS_RPC_WAIT)?;
             if answer.get(4) != Some(&1) {
@@ -419,19 +456,26 @@ impl Call<'_> {
             }
             let accepted = self.frame(RpcKind::ActionAccepted, &action.result_hash, vec![])?;
             let _ = self.tx.blocking_send(accepted);
-            let id = result
-                .writer
-                .write_with_options(action_uuid_request(&uuid), rustdds::WriteOptions::default())
-                .map_err(dds_error)?;
+            let id = result.control(action_uuid_request(&uuid))?;
             let deadline = Instant::now() + MAX_DDS_ACTION_WAIT;
             while Instant::now() < deadline {
-                if !cancellation_sent && (stopped() || self.tx.is_closed()) {
-                    cancellation_sent = true;
+                let client = self.control.cancel.swap(false, Ordering::AcqRel);
+                let forced = stopped() || self.tx.is_closed();
+                if !cancellation_accepted
+                    && (client || (forced && Instant::now() >= next_safety_cancel))
+                {
+                    // An explicit refusal does not suppress a later safety
+                    // transition. Reassert a latched stop at most once per
+                    // DDS response budget until accepted or terminal.
+                    if forced {
+                        next_safety_cancel = Instant::now() + MAX_DDS_RPC_WAIT;
+                    }
                     let code = match cancel_goal(&mut cancel) {
                         Ok(true) => Code::Ok,
                         Ok(false) => Code::Rejected,
                         Err(e) => e,
                     };
+                    cancellation_accepted = code == Code::Ok;
                     let ack = RpcFrame::status_with_hash(
                         RpcKind::ActionCancel,
                         action.goal_hash.clone(),
@@ -450,9 +494,9 @@ impl Call<'_> {
                     let _ = self.tx.blocking_send(f);
                 }
                 if let Some(sample) = result.reader.take_next_sample().map_err(dds_error)?
-                    && sample.sample_info().related_sample_identity() == Some(id)
+                    && let Some(data) = id.response(sample)
                 {
-                    return Ok(sample.into_value());
+                    return Ok(data);
                 }
                 std::thread::park_timeout(Duration::from_millis(2));
             }
@@ -462,7 +506,7 @@ impl Call<'_> {
             Ok(data) => data,
             Err(Code::Rejected) => return Err(Code::Rejected),
             Err(reason) => {
-                if !cancellation_sent {
+                if !cancellation_accepted {
                     cancel_goal(&mut cancel)?;
                 }
                 return Err(reason);

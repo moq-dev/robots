@@ -980,11 +980,7 @@ fn merge_discovered_rpc_catalog(
         .filter(|w| w.publication_topic_data.topic_name == BRIDGE_MARKER_DDS_TOPIC)
         .map(|w| w.publication_topic_data.key.prefix)
         .collect();
-    let native = |guid: rustdds::GUID| {
-        !bridges.contains(&guid.prefix)
-            && !ignored.contains(&guid)
-            && moq_ros_dds::rpc::supports_identity_mapping(guid)
-    };
+    let native = |guid: rustdds::GUID| !bridges.contains(&guid.prefix) && !ignored.contains(&guid);
     let readers = rtps
         .discovered_readers()
         .into_iter()

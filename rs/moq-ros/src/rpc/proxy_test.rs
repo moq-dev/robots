@@ -19,7 +19,7 @@ pub(in crate::rpc) async fn accept_and_check_cancellation(
         }
     }
     let mut proxy = create_action_proxy(node, action, &action.name).unwrap();
-    for i in 0..5 {
+    for i in 0..7 {
         let (reply, goal) = receive(&mut proxy.send_goal_reader).await;
         assert_eq!(goal[20], i);
         let uuid: [u8; 16] = goal[4..20].try_into().unwrap();
@@ -36,7 +36,7 @@ pub(in crate::rpc) async fn accept_and_check_cancellation(
         proxy
             .cancel_writer
             .write_with_options(
-                if i == 4 {
+                if i >= 4 {
                     // A zero return code with an empty goals_canceling list
                     // must not acknowledge cancellation of our goal.
                     vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -46,6 +46,14 @@ pub(in crate::rpc) async fn accept_and_check_cancellation(
                 reply,
             )
             .unwrap();
+        if i >= 5 {
+            let (reply, cancel) = receive(&mut proxy.cancel_reader).await;
+            assert_eq!(cancel[4..20], uuid);
+            proxy
+                .cancel_writer
+                .write_with_options(action_cancel_response(Some(&uuid)), reply)
+                .unwrap();
+        }
         let terminal = if i == 4 { 6 } else { 5 };
         proxy
             .get_result_writer

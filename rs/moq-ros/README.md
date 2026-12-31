@@ -2,7 +2,7 @@
 
 Run `moq-ros up <url>` with the robot's ROS environment sourced or pass a schema directory with `--msg-path`. Discovery pairs DDS request readers with reply writers. An Action also needs its feedback and status publishers. No Service or Action allowlist is required.
 
-Use Fast DDS with the ROS 2 RTPS related-sample-identity mapping. The RPC adapter skips peers with the Cyclone DDS vendor prefix because their ROS request header is incompatible. Topic bridging is independent of this restriction. If RPCs would push the catalog above 1 MiB, the bridge logs the condition, omits built-in parameter services first, and withholds the remaining RPCs if necessary to keep topic bridging and commands available.
+The RPC adapter uses RTPS related sample identities for Fast DDS and preserves the in-band request header for Cyclone DDS. Use one server per service name in a domain. If RPCs would push the catalog above 1 MiB, the bridge logs the condition, omits built-in parameter services first, and withholds the remaining RPCs if necessary to keep topic bridging and commands available.
 
 The calling machine only needs the binary. For example, with Turtlesim running on the robot, use these commands.
 
@@ -15,7 +15,7 @@ moq-ros action list "$url"
 moq-ros action send_goal "$url" /turtle1/rotate_absolute '{"theta":1.0}'
 ```
 
-Lists are JSON arrays. A call prints the response as JSON. A goal prints one JSON line per feedback message followed by the result. Ctrl-C requests ROS cancellation. Cancelled and aborted goals still print their ROS result. Errors go to stderr. Both commands read the current robot identity and lease epoch automatically. Use `--lease-epoch N` to require a particular epoch.
+Lists are JSON arrays. A call prints the response as JSON. A goal prints one JSON line per feedback message followed by the result. Ctrl-C requests ROS cancellation. A second Ctrl-C exits even if the robot is still executing the goal. Cancelled and aborted goals still print their ROS result. Errors go to stderr. Both commands read the current robot identity and lease epoch automatically. Use `--lease-epoch N` to require a particular epoch.
 
 To call the same endpoints from a ROS graph in another domain, run `moq-ros join "$url" --prefix /remote`. The proxy advertises the discovered servers locally and opens a remote call on demand. For example, run `ros2 service call /remote/reset std_srvs/srv/Empty '{}'` or `ros2 action send_goal /remote/turtle1/rotate_absolute turtlesim/action/RotateAbsolute '{theta: 1.0}' --feedback`.
 
@@ -31,12 +31,12 @@ Acknowledged topic writes are disabled by default. Set an exact list of non-moti
 publish_topics = ["/indicator"]
 ```
 
-Only permitted entries advertise `publishable: true`. The bridge excludes `cmd_vel`, Twist and TwistStamped even if listed. Keep all other actuator topics out of this list.
+Only permitted entries advertise `publishable: true`. The bridge excludes `cmd_vel`, Twist and TwistStamped even if listed. Keep all other actuator topics out of this list. Acknowledged writes offer reliable delivery and require a matching reader outside the bridge participant. An OK confirms the DDS write and any reliable acknowledgements. It cannot guarantee application processing by a subscriber.
 
 ## Transport
 
 Each escaped ROS name has a [moq-socket](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-socket.md) service prefix under `.ros/srv`, `.ros/act` or `.ros/pub`. The server announces `.server/robot/<incarnation>`. Each direction uses the same unlisted `ros-rpc/<dialer>/robot/<incarnation>/<timestamp>-<nonce>` track. The nonce pins the callback broadcast identity in MoQ Lite 07, so multiple processes can use one operator grant. A session is admitted once and only after a callback can the request reach DDS. Clocks must be within 60 seconds.
 
-The [RPC codec](src/rpc/mod.rs) carries an MRPC v1 frame per MoQ frame in one ordered group per direction. An empty MoQ frame and FIN end each half. Payloads are little-endian encapsulated CDR. The catalog provides a separate RIHS01 hash for each message type. Each request or response frame is limited to 4 MiB including its header. The robot allows 64 active calls and 64 pending handshakes, with at most 16 pending per dialer and 1,024 retained dial identities. Action feedback is streamed with a single-frame application queue. DDS calls have a five-second response budget and Actions may execute for ten minutes.
+The [RPC codec](src/rpc/mod.rs) carries an MRPC v1 frame per MoQ frame in one ordered group per direction. An empty MoQ frame and FIN end each half. Payloads are little-endian encapsulated CDR. The catalog provides a separate RIHS01 hash for each message type. Each request or response frame is limited to 4 MiB including its header. The robot allows 64 active calls and 64 handshakes with a pinned callback, with at most 16 pending per dialer and 1,024 retained dial identities. A separate queue retains the 64 newest dials awaiting a callback announcement. Action feedback is streamed with a single-frame application queue. DDS calls have a five-second response budget and Actions may execute for ten minutes.
 
 Run [the live interop test](../../tests/ros_rpc_interop.sh) with a native debug build, Podman and `moq-relay` 0.22.6. It uses a headless Jazzy Turtlesim server and two ROS domains. Set `MOQ_RELAY_BIN` or `MOQ_ROS_BIN` to select other binaries.

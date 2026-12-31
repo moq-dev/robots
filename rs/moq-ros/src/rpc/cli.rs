@@ -214,10 +214,14 @@ pub(crate) async fn run_action_send_goal(
     loop {
         tokio::select! {
             biased;
-            signal = &mut interrupt, if !cancelled => {
+            signal = &mut interrupt => {
                 signal.map_err(session_error)?;
+                if cancelled {
+                    return Err(session_error("stopped waiting for cancellation, the goal may still be running"));
+                }
                 call.cancel();
                 cancelled = true;
+                interrupt.set(tokio::signal::ctrl_c());
             }
             response = call.next() => {
                 let Some(frame) = response.map_err(session_error)? else {

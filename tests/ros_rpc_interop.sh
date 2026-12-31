@@ -104,10 +104,15 @@ with contextlib.ExitStack() as stack:
     preempt = """
 import rclpy
 from rclpy.action import ActionClient
+from action_msgs.msg import GoalStatusArray
 from turtlesim.action import RotateAbsolute
 rclpy.init()
 node = rclpy.create_node("check_rpc_preemption")
 client = ActionClient(node, RotateAbsolute, "/proxy/turtle1/rotate_absolute")
+reports = []
+def report(msg):
+    reports.append({bytes(g.goal_info.goal_id.uuid): g.status for g in msg.status_list})
+sub = node.create_subscription(GoalStatusArray, "/proxy/turtle1/rotate_absolute/_action/status", report, 10)
 assert client.wait_for_server(timeout_sec=10)
 def wait(future):
     rclpy.spin_until_future_complete(node, future, timeout_sec=10)
@@ -116,11 +121,12 @@ def wait(future):
 def send(theta):
     goal = wait(client.send_goal_async(RotateAbsolute.Goal(theta=theta)))
     assert goal.accepted
-    return goal.get_result_async()
-first = send(-2.4)
-second = send(0.6)
+    return bytes(goal.goal_id.uuid), goal.get_result_async()
+a, first = send(-2.4)
+b, second = send(0.6)
 statuses = (wait(first).status, wait(second).status)
 assert statuses == (6, 4), statuses
+assert any(a in r and b in r for r in reports), reports
 print("Concurrent proxy goals ABORTED then SUCCEEDED")
 """
     subprocess.run([engine,"exec","-e",f"ROS_DOMAIN_ID={joined}",container,"bash","-ec",
