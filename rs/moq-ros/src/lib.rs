@@ -587,9 +587,9 @@ pub fn execute(command: Command) -> Result<String, CliError> {
                 config_file.is_some()
             ))
         }
-        Command::ServiceList { url, token: _ } => {
-            Ok(format!("moq-ros service list {}", url.redacted()))
-        }
+        Command::ServiceList { .. } => Err(CliError::Session(
+            "remote service RPC is unavailable".into(),
+        )),
         Command::ServiceCall {
             url,
             service,
@@ -600,19 +600,19 @@ pub fn execute(command: Command) -> Result<String, CliError> {
             if service.is_empty() || service.len() > 4096 || service.contains("..") {
                 return Err(CliError::Session("invalid service name".into()));
             }
+            if json.as_deref().is_some_and(|value| value.starts_with("--")) {
+                return Err(CliError::Session("missing service request JSON".into()));
+            }
             if let Some(value) = &json {
                 serde_json::from_str::<serde_json::Value>(value).map_err(session_error)?;
             }
-            Ok(format!(
-                "moq-ros service call {} {} fence_epoch={} request={}",
-                url.redacted(),
-                service,
-                lease_epoch.map_or_else(|| "auto".into(), |value| value.to_string()),
-                json.unwrap_or_else(|| "{}".into())
+            let _ = (url, lease_epoch, json);
+            Err(CliError::Session(
+                "remote service RPC is unavailable".into(),
             ))
         }
-        Command::ActionList { url, token: _ } => {
-            Ok(format!("moq-ros action list {}", url.redacted()))
+        Command::ActionList { .. } => {
+            Err(CliError::Session("remote action RPC is unavailable".into()))
         }
         Command::ActionSendGoal {
             url,
@@ -624,14 +624,12 @@ pub fn execute(command: Command) -> Result<String, CliError> {
             if action.is_empty() || action.len() > 4096 || action.contains("..") {
                 return Err(CliError::Session("invalid action name".into()));
             }
+            if json.starts_with("--") {
+                return Err(CliError::Session("missing action goal JSON".into()));
+            }
             serde_json::from_str::<serde_json::Value>(&json).map_err(session_error)?;
-            Ok(format!(
-                "moq-ros action send_goal {} {} fence_epoch={} goal={}",
-                url.redacted(),
-                action,
-                lease_epoch.map_or_else(|| "auto".into(), |value| value.to_string()),
-                json
-            ))
+            let _ = (url, lease_epoch, json);
+            Err(CliError::Session("remote action RPC is unavailable".into()))
         }
     }
 }
@@ -943,22 +941,22 @@ fn merge_discovered_rpc_catalog(
         .collect::<BTreeSet<_>>();
     let discovered = rtps.discovered_topics();
     for topic in discovered {
-        if let Some(endpoint) = action_endpoint(topic.topic_name(), topic.type_name(), "")
-            && let Some(action_type) = ros_action_type_name(topic.type_name())
-            && action_names.insert(endpoint.name.clone())
-        {
-            let action_name = action_type.replace("/action/", "/");
-            let Some(action) = schemas
-                .actions()
-                .into_iter()
-                .find(|value| value.name == action_name)
-            else {
-                continue;
-            };
-            actions.push(moq_ros_dds::CatalogAction {
-                name: endpoint.name,
-                ..action
-            });
+        if let Some(endpoint) = action_endpoint(topic.topic_name(), topic.type_name(), "") {
+            if let Some(action_type) = ros_action_type_name(topic.type_name())
+                && action_names.insert(endpoint.name.clone())
+            {
+                let action_name = action_type.replace("/action/", "/");
+                if let Some(action) = schemas
+                    .actions()
+                    .into_iter()
+                    .find(|value| value.name == action_name)
+                {
+                    actions.push(moq_ros_dds::CatalogAction {
+                        name: endpoint.name,
+                        ..action
+                    });
+                }
+            }
             continue;
         }
         if let Some(endpoint) = service_endpoint(topic.topic_name(), topic.type_name(), "")
@@ -1163,6 +1161,7 @@ fn publish_lease_snapshot(
     producer
         .update(
             &serde_json::json!({
+                "broadcast_identity": broadcast_identity(),
                 "lease_epoch": lease.lease_epoch,
                 "owner": lease.owner,
                 "rank": lease.rank,
@@ -1175,6 +1174,13 @@ fn publish_lease_snapshot(
         )
         .map(|_| ())
         .map_err(session_error)
+}
+
+fn broadcast_identity() -> String {
+    static IDENTITY: OnceLock<String> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| format!("{}-{}", std::process::id(), now_millis()))
+        .clone()
 }
 
 fn observe_fastdds_transport(
@@ -1854,7 +1860,19 @@ async fn run_up(
         if catalog_dirty {
             let mut catalog_types = schemas
                 .catalog_types_for(catalog_topics.iter().map(|topic| topic.type_name.as_str()))?;
-            catalog_types.extend(schemas.catalog_rpc_types()?);
+            let rpc_roots = catalog_services
+                .iter()
+                .flat_map(|service| [&service.request_type, &service.response_type])
+                .chain(catalog_actions.iter().flat_map(|action| {
+                    [
+                        &action.goal_type,
+                        &action.result_type,
+                        &action.feedback_type,
+                    ]
+                }))
+                .cloned()
+                .collect::<Vec<_>>();
+            catalog_types.extend(schemas.catalog_rpc_types_for(&rpc_roots)?);
             let catalog_document = catalog_value(
                 &catalog_types,
                 &catalog_topics,

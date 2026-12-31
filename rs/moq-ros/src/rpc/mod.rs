@@ -369,7 +369,10 @@ pub fn publish_track_path(prefix: &str, topic: &str) -> Result<String, RpcError>
     }
 }
 pub fn server_namespace(path: &str) -> Result<String, RpcError> {
-    if path.is_empty() || path.len() > MAX_RPC_PATH_BYTES || !path.starts_with('/') {
+    if path.is_empty()
+        || path.len() > MAX_RPC_PATH_BYTES
+        || !moq_ros_dds::ros_bridge::check_path(path.as_bytes()).valid
+    {
         return Err(RpcError::InvalidPath);
     }
     Ok(format!("{path}/.server"))
@@ -597,19 +600,6 @@ impl FenceGate {
             .insert(id, (dialer.to_owned(), cancelled.clone()));
         Ok((id, cancelled))
     }
-    pub fn register_action(&self) -> Result<(u64, Arc<std::sync::atomic::AtomicBool>), RpcError> {
-        let mut state = self.state.lock().map_err(|_| RpcError::Closed)?;
-        if state.active_actions.len() >= MAX_RPC_ACCEPTED_INCARNATIONS {
-            return Err(RpcError::Busy);
-        }
-        let id = state.next_action;
-        state.next_action = state.next_action.saturating_add(1);
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        state
-            .active_actions
-            .insert(id, (String::new(), cancelled.clone()));
-        Ok((id, cancelled))
-    }
     pub fn finish_action(&self, id: u64) {
         if let Ok(mut state) = self.state.lock() {
             state.active_actions.remove(&id);
@@ -797,7 +787,10 @@ impl InMemoryTransport {
         F: Fn(RpcFrame) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync + 'static,
     {
         let path = path.into();
-        if path.len() > MAX_RPC_PATH_BYTES || !path.contains("/.ros/") {
+        if path.len() > MAX_RPC_PATH_BYTES
+            || !path.starts_with(".ros/") && !path.contains("/.ros/")
+            || !moq_ros_dds::ros_bridge::check_path(path.as_bytes()).valid
+        {
             return Err(RpcError::InvalidPath);
         }
         self.inner
@@ -893,9 +886,10 @@ mod tests {
     }
     #[test]
     fn paths_escape_peer_names() {
-        assert_eq!(
-            service_track_path("", "/foo/bar").unwrap(),
-            ".ros/srv/%2Ffoo%2Fbar"
-        );
+        let path = service_track_path("", "/foo/bar").unwrap();
+        assert_eq!(path, ".ros/srv/%2Ffoo%2Fbar");
+        assert!(server_namespace(&path).is_ok());
+        let transport = InMemoryTransport::default();
+        assert!(transport.register(path, |_| Ok(Vec::new())).is_ok());
     }
 }

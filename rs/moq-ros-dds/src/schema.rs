@@ -311,6 +311,10 @@ impl SchemaCatalog {
     /// Materialize request/response and action wrapper message definitions for
     /// catalog clients that do not have a ROS installation available.
     pub fn catalog_rpc_types(&self) -> Result<Vec<CatalogType>, SchemaError> {
+        self.catalog_rpc_types_for(&[])
+    }
+
+    pub fn catalog_rpc_types_for(&self, roots: &[String]) -> Result<Vec<CatalogType>, SchemaError> {
         let definitions = self
             .entries
             .iter()
@@ -323,6 +327,18 @@ impl SchemaCatalog {
             .collect::<BTreeMap<_, _>>();
         let mut result = Vec::new();
         for entry in self.entries.values() {
+            if !roots.is_empty()
+                && !roots.iter().any(|root| {
+                    root.strip_suffix("_Request")
+                        .or_else(|| root.strip_suffix("_Response"))
+                        .or_else(|| root.strip_suffix("_Goal"))
+                        .or_else(|| root.strip_suffix("_Result"))
+                        .or_else(|| root.strip_suffix("_Feedback"))
+                        == Some(entry.type_name.as_str())
+                })
+            {
+                continue;
+            }
             let (suffixes, sections): (&[&str], Vec<String>) = if entry.type_name.contains("/srv/")
             {
                 (
@@ -535,7 +551,10 @@ fn collect_files(
             }
             std::collections::btree_map::Entry::Occupied(mut slot)
                 if slot.get().0.extension().and_then(|value| value.to_str()) == Some("idl")
-                    && entry_path.extension().and_then(|value| value.to_str()) == Some("msg") =>
+                    && matches!(
+                        entry_path.extension().and_then(|value| value.to_str()),
+                        Some("msg" | "srv" | "action")
+                    ) =>
             {
                 slot.insert((entry_path, definition));
             }
