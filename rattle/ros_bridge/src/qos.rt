@@ -75,7 +75,9 @@ pub fn policy_with_override(base: TrackPolicy, override_policy: PolicyOverride) 
     let reliable = if safety_critical { true } else if force_datagram { false } else { base.reliable || force_reliable };
     let latched = if safety_critical { true } else if force_datagram { false } else { base.latched && base.kind == TrackKind::LatchedSnapshot };
     let priority = if safety_critical { 127 } else { override_policy.priority.unwrap_or(base.priority) };
-    TrackPolicy { allowed: true, kind, priority, max_age_ms: override_policy.max_age_ms.unwrap_or(base.max_age_ms), max_rate_hz: override_policy.max_rate_hz.unwrap_or(base.max_rate_hz), history_depth: base.history_depth, reliable, latched }
+    let max_age_ms = if safety_critical { base.max_age_ms } else { override_policy.max_age_ms.unwrap_or(base.max_age_ms) };
+    let max_rate_hz = if safety_critical { base.max_rate_hz } else { override_policy.max_rate_hz.unwrap_or(base.max_rate_hz) };
+    TrackPolicy { allowed: true, kind, priority, max_age_ms, max_rate_hz, history_depth: base.history_depth, reliable, latched }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

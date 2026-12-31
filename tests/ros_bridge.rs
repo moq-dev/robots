@@ -56,6 +56,7 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(!check_segments(2, 33).valid);
     let huge = [0u8; 4097];
     assert!(!check_path(&huge).valid);
+    assert!(!unescape_topic(&[b'a'; 4097]).valid);
     assert!(!check_path_contract(2, 1, false, true, false).valid);
     assert!(!check_path_contract(2, 1, false, false, true).valid);
     assert!(check_segments(7, 2).valid);
@@ -215,7 +216,7 @@ fn qos_preserves_control_priority_and_latching() {
     assert_eq!(overridden.kind, TrackKind::LatchedSnapshot);
     assert!(overridden.reliable && overridden.latched);
     assert_eq!(overridden.priority, 127);
-    assert_eq!(overridden.max_rate_hz, 20);
+    assert_eq!(overridden.max_rate_hz, 0);
     assert!(
         !policy_with_override(
             lease,
@@ -357,13 +358,50 @@ fn disconnect_preserves_expired_owner_rank() {
 
 #[test]
 fn randomized_lease_sequences_never_admit_estop_motion() {
+    fn fold_digest(digest: u64, result: LeaseResult, admitted: bool) -> u64 {
+        let mut value = digest
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(result.accepted as u64 + (result.emit_zero_twist as u64) * 2);
+        value ^= result.state.lease_epoch;
+        value = value.rotate_left(11);
+        value ^= result.state.owner;
+        value = value.wrapping_add((result.state.owner_rank as u64) << 8);
+        value = value.wrapping_add((result.state.verified_owner_rank as u64) << 16);
+        value = value.wrapping_add((result.state.estop_rank as u64) << 24);
+        value = value.wrapping_add((result.state.expired_owner_rank as u64) << 32);
+        value = value.wrapping_add((result.state.estop as u64) << 40);
+        value ^ ((admitted as u64) << 41)
+    }
+
     let mut state = empty_lease(17);
+    let mut digest = 0x0123_4567_89ab_cdefu64;
+    let first = claim(state, 1, 5, 5, Some(0), 0);
+    digest = fold_digest(
+        digest,
+        first,
+        admit_cmd_at(first.state, 1, first.state.lease_epoch, 0),
+    );
+    state = first.state;
+    let beat = heartbeat(state, 1, 1);
+    digest = fold_digest(
+        digest,
+        beat,
+        admit_cmd_at(beat.state, 1, beat.state.lease_epoch, 1),
+    );
+    state = beat.state;
+    let lost = disconnect(state, 1, 2);
+    digest = fold_digest(
+        digest,
+        lost,
+        admit_cmd_at(lost.state, 1, lost.state.lease_epoch, 2),
+    );
+    state = lost.state;
     let mut seed = 0x1234_5678_9abc_def0u64;
-    for now in 0..512u64 {
+    for now in 3..131u64 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let operator = (seed % 4) + 1;
-        let rank = (seed >> 8) as u8;
-        let result = match seed % 6 {
+        let operator = ((seed >> 32) % 4) + 1;
+        let rank = ((seed >> 8) & 0xff) as u8;
+        let result = match (seed >> 16) % 6 {
             0 => claim(state, operator, rank, rank, Some(state.lease_epoch), now),
             1 => heartbeat(state, operator, now),
             2 => estop(state, operator, rank, now),
@@ -383,6 +421,8 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             }
             _ => disconnect(state, operator, now),
         };
+        let admitted = admit_cmd_at(result.state, operator, result.state.lease_epoch, now);
+        digest = fold_digest(digest, result, admitted);
         if result.accepted {
             match result.event {
                 LeaseEvent::Heartbeat | LeaseEvent::Noop => {
@@ -400,4 +440,5 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             assert!(!admit_cmd_at(state, state.owner, state.lease_epoch, now));
         }
     }
+    assert_eq!(digest, 0xfa0b_41a0_0221_aa88);
 }

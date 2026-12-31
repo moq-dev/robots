@@ -160,15 +160,68 @@ api.arena(() => {
 	assert.equal(clearedInfo.fields.owner, 0n);
 	assert.equal(clearedInfo.fields.estop_rank, 0);
 
+	const rotateLeft = (value, bits) => BigInt.asUintN(64, (value << BigInt(bits)) | (value >> BigInt(64 - bits)));
+	const foldDigest = (digest, fields, admitted) => {
+		const info = r.Lease.split(api.duplicate(fields.state)).fields;
+		let value = BigInt.asUintN(
+			64,
+			digest * 6364136223846793005n + BigInt(fields.accepted ? 1 : 0) + BigInt(fields.emit_zero_twist ? 2 : 0),
+		);
+		value ^= info.lease_epoch;
+		value = rotateLeft(value, 11);
+		value ^= info.owner;
+		value = BigInt.asUintN(64, value + BigInt(info.owner_rank) * 256n);
+		value = BigInt.asUintN(64, value + BigInt(info.verified_owner_rank) * 65536n);
+		value = BigInt.asUintN(64, value + BigInt(info.estop_rank) * 16777216n);
+		value = BigInt.asUintN(64, value + BigInt(info.expired_owner_rank) * 4294967296n);
+		value = BigInt.asUintN(64, value + BigInt(info.estop ? 1 : 0) * 1099511627776n);
+		return BigInt.asUintN(64, value ^ (admitted ? 1n << 41n : 0n));
+	};
+
 	let sequenceState = r.empty_lease(17n);
+	let digest = 0x0123456789abcdefn;
+	let sequenceResult = r.claim(
+		api.duplicate(sequenceState),
+		1n,
+		5,
+		5,
+		api.types.Option_u64.make("Some", { _0: 0n }),
+		0n,
+	);
+	let sequenceFields = r.LeaseResult.split(sequenceResult).fields;
+	let sequenceInfo = r.Lease.split(api.duplicate(sequenceFields.state)).fields;
+	digest = foldDigest(
+		digest,
+		sequenceFields,
+		r.admit_cmd_at(api.duplicate(sequenceFields.state), 1n, sequenceInfo.lease_epoch, 0n),
+	);
+	sequenceState = sequenceFields.state;
+	sequenceResult = r.heartbeat(api.duplicate(sequenceState), 1n, 1n);
+	sequenceFields = r.LeaseResult.split(sequenceResult).fields;
+	sequenceInfo = r.Lease.split(api.duplicate(sequenceFields.state)).fields;
+	digest = foldDigest(
+		digest,
+		sequenceFields,
+		r.admit_cmd_at(api.duplicate(sequenceFields.state), 1n, sequenceInfo.lease_epoch, 1n),
+	);
+	sequenceState = sequenceFields.state;
+	sequenceResult = r.disconnect(api.duplicate(sequenceState), 1n, 2n);
+	sequenceFields = r.LeaseResult.split(sequenceResult).fields;
+	sequenceInfo = r.Lease.split(api.duplicate(sequenceFields.state)).fields;
+	digest = foldDigest(
+		digest,
+		sequenceFields,
+		r.admit_cmd_at(api.duplicate(sequenceFields.state), 1n, sequenceInfo.lease_epoch, 2n),
+	);
+	sequenceState = sequenceFields.state;
+
 	let seed = 0x123456789abcdef0n;
-	for (let now = 0n; now < 128n; now += 1n) {
+	for (let now = 3n; now < 131n; now += 1n) {
 		seed = BigInt.asUintN(64, seed * 6364136223846793005n + 1n);
-		const operator = Number((seed % 4n) + 1n);
+		const operator = Number(((seed >> 32n) % 4n) + 1n);
 		const rank = Number((seed >> 8n) & 0xffn);
 		const current = api.duplicate(sequenceState);
-		let sequenceResult;
-		switch (Number(seed % 6n)) {
+		switch (Number((seed >> 16n) % 6n)) {
 			case 0:
 				sequenceResult = r.claim(
 					current,
@@ -204,15 +257,18 @@ api.arena(() => {
 			default:
 				sequenceResult = r.disconnect(current, BigInt(operator), now);
 		}
-		const sequenceFields = r.LeaseResult.split(sequenceResult).fields;
+		sequenceFields = r.LeaseResult.split(sequenceResult).fields;
+		sequenceInfo = r.Lease.split(api.duplicate(sequenceFields.state)).fields;
+		const admitted = r.admit_cmd_at(
+			api.duplicate(sequenceFields.state),
+			BigInt(operator),
+			sequenceInfo.lease_epoch,
+			now,
+		);
+		digest = foldDigest(digest, sequenceFields, admitted);
 		if (sequenceFields.accepted) sequenceState = sequenceFields.state;
-		const sequenceInfo = r.Lease.split(api.duplicate(sequenceState)).fields;
-		if (sequenceInfo.estop) {
-			assert.equal(
-				r.admit_cmd_at(api.duplicate(sequenceState), BigInt(operator), sequenceInfo.lease_epoch, now),
-				false,
-			);
-		}
+		if (sequenceInfo.estop) assert.equal(admitted, false);
 	}
+	assert.equal(digest, 0xfa0b41a00221aa88n);
 });
 console.log("ros_bridge wasm32 parity passed");

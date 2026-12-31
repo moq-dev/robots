@@ -207,7 +207,7 @@ fn path_literal_byte(kind: u8, rank: u8, offset: u64) -> u8 {
 /// for command. The command uses the unranked layout when `rank == 0`.
 pub fn path_byte_at(prefix: &[u8], kind: u8, rank: u8, name: &[u8], offset: u64) -> u8 {
     let encoded = escape_topic(name);
-    if kind > 6 || (kind != 0 && !encoded.valid) { 0 }
+    if kind > 6 || (kind != 0 && !encoded.valid) || (kind == 6 && rank == 0 && rank_prefix(name, 0)) { 0 }
     else if offset < prefix.len() as u64 { prefix[offset as usize] }
     else {
         let local = offset.saturating_sub(prefix.len() as u64);
@@ -234,7 +234,8 @@ pub fn escape_topic(bytes: &[u8]) -> PathCheck { escaped_topic(bytes, 0, (bytes.
 
 /// Validate an escaped topic as one MoQ segment.
 pub fn unescape_topic(bytes: &[u8]) -> PathCheck {
-    canonical_topic(bytes, 0, (bytes.len() as u64).saturating_add(1))
+    if bytes.len() as u64 > MAX_PATH_BYTES { result(false, 1, bytes.len() as u64, PathError::TooLong) }
+    else { canonical_topic(bytes, 0, (bytes.len() as u64).saturating_add(1)) }
 }
 
 fn canonical_topic(bytes: &[u8], length: u64, fuel: u64) -> PathCheck {

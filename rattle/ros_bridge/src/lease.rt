@@ -108,7 +108,6 @@ pub fn estop(state: Lease, operator: u64, verified_rank: u8, now: u64) -> LeaseR
     ensures { result.accepted ≡ true → state.lease_epoch < result.state.lease_epoch }
 {
     if operator == 0 { rejected(state) }
-    else if state.estop && verified_rank < state.estop_rank { rejected(state) }
     else {
         let rank = max_rank(state.estop_rank, max_rank(verified_rank, max_rank(state.owner_rank, state.verified_owner_rank)));
         let expired_rank = max_rank(state.expired_owner_rank, max_rank(state.owner_rank, state.verified_owner_rank));
