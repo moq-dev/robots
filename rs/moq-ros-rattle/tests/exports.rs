@@ -1,4 +1,4 @@
-use moq_ros_rattle::{ros_bridge, ros_schema};
+use moq_ros_rattle::{CompiledSchema, ros_bridge, ros_schema};
 
 #[test]
 fn schema_binding_hashes_message_text() {
@@ -33,4 +33,12 @@ fn bridge_binding_claims_empty_lease() {
     assert!(result.accepted);
     assert_eq!(result.state.owner, 7);
     assert_eq!(result.event, ros_bridge::LeaseEvent::Claim);
+}
+
+#[test]
+fn cdr_binding_reuses_compiled_schema() {
+    let schema = CompiledSchema::new("std_msgs/msg/String", "string data\n", "").unwrap();
+    let frame = [0, 1, 0, 0, 6, 0, 0, 0, b'h', b'e', b'l', b'l', b'o', 0];
+    assert_eq!(schema.decode(&frame), r#"{"data":"hello"}"#);
+    assert_eq!(schema.encode(r#"{"data":"hello"}"#), frame);
 }

@@ -59,5 +59,11 @@ api.arena(() => {
 		),
 		"0001000003000000010203",
 	);
+	const descriptorHandle = r.compile_schema_text(encode("std_msgs/msg/String"), encode("string data\n"), encode(""));
+	const descriptor = api.copyBytes(descriptorHandle);
+	const frame = new Uint8Array([0, 1, 0, 0, 6, 0, 0, 0, 104, 101, 108, 108, 111, 0]);
+	assert.equal(text(r.cdr_to_json_compiled(api.copy(descriptor), api.copy(frame))), '{"data":"hello"}');
+	const encoded = r.json_to_cdr_compiled(api.copy(descriptor), encode('{"data":"hello"}'));
+	assert.deepEqual(api.copyBytes(encoded), frame);
 });
 console.log("ros_cdr wasm32 parity passed");

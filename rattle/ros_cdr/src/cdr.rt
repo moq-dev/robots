@@ -406,9 +406,8 @@ fn parse_references(text: &str) -> Option<Vec<Message>> {
     Some(result)
 }
 
-fn cdr_to_json_bytes_mode(type_name: &str, definition: &str, bytes: &[u8], references: &[Message], binary_mode: BinaryMode) -> String {
+fn cdr_to_json_parsed_mode(root: &Message, references: &[Message], bytes: &[u8], binary_mode: BinaryMode) -> String {
     if bytes.len() > MAX_PAYLOAD_BYTES { return String::new(); }
-    let root = match ros_schema::ast::parse_msg(type_name, definition) { Ok(value) => value, Err(_) => return String::new() };
     let header = match header(bytes) { Some(value) => value, None => return String::new() };
     if header.xcdr2 {
         if root.fields.len() != 1 { return String::new(); }
@@ -425,8 +424,39 @@ fn cdr_to_json_bytes_mode(type_name: &str, definition: &str, bytes: &[u8], refer
     let mut offset = if header.encoding == Encoding::Delimited { 8 } else { 4 };
     let mut out = String::new();
     let mut work = MAX_FLOAT_WORK;
-    if !append_message(&root, &root, references, payload, &mut offset, header, &mut out, 0, binary_mode, &mut work) || out.len() > MAX_JSON_BYTES { return String::new(); }
+    if !append_message(root, root, references, payload, &mut offset, header, &mut out, 0, binary_mode, &mut work) || out.len() > MAX_JSON_BYTES { return String::new(); }
     out
+}
+
+fn cdr_to_json_bytes_mode(type_name: &str, definition: &str, bytes: &[u8], references: &[Message], binary_mode: BinaryMode) -> String {
+    let root = match ros_schema::ast::parse_msg(type_name, definition) { Ok(value) => value, Err(_) => return String::new() };
+    cdr_to_json_parsed_mode(&root, references, bytes, binary_mode)
+}
+
+/// Compile a root schema and its references once for repeated frame processing.
+/// The returned bytes are a bounded, versioned descriptor ABI shared by Rust
+/// and WASM callers.
+pub fn compile_schema_text(type_name: &str, definition: &str, references_text: &str) -> Vec<u8> {
+    let root = match ros_schema::ast::parse_msg(type_name, definition) { Ok(value) => value, Err(_) => return Vec::new() };
+    let references = match parse_references(references_text) { Some(value) => value, None => return Vec::new() };
+    ros_schema::descriptor::encode(&root, &references)
+}
+
+fn cdr_to_json_compiled_mode(descriptor: &[u8], bytes: &[u8], binary_mode: BinaryMode) -> String {
+    let (root, references) = match ros_schema::descriptor::decode(descriptor) { Some(value) => value, None => return String::new() };
+    cdr_to_json_parsed_mode(&root, &references, bytes, binary_mode)
+}
+
+pub fn cdr_to_json_compiled(descriptor: &[u8], bytes: &[u8]) -> String {
+    cdr_to_json_compiled_mode(descriptor, bytes, BinaryMode::Numbers)
+}
+
+pub fn cdr_to_json_compiled_base64(descriptor: &[u8], bytes: &[u8]) -> String {
+    cdr_to_json_compiled_mode(descriptor, bytes, BinaryMode::Base64)
+}
+
+pub fn cdr_to_json_compiled_metadata(descriptor: &[u8], bytes: &[u8]) -> String {
+    cdr_to_json_compiled_mode(descriptor, bytes, BinaryMode::Metadata)
 }
 
 pub fn cdr_to_json_bytes(type_name: &str, definition: &str, bytes: &[u8], references: &[Message]) -> String {
@@ -738,12 +768,29 @@ fn encode_message(message: &Message, root: &Message, references: &[Message], val
     true
 }
 
-fn json_to_cdr_bytes_mode(type_name: &str, definition: &str, value: &str, references: &[Message], binary_mode: BinaryMode) -> Vec<u8> {
+fn json_to_cdr_parsed_mode(root: &Message, references: &[Message], value: &str, binary_mode: BinaryMode) -> Vec<u8> {
     if value.len() > MAX_JSON_BYTES { return Vec::new(); }
-    let root = match ros_schema::ast::parse_msg(type_name, definition) { Ok(value) => value, Err(_) => return Vec::new() };
     let mut out = Vec::new();
-    if !append_bytes(&mut out, &[0, 1, 0, 0]) || !encode_message(&root, &root, references, value, &mut out, true, 8, 0, binary_mode) || out.len() > MAX_PAYLOAD_BYTES { return Vec::new(); }
+    if !append_bytes(&mut out, &[0, 1, 0, 0]) || !encode_message(root, root, references, value, &mut out, true, 8, 0, binary_mode) || out.len() > MAX_PAYLOAD_BYTES { return Vec::new(); }
     out
+}
+
+fn json_to_cdr_bytes_mode(type_name: &str, definition: &str, value: &str, references: &[Message], binary_mode: BinaryMode) -> Vec<u8> {
+    let root = match ros_schema::ast::parse_msg(type_name, definition) { Ok(value) => value, Err(_) => return Vec::new() };
+    json_to_cdr_parsed_mode(&root, references, value, binary_mode)
+}
+
+fn json_to_cdr_compiled_mode(descriptor: &[u8], value: &str, binary_mode: BinaryMode) -> Vec<u8> {
+    let (root, references) = match ros_schema::descriptor::decode(descriptor) { Some(value) => value, None => return Vec::new() };
+    json_to_cdr_parsed_mode(&root, &references, value, binary_mode)
+}
+
+pub fn json_to_cdr_compiled(descriptor: &[u8], value: &str) -> Vec<u8> {
+    json_to_cdr_compiled_mode(descriptor, value, BinaryMode::Numbers)
+}
+
+pub fn json_to_cdr_compiled_base64(descriptor: &[u8], value: &str) -> Vec<u8> {
+    json_to_cdr_compiled_mode(descriptor, value, BinaryMode::Base64)
 }
 
 pub fn json_to_cdr_bytes(type_name: &str, definition: &str, value: &str, references: &[Message]) -> Vec<u8> {

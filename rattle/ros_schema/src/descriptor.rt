@@ -1,0 +1,193 @@
+//! A bounded binary representation of the parsed ROS schema.
+//!
+//! The descriptor is the boundary between schema setup and frame processing.
+//! It contains the already parsed field model, so consumers can compile a
+//! schema once and pass the resulting bytes to a codec for every frame.
+
+use crate::ast::{Field, FieldType, Message, Shape};
+
+pub const MAX_DESCRIPTOR_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DESCRIPTOR_MESSAGES: usize = 513;
+
+const MAGIC: [u8; 4] = [b'R', b'S', b'C', 1];
+
+fn append_bytes(out: &mut Vec<u8>, value: &[u8]) -> bool {
+    out.try_extend_from_copies(value).is_ok()
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) -> bool {
+    append_bytes(out, &value.to_le_bytes())
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) -> bool {
+    append_bytes(out, &value.to_le_bytes())
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) -> bool {
+    append_bytes(out, &value.to_le_bytes())
+}
+
+fn push_string(out: &mut Vec<u8>, value: &str) -> bool {
+    if value.len() > crate::ast::MAX_TEXT_BYTES || value.len() > u32::MAX as usize {
+        return false;
+    }
+    if !push_u32(out, value.len() as u32) || !append_bytes(out, value.as_bytes()) {
+        return false;
+    }
+    out.len() <= MAX_DESCRIPTOR_BYTES
+}
+
+fn shape_tag(shape: &Shape) -> Option<(u8, usize)> {
+    match shape {
+        Shape::Scalar => Some((0, 0)),
+        Shape::Array(size) => Some((1, *size)),
+        Shape::BoundedSequence(size) => Some((2, *size)),
+        Shape::Sequence => Some((3, 0)),
+    }
+}
+
+fn push_field_type(out: &mut Vec<u8>, ty: &FieldType) -> bool {
+    let (tag, capacity) = match shape_tag(&ty.shape) {
+        Some(value) => value,
+        None => return false,
+    };
+    if !push_string(out, &ty.name)
+        || !push_u16(out, ty.type_id)
+        || !push_u64(out, capacity as u64)
+        || !push_u64(out, ty.string_capacity as u64)
+        || !push_string(out, &ty.capacity_text)
+        || !push_string(out, &ty.string_capacity_text)
+        || !push_string(out, &ty.nested_type_name)
+        || !append_bytes(out, &[tag])
+    {
+        return false;
+    }
+    out.len() <= MAX_DESCRIPTOR_BYTES
+}
+
+fn push_message(out: &mut Vec<u8>, message: &Message) -> bool {
+    if message.fields.len() > crate::ast::MAX_FIELDS
+        || !push_string(out, &message.type_name)
+        || !push_u32(out, message.fields.len() as u32)
+    {
+        return false;
+    }
+    for field in message.fields.iter() {
+        if !push_string(out, &field.name)
+            || !push_field_type(out, &field.ty)
+            || !push_string(out, &field.default_value)
+        {
+            return false;
+        }
+    }
+    out.len() <= MAX_DESCRIPTOR_BYTES
+}
+
+/// Encode a parsed root message and its parsed references into a bounded ABI.
+/// An empty result means that the descriptor would exceed the resource cap.
+pub fn encode(root: &Message, references: &[Message]) -> Vec<u8> {
+    if references.len() >= MAX_DESCRIPTOR_MESSAGES {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !append_bytes(&mut out, &MAGIC)
+        || !push_u32(&mut out, references.len() as u32 + 1)
+        || !push_message(&mut out, root)
+    {
+        return Vec::new();
+    }
+    for reference in references.iter() {
+        if !push_message(&mut out, reference) {
+            return Vec::new();
+        }
+    }
+    if out.len() > MAX_DESCRIPTOR_BYTES { Vec::new() } else { out }
+}
+
+fn take<'a>(bytes: &'a [u8], offset: &mut usize, count: usize) -> Option<&'a [u8]> {
+    let end = offset.checked_add(count)?;
+    if end > bytes.len() { return None; }
+    let value = bytes.get(*offset..end)?;
+    *offset = end;
+    Some(value)
+}
+
+fn read_u16(bytes: &[u8], offset: &mut usize) -> Option<u16> {
+    let chunk = take(bytes, offset, 2)?;
+    Some(u16::from_le_bytes([*chunk.get(0)?, *chunk.get(1)?]))
+}
+
+fn read_u32(bytes: &[u8], offset: &mut usize) -> Option<u32> {
+    let chunk = take(bytes, offset, 4)?;
+    Some(u32::from_le_bytes([*chunk.get(0)?, *chunk.get(1)?, *chunk.get(2)?, *chunk.get(3)?]))
+}
+
+fn read_u64(bytes: &[u8], offset: &mut usize) -> Option<u64> {
+    let chunk = take(bytes, offset, 8)?;
+    Some(u64::from_le_bytes([
+        *chunk.get(0)?, *chunk.get(1)?, *chunk.get(2)?, *chunk.get(3)?,
+        *chunk.get(4)?, *chunk.get(5)?, *chunk.get(6)?, *chunk.get(7)?,
+    ]))
+}
+
+fn read_string(bytes: &[u8], offset: &mut usize) -> Option<String> {
+    let length = usize::try_from(read_u32(bytes, offset)?).ok()?;
+    if length > crate::ast::MAX_TEXT_BYTES { return None; }
+    let value = take(bytes, offset, length)?;
+    let mut copy = Vec::new();
+    copy.try_extend_from_copies(value).ok()?;
+    String::from_utf8(copy).ok()
+}
+
+fn read_shape(bytes: &[u8], offset: &mut usize, capacity: usize) -> Option<Shape> {
+    let tag = *take(bytes, offset, 1)?.first()?;
+    Some(match tag {
+        0 if capacity == 0 => Shape::Scalar,
+        1 => Shape::Array(capacity),
+        2 => Shape::BoundedSequence(capacity),
+        3 if capacity == 0 => Shape::Sequence,
+        _ => return None,
+    })
+}
+
+fn read_field_type(bytes: &[u8], offset: &mut usize) -> Option<FieldType> {
+    let name = read_string(bytes, offset)?;
+    let type_id = read_u16(bytes, offset)?;
+    let capacity = usize::try_from(read_u64(bytes, offset)?).ok()?;
+    let string_capacity = usize::try_from(read_u64(bytes, offset)?).ok()?;
+    let capacity_text = read_string(bytes, offset)?;
+    let string_capacity_text = read_string(bytes, offset)?;
+    let nested_type_name = read_string(bytes, offset)?;
+    let shape = read_shape(bytes, offset, capacity)?;
+    Some(FieldType { name, type_id, nested_type_name, capacity, string_capacity, capacity_text, string_capacity_text, shape })
+}
+
+fn read_message(bytes: &[u8], offset: &mut usize) -> Option<Message> {
+    let type_name = read_string(bytes, offset)?;
+    let field_count = usize::try_from(read_u32(bytes, offset)?).ok()?;
+    if field_count > crate::ast::MAX_FIELDS { return None; }
+    let mut fields = Vec::new();
+    for _ in 0..field_count {
+        let name = read_string(bytes, offset)?;
+        let ty = read_field_type(bytes, offset)?;
+        let default_value = read_string(bytes, offset)?;
+        fields.try_push(Field { name, ty, default_value }).ok()?;
+    }
+    Some(Message { type_name, fields })
+}
+
+/// Decode and validate a descriptor produced by [`encode`].
+pub fn decode(bytes: &[u8]) -> Option<(Message, Vec<Message>)> {
+    if bytes.len() > MAX_DESCRIPTOR_BYTES || bytes.len() < MAGIC.len() + 4 { return None; }
+    if bytes.get(..MAGIC.len())? != MAGIC { return None; }
+    let mut offset = MAGIC.len();
+    let count = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
+    if count == 0 || count > MAX_DESCRIPTOR_MESSAGES { return None; }
+    let root = read_message(bytes, &mut offset)?;
+    let mut references = Vec::new();
+    for _ in 1..count {
+        references.try_push(read_message(bytes, &mut offset)?).ok()?;
+    }
+    if offset != bytes.len() { return None; }
+    Some((root, references))
+}

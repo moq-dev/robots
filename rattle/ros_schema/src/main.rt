@@ -3,6 +3,7 @@
 #![never_panics]
 
 pub mod ast;
+pub mod descriptor;
 pub mod json_schema;
 pub mod rihs01;
 

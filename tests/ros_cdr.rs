@@ -1,6 +1,8 @@
 use ros_cdr::{
-    cdr_to_json_base64_text, cdr_to_json_metadata_text, cdr_to_json_text,
-    cdr_to_json_with_references_text, json_to_cdr_base64_text, json_to_cdr_text,
+    cdr_to_json_base64_text, cdr_to_json_compiled, cdr_to_json_compiled_base64,
+    cdr_to_json_compiled_metadata, cdr_to_json_metadata_text, cdr_to_json_text,
+    cdr_to_json_with_references_text, compile_schema_text, json_to_cdr_base64_text,
+    json_to_cdr_compiled, json_to_cdr_compiled_base64, json_to_cdr_text,
     json_to_cdr_with_references_text,
 };
 
@@ -28,6 +30,22 @@ fn capture(line: &str) -> (&str, &str) {
         .next()
         .unwrap();
     (type_name, hex)
+}
+
+fn hex_bytes(value: &str) -> Vec<u8> {
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digit = |byte: u8| match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => panic!("invalid test hex"),
+            };
+            (digit(pair[0]) << 4) | digit(pair[1])
+        })
+        .collect()
 }
 
 #[test]
@@ -208,15 +226,11 @@ fn official_nested_twist() {
     assert!(
         !cdr_to_json_with_references_text(
             "geometry_msgs/msg/Twist",
-            include_str!(
-                "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Twist.msg"
-            ),
+            include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Twist.msg"),
             frame,
             &references(&[(
                 "geometry_msgs/msg/Vector3",
-                include_str!(
-                    "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Vector3.msg"
-                )
+                include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Vector3.msg")
             )]),
         )
         .is_empty()
@@ -238,6 +252,42 @@ fn official_nested_twist() {
         ),
         frame
     );
+}
+
+#[test]
+fn compiled_schema_descriptor_reuses_parsed_schema() {
+    let descriptor = compile_schema_text(
+        "geometry_msgs/msg/Twist",
+        "Vector3 linear\nVector3 angular\n",
+        "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n",
+    );
+    assert!(descriptor.starts_with(b"RSC\x01"));
+    let frame = "00010000000000000000f43f00000000000004c00000000000000e4000000000000012c000000000000015400000000000001bc0";
+    let json = cdr_to_json_compiled(&descriptor, &hex_bytes(frame));
+    assert!(json.contains("\"linear\":{\"x\":1.25"));
+    assert_eq!(
+        json_to_cdr_compiled(
+            &descriptor,
+            r#"{"linear":{"x":1.25,"y":-2.5,"z":3.75},"angular":{"x":-4.5,"y":5.25,"z":-6.75}}"#,
+        ),
+        hex_bytes(frame)
+    );
+
+    let bytes_descriptor = compile_schema_text("example/msg/Bytes", "uint8[] data\n", "");
+    let bytes = hex_bytes("0001000003000000010203");
+    assert_eq!(
+        cdr_to_json_compiled_base64(&bytes_descriptor, &bytes),
+        r#"{"data":"AQID"}"#
+    );
+    assert_eq!(
+        cdr_to_json_compiled_metadata(&bytes_descriptor, &bytes),
+        r#"{"data":{"offset":8,"length":3}}"#
+    );
+    assert_eq!(
+        json_to_cdr_compiled_base64(&bytes_descriptor, r#"{"data":"AQID"}"#),
+        bytes
+    );
+    assert!(cdr_to_json_compiled(&descriptor[..4], &bytes).is_empty());
 }
 
 #[test]
@@ -290,103 +340,87 @@ fn malformed_frames_fail_closed() {
 fn official_jazzy_capture_corpus_decodes() {
     let header = (
         "std_msgs/msg/Header",
-        include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/Header.msg"),
+        include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/Header.msg"),
     );
     let time = (
         "builtin_interfaces/msg/Time",
-        include_str!(
-            "../rattle/ros_schema/fixtures/humble/official/builtin_interfaces/msg/Time.msg"
-        ),
+        include_str!("fixtures/ros_schema/jazzy/official/builtin_interfaces/msg/Time.msg"),
     );
     let vector3 = (
         "geometry_msgs/msg/Vector3",
-        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Vector3.msg"),
+        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Vector3.msg"),
     );
     let quaternion = (
         "geometry_msgs/msg/Quaternion",
-        include_str!(
-            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Quaternion.msg"
-        ),
+        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Quaternion.msg"),
     );
     let point = (
         "geometry_msgs/msg/Point",
-        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Point.msg"),
+        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Point.msg"),
     );
     let pose = (
         "geometry_msgs/msg/Pose",
-        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Pose.msg"),
+        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Pose.msg"),
     );
     let pose_covariance = (
         "geometry_msgs/msg/PoseWithCovariance",
-        include_str!(
-            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/PoseWithCovariance.msg"
-        ),
+        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/PoseWithCovariance.msg"),
     );
     let twist = (
         "geometry_msgs/msg/Twist",
-        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Twist.msg"),
+        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Twist.msg"),
     );
     let twist_covariance = (
         "geometry_msgs/msg/TwistWithCovariance",
         include_str!(
-            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/TwistWithCovariance.msg"
+            "fixtures/ros_schema/jazzy/official/geometry_msgs/msg/TwistWithCovariance.msg"
         ),
     );
     let transform = (
         "geometry_msgs/msg/Transform",
-        include_str!(
-            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Transform.msg"
-        ),
+        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Transform.msg"),
     );
     let transform_stamped = (
         "geometry_msgs/msg/TransformStamped",
-        include_str!(
-            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/TransformStamped.msg"
-        ),
+        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/TransformStamped.msg"),
     );
     let point_field = (
         "sensor_msgs/msg/PointField",
-        include_str!(
-            "../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/PointField.msg"
-        ),
+        include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/PointField.msg"),
     );
     let map_meta = (
         "nav_msgs/msg/MapMetaData",
-        include_str!("../rattle/ros_schema/fixtures/humble/official/nav_msgs/msg/MapMetaData.msg"),
+        include_str!("fixtures/ros_schema/jazzy/official/nav_msgs/msg/MapMetaData.msg"),
     );
     let cases = [
         (
             "std_msgs/msg/String",
-            include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/String.msg"),
+            include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/String.msg"),
             String::new(),
         ),
         (
             "std_msgs/msg/Empty",
-            include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/Empty.msg"),
+            include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/Empty.msg"),
             String::new(),
         ),
         (
             "geometry_msgs/msg/Twist",
-            include_str!(
-                "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Twist.msg"
-            ),
+            include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Twist.msg"),
             references(&[vector3]),
         ),
         (
             "sensor_msgs/msg/Imu",
-            include_str!("../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/Imu.msg"),
+            include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/Imu.msg"),
             references(&[header, time, quaternion, vector3]),
         ),
         (
             "sensor_msgs/msg/LaserScan",
-            include_str!(
-                "../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/LaserScan.msg"
-            ),
+            include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/LaserScan.msg"),
             references(&[header, time]),
         ),
         (
             "nav_msgs/msg/Odometry",
-            include_str!("../rattle/ros_schema/fixtures/humble/official/nav_msgs/msg/Odometry.msg"),
+            include_str!("fixtures/ros_schema/jazzy/official/nav_msgs/msg/Odometry.msg"),
             references(&[
                 header,
                 time,
@@ -401,9 +435,7 @@ fn official_jazzy_capture_corpus_decodes() {
         ),
         (
             "tf2_msgs/msg/TFMessage",
-            include_str!(
-                "../rattle/ros_schema/fixtures/humble/official/tf2_msgs/msg/TFMessage.msg"
-            ),
+            include_str!("fixtures/ros_schema/jazzy/official/tf2_msgs/msg/TFMessage.msg"),
             references(&[
                 transform_stamped,
                 header,
@@ -415,25 +447,21 @@ fn official_jazzy_capture_corpus_decodes() {
         ),
         (
             "sensor_msgs/msg/PointCloud2",
-            include_str!(
-                "../rattle/ros_schema/fixtures/humble/official/sensor_msgs/msg/PointCloud2.msg"
-            ),
+            include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/PointCloud2.msg"),
             references(&[header, time, point_field]),
         ),
         (
             "nav_msgs/msg/OccupancyGrid",
-            include_str!(
-                "../rattle/ros_schema/fixtures/humble/official/nav_msgs/msg/OccupancyGrid.msg"
-            ),
+            include_str!("fixtures/ros_schema/jazzy/official/nav_msgs/msg/OccupancyGrid.msg"),
             references(&[header, time, map_meta, pose, point, quaternion]),
         ),
         (
             "std_msgs/msg/String",
-            include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/String.msg"),
+            include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/String.msg"),
             String::new(),
         ),
     ];
-    let lines = include_str!("../rattle/ros_cdr/fixtures/jazzy/official/captures.jsonl").lines();
+    let lines = include_str!("fixtures/ros_cdr/jazzy/official/captures.jsonl").lines();
     for (line, (expected_type, definition, refs)) in lines.zip(cases) {
         let (type_name, hex) = capture(line);
         assert_eq!(type_name, expected_type);
