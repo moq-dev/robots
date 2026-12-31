@@ -133,7 +133,10 @@ impl SchemaCatalog {
     pub fn scan_prefix(&mut self, prefix: &Path) -> Result<(), SchemaError> {
         let scanned = Self::from_prefixes([prefix])?;
         for (name, entry) in scanned.entries {
-            self.entries.entry(name).or_insert(entry);
+            // Explicit schema roots are the caller's last and most specific
+            // layer.  Replacing an AMENT entry also lets a test fixture or a
+            // workspace overlay supply the exact definition it requested.
+            self.entries.insert(name, entry);
         }
         Ok(())
     }

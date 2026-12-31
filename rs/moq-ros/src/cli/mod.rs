@@ -445,6 +445,10 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 .iter()
                 .find(|x| x.type_name == t.type_name)
                 .and_then(|x| {
+                    // Validate the reconstructed definition before exposing a
+                    // JSON Schema derived from it.  A malformed catalog must
+                    // never turn into an apparently valid empty schema.
+                    catalog_schema(x, &x.definition).ok()?;
                     let (root, refs) = catalog_schema_text(&x.definition).ok()?;
                     let text = moq_ros_dds::ros_schema::json_schema_with_references_text(
                         &x.type_name,
@@ -453,7 +457,9 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                     );
                     serde_json::from_str::<serde_json::Value>(&text).ok()
                 })
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    CliError::Session(format!("invalid catalog schema for {}", t.type_name))
+                })?;
             let value = serde_json::json!({"name":t.name,"type_name":t.type_name,"type_hash":t.type_hash,"qos_profile":t.qos_profile,"track":track,"priority":track_info.priority,"mode":"reliable","json_schema":json_schema});
             if json {
                 println!("{value}")
@@ -682,7 +688,15 @@ fn field_type_text(field: &CatalogFieldType) -> Result<String, CliError> {
     } else {
         field.type_id
     };
-    let mut base = if base_id == 1 {
+    // 21 and 22 are the bounded-string scalar IDs.  The bound is carried in
+    // `string_capacity`, while the primitive codec still uses string/wstring
+    // as the textual ROS type.
+    let primitive_id = match base_id {
+        21 => 17,
+        22 => 18,
+        value => value,
+    };
+    let mut base = if primitive_id == 1 {
         if field.nested_type_name.is_empty() {
             return Err(CliError::Session(
                 "catalog nested type is missing its name".into(),
@@ -690,7 +704,7 @@ fn field_type_text(field: &CatalogFieldType) -> Result<String, CliError> {
         }
         field.nested_type_name.clone()
     } else {
-        primitive_name(base_id)
+        primitive_name(primitive_id)
             .ok_or_else(|| {
                 CliError::Session(format!("unsupported catalog type id {}", field.type_id))
             })?
@@ -771,15 +785,20 @@ fn schema_for_topic(
             topic.name
         )));
     }
-    if !paths.is_empty() {
+    // A caller-provided workspace, or AMENT_PREFIX_PATH, is an explicit
+    // override when it contains this root.  It is still checked against the
+    // catalog hash before it can reach the codec.  An unrelated AMENT tree is
+    // allowed to fall back to the self-describing catalog.
+    if !paths.is_empty() || std::env::var_os("AMENT_PREFIX_PATH").is_some() {
         let local = local_schemas(paths)?;
-        return compiled(&local, &topic.type_name, &topic.type_hash);
+        if local.get(&topic.type_name).is_some() {
+            return compiled(&local, &topic.type_name, &topic.type_hash);
+        }
     }
-    if let Ok(schema) = catalog_schema(catalog_type, &catalog_type.definition) {
-        return Ok(schema);
-    }
-    let local = local_schemas(paths)?;
-    compiled(&local, &topic.type_name, &topic.type_hash)
+    // Catalog reconstruction is the zero-ROS default.  A malformed or
+    // hash-inconsistent catalog is an error, rather than a silent decode with
+    // a different wire layout.
+    catalog_schema(catalog_type, &catalog_type.definition)
 }
 
 fn print_line(line: &str) -> Result<bool, CliError> {
@@ -1900,5 +1919,74 @@ mod tests {
         let mut wrong = entry;
         wrong.type_hash = format!("RIHS01_{}", "0".repeat(64));
         assert!(catalog_schema(&wrong, &definition).is_err());
+    }
+
+    #[test]
+    fn reconstructs_official_nested_catalog_descriptions() {
+        for (type_name, type_hash, text) in [
+            (
+                "geometry_msgs/msg/Pose",
+                "RIHS01_d501954e9476cea2996984e812054b68026ae0bfae789d9a10b23daf35cc90fa",
+                include_str!(
+                    "../../../../tests/fixtures/ros_schema/jazzy/canonical/geometry_msgs_Pose.json"
+                ),
+            ),
+            (
+                "sensor_msgs/msg/Image",
+                "RIHS01_d31d41a9a4c4bc8eae9be757b0beed306564f7526c88ea6a4588fb9582527d47",
+                include_str!(
+                    "../../../../tests/fixtures/ros_schema/jazzy/canonical/sensor_msgs_Image.json"
+                ),
+            ),
+            (
+                "tf2_msgs/msg/TFMessage",
+                "RIHS01_e369d0f05a23ae52508854b66f6aa0437f3449d652e8cbf22d5abe85d020f087",
+                include_str!(
+                    "../../../../tests/fixtures/ros_schema/jazzy/canonical/tf2_msgs_TFMessage.json"
+                ),
+            ),
+        ] {
+            let definition: CatalogDefinition = serde_json::from_str(text).unwrap();
+            let entry = CatalogType {
+                type_name: type_name.into(),
+                type_hash: type_hash.into(),
+                definition: definition.clone(),
+            };
+            // Keep the assertion tied to the official fixture hash.  The
+            // TFMessage value also exercises an unbounded sequence of a nested
+            // message, while Image covers byte sequences and transitive Header.
+            assert_eq!(entry.type_hash, type_hash);
+            assert!(catalog_schema(&entry, &definition).is_ok(), "{type_name}");
+        }
+    }
+
+    #[test]
+    fn reconstructs_bounded_catalog_types() {
+        let definition = CatalogDefinition {
+            type_description: CatalogDescription {
+                type_name: "example/msg/Bounded".into(),
+                fields: vec![moq_ros_dds::CatalogField {
+                    name: "names".into(),
+                    field_type: CatalogFieldType {
+                        type_id: 117,
+                        capacity: 5,
+                        string_capacity: 10,
+                        nested_type_name: String::new(),
+                    },
+                }],
+            },
+            referenced_type_descriptions: vec![],
+        };
+        let type_hash = moq_ros_dds::ros_schema::hash_msg_with_references_text(
+            "example/msg/Bounded",
+            "string<=10[<=5] names\n",
+            "",
+        );
+        let entry = CatalogType {
+            type_name: "example/msg/Bounded".into(),
+            type_hash,
+            definition: definition.clone(),
+        };
+        assert!(catalog_schema(&entry, &definition).is_ok());
     }
 }
