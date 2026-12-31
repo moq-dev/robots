@@ -1630,6 +1630,15 @@ impl DdsRpcRuntime {
                 let response_json = context.result_codec.full.decode(&sample.into_value());
                 let response_value: serde_json::Value = serde_json::from_str(&response_json)
                     .map_err(|_| RpcDispatchError::Dds("invalid ROS action result".into()))?;
+                let status = response_value
+                    .get("status")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| {
+                        RpcDispatchError::Dds("ROS action result has no status".into())
+                    })?;
+                if status != 4 {
+                    return Err(RpcDispatchError::Cancelled);
+                }
                 let result_value = response_value.get("result").ok_or_else(|| {
                     RpcDispatchError::Dds("ROS action result has no result field".into())
                 })?;
@@ -2009,11 +2018,17 @@ fn default_catalog_value(
     if !stack.insert(type_name.to_owned()) {
         return serde_json::Value::Object(serde_json::Map::new());
     }
-    let Some(description) = types
-        .iter()
-        .find(|entry| entry.type_name == type_name)
-        .map(|entry| &entry.definition.type_description)
-    else {
+    let Some(description) = types.iter().find_map(|entry| {
+        if entry.type_name == type_name {
+            Some(&entry.definition.type_description)
+        } else {
+            entry
+                .definition
+                .referenced_type_descriptions
+                .iter()
+                .find(|description| description.type_name == type_name)
+        }
+    }) else {
         stack.remove(type_name);
         return serde_json::Value::Object(serde_json::Map::new());
     };
@@ -2444,8 +2459,14 @@ fn action_rejected_response() -> Vec<u8> {
     vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-fn action_cancel_response() -> Vec<u8> {
-    vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+fn action_cancel_response(uuid: Option<&[u8; 16]>) -> Vec<u8> {
+    let Some(uuid) = uuid else {
+        return vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    };
+    let mut response = vec![0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+    response.extend_from_slice(uuid);
+    response.extend_from_slice(&[0; 8]);
+    response
 }
 
 fn action_result_response(payload: &[u8], codec: &ActionResultCodec, status: i8) -> Vec<u8> {
@@ -2646,7 +2667,7 @@ async fn forward_local_action_proxy(
                                 let _ = rpc::relay_call(&cancel_origin, &cancel_consumer, &cancel_path, &cancel_dialer, now_millis(), cancel_frame).await;
                             });
                             proxy.cancel_writer.write_with_options(
-                                action_cancel_response(),
+                                action_cancel_response(Some(&uuid)),
                                 rustdds::WriteOptionsBuilder::new()
                                     .related_sample_identity(cancel_request_identity)
                                     .build(),
@@ -2714,7 +2735,7 @@ async fn forward_local_action_proxy(
             proxy
                 .cancel_writer
                 .write_with_options(
-                    action_cancel_response(),
+                    action_cancel_response(None),
                     rustdds::WriteOptionsBuilder::new()
                         .related_sample_identity(cancel_request_identity)
                         .build(),
@@ -4133,17 +4154,31 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             let Some(local_name) = proxy_catalog.local_action_name(&action.name) else {
                                 continue;
                             };
-                            if seen_action_proxies.insert(local_name) {
+                            if !seen_action_proxies.contains(&local_name) {
+                                let result_spec = match (
+                                    action_result_codec(&remote.types, action),
+                                    action_result_default_payload(&remote.types, action),
+                                ) {
+                                    (Ok(codec), Ok(default_payload)) => ActionResultSpec {
+                                        codec,
+                                        default_payload,
+                                    },
+                                    (Err(error), _) | (_, Err(error)) => {
+                                        eprintln!(
+                                            "moq-ros: skipping action {}: {}",
+                                            action.name, error
+                                        );
+                                        continue;
+                                    }
+                                };
+                                seen_action_proxies.insert(local_name);
                                 tasks.push(tokio::spawn(forward_local_action_proxy(
                                     rtps.clone(),
                                     origin.clone(),
                                     consumer.clone(),
                                     prefix.clone(),
                                     action.clone(),
-                                    ActionResultSpec {
-                                        codec: action_result_codec(&remote.types, action)?,
-                                        default_payload: action_result_default_payload(&remote.types, action)?,
-                                    },
+                                    result_spec,
                                     lease_state.clone(),
                                 )));
                             }
