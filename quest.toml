@@ -35,7 +35,7 @@ format_files '*.rs' | xargs -0 -r rustfmt --edition 2024 --check
 format_files '*.nix' | xargs -0 -r nixfmt --check
 format_files '*.toml' | xargs -0 -r taplo fmt --check
 format_files '*.sh' '.githooks/*' | xargs -0 -r shfmt -d
-biome check js tests package.json tsconfig.json biome.jsonc
+biome check js schemas tests package.json tsconfig.json biome.jsonc
 '''
 
 [tests.workflows]
@@ -73,7 +73,6 @@ paths = [
   "bun.lock",
   "tsconfig.json",
   "js/**",
-  "schemas/**",
 ]
 run = '''
 just test-crate ros_smoke

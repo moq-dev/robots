@@ -19,54 +19,103 @@ pub struct PathCheck { pub valid: bool, pub segments: u64, pub bytes: u64, pub e
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CommandPath { pub valid: bool, pub rank: u8, pub ranked: bool, pub operator_bytes: u64, pub error: PathError }
 
-fn result(valid: bool, segments: u64, bytes: u64, error: PathError) -> PathCheck {
+fn result(valid: bool, segments: u64, bytes: u64, error: PathError) -> PathCheck
+    ensures { (result.valid ≡ valid) × (result.segments ≡ segments) × (result.bytes ≡ bytes) }
+{
     PathCheck { valid, segments, bytes, error }
-}
-
-fn is_hex(byte: u8) -> bool {
-    (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f') || (byte >= b'A' && byte <= b'F')
 }
 
 fn is_upper_hex(byte: u8) -> bool {
     (byte >= b'0' && byte <= b'9') || (byte >= b'A' && byte <= b'F')
 }
 
-fn finish(segments: u64, length: u64, segment_len: u64, dots: u64, other: bool, escapes: u64) -> PathCheck {
-    if escapes != 0 { result(false, segments, length, PathError::InvalidEscape) }
-    else if segment_len == 0 { result(false, segments, length, PathError::EmptySegment) }
-    else if !other && (segment_len == 1 || segment_len == 2) && dots == segment_len { result(false, segments, length, PathError::Navigation) }
-    else { result(true, segments, length, PathError::Empty) }
+/// Incremental UTF-8 validator. `left` continuation bytes are pending, the next one within `low..=high`, and all of them
+/// written the same way as the lead byte, so that the raw path and the decoded path are both valid UTF-8.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Utf8 { left: u8, low: u8, high: u8, escaped: bool }
+
+fn utf8_start() -> Utf8 { Utf8 { left: 0, low: 0x80, high: 0xbf, escaped: false } }
+
+fn utf8_next(state: Utf8, byte: u8, escaped: bool) -> Option<Utf8> {
+    if state.left != 0 {
+        if escaped != state.escaped || byte < state.low || byte > state.high { None }
+        else { Some(Utf8 { left: state.left.saturating_sub(1), low: 0x80, high: 0xbf, escaped }) }
+    } else if byte < 0x80 { Some(utf8_start()) }
+    else if byte < 0xc2 || byte > 0xf4 { None }
+    else if byte < 0xe0 { Some(Utf8 { left: 1, low: 0x80, high: 0xbf, escaped }) }
+    else if byte < 0xf0 { Some(Utf8 { left: 2, low: if byte == 0xe0 { 0xa0 } else { 0x80 }, high: if byte == 0xed { 0x9f } else { 0xbf }, escaped }) }
+    else { Some(Utf8 { left: 3, low: if byte == 0xf0 { 0x90 } else { 0x80 }, high: if byte == 0xf4 { 0x8f } else { 0xbf }, escaped }) }
 }
 
-fn scan(bytes: &[u8], segments: u64, length: u64, segment_len: u64, dots: u64, other: bool, escapes: u64, fuel: u64) -> PathCheck {
-    if fuel == 0 { return result(false, segments, length, PathError::TooLong); }
+fn is_control(byte: u8) -> bool
+    ensures { result ≡ false → ¬ (specs.Control byte) }
+{ byte < 0x20 || byte == 0x7f }
+
+fn segment_ends(bytes: &[u8]) -> bool
+    ensures { result ≡ false → ¬ (specs.SegmentEnd bytes.now) }
+{ match bytes.split_first() { None => true, Some((byte, _)) => *byte == b'/' } }
+
+/// Whether the segment that starts here is `.` or `..`.
+fn dot_segment(bytes: &[u8]) -> bool
+    ensures { result ≡ false → ¬ (specs.DotSegment bytes.now) }
+{
     match bytes.split_first() {
-        None => finish(segments, length, segment_len, dots, other, escapes),
-        Some((byte, rest)) => {
-            let byte = *byte;
-            if byte < 0x20 || byte == 0x7f { result(false, segments, length, PathError::ControlChar) }
-            else if escapes != 0 {
-                if !is_hex(byte) { result(false, segments, length, PathError::InvalidEscape) }
-                else { scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(if escapes == 1 { 1 } else { 0 }), dots, other, escapes.saturating_sub(1), fuel.saturating_sub(1)) }
-            } else if byte == b'\\' { result(false, segments, length, PathError::InvalidEscape) }
-            else if byte == b'%' { scan(rest, segments, length.saturating_add(1), segment_len, dots, other, 2, fuel.saturating_sub(1)) }
-            else if byte == b'/' {
-                if segment_len == 0 { result(false, segments, length, PathError::EmptySegment) }
-                else if !other && (segment_len == 1 || segment_len == 2) && dots == segment_len { result(false, segments, length, PathError::Navigation) }
-                else if segments >= MAX_PATH_SEGMENTS { result(false, segments.saturating_add(1), length, PathError::TooDeep) }
-                else { scan(rest, segments.saturating_add(1), length.saturating_add(1), 0, 0, false, 0, fuel.saturating_sub(1)) }
-            } else {
-                scan(rest, segments, length.saturating_add(1), segment_len.saturating_add(1), dots.saturating_add(if byte == b'.' { 1 } else { 0 }), other || byte != b'.', 0, fuel.saturating_sub(1))
-            }
+        None => false,
+        Some((first, rest)) => if *first != b'.' { false } else if segment_ends(rest) { true } else {
+            match rest.split_first() { None => true, Some((second, tail)) => *second == b'.' && segment_ends(tail) }
         }
     }
 }
 
-pub fn check_path(bytes: &[u8]) -> PathCheck {
+/// Validate a relative path whose raw and percent-decoded bytes are both control-free UTF-8. Encoded separators such as
+/// the canonical `%2F` of a topic segment stay legal here, and only `valid_prefix` refuses them.
+///
+/// This loops because a peer picks the length: a call per byte would overflow a small stack within `MAX_PATH_BYTES`.
+pub fn check_path(bytes: &[u8]) -> PathCheck
+    ensures bounds { result.valid ≡ true → (1 ≤ length bytes.now) × (length bytes.now ≤ 4096) }
+    ensures depth { result.valid ≡ true → (result.segments ≡ 1 + specs.separators bytes.now) × (result.segments ≤ 32) }
+    ensures navigation { result.valid ≡ true → specs.NavigationFree bytes.now }
+    ensures controls { result.valid ≡ true → specs.ControlFree bytes.now }
+{
     let length = bytes.len() as u64;
-    if length > MAX_PATH_BYTES { result(false, 0, length, PathError::TooLong) }
-    else if length == 0 { result(false, 0, 0, PathError::Empty) }
-    else { scan(bytes, 1, 0, 0, 0, false, 0, length.saturating_add(1)) }
+    if length > MAX_PATH_BYTES { return result(false, 0, length, PathError::TooLong); }
+    if length == 0 { return result(false, 0, 0, PathError::Empty); }
+    let mut rest = bytes;
+    let mut segments = 1u64;
+    // True at the first byte of a segment. Each step consumes one raw byte or one whole `%XX` escape.
+    let mut start = true;
+    let mut text = utf8_start();
+    'scan: loop {
+        let (byte, tail) = match rest.split_first() {
+            Some((byte, tail)) => (*byte, tail),
+            None => {
+                if start { return result(false, segments, length, PathError::EmptySegment); }
+                if text.left != 0 { return result(false, segments, length, PathError::InvalidEscape); }
+                return result(true, segments, length, PathError::Empty);
+            }
+        };
+        if start && dot_segment(rest) { return result(false, segments, length, PathError::Navigation); }
+        if is_control(byte) { return result(false, segments, length, PathError::ControlChar); }
+        if byte == b'\\' { return result(false, segments, length, PathError::InvalidEscape); }
+        if byte == b'%' {
+            let (high, tail) = match tail.split_first() { Some((high, tail)) => (*high, tail), None => return result(false, segments, length, PathError::InvalidEscape) };
+            let (low, tail) = match tail.split_first() { Some((low, tail)) => (*low, tail), None => return result(false, segments, length, PathError::InvalidEscape) };
+            let decoded = match decode_escape(high, low) { Some(decoded) => decoded, None => return result(false, segments, length, PathError::InvalidEscape) };
+            if is_control(decoded) { return result(false, segments, length, PathError::ControlChar); }
+            text = match utf8_next(text, decoded, true) { Some(text) => text, None => return result(false, segments, length, PathError::InvalidEscape) };
+            start = false;
+            rest = tail;
+            continue 'scan;
+        }
+        text = match utf8_next(text, byte, false) { Some(text) => text, None => return result(false, segments, length, PathError::InvalidEscape) };
+        if byte == b'/' {
+            if start { return result(false, segments, length, PathError::EmptySegment); }
+            if segments >= MAX_PATH_SEGMENTS { return result(false, segments.saturating_add(1), length, PathError::TooDeep); }
+            segments += 1;
+            start = true;
+        } else { start = false; }
+        rest = tail;
+    }
 }
 
 pub fn check_segments(bytes: u64, segments: u64) -> PathCheck { check_path_contract(bytes, segments, false, false, false) }
@@ -91,11 +140,21 @@ fn hex_digit(value: u8) -> u8 {
     if value < 10 { b'0' + value } else if value < 16 { b'A' + value - 10 } else { b'0' }
 }
 
-fn decode_hex(byte: u8) -> Option<u8> {
+fn decode_hex(byte: u8) -> Option<u8>
+    ensures { (value : ℕ) → result ≡ Some value → specs.HexDigit byte value }
+{
     if byte >= b'0' && byte <= b'9' { Some(byte - b'0') }
     else if byte >= b'a' && byte <= b'f' { Some(byte - b'a' + 10) }
     else if byte >= b'A' && byte <= b'F' { Some(byte - b'A' + 10) }
     else { None }
+}
+
+fn decode_escape(high: u8, low: u8) -> Option<u8>
+    ensures { (value : ℕ) → result ≡ Some value → specs.Escape high low value }
+{
+    let upper = match decode_hex(high) { Some(upper) => upper, None => return None };
+    let lower = match decode_hex(low) { Some(lower) => lower, None => return None };
+    Some(upper * 16 + lower)
 }
 
 fn text_from_bytes(bytes: &[u8]) -> Option<String> {
@@ -105,11 +164,13 @@ fn text_from_bytes(bytes: &[u8]) -> Option<String> {
 }
 
 /// Escape a ROS topic into one canonical MoQ path segment. Empty means invalid input or OOM.
-pub fn escape_topic(bytes: &[u8]) -> String {
+pub fn escape_topic(bytes: &[u8]) -> String
+    ensures { length result ≤ 4096 }
+{
     if bytes.is_empty() || bytes.len() as u64 > MAX_PATH_BYTES || text_from_bytes(bytes).is_none() { return String::new(); }
     let mut out = String::new();
     for byte in bytes {
-        if *byte < 0x20 || *byte == 0x7f { return String::new(); }
+        if is_control(*byte) { return String::new(); }
         if is_safe_topic_byte(*byte) {
             if out.try_push(*byte as char).is_err() { return String::new(); }
         } else if out.try_push('%').is_err() || out.try_push(hex_digit(*byte >> 4) as char).is_err() || out.try_push(hex_digit(*byte & 0x0f) as char).is_err() { return String::new(); }
@@ -117,37 +178,35 @@ pub fn escape_topic(bytes: &[u8]) -> String {
     if out.len() as u64 > MAX_PATH_BYTES { String::new() } else { out }
 }
 
-/// Validate and decode a canonical percent-encoded topic segment. Empty means invalid input or OOM.
-fn canonical_topic(bytes: &[u8], length: u64, fuel: u64) -> PathCheck {
-    if fuel == 0 { return result(false, 1, length, PathError::TooLong); }
-    match bytes.split_first() {
-        None => if length == 0 { result(false, 1, 0, PathError::Empty) } else { result(true, 1, length, PathError::Empty) },
-        Some((byte, rest)) => {
-            let byte = *byte;
-            if byte == b'%' {
-                match rest.split_first() {
-                    None => result(false, 1, length, PathError::InvalidEscape),
-                    Some((high, tail)) => match tail.split_first() {
-                        None => result(false, 1, length, PathError::InvalidEscape),
-                        Some((low, after)) => {
-                            let high = *high; let low = *low;
-                            let decoded = match (decode_hex(high), decode_hex(low)) { (Some(h), Some(l)) => (h << 4) | l, _ => return result(false, 1, length, PathError::InvalidEscape) };
-                            if !is_upper_hex(high) || !is_upper_hex(low) { result(false, 1, length, PathError::InvalidEscape) }
-                            else if decoded < 0x20 || decoded == 0x7f { result(false, 1, length, PathError::ControlChar) }
-                            else if is_safe_topic_byte(decoded) { result(false, 1, length, PathError::InvalidEscape) }
-                            else { canonical_topic(after, length.saturating_add(3), fuel.saturating_sub(3)) }
-                        }
-                    }
-                }
-            } else if is_safe_topic_byte(byte) { canonical_topic(rest, length.saturating_add(1), fuel.saturating_sub(1)) }
-            else if byte < 0x20 { result(false, 1, length, PathError::ControlChar) }
-            else { result(false, 1, length, PathError::InvalidEscape) }
+/// Validate one canonical percent-encoded topic segment.
+fn canonical_topic(bytes: &[u8]) -> PathCheck {
+    let length = bytes.len() as u64;
+    if length > MAX_PATH_BYTES { return result(false, 1, length, PathError::TooLong); }
+    if length == 0 { return result(false, 1, 0, PathError::Empty); }
+    let mut rest = bytes;
+    'scan: while let Some((byte, tail)) = rest.split_first() {
+        let byte = *byte;
+        if is_control(byte) { return result(false, 1, length, PathError::ControlChar); }
+        if byte != b'%' {
+            if !is_safe_topic_byte(byte) { return result(false, 1, length, PathError::InvalidEscape); }
+            rest = tail;
+            continue 'scan;
         }
+        let (high, tail) = match tail.split_first() { Some((high, tail)) => (*high, tail), None => return result(false, 1, length, PathError::InvalidEscape) };
+        let (low, tail) = match tail.split_first() { Some((low, tail)) => (*low, tail), None => return result(false, 1, length, PathError::InvalidEscape) };
+        let decoded = match decode_escape(high, low) { Some(decoded) => decoded, None => return result(false, 1, length, PathError::InvalidEscape) };
+        if is_control(decoded) { return result(false, 1, length, PathError::ControlChar); }
+        if !is_upper_hex(high) || !is_upper_hex(low) || is_safe_topic_byte(decoded) { return result(false, 1, length, PathError::InvalidEscape); }
+        rest = tail;
     }
+    result(true, 1, length, PathError::Empty)
 }
 
-pub fn unescape_topic(bytes: &[u8]) -> String {
-    if bytes.is_empty() || bytes.len() as u64 > MAX_PATH_BYTES || !canonical_topic(bytes, 0, (bytes.len() as u64).saturating_add(1)).valid { return String::new(); }
+/// Decode a canonical percent-encoded topic segment. Empty means invalid input or OOM.
+pub fn unescape_topic(bytes: &[u8]) -> String
+    ensures { (length result ≤ length bytes.now) × (length result ≤ 4096) }
+{
+    if bytes.is_empty() || bytes.len() as u64 > MAX_PATH_BYTES || !canonical_topic(bytes).valid { return String::new(); }
     let mut out = Vec::new();
     let mut escape = 0u8;
     let mut value = 0u8;
@@ -167,11 +226,29 @@ pub fn unescape_topic(bytes: &[u8]) -> String {
     if escape != 0 { String::new() } else { match String::from_utf8(out) { Ok(value) => value, Err(_) => String::new() } }
 }
 
-fn valid_prefix(prefix: &[u8]) -> bool {
+/// No `%XX` escape in a prefix may spell `.`, `/` or `\\`, which a consumer that decodes it would read as structure.
+fn prefix_escapes(bytes: &[u8]) -> bool
+    ensures { result ≡ true → specs.StructureFree bytes.now }
+{
+    let mut rest = bytes;
+    'scan: while let Some((byte, tail)) = rest.split_first() {
+        if *byte == b'%' {
+            let (high, after) = match tail.split_first() { Some((high, after)) => (*high, after), None => return false };
+            let low = match after.split_first() { Some((low, _)) => *low, None => return false };
+            let decoded = match decode_escape(high, low) { Some(decoded) => decoded, None => return false };
+            if decoded == b'.' || decoded == b'/' || decoded == b'\\' { return false; }
+        }
+        rest = tail;
+    }
+    true
+}
+
+fn valid_prefix(prefix: &[u8]) -> bool
+    ensures { result ≡ true → (prefix.now ≡ []) ⊎ ((specs.NavigationFree prefix.now) × (specs.ControlFree prefix.now) × (specs.StructureFree prefix.now)) }
+{
     if prefix.is_empty() { true }
-    else if prefix[0] == b'/' || prefix.len() as u64 >= MAX_PATH_BYTES.saturating_sub(16) { false }
-    else if prefix.contains(&b'%') { false }
-    else { check_path(prefix).valid }
+    else if prefix.len() as u64 >= MAX_PATH_BYTES.saturating_sub(16) { false }
+    else { check_path(prefix).valid && prefix_escapes(prefix) }
 }
 
 fn push_bytes(out: &mut String, bytes: &[u8]) -> bool {
@@ -281,11 +358,11 @@ fn parse_rank(bytes: &[u8], rank: u64, digits: u64, leading_zero: bool, fuel: u6
                 else if leading_zero && digits > 1 { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::InvalidEscape } }
                 else if rank == 0 || rank > 255 { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::InvalidEscape } }
                 else {
-                    let operator = canonical_topic(rest, 0, (rest.len() as u64).saturating_add(1));
+                    let operator = canonical_topic(rest);
                     if !operator.valid { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: operator.error } }
                     else { CommandPath { valid: true, rank: rank as u8, ranked: true, operator_bytes: operator.bytes, error: PathError::Empty } }
                 }
-            } else if byte < b'0' || byte > b'9' { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::InvalidEscape } }
+            } else if digits >= 3 || byte < b'0' || byte > b'9' { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::InvalidEscape } }
             else { parse_rank(rest, rank.saturating_mul(10).saturating_add((byte - b'0') as u64), digits.saturating_add(1), if digits == 0 { byte == b'0' } else { leading_zero }, fuel.saturating_sub(1)) }
         }
     }
@@ -298,7 +375,7 @@ pub fn parse_command_path(bytes: &[u8]) -> CommandPath {
     else if rank_prefix(bytes) && checked.segments == 2 {
         parse_rank(skip(bytes, 5), 0, 0, false, bytes.len() as u64)
     } else if !rank_prefix(bytes) && checked.segments == 1 {
-        let operator = canonical_topic(bytes, 0, (bytes.len() as u64).saturating_add(1));
+        let operator = canonical_topic(bytes);
         if !operator.valid { CommandPath { valid: false, rank: 0, ranked: false, operator_bytes: 0, error: operator.error } }
         else { CommandPath { valid: true, rank: 0, ranked: false, operator_bytes: operator.bytes, error: PathError::Empty } }
     } else { CommandPath { valid: false, rank: 0, ranked: rank_prefix(bytes), operator_bytes: 0, error: PathError::EmptySegment } }

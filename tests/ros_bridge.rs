@@ -382,7 +382,7 @@ fn lease_fences_rank_epoch_and_dead_man() {
 }
 
 #[test]
-fn disconnect_preserves_estop_rank() {
+fn disconnect_latches_owner_rank() {
     let first = claim(empty_lease(100), 4, 7, 7, Some(0), 1);
     let lost = disconnect(first.state, 4, 2);
     assert!(lost.accepted && lost.emit_zero_twist);
@@ -402,7 +402,6 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
         value = value.wrapping_add((result.state.owner_rank as u64) << 8);
         value = value.wrapping_add((result.state.verified_owner_rank as u64) << 16);
         value = value.wrapping_add((result.state.estop_rank as u64) << 24);
-        value = value.wrapping_add((result.state.estop_rank as u64) << 32);
         value = value.wrapping_add((result.state.estop as u64) << 40);
         value ^ ((admitted as u64) << 41)
     }
@@ -474,5 +473,377 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             assert!(!admit_cmd_at(state, state.owner, state.lease_epoch, now));
         }
     }
-    assert_ne!(digest, 0);
+    assert_eq!(digest, 0x989b_b723_d4a1_6818);
+}
+
+const PREFIX_BUILDERS: [fn(&[u8]) -> String; 8] = [
+    broadcast_path,
+    |prefix| track_path(prefix, b"/scan"),
+    |prefix| service_path(prefix, b"/srv"),
+    |prefix| action_path(prefix, b"/do"),
+    |prefix| publish_path(prefix, b"/out"),
+    |prefix| camera_path(prefix, b"front"),
+    |prefix| command_path(prefix, 7, b"operator"),
+    |prefix| unranked_command_path(prefix, b"operator"),
+];
+
+#[test]
+fn hostile_prefixes_fail_closed_in_every_builder() {
+    let hostile: [&[u8]; 28] = [
+        b"fleet/%2e%2e/other",
+        b"fleet/%2E%2E/other",
+        b"fleet/%2e/bot",
+        b"fleet/.%2e/bot",
+        b"fleet/a%2fb",
+        b"fleet/a%2Fb",
+        b"fleet/a%5cb",
+        b"fleet/a%5Cb",
+        b"fleet/%00/bot",
+        b"fleet/%1f/bot",
+        b"fleet/%7f/bot",
+        b"fleet/%7F/bot",
+        b"fleet/\x00/bot",
+        b"fleet/\x7f/bot",
+        b"fleet/%ff/bot",
+        b"fleet/%C3/bot",
+        b"fleet/%C0%AF/bot",
+        b"fleet/%ED%A0%80/bot",
+        b"fleet/\xff/bot",
+        b"fleet/\xc3%A9/bot",
+        b"fleet/%",
+        b"fleet/%2",
+        b"fleet/%zz",
+        b"fleet/../bot",
+        b"fleet/./bot",
+        b"fleet//bot",
+        b"/fleet",
+        b"fleet/",
+    ];
+    for build in PREFIX_BUILDERS {
+        for prefix in hostile {
+            assert_eq!(build(prefix), "", "{}", prefix.escape_ascii());
+        }
+        for prefix in [
+            "fleet/bot-42",
+            "caf%C3%A9/bot",
+            "café",
+            "v1.2/...",
+            "a%252e",
+        ] {
+            assert!(build(prefix.as_bytes()).starts_with(prefix), "{prefix}");
+        }
+    }
+}
+
+#[test]
+fn paths_reject_encoded_controls_but_keep_canonical_separators() {
+    for byte in 0..=0x7fu8 {
+        let control = byte < 0x20 || byte == 0x7f;
+        for path in [format!("a/%{byte:02x}b"), format!("a/%{byte:02X}b")] {
+            assert_eq!(check_path(path.as_bytes()).valid, !control, "{path}");
+        }
+        if control {
+            assert!(check_path(&[b'a', byte]).error == PathError::ControlChar);
+            assert_eq!(escape_topic(&[b'/', byte]), "");
+            assert_eq!(unescape_topic(&[b'a', byte]), "");
+            assert_eq!(unescape_topic(format!("%{byte:02X}").as_bytes()), "");
+        }
+    }
+    assert_eq!(service_path(b"", b"/a/b"), ".ros/srv/%2Fa%2Fb");
+    assert_eq!(action_path(b"", b"/a/b"), ".ros/act/%2Fa%2Fb");
+    assert_eq!(publish_path(b"", b"/a/b"), ".ros/pub/%2Fa%2Fb");
+    assert!(!parse_command_path(b"rank-7/%FF").valid);
+    let deep = |segments: usize| vec!["a"; segments].join("/");
+    assert_eq!(check_path(deep(32).as_bytes()).segments, 32);
+    assert!(check_path(deep(33).as_bytes()).error == PathError::TooDeep);
+    assert!(check_path(&[b'a'; 4096]).valid);
+    assert!(check_path(&[b'a'; 4097]).error == PathError::TooLong);
+}
+
+/// Decide `check_path` a second way, by splitting and decoding whole segments with the standard library.
+fn oracle(path: &[u8]) -> bool {
+    fn decode(mut bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some((&byte, rest)) = bytes.split_first() {
+            bytes = rest;
+            if byte == b'%' {
+                let digits = rest.get(..2)?;
+                if !digits.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                out.push(u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?);
+                bytes = &rest[2..];
+            } else {
+                out.push(byte);
+            }
+        }
+        Some(out)
+    }
+    std::str::from_utf8(path).is_ok()
+        && !path.contains(&b'\\')
+        && path.split(|byte| *byte == b'/').count() <= 32
+        && path.split(|byte| *byte == b'/').all(|segment| {
+            !matches!(segment, b"" | b"." | b"..")
+                && decode(segment).is_some_and(|text| {
+                    std::str::from_utf8(&text).is_ok()
+                        && !text.iter().any(|byte| byte.is_ascii_control())
+                })
+        })
+}
+
+fn next(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+#[test]
+fn check_path_matches_a_decoding_oracle() {
+    const PIECES: [&[u8]; 24] = [
+        b"a",
+        b"/",
+        b".",
+        b"..",
+        b"%",
+        b"%2",
+        b"%2F",
+        b"%2e",
+        b"%00",
+        b"%7F",
+        b"\x7f",
+        b"\\",
+        "é".as_bytes(),
+        "\u{d7ff}".as_bytes(),
+        "\u{10ffff}".as_bytes(),
+        b"%C3",
+        b"%A9",
+        b"%E0%A0%80",
+        b"%ED%A0%80",
+        b"%F4%8F%BF%BF",
+        b"%F4%90%80%80",
+        b"\xc3",
+        b"\xa9",
+        b"%f0%9F%98%80",
+    ];
+    let (mut seed, mut valid) = (0x9e37_79b9_7f4a_7c15u64, 0);
+    for _ in 0..200_000 {
+        let mut path = Vec::new();
+        for _ in 0..next(&mut seed) % 7 + 1 {
+            path.extend_from_slice(PIECES[(next(&mut seed) >> 20) as usize % PIECES.len()]);
+        }
+        let expected = oracle(&path);
+        valid += expected as u32;
+        assert_eq!(check_path(&path).valid, expected, "{}", path.escape_ascii());
+    }
+    assert!(
+        valid > 1_000,
+        "the generator reached only {valid} valid paths"
+    );
+    // Every two-byte and three-byte lead, raw and encoded, against the standard library.
+    for lead in 0x80..=0xffu8 {
+        for second in 0x70..=0xffu8 {
+            for tail in [
+                &[][..],
+                &[0x80],
+                &[0x80, 0x80],
+                &[0xbf, 0xbf],
+                &[0x80, 0x7e],
+            ] {
+                let raw = [&[lead, second], tail].concat();
+                let encoded: String = raw.iter().map(|byte| format!("%{byte:02X}")).collect();
+                assert_eq!(check_path(&raw).valid, oracle(&raw), "{encoded}");
+                assert_eq!(
+                    check_path(encoded.as_bytes()).valid,
+                    oracle(encoded.as_bytes()),
+                    "{encoded}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn transport_override_moves_only_unlatched_tracks() {
+    let base = |class, durability| policy(Reliability::BestEffort, durability, class, 5000, 1);
+    let with = |base, transport| {
+        policy_with_override(
+            base,
+            PolicyOverride {
+                allowed: true,
+                max_age_ms: None,
+                max_rate_hz: None,
+                priority: None,
+                transport,
+            },
+        )
+    };
+    let sensor = base(TopicClass::Sensor, Durability::Volatile);
+    assert!(with(sensor, TransportOverride::Inherit) == sensor);
+    let datagram = with(sensor, TransportOverride::Datagram);
+    assert!(datagram.kind == TrackKind::Datagram && !datagram.reliable && !datagram.latched);
+    let reliable = with(sensor, TransportOverride::Reliable);
+    assert!(reliable.kind == TrackKind::Ascending && reliable.reliable && !reliable.latched);
+    let latched = base(TopicClass::Sensor, Durability::TransientLocal);
+    let lease = base(TopicClass::Lease, Durability::Volatile);
+    for transport in [
+        TransportOverride::Inherit,
+        TransportOverride::Datagram,
+        TransportOverride::Reliable,
+    ] {
+        assert!(with(latched, transport) == latched);
+        assert!(with(lease, transport) == lease);
+    }
+}
+
+#[test]
+fn prefix_matches_fails_closed_on_empty_grants() {
+    for topic in [&b""[..], b"/", b"/cmd_vel", b"/scan/raw"] {
+        assert!(!prefix_matches(topic, b""));
+    }
+    assert!(prefix_matches(b"/cmd_vel", b"/"));
+    assert!(prefix_matches(b"/scan/raw", b"/scan/"));
+    assert!(!prefix_matches(b"/scan", b"/scan/"));
+}
+
+#[test]
+fn snapshot_accounting_rejects_underflow() {
+    let snapshot = SnapshotBounds {
+        writers: 2,
+        frames: 5,
+        bytes: 50,
+    };
+    let replace = |snapshot, frames, bytes, max_writers| {
+        snapshot_replace(snapshot, frames, bytes, 1, 10, 0, max_writers, 100, 1000)
+    };
+    let accepted = replace(snapshot, 5, 50, 2);
+    assert!(accepted.accepted);
+    assert_eq!(accepted.snapshot.frames, 1);
+    for rejected in [
+        replace(snapshot, 6, 50, 2),
+        replace(snapshot, 5, 51, 2),
+        replace(snapshot, 5, 50, 1),
+    ] {
+        assert!(!rejected.accepted && rejected.snapshot == snapshot);
+    }
+    let empty = SnapshotBounds {
+        writers: 0,
+        frames: 5,
+        bytes: 50,
+    };
+    let rejected = replace(empty, 0, 0, 2);
+    assert!(!rejected.accepted && rejected.snapshot == empty);
+    let slot = WriterSlot {
+        gid: 7,
+        frames: 6,
+        bytes: 50,
+        live: true,
+    };
+    assert!(!writer_update(snapshot, slot, 7, 1, 10, 0, 2, 100, 1000).accepted);
+    assert!(!snapshot_upsert(snapshot, 7, 7, 6, 50, 1, 10, 0, 2, 100, 1000).accepted);
+    let added = snapshot_add(snapshot, 3, 30, 0, 3, 100, 1000);
+    assert!(added.accepted && snapshot_remove(added.snapshot, 3, 30) == snapshot);
+}
+
+#[test]
+fn regressed_clocks_never_rewind_or_suppress_a_stop() {
+    let claimed = claim(empty_lease(100), 7, 5, 5, None, 1000).state;
+    let state = heartbeat(claimed, 7, 1050).state;
+    let epoch = state.lease_epoch;
+    for now in [0, 1000, 1049] {
+        for result in [
+            heartbeat(state, 7, now),
+            claim(state, 7, 5, 5, None, now),
+            claim(state, 8, 9, 9, Some(epoch), now),
+            timeout(state, now),
+        ] {
+            assert!(!result.accepted && !result.state_changed && result.state == state);
+        }
+        assert!(!admit_cmd_at(state, 7, epoch, now));
+        for (result, event, latched) in [
+            (disconnect(state, 7, now), LeaseEvent::Disconnect, true),
+            (estop(state, 9, 9, now), LeaseEvent::Estop, true),
+            (release(state, 7, now), LeaseEvent::Release, false),
+        ] {
+            assert!(result.accepted && result.emit_zero_twist && result.event == event);
+            assert!(result.state.owner == 0 && result.state.estop == latched);
+            assert_eq!(result.state.last_heartbeat, 1050);
+            assert_eq!(result.state.changed_at, 1050);
+            assert!(!admit_cmd_at(
+                result.state,
+                7,
+                result.state.lease_epoch,
+                now
+            ));
+        }
+    }
+    assert!(admit_cmd_at(state, 7, epoch, 1050));
+    let stopped = disconnect(state, 7, 1060).state;
+    assert!(!clear_estop(stopped, 9, 9, None, 1059).accepted);
+    assert!(clear_estop(stopped, 9, 9, None, 1060).accepted);
+}
+
+#[test]
+fn randomized_clocks_keep_leases_monotonic() {
+    let mut seed = 0x0dd0_5eed_0dd0_5eedu64;
+    let (mut state, mut now) = (empty_lease(17), 100u64);
+    let (mut admissions, mut regressions, mut clamped) = (0, 0, 0);
+    for _ in 0..200_000 {
+        let roll = next(&mut seed);
+        now = if roll & 15 == 0 {
+            now.saturating_sub((roll >> 4) % 40)
+        } else {
+            now + (roll >> 4) % 6
+        };
+        let operator = (roll >> 20) % 3 + 1;
+        let rank = ((roll >> 24) % 8) as u8;
+        let kind = (roll >> 32) % 8;
+        let result = match kind {
+            0 | 1 => claim(state, operator, rank, rank, None, now),
+            2 | 3 => heartbeat(state, operator, now),
+            4 => estop(state, operator, rank, now),
+            5 => timeout(state, now),
+            6 if state.estop => clear_estop(state, operator, 255, Some(state.lease_epoch), now),
+            6 => release(state, operator, now),
+            _ => disconnect(state, operator, now),
+        };
+        assert!(result.state.last_heartbeat >= state.last_heartbeat);
+        let regressed = now < state.last_heartbeat;
+        let stops = kind == 4 || (kind == 6 && !state.estop) || kind == 7;
+        if regressed && !stops {
+            regressions += 1;
+            assert!(!result.accepted && result.state == state);
+        }
+        if stops && (kind == 4 || (state.owner != 0 && state.owner == operator)) {
+            clamped += regressed as u32;
+            assert!(result.accepted && result.emit_zero_twist);
+            assert_eq!(result.state.last_heartbeat, now.max(state.last_heartbeat));
+        }
+        state = result.state;
+        let admitted = admit_cmd_at(state, operator, state.lease_epoch, now);
+        admissions += admitted as u32;
+        assert!(
+            !admitted || (!state.estop && state.owner == operator && now >= state.last_heartbeat)
+        );
+    }
+    assert!(
+        admissions > 1_000 && regressions > 1_000 && clamped > 1_000,
+        "{admissions} admissions, {regressions} refusals, {clamped} clamped stops"
+    );
+}
+
+#[test]
+fn longest_paths_fit_a_small_stack() {
+    let check = || {
+        assert!(check_path(&[b'a'; 4096]).valid);
+        assert!(check_path("%2F".repeat(1365).as_bytes()).valid);
+        assert_eq!(unescape_topic(&[b'a'; 4096]).len(), 4096);
+        assert_eq!(unescape_topic("%2F".repeat(1365).as_bytes()).len(), 1365);
+        assert_eq!(broadcast_path(&[b'a'; 4079]).len(), 4083);
+        assert_eq!(parse_command_path(&[b'a'; 4096]).operator_bytes, 4096);
+        assert!(!parse_command_path(format!("rank-{}/a", "0".repeat(4000)).as_bytes()).valid);
+        assert!(!parse_command_path(format!("rank-{}/a", "1".repeat(4000)).as_bytes()).valid);
+    };
+    let thread = std::thread::Builder::new().stack_size(128 * 1024);
+    thread.spawn(check).unwrap().join().unwrap();
 }

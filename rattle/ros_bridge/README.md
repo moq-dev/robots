@@ -14,15 +14,20 @@ Path builders use bounded, single-pass percent encoding and fallible `String` al
 | Accepted snapshot updates stay within writer, frame, and byte caps. | **Proven** by MIR postconditions and **tested** with oversized first-writer and replacement updates. |
 | Accepted latched snapshots respect optional per-writer history depth in addition to aggregate caps. | **Proven** by MIR postconditions and **tested** at the generated Rust/WASM boundary. |
 | QoS classes preserve control priorities and latched reliability. | **Tested** by generated Rust and WASM policy tests. |
-| Policy overrides preserve the latched-snapshot safety boundary, reliable forcing, and deny behavior. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM policy tests. |
+| Policy overrides preserve the latched-snapshot safety boundary, datagram and reliable forcing, and deny behavior. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM policy tests. |
 | Removing a writer is monotonically non-increasing in writer, frame, and byte counts. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM snapshot tests. |
 | Lease epoch, rank ceiling, verified-rank dead-man fencing, optional epoch fences, E-stop clear gate, timeout fencing, and zero-twist ownership-loss signals are deterministic. Callers retain the returned state whenever `state_changed` is true, including rejected timeout claims. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM transition tests. |
 | Dead-man and latched E-stop admission gates reject unsafe commands. | **Proven** by MIR postconditions and **tested** by randomized Rust/WASM transition sequences. |
 | Transition helpers preserve lease target fields and accepted claims clamp rank to the verified ceiling. | **Proven** by MIR postconditions. |
-| Path parsing recursion and all public state transitions remain bounded and panic-free. | **Proven** by MIR termination and panic-freedom checks, with safety behavior **tested** using Rust/WASM parity and randomized host-side sequences. |
+| Path parsing and all public state transitions remain bounded and panic-free, and a path of the longest length fits a 128 KiB stack. | **Proven** by MIR termination and panic-freedom checks. Stack use is **tested** in unoptimized generated Rust. |
 | Topic escaping and path construction are bounded and fail closed on invalid input or OOM. | **Proven** with fallible allocation allowances and **tested** by generated Rust/WASM parity tests. |
 | Canonical publish, camera, command, and track paths share bounded single-pass String builders and reject non-canonical peer escapes. | **Tested** by generated Rust/WASM path parity tests. |
-| Percent-encoded controls, DEL, invalid UTF-8, and encoded prefix traversal or separators fail closed while topic `%2F` remains canonical. | **Proven** by bounded MIR scanning and **tested** by Rust/WASM parity. |
-| Lease heartbeats and admission reject regressed clocks, while ownership-loss transitions clamp their timestamp and emit the dead-man stop. | **Proven** by MIR transition postconditions and **tested** by randomized Rust/WASM sequences. |
-| Snapshot replacement rejects zero writers, invalid writer bounds, and accounting underflow. | **Proven** by MIR postconditions and **tested** with rejected replacements. |
+| An accepted path is non-empty, at most 4096 bytes and 32 segments, has no `.` or `..` segment, and has no raw or percent-encoded control character or DEL. | **Proven** by MIR postconditions on `check_path` and **tested** against a decoding oracle on random paths. |
+| An accepted path is valid UTF-8 before and after percent-decoding, while the canonical `%2F` of a topic segment stays legal. | **Tested** against the standard library's decoder on random paths and every two-byte lead, and by Rust/WASM parity. |
+| A caller's prefix also can't percent-encode `.`, `/` or `\`, in any path builder. | **Proven** by a MIR postcondition on the shared prefix check and **tested** in every builder by Rust/WASM parity. |
+| `escape_topic` returns at most 4096 bytes, and `unescape_topic` at most the length of its input. | **Proven** by MIR postconditions. |
+| An empty allowlist prefix matches no topic. | **Proven** by a MIR postcondition and **tested** by Rust/WASM parity. |
+| Every lease transition keeps `last_heartbeat` monotonic. A regressed clock is refused by claims, heartbeats, timeouts, E-stop clears and command admission. | **Proven** by MIR postconditions and **tested** by randomized clocks and Rust/WASM parity. |
+| A disconnect or release by the owner, and an E-stop by any operator, is accepted and emits a zero twist at any clock, clamped to the last heartbeat, unless the 64-bit epoch is exhausted. | **Proven** by MIR postconditions and **tested** by randomized clocks and Rust/WASM parity. |
+| Snapshot updates conserve frames and bytes exactly. A replacement is rejected without a live writer, above the writer cap, or when it would underflow. | **Proven** by MIR postconditions and **tested** by Rust/WASM parity. |
 <!-- /proven -->
