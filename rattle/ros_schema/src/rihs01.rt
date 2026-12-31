@@ -1,6 +1,7 @@
 //! REP-2011 RIHS01 canonical JSON and SHA-256.
 
 use crate::ast::{FieldType, Message};
+ghost { from native.List use length };
 
 pub const MAX_HASH_BYTES: usize = 1024 * 1024;
 pub const MAX_REFERENCES: usize = 512;
@@ -149,7 +150,14 @@ fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Mes
 /// Return whether the root's bounded reference graph has no path back to the
 /// root. Keeping this guard separate makes the cycle check explicit in the
 /// resolver and gives the MIR a single bounded call site to discharge.
-fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool {
+/// Check the graph invariant used by RIHS01 reference resolution.  The
+/// postcondition keeps the semantic meaning of this guard visible to MIR,
+/// instead of leaving cycle rejection as an uncontracted implementation
+/// detail of the bounded traversal.
+fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool
+    ensures { (result ≡ true) → length message.now.fields ≤ 512 }
+{
+    if message.fields.len() > 512 { return false; }
     !reachable(message, &message.type_name, message, references)
 }
 

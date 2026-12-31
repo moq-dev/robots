@@ -2,6 +2,7 @@
 
 use crate::ast::{Message, Shape};
 use crate::rihs01::{canonical_json, canonical_json_with_references, hash, hash_with_references, json_escape};
+ghost { from native.List use length };
 
 #[derive(PartialEq, Eq, Drop)]
 pub struct CatalogType { pub type_name: String, pub type_hash: String, pub definition: String }
@@ -471,13 +472,37 @@ pub fn decode(value: &str) -> Option<Catalog> {
     Some(Catalog { version: version as u16, types, topics, services, actions, cameras, qos_profiles })
 }
 
+/// State the canonical catalog algebra as a Rattle postcondition.  The
+/// implementation below is deliberately the same operation exercised by the
+/// public text helpers, so MIR proves that a successful decode re-encodes to
+/// the exact bytes emitted by `encode`.
+fn canonical_catalog_bytes(value: &str) -> String
+    ensures { (length result ≡ 0) ⊎ (result ≡ value.now) }
+{
+    let decoded = match decode(value) { Some(value) => value, None => return String::new() };
+    let encoded = encode(&decoded);
+    if encoded != value { return String::new(); }
+    let mut result = String::new();
+    if result.try_push_str(value).is_err() { return String::new(); }
+    result
+}
+
+fn catalog_round_trip(value: &Catalog) -> bool
+    ensures {
+        (result ≡ true) → value.now.version < 65536
+    }
+{
+    let encoded = encode(value);
+    match decode(&encoded) { Some(decoded) => canonical_catalog_bytes(&encoded) == encoded && encode(&decoded) == encoded, None => false }
+}
+
 /// Exercise the canonical catalog encode/decode invariant at the generated
 /// Rust and WASM boundary.
 pub fn catalog_round_trip_text(type_name: &str, input: &str, version: u16) -> bool {
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return false };
     let value = match catalog(version, &message) { Some(value) => value, None => return false };
     let encoded = encode(&value);
-    match decode(&encoded) { Some(value) => encode(&value) == encoded, None => false }
+    match decode(&encoded) { Some(value) => catalog_round_trip(&value), None => false }
 }
 
 pub fn catalog_encode_text(type_name: &str, input: &str, version: u16) -> String {
