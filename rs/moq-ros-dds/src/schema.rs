@@ -278,10 +278,10 @@ fn references_for(
     definition: &str,
     all: &BTreeMap<String, (PathBuf, String)>,
 ) -> String {
-    let package = root.split('/').next().unwrap_or_default();
     let mut wanted = std::collections::BTreeSet::new();
     let mut pending = vec![(root.to_owned(), definition.to_owned())];
-    while let Some((_current, text)) = pending.pop() {
+    while let Some((current, text)) = pending.pop() {
+        let package = current.split('/').next().unwrap_or_default();
         for line in text.lines() {
             let token = line
                 .split_whitespace()
@@ -392,5 +392,39 @@ mod tests {
             catalog.insert_msg("/bad", "string value"),
             Err(SchemaError::InvalidTypeName)
         ));
+    }
+
+    #[test]
+    fn resolves_unqualified_nested_types_in_their_own_package() {
+        let mut definitions = BTreeMap::new();
+        definitions.insert(
+            "tf2_msgs/msg/TFMessage".into(),
+            (
+                PathBuf::new(),
+                "geometry_msgs/TransformStamped[] transforms".into(),
+            ),
+        );
+        definitions.insert(
+            "geometry_msgs/msg/TransformStamped".into(),
+            (PathBuf::new(), "Transform transform".into()),
+        );
+        definitions.insert(
+            "geometry_msgs/msg/Transform".into(),
+            (PathBuf::new(), "Vector3 translation".into()),
+        );
+        definitions.insert(
+            "geometry_msgs/msg/Vector3".into(),
+            (PathBuf::new(), "float64 x".into()),
+        );
+
+        let references = references_for(
+            "tf2_msgs/msg/TFMessage",
+            "geometry_msgs/TransformStamped[] transforms",
+            &definitions,
+        );
+        assert!(references.contains("geometry_msgs/msg/TransformStamped"));
+        assert!(references.contains("geometry_msgs/msg/Transform\n"));
+        assert!(references.contains("geometry_msgs/msg/Vector3"));
+        assert!(!references.contains("tf2_msgs/msg/Transform"));
     }
 }

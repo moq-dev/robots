@@ -17,10 +17,6 @@ Non-goals: replacing `zenohd` for intra-robot LAN Zenoh routing, or adding C/C++
 - **Verification:**
   - Containerized integration test bridging a `rmw_zenoh_cpp` robot graph (`moq-ros up --rmw zenoh`) over `moq-relay` to both a browser (`@moq/ros`) and a DDS operator graph (`moq-ros join --rmw dds`), verifying topics, latched `/tf_static`, Services, and Actions end-to-end.
 
-## Required
-
-- [Pure-Rust RTPS/DDS bridge and zero-config CLI (moq-ros up and join)](/quest/m1/dds-rtps-bridge.md) - establishes the bridge architecture and `LocalGraph` seam
-
 ## Related
 
 - [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - reuses the same Service/Action framing over `rmw_zenoh` liveliness/queryables

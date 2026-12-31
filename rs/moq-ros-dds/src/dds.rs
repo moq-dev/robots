@@ -220,6 +220,57 @@ pub fn open_rtps_participant(config: &DdsConfig) -> Result<rustdds::DomainPartic
         .map_err(|error| DdsError::Runtime(error.to_string()))
 }
 
+/// Convert a ROS graph topic name to the DDS topic name used by the ROS 2
+/// RTPS mapping. ROS topic names always have a leading slash, while the DDS
+/// topic is prefixed with `rt` and keeps the remaining path unchanged.
+pub fn dds_topic_name(ros_name: &str) -> Option<String> {
+    if !ros_name.starts_with('/')
+        || ros_name.len() > MAX_TOPIC_BYTES
+        || ros_name.contains("..")
+        || ros_name.contains('\0')
+    {
+        return None;
+    }
+    Some(format!("rt{ros_name}"))
+}
+
+/// Convert a ROS 2 DDS topic name back to the ROS graph spelling.
+pub fn ros_topic_name(dds_name: &str) -> Option<String> {
+    let rest = dds_name.strip_prefix("rt/")?;
+    if rest.is_empty() || rest.len() + 1 > MAX_TOPIC_BYTES || rest.contains("..") {
+        return None;
+    }
+    Some(format!("/{rest}"))
+}
+
+/// Convert the generated ROS 2 DDS type spelling to the canonical ROS type
+/// name used by AMENT schema catalogs and RIHS01 hashing.
+pub fn ros_type_name(dds_name: &str) -> Option<String> {
+    let (package, type_name) = dds_name.split_once("::msg::dds_::")?;
+    if package.is_empty() || type_name.len() < 2 || !type_name.ends_with('_') {
+        return None;
+    }
+    let type_name = &type_name[..type_name.len() - 1];
+    if type_name.is_empty() || type_name.contains('/') || package.contains('/') {
+        return None;
+    }
+    Some(format!("{package}/msg/{type_name}"))
+}
+
+/// Convert a canonical ROS message type to the generated DDS type spelling.
+pub fn dds_type_name(ros_name: &str) -> Option<String> {
+    let (package, type_name) = ros_name.split_once("/msg/")?;
+    if package.is_empty()
+        || type_name.is_empty()
+        || package.contains('/')
+        || type_name.contains('/')
+        || type_name.contains("..")
+    {
+        return None;
+    }
+    Some(format!("{package}::msg::dds_::{type_name}_"))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DdsTopic {
     pub name: String,
@@ -547,5 +598,27 @@ mod tests {
         }
         values.sort();
         assert_eq!(values, vec![vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn maps_ros_topics_to_the_rtps_names() {
+        assert_eq!(dds_topic_name("/cmd_vel").as_deref(), Some("rt/cmd_vel"));
+        assert_eq!(ros_topic_name("rt/cmd_vel").as_deref(), Some("/cmd_vel"));
+        assert_eq!(ros_topic_name("cmd_vel"), None);
+        assert_eq!(dds_topic_name("cmd_vel"), None);
+    }
+
+    #[test]
+    fn maps_generated_ros_message_types() {
+        let dds = "geometry_msgs::msg::dds_::Twist_";
+        assert_eq!(
+            ros_type_name(dds).as_deref(),
+            Some("geometry_msgs/msg/Twist")
+        );
+        assert_eq!(
+            dds_type_name("geometry_msgs/msg/Twist").as_deref(),
+            Some(dds)
+        );
+        assert_eq!(ros_type_name("geometry_msgs::msg::Twist"), None);
     }
 }
