@@ -5,8 +5,8 @@
 set -Eeuo pipefail
 
 ENGINE="${CONTAINER_ENGINE:-podman}"
-JAZZY_IMAGE="${JAZZY_IMAGE:-ros:jazzy-ros-core}"
-HUMBLE_IMAGE="${HUMBLE_IMAGE:-ros:humble-ros-core}"
+JAZZY_IMAGE="${JAZZY_IMAGE:-docker.io/ros:jazzy-ros-core}"
+HUMBLE_IMAGE="${HUMBLE_IMAGE:-docker.io/ros:humble-ros-core}"
 ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
 RELAY_URL="${RELAY_URL:-http://127.0.0.1:4443}"
 MOQ_ROS_BIN="${MOQ_ROS_BIN:-$(command -v moq-ros || true)}"
