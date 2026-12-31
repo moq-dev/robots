@@ -272,7 +272,7 @@ impl CommandMessage {
 
     pub fn from_cmd_vel_frame(path: impl Into<String>, frame: &[u8]) -> Result<Self, RelayError> {
         let parsed = CmdVelFrame::decode(frame)?;
-        Self::new(path, CommandKind::Twist, parsed.cdr)
+        Self::from_relay_path(path, CommandKind::Twist, parsed.cdr)
             .map(|command| command.with_expected_epoch(parsed.lease_epoch))
     }
 }

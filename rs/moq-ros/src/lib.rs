@@ -1118,23 +1118,45 @@ async fn consume_command_track(
 }
 
 async fn consume_cmd_vel_track(
-    mut datagrams: moq_net::datagram::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
     trusted_path: String,
 ) {
+    let mut last_timestamp = None;
     loop {
-        let datagram = match datagrams.recv().await {
-            Ok(Some(datagram)) => datagram,
-            Ok(None) | Err(_) => return,
-        };
-        let command = CmdVelFrame::decode(&datagram.payload)
-            .and_then(|frame| {
-                CommandMessage::from_relay_path(&trusted_path, CommandKind::Twist, frame.cdr)
-                    .map(|command| command.with_expected_epoch(frame.lease_epoch))
-            })
-            .map_err(|error| CliError::Session(error.to_string()));
-        if sender.send(command).await.is_err() {
+        if broadcast.is_closed() {
             return;
+        }
+        let Ok(mut datagrams) = broadcast.datagrams("cmd_vel") else {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        };
+        loop {
+            let datagram = match datagrams.recv().await {
+                Ok(Some(datagram)) => datagram,
+                Ok(None) | Err(_) => break,
+            };
+            // QUIC datagrams can arrive out of order. Keep the newest timestamp
+            // across a source handover so a late packet cannot move the robot
+            // backward in command time.
+            if last_timestamp.is_some_and(|last| datagram.timestamp.value() <= last) {
+                continue;
+            }
+            last_timestamp = Some(datagram.timestamp.value());
+            let command = CmdVelFrame::decode(&datagram.payload)
+                .and_then(|frame| {
+                    CommandMessage::from_relay_path(&trusted_path, CommandKind::Twist, frame.cdr)
+                        .map(|command| command.with_expected_epoch(frame.lease_epoch))
+                })
+                .map_err(|error| CliError::Session(error.to_string()));
+            if sender.send(command).await.is_err() {
+                return;
+            }
+        }
+        if !broadcast.is_closed() {
+            // A datagram consumer is tied to one source session. Rejoin after a
+            // handover while the broadcast identity remains available.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 }
@@ -1161,13 +1183,11 @@ async fn consume_command_path(
                 trusted_path.clone(),
             ));
         }
-        if let Ok(datagrams) = broadcast.datagrams("cmd_vel") {
-            tokio::spawn(consume_cmd_vel_track(
-                datagrams,
-                sender.clone(),
-                trusted_path.clone(),
-            ));
-        }
+        tokio::spawn(consume_cmd_vel_track(
+            broadcast.clone(),
+            sender.clone(),
+            trusted_path.clone(),
+        ));
     }
 }
 
