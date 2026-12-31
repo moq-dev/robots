@@ -458,6 +458,7 @@ pub trait RpcTransport: Send + Sync {
 pub struct RpcDialContext {
     pub server_path: String,
     pub callback_path: String,
+    pub dialer: String,
     pub operator_id: String,
     pub incarnation: u64,
 }
@@ -484,6 +485,7 @@ impl RpcDialContext {
         Ok(Self {
             server_path,
             callback_path,
+            dialer: dialer.to_owned(),
             operator_id,
             incarnation,
         })
@@ -500,8 +502,9 @@ pub struct RpcRequest {
 
 type ContextRpcHandler = Arc<dyn Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync>;
 pub type RpcResponseSender = tokio::sync::mpsc::Sender<RpcFrame>;
+pub type RpcDisconnect = Arc<std::sync::atomic::AtomicBool>;
 type ContextRpcStreamHandler =
-    dyn Fn(RpcRequest, RpcResponseSender) -> Result<(), RpcError> + Send + Sync;
+    dyn Fn(RpcRequest, RpcResponseSender, RpcDisconnect) -> Result<(), RpcError> + Send + Sync;
 
 #[derive(Default)]
 struct MoqSocketState {
@@ -1326,13 +1329,14 @@ pub async fn serve_moq_socket<F>(
 where
     F: Fn(RpcRequest) -> Result<Vec<RpcFrame>, RpcError> + Send + Sync + 'static,
 {
-    let stream_handler: Arc<ContextRpcStreamHandler> =
-        Arc::new(move |request: RpcRequest, sender: RpcResponseSender| {
+    let stream_handler: Arc<ContextRpcStreamHandler> = Arc::new(
+        move |request: RpcRequest, sender: RpcResponseSender, _disconnected| {
             for frame in handler(request)? {
                 sender.blocking_send(frame).map_err(|_| RpcError::Closed)?;
             }
             Ok(())
-        });
+        },
+    );
     serve_moq_socket_stream(origin, consumer, stream_handler).await
 }
 
@@ -1373,14 +1377,10 @@ pub async fn serve_moq_socket_stream(
             let Ok(_permit) = permits.acquire_owned().await else {
                 return;
             };
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                serve_one_moq_socket_callback(
-                    &origin, &consumer, callback, &path, &dialer, &handler, replay,
-                ),
+            let _ = serve_one_moq_socket_callback(
+                &origin, &consumer, callback, &path, &dialer, &handler, replay,
             )
             .await;
-            let _ = result;
         });
     }
 }
@@ -1394,16 +1394,22 @@ async fn serve_one_moq_socket_callback(
     handler: &Arc<ContextRpcStreamHandler>,
     replay: Arc<Mutex<ReplayGuard>>,
 ) -> Result<(), RpcError> {
-    let callback_consumer = consumer
-        .request(callback.clone(), None)
-        .await
-        .map_err(|error| RpcError::Transport(error.to_string()))?;
-    let (incarnation, frame) = read_socket_first_frame_with_incarnation(
-        callback_consumer
-            .track("request")
-            .map_err(|error| RpcError::Transport(error.to_string()))?,
+    let callback_consumer = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        consumer.request(callback.clone(), None),
     )
-    .await?;
+    .await
+    .map_err(|_| RpcError::Transport("RPC request timed out".into()))?
+    .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let request_track = callback_consumer
+        .track("request")
+        .map_err(|error| RpcError::Transport(error.to_string()))?;
+    let (incarnation, frame) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_socket_first_frame_with_incarnation(request_track),
+    )
+    .await
+    .map_err(|_| RpcError::Transport("RPC request timed out".into()))??;
     if replay
         .lock()
         .map_err(|_| RpcError::Closed)?
@@ -1427,9 +1433,25 @@ async fn serve_one_moq_socket_callback(
         .announce()
         .map_err(|error| RpcError::Transport(error.to_string()))?;
     let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+    let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let monitor_disconnected = disconnected.clone();
+    let monitor_consumer = consumer.clone().with_hidden(true);
+    let monitor_callback = callback.clone();
+    let monitor = tokio::spawn(async move {
+        let mut announced = monitor_consumer.announced();
+        while let Some(event) = announced.next().await {
+            if let moq_net::announce::Event::Absent(announce) = event
+                && announce.prefix.to_string() == monitor_callback
+            {
+                monitor_disconnected.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+        }
+    });
     let worker = tokio::task::spawn_blocking({
         let handler = handler.clone();
-        move || handler(RpcRequest { context, frame }, sender)
+        let disconnected = disconnected.clone();
+        move || handler(RpcRequest { context, frame }, sender, disconnected)
     });
     let Some(first) = receiver.recv().await else {
         return Err(RpcError::Closed);
@@ -1452,6 +1474,7 @@ async fn serve_one_moq_socket_callback(
             .map_err(|error| RpcError::Transport(error.to_string()))?;
     }
     worker.await.map_err(|_| RpcError::Closed)??;
+    monitor.abort();
     group
         .finish()
         .map_err(|error| RpcError::Transport(error.to_string()))?;
@@ -1561,7 +1584,7 @@ pub struct FenceGate {
 #[derive(Clone, Debug)]
 struct GateState {
     snapshot: LeaseSnapshot,
-    active_actions: BTreeMap<u64, (String, Arc<std::sync::atomic::AtomicBool>)>,
+    active_actions: BTreeMap<u64, (String, String, Arc<std::sync::atomic::AtomicBool>)>,
     next_action: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1656,8 +1679,7 @@ fn operator_hash(operator: &str) -> u64 {
 }
 
 fn verified_operator(dialer: &str) -> String {
-    let component = dialer.split('/').next().unwrap_or_default();
-    moq_ros_dds::ros_bridge::unescape_topic(component.as_bytes())
+    dialer.to_owned()
 }
 impl FenceGate {
     pub fn new(snapshot: LeaseSnapshot) -> Self {
@@ -1678,15 +1700,15 @@ impl FenceGate {
         let estop_latched = !state.snapshot.estop && snapshot.estop;
         state.snapshot = snapshot.clone();
         if estop_latched {
-            for (_, cancelled) in state.active_actions.values() {
+            for (_, _, cancelled) in state.active_actions.values() {
                 cancelled.store(true, std::sync::atomic::Ordering::Release);
             }
         } else if takeover {
-            for (owner, cancelled) in state.active_actions.values() {
+            for (owner, _, cancelled) in state.active_actions.values() {
                 if !snapshot
                     .owner
                     .as_deref()
-                    .is_some_and(|value| owner_matches(value, owner))
+                    .is_some_and(|value| owner_matches(value, &verified_operator(owner)))
                 {
                     cancelled.store(true, std::sync::atomic::Ordering::Release);
                 }
@@ -1702,9 +1724,18 @@ impl FenceGate {
         dialer: &str,
         fence: Option<&CausalFence>,
     ) -> Result<(u64, Arc<std::sync::atomic::AtomicBool>), FenceRejection> {
+        self.check_and_register_action_for(dialer, dialer, fence)
+    }
+
+    pub fn check_and_register_action_for(
+        &self,
+        operator: &str,
+        action_dialer: &str,
+        fence: Option<&CausalFence>,
+    ) -> Result<(u64, Arc<std::sync::atomic::AtomicBool>), FenceRejection> {
         let mut state = self.state.lock().expect("fence gate lock");
         let snapshot = state.snapshot.clone();
-        fence_check(&snapshot, dialer, fence)?;
+        fence_check(&snapshot, operator, fence)?;
         if state.active_actions.len() >= MAX_RPC_ACCEPTED_INCARNATIONS {
             return Err(FenceRejection {
                 code: RpcStatusCode::Timeout,
@@ -1714,10 +1745,14 @@ impl FenceGate {
         let id = state.next_action;
         state.next_action = state.next_action.saturating_add(1);
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let operator = verified_operator(dialer);
-        state
-            .active_actions
-            .insert(id, (operator, cancelled.clone()));
+        state.active_actions.insert(
+            id,
+            (
+                operator.to_owned(),
+                action_dialer.to_owned(),
+                cancelled.clone(),
+            ),
+        );
         Ok((id, cancelled))
     }
     pub fn finish_action(&self, id: u64) {
@@ -1735,7 +1770,7 @@ impl FenceGate {
         state
             .active_actions
             .iter()
-            .filter_map(|(id, (_, cancelled))| {
+            .filter_map(|(id, (_, _, cancelled))| {
                 cancelled
                     .swap(false, std::sync::atomic::Ordering::AcqRel)
                     .then_some(*id)
@@ -1744,10 +1779,20 @@ impl FenceGate {
     }
 
     pub fn cancel_actions_for(&self, dialer: &str) {
-        let operator = verified_operator(dialer);
+        let operator = dialer;
         if let Ok(state) = self.state.lock() {
-            for (owner, cancelled) in state.active_actions.values() {
-                if owner_matches(owner, &operator) {
+            for (owner, _, cancelled) in state.active_actions.values() {
+                if owner_matches(owner, operator) {
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    }
+
+    pub fn cancel_action_for_dialer(&self, dialer: &str) {
+        if let Ok(state) = self.state.lock() {
+            for (_, action_dialer, cancelled) in state.active_actions.values() {
+                if action_dialer == dialer {
                     cancelled.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
@@ -2100,6 +2145,29 @@ mod tests {
         let dialer = "team%2Falice/nonce";
         let context = RpcDialContext::new(&path, dialer, 9).unwrap();
         assert_eq!(context.operator_id, "team/alice");
+    }
+
+    #[test]
+    fn fence_gate_preserves_slashes_in_operator_identity() {
+        let gate = FenceGate::new(LeaseSnapshot {
+            broadcast_identity: "b".into(),
+            lease_epoch: 1,
+            owner: Some("team/alice".into()),
+            estop: false,
+        });
+        let fence = CausalFence::new("b", 1).unwrap();
+        assert!(gate.check("team/alice", Some(&fence)).is_ok());
+        assert_eq!(
+            gate.check("alice/guest", Some(&fence)).unwrap_err().code,
+            RpcStatusCode::LeaseHeld
+        );
+        let (_, cancelled) = gate
+            .check_and_register_action("team/alice", Some(&fence))
+            .unwrap();
+        gate.cancel_actions_for("alice/guest");
+        assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
+        gate.cancel_actions_for("team/alice");
+        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[tokio::test]

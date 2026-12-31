@@ -1099,10 +1099,18 @@ enum ActionEvent {
 
 struct ActionCallContext<'a> {
     cancelled: &'a std::sync::atomic::AtomicBool,
+    disconnected: &'a std::sync::atomic::AtomicBool,
     gate: &'a rpc::FenceGate,
     dialer: &'a str,
     fence: &'a rpc::CausalFence,
+    result_alignment: usize,
     event_sink: &'a mut dyn FnMut(ActionEvent) -> Result<(), rpc::RpcError>,
+}
+
+impl ActionCallContext<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.disconnected.load(Ordering::Acquire)
+    }
 }
 
 fn send_rpc_frames(
@@ -1455,7 +1463,7 @@ impl DdsRpcRuntime {
             return Err(RpcDispatchError::Timeout);
         }
         endpoint.cancel_goal_matched = true;
-        if context.cancelled.load(Ordering::Acquire) {
+        if context.is_cancelled() {
             return Err(RpcDispatchError::Cancelled);
         }
         context
@@ -1469,7 +1477,7 @@ impl DdsRpcRuntime {
         let acceptance_deadline = Instant::now() + MAX_DDS_RPC_WAIT;
         let mut accepted = false;
         while Instant::now() < acceptance_deadline {
-            if context.cancelled.load(Ordering::Acquire) {
+            if context.is_cancelled() {
                 let _ = endpoint
                     .cancel_goal_writer
                     .write(action_cancel_request(&uuid), None);
@@ -1564,7 +1572,8 @@ impl DdsRpcRuntime {
                     .related_sample_identity()
                     .is_some_and(|identity| Some(identity) == result_request_id)
             {
-                let result = strip_action_result_status(&sample.into_value())?;
+                let result =
+                    strip_action_result_status(&sample.into_value(), context.result_alignment)?;
                 return Ok(result);
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1626,16 +1635,23 @@ fn action_feedback_for_uuid(payload: &[u8], uuid: &[u8; 16]) -> Option<Vec<u8>> 
     Some(strip_action_goal_id(payload))
 }
 
-fn strip_action_result_status(payload: &[u8]) -> Result<Vec<u8>, RpcDispatchError> {
-    if payload.len() < 8 {
+fn strip_action_result_status(
+    payload: &[u8],
+    alignment: usize,
+) -> Result<Vec<u8>, RpcDispatchError> {
+    if payload.len() < 5 {
         return Err(RpcDispatchError::Dds("truncated ROS action result".into()));
     }
     if payload[4] != 4 {
         return Err(RpcDispatchError::Cancelled);
     }
-    let mut result = Vec::with_capacity(payload.len() - 4);
+    let offset = cdr_result_offset(alignment);
+    if payload.len() < offset {
+        return Err(RpcDispatchError::Dds("truncated ROS action result".into()));
+    }
+    let mut result = Vec::with_capacity(payload.len() - offset + 4);
     result.extend_from_slice(&payload[..4]);
-    result.extend_from_slice(&payload[8..]);
+    result.extend_from_slice(&payload[offset..]);
     Ok(result)
 }
 
@@ -1938,6 +1954,32 @@ fn catalog_field_type(field: &moq_ros_dds::CatalogFieldType) -> Option<String> {
     Some(value)
 }
 
+fn cdr_alignment_for_type(types: &[CatalogType], type_name: &str) -> usize {
+    let Some(description) = types
+        .iter()
+        .find(|entry| entry.type_name == type_name)
+        .map(|entry| &entry.definition.type_description)
+    else {
+        return 4;
+    };
+    let Some(field) = description.fields.first() else {
+        return 1;
+    };
+    let base = field.field_type.type_id % 48;
+    match base {
+        2 | 3 | 15 | 16 => 1,
+        4 | 5 => 2,
+        6 | 7 | 10 | 14 | 17 | 18 | 21 | 22 | 1 => 4,
+        8 | 9 | 11 => 8,
+        _ => 4,
+    }
+}
+
+fn cdr_result_offset(alignment: usize) -> usize {
+    let alignment = alignment.clamp(1, 8);
+    (5 + alignment - 1) & !(alignment - 1)
+}
+
 fn catalog_description_text(description: &moq_ros_dds::CatalogDescription) -> Option<String> {
     let mut text = String::new();
     for field in &description.fields {
@@ -2201,7 +2243,7 @@ struct LocalActionProxy {
     get_result_reader: RawCdrReader,
     get_result_writer: RawCdrWriter,
     cancel_reader: RawCdrReader,
-    _cancel_writer: RawCdrWriter,
+    cancel_writer: RawCdrWriter,
     _status_writer: RawCdrWriter,
 }
 
@@ -2306,7 +2348,7 @@ fn create_action_proxy(
         cancel_reader: subscriber
             .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(&cancel, Some(qos.clone()))
             .map_err(session_error)?,
-        _cancel_writer: publisher
+        cancel_writer: publisher
             .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&cancel_reply, Some(qos.clone()))
             .map_err(session_error)?,
         _status_writer: publisher
@@ -2323,9 +2365,16 @@ fn action_rejected_response() -> Vec<u8> {
     vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-fn action_result_response(payload: &[u8]) -> Vec<u8> {
-    let mut result = Vec::with_capacity(payload.len() + 8);
-    result.extend_from_slice(&[0, 1, 0, 0, 4, 0, 0, 0]);
+fn action_cancel_response() -> Vec<u8> {
+    vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn action_result_response(payload: &[u8], alignment: usize, status: u8) -> Vec<u8> {
+    let offset = cdr_result_offset(alignment);
+    let padding = offset.saturating_sub(5);
+    let mut result = Vec::with_capacity(payload.len() + padding + 1);
+    result.extend_from_slice(&[0, 1, 0, 0, status]);
+    result.resize(result.len() + padding, 0);
     result.extend_from_slice(payload.get(4..).unwrap_or_default());
     result
 }
@@ -2336,6 +2385,7 @@ async fn forward_local_action_proxy(
     remote_consumer: moq_net::origin::Consumer,
     prefix: String,
     definition: moq_ros_dds::CatalogAction,
+    result_alignment: usize,
     lease: Arc<std::sync::Mutex<Option<rpc::LeaseSnapshot>>>,
 ) -> Result<(), CliError> {
     let local = local_topic_name(&prefix, &definition.name)
@@ -2398,12 +2448,16 @@ async fn forward_local_action_proxy(
                     Some(frame) = frame_rx.recv() => {
                         if let Some(status) = frame.status {
                             if status.code != rpc::RpcStatusCode::Ok {
-                                proxy.send_goal_writer.write_with_options(
-                                    action_rejected_response(),
-                                    rustdds::WriteOptionsBuilder::new().related_sample_identity(goal_request_identity).build(),
-                                ).map_err(session_error)?;
-                                result_payload = None;
-                                break;
+                                if accepted {
+                                    result_payload = Some(action_result_response(&[], result_alignment, 6));
+                                } else {
+                                    proxy.send_goal_writer.write_with_options(
+                                        action_rejected_response(),
+                                        rustdds::WriteOptionsBuilder::new().related_sample_identity(goal_request_identity).build(),
+                                    ).map_err(session_error)?;
+                                    break;
+                                }
+                                continue;
                             }
                             continue;
                         }
@@ -2423,22 +2477,72 @@ async fn forward_local_action_proxy(
                                 proxy.feedback_writer.write(feedback, None).map_err(session_error)?;
                             }
                             rpc::RpcKind::ActionResult if accepted => {
-                                result_payload = Some(action_result_response(&frame.payload));
+                                result_payload = Some(action_result_response(
+                                    &frame.payload,
+                                    result_alignment,
+                                    4,
+                                ));
                             }
                             _ => {}
                         }
                     }
                     result = &mut call => {
-                        result
-                            .map_err(|_| CliError::Session("action proxy task stopped".into()))?
-                            .map_err(session_error)?;
-                        call_finished = true;
-                        if result_payload.is_none() {
+                        let relay_failed = match result {
+                            Err(error) => {
+                                eprintln!("moq-ros: joined action relay stopped: {error}");
+                                true
+                            }
+                            Ok(Err(error)) => {
+                                eprintln!("moq-ros: joined action relay failed: {error}");
+                                true
+                            }
+                            Ok(Ok(())) => false,
+                        };
+                        if relay_failed && accepted {
+                            result_payload = Some(action_result_response(&[], result_alignment, 6));
+                        } else if relay_failed {
+                            proxy.send_goal_writer.write_with_options(
+                                action_rejected_response(),
+                                rustdds::WriteOptionsBuilder::new().related_sample_identity(goal_request_identity).build(),
+                            ).map_err(session_error)?;
                             break;
+                        }
+                        call_finished = true;
+                        while let Ok(frame) = frame_rx.try_recv() {
+                            if frame.status.is_some() {
+                                if accepted {
+                                    result_payload = Some(action_result_response(&[], result_alignment, 6));
+                                }
+                                continue;
+                            }
+                            match frame.kind {
+                                rpc::RpcKind::ActionAccepted => {
+                                    accepted = true;
+                                    proxy.send_goal_writer.write_with_options(
+                                        action_accepted_response(),
+                                        rustdds::WriteOptionsBuilder::new().related_sample_identity(goal_request_identity).build(),
+                                    ).map_err(session_error)?;
+                                }
+                                rpc::RpcKind::ActionFeedback if accepted => {
+                                    let mut feedback = Vec::with_capacity(frame.payload.len() + 20);
+                                    feedback.extend_from_slice(&[0, 1, 0, 0]);
+                                    feedback.extend_from_slice(&uuid);
+                                    feedback.extend_from_slice(frame.payload.get(4..).unwrap_or_default());
+                                    proxy.feedback_writer.write(feedback, None).map_err(session_error)?;
+                                }
+                                rpc::RpcKind::ActionResult if accepted => {
+                                    result_payload = Some(action_result_response(&frame.payload, result_alignment, 4));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if result_payload.is_none() && accepted {
+                            result_payload = Some(action_result_response(&[], result_alignment, 6));
                         }
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {
                         while let Some(cancel) = proxy.cancel_reader.take_next_sample().map_err(session_error)? {
+                            let cancel_request_identity = cancel.sample_info().sample_identity();
                             let Some(current_lease) = lease.lock().ok().and_then(|value| value.clone()) else { continue };
                             let cancel_frame = rpc::RpcFrame::new(
                                 rpc::RpcKind::ActionCancel,
@@ -2449,10 +2553,16 @@ async fn forward_local_action_proxy(
                             let cancel_origin = remote_origin.clone();
                             let cancel_consumer = remote_consumer.clone();
                             let cancel_path = path.clone();
-                            let cancel_dialer = rpc_cli_dialer()?;
+                            let cancel_dialer = dialer.clone();
                             tokio::spawn(async move {
                                 let _ = rpc::relay_call(&cancel_origin, &cancel_consumer, &cancel_path, &cancel_dialer, now_millis(), cancel_frame).await;
                             });
+                            proxy.cancel_writer.write_with_options(
+                                action_cancel_response(),
+                                rustdds::WriteOptionsBuilder::new()
+                                    .related_sample_identity(cancel_request_identity)
+                                    .build(),
+                            ).map_err(session_error)?;
                         }
                     }
                 }
@@ -2487,6 +2597,7 @@ async fn forward_local_action_proxy(
             .take_next_sample()
             .map_err(session_error)?
         {
+            let cancel_request_identity = sample.sample_info().sample_identity();
             let payload = sample.into_value();
             let Some(lease) = lease.lock().ok().and_then(|value| value.clone()) else {
                 continue;
@@ -2510,6 +2621,15 @@ async fn forward_local_action_proxy(
                 frame,
             )
             .await;
+            proxy
+                .cancel_writer
+                .write_with_options(
+                    action_cancel_response(),
+                    rustdds::WriteOptionsBuilder::new()
+                        .related_sample_identity(cancel_request_identity)
+                        .build(),
+                )
+                .map_err(session_error)?;
         }
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
@@ -2873,7 +2993,7 @@ async fn run_action_send_goal(
                 cancel_fence,
                 Vec::new(),
             ).map_err(session_error)?;
-            let cancel_dialer = rpc_cli_dialer()?;
+            let cancel_dialer = dialer.clone();
             let _ = rpc::relay_call(
                 &cancel_origin,
                 &cancel_consumer,
@@ -3001,31 +3121,25 @@ async fn run_up(
     let rpc_origin = origin.clone();
     let rpc_gate_for_handler = rpc_gate.clone();
     let rpc_catalog_for_handler = rpc_catalog.clone();
-    let rpc_runtime = Arc::new(std::sync::Mutex::new(DdsRpcRuntime::new(rtps.clone())?));
-    let rpc_runtime_for_handler = rpc_runtime.clone();
+    let rpc_participant_for_handler = rtps.clone();
+    let rpc_schemas_for_handler = schemas.clone();
     let rpc_config = config_file.clone();
     tokio::spawn(async move {
         let handler: Arc<
-            dyn Fn(rpc::RpcRequest, rpc::RpcResponseSender) -> Result<(), rpc::RpcError>
+            dyn Fn(
+                    rpc::RpcRequest,
+                    rpc::RpcResponseSender,
+                    rpc::RpcDisconnect,
+                ) -> Result<(), rpc::RpcError>
                 + Send
                 + Sync,
         > = Arc::new(
-            move |request: rpc::RpcRequest, sender: rpc::RpcResponseSender| {
+            move |request: rpc::RpcRequest,
+                  sender: rpc::RpcResponseSender,
+                  disconnected: rpc::RpcDisconnect| {
                 let frame = request.frame;
-                if let Err(rejection) =
-                    rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
-                {
-                    return send_rpc_frames(
-                        &sender,
-                        vec![rejection.frame(rpc::RpcKind::Status, frame.type_hash, frame.fence)],
-                    );
-                }
-                let (services, actions, topics) = rpc_catalog_for_handler
-                    .lock()
-                    .map_err(|_| rpc::RpcError::Closed)?
-                    .clone();
                 if frame.kind == rpc::RpcKind::ActionCancel {
-                    rpc_gate_for_handler.cancel_actions_for(&request.context.operator_id);
+                    rpc_gate_for_handler.cancel_action_for_dialer(&request.context.dialer);
                     return send_rpc_frames(
                         &sender,
                         vec![rpc::RpcFrame::status_with_hash(
@@ -3040,9 +3154,20 @@ async fn run_up(
                         )],
                     );
                 }
-                let mut runtime = rpc_runtime_for_handler
+                if let Err(rejection) =
+                    rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
+                {
+                    return send_rpc_frames(
+                        &sender,
+                        vec![rejection.frame(rpc::RpcKind::Status, frame.type_hash, frame.fence)],
+                    );
+                }
+                let (services, actions, topics) = rpc_catalog_for_handler
                     .lock()
-                    .map_err(|_| rpc::RpcError::Closed)?;
+                    .map_err(|_| rpc::RpcError::Closed)?
+                    .clone();
+                let mut runtime = DdsRpcRuntime::new(rpc_participant_for_handler.clone())
+                    .map_err(|error| rpc::RpcError::Transport(error.to_string()))?;
                 if frame.kind != rpc::RpcKind::ActionCancel
                     && let Err(rejection) =
                         rpc_gate_for_handler.check(&request.context.operator_id, Some(&frame.fence))
@@ -3208,8 +3333,9 @@ async fn run_up(
                             );
                         };
                         let (action_id, cancelled) = match rpc_gate_for_handler
-                            .check_and_register_action(
+                            .check_and_register_action_for(
                                 &request.context.operator_id,
+                                &request.context.dialer,
                                 Some(&frame.fence),
                             ) {
                             Ok(value) => value,
@@ -3225,6 +3351,11 @@ async fn run_up(
                             }
                         };
                         let action_fence = frame.fence.clone();
+                        let result_types = rpc_schemas_for_handler
+                            .catalog_rpc_types_for(std::slice::from_ref(&definition.result_type))
+                            .map_err(|error| rpc::RpcError::Transport(error.to_string()))?;
+                        let result_alignment =
+                            cdr_alignment_for_type(&result_types, &definition.result_type);
                         let event_sender = sender.clone();
                         let feedback_hash = definition.feedback_hash.clone();
                         let event_fence = action_fence.clone();
@@ -3233,6 +3364,8 @@ async fn run_up(
                             &frame.payload,
                             ActionCallContext {
                                 cancelled: &cancelled,
+                                disconnected: &disconnected,
+                                result_alignment,
                                 gate: &rpc_gate_for_handler,
                                 dialer: &request.context.operator_id,
                                 fence: &frame.fence,
@@ -3907,6 +4040,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                                     consumer.clone(),
                                     prefix.clone(),
                                     action.clone(),
+                                    cdr_alignment_for_type(&remote.types, &action.result_type),
                                     lease_state.clone(),
                                 )));
                             }
@@ -4182,5 +4316,22 @@ mod tests {
             overridden.durability(),
             Some(rustdds::dds::qos::policy::Durability::TransientLocal)
         );
+    }
+
+    #[test]
+    fn action_result_cdr_alignment_preserves_primitive_boundaries() {
+        let result = [0, 1, 0, 0, 4, 0, 0x34, 0x12, 0xab];
+        assert_eq!(cdr_result_offset(1), 5);
+        assert_eq!(cdr_result_offset(2), 6);
+        assert_eq!(cdr_result_offset(4), 8);
+        assert_eq!(
+            strip_action_result_status(&result[..5], 1).unwrap(),
+            [0, 1, 0, 0]
+        );
+        assert_eq!(
+            strip_action_result_status(&result, 2).unwrap(),
+            [0, 1, 0, 0, 0x34, 0x12, 0xab]
+        );
+        assert!(strip_action_result_status(&result[..7], 4).is_err());
     }
 }
