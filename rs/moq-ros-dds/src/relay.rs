@@ -84,6 +84,16 @@ pub struct CommandMessage {
 }
 
 impl CommandMessage {
+    pub fn from_relay_path(
+        path: impl Into<String>,
+        kind: CommandKind,
+        payload: impl Into<Vec<u8>>,
+    ) -> Result<Self, RelayError> {
+        let mut command = Self::new(path, kind, payload)?;
+        command.relay_authorized = true;
+        Ok(command)
+    }
+
     pub fn for_operator(
         prefix: &str,
         rank: u8,
@@ -116,11 +126,12 @@ impl CommandMessage {
         if !parsed.valid {
             return Err(RelayError::UnauthorizedPath);
         }
-        let operator = suffix
+        let encoded_operator = suffix
             .rsplit('/')
             .next()
             .ok_or(RelayError::UnauthorizedPath)?
-            .to_owned();
+            .as_bytes();
+        let operator = proven::unescape_topic(encoded_operator);
         if operator.is_empty() || operator.len() > 256 {
             return Err(RelayError::UnauthorizedPath);
         }

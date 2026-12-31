@@ -9,12 +9,13 @@ use moq_ros_dds::{
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
@@ -322,6 +323,19 @@ fn now_micros() -> Result<moq_net::Timestamp, CliError> {
     .map_err(|error| CliError::Session(format!("invalid MoQ timestamp: {error}")))
 }
 
+fn now_millis() -> u64 {
+    static CLOCK: OnceLock<(Instant, u64)> = OnceLock::new();
+    let (started, epoch_millis) = CLOCK.get_or_init(|| {
+        let epoch_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                duration.as_millis().min(u128::from(u64::MAX)) as u64
+            });
+        (Instant::now(), epoch_millis)
+    });
+    epoch_millis.saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
 #[derive(Debug, Default)]
 struct MonotonicTimestamp {
     last: Option<u64>,
@@ -372,6 +386,31 @@ fn topic_track_name(topic: &str) -> String {
     path.strip_prefix("ros/")
         .unwrap_or(path.as_str())
         .to_owned()
+}
+
+fn bridge_marker_path(guid: rustdds::GUID) -> String {
+    let mut name = String::from("bridge-origin-");
+    for byte in guid.to_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(name, "{byte:02x}");
+    }
+    moq_ros_dds::ros_bridge::publish_path(b"", name.as_bytes())
+}
+
+fn command_route(prefix: &str) -> bool {
+    prefix == ".ros/cmd"
+        || prefix.starts_with(".ros/cmd/")
+        || prefix.contains("/.ros/cmd/")
+        || prefix.ends_with("/.ros/cmd")
+}
+
+fn marker_route(prefix: &str) -> bool {
+    prefix.strip_prefix(".ros/pub/").is_some_and(|name| {
+        name.starts_with("bridge-origin-")
+            || prefix
+                .split_once("/.ros/pub/")
+                .is_some_and(|(_, suffix)| suffix.starts_with("bridge-origin-"))
+    })
 }
 
 fn topic_qos() -> rustdds::QosPolicies {
@@ -479,18 +518,21 @@ type RawCdrReader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
 type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
 struct LiveTopic {
+    dds_name: String,
     qos: rustdds::QosPolicies,
     topic: rustdds::Topic,
     track: moq_net::track::Producer,
     reader: Option<RawCdrReader>,
     timestamp: MonotonicTimestamp,
-    retained: BTreeSet<(rustdds::GUID, i64, Bytes)>,
+    retained: BTreeMap<rustdds::GUID, VecDeque<(i64, Bytes)>>,
     last_emit_micros: Option<u64>,
 }
 
+const MAX_RETAINED_PER_WRITER: usize = 256;
+const MAX_RETAINED_FRAMES: usize = 4096;
+
 #[derive(Debug, Deserialize)]
 struct CommandWire {
-    path: String,
     kind: String,
     #[serde(default)]
     expected_lease_epoch: Option<u64>,
@@ -517,21 +559,18 @@ fn command_kind(value: &str) -> Option<CommandKind> {
     }
 }
 
-fn decode_command(value: &[u8]) -> Result<CommandMessage, CliError> {
+fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, CliError> {
     if value.len() > 1024 * 1024 {
         return Err(CliError::Session("command frame exceeds 1 MiB".into()));
     }
     let wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
-    if wire.path.len() > 4096 || wire.payload.len() > 64 * 1024 {
+    if trusted_path.len() > 4096 || wire.payload.len() > 64 * 1024 {
         return Err(CliError::Session("command frame exceeds its bound".into()));
     }
     let kind =
         command_kind(&wire.kind).ok_or_else(|| CliError::Session("unknown command kind".into()))?;
-    let mut command = CommandMessage::new(wire.path, kind, wire.payload)
+    let mut command = CommandMessage::from_relay_path(trusted_path.to_owned(), kind, wire.payload)
         .map_err(|error| CliError::Session(error.to_string()))?;
-    // The commands track is only exposed by the relay's authenticated command
-    // prefix. The path parser still enforces the rank/operator grammar.
-    command.relay_authorized = true;
     command.expected_lease_epoch = wire.expected_lease_epoch;
     Ok(command)
 }
@@ -659,6 +698,22 @@ async fn forward_remote_topic(
         let writer = publisher
             .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos.clone()))
             .map_err(session_error)?;
+        let marker_value = serde_json::to_vec(&serde_json::json!({
+            "topic": dds_name.clone(),
+            "writer_guid": writer_guid_bytes(writer.guid()),
+        }))
+        .map_err(session_error)?;
+        {
+            let mut marker = marker.lock().await;
+            let timestamp = marker.1.next()?;
+            marker
+                .0
+                .write_frame(moq_net::frame::Frame::new(
+                    timestamp,
+                    Bytes::from(marker_value),
+                ))
+                .map_err(session_error)?;
+        }
         let subscription = track.subscribe(None).await.map_err(session_error)?;
         let mut ordered = subscription.ordered();
         loop {
@@ -670,20 +725,6 @@ async fn forward_remote_topic(
                     while let Some(frame) = group.read_frame().await.map_err(session_error)? {
                         writer
                             .write(frame.payload.to_vec(), None)
-                            .map_err(session_error)?;
-                        let marker_value = serde_json::to_vec(&serde_json::json!({
-                            "topic": dds_name,
-                            "writer_guid": writer_guid_bytes(writer.guid()),
-                        }))
-                        .map_err(session_error)?;
-                        let mut marker = marker.lock().await;
-                        let timestamp = marker.1.next()?;
-                        marker
-                            .0
-                            .write_frame(moq_net::frame::Frame::new(
-                                timestamp,
-                                Bytes::from(marker_value),
-                            ))
                             .map_err(session_error)?;
                     }
                 }
@@ -700,6 +741,7 @@ async fn forward_remote_topic(
 async fn consume_command_track(
     track: moq_net::track::Consumer,
     sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+    trusted_path: String,
 ) {
     let Ok(subscription) = track.subscribe(None).await else {
         return;
@@ -714,7 +756,11 @@ async fn consume_command_track(
         loop {
             match group.read_frame().await {
                 Ok(Some(frame)) => {
-                    if sender.send(decode_command(&frame.payload)).await.is_err() {
+                    if sender
+                        .send(decode_command(&frame.payload, &trusted_path))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -784,17 +830,6 @@ async fn run_up(
         .broadcast()
         .create_track("catalog", track_info())
         .ok_or_else(|| CliError::Session("catalog track already exists".into()))?;
-    // These tracks are stable rendezvous points. The command track is fed by
-    // authenticated operator publishers, while bridge-origin is emitted by a
-    // join edge and consumed by every up edge for loop prevention.
-    let _commands_track = route
-        .broadcast()
-        .create_track("commands", track_info())
-        .ok_or_else(|| CliError::Session("commands track already exists".into()))?;
-    let _bridge_origin_track = route
-        .broadcast()
-        .create_track("bridge-origin", track_info())
-        .ok_or_else(|| CliError::Session("bridge-origin track already exists".into()))?;
     let lease_track = route
         .broadcast()
         .create_track("lease", track_info())
@@ -807,7 +842,6 @@ async fn run_up(
         .map_err(session_error)?;
     let publisher = rtps.create_publisher(&topic_qos()).map_err(session_error)?;
     let mut live_topics = BTreeMap::<String, LiveTopic>::new();
-    let catalog_types = schemas.catalog_types()?;
     let mut catalog_topics = Vec::<CatalogTopic>::new();
     let mut qos_profiles = BTreeSet::<String>::new();
     let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
@@ -819,11 +853,11 @@ async fn run_up(
     )?;
     catalog
         .update(
-            &catalog_value(&catalog_types, &catalog_topics, &qos_profiles)?,
+            &catalog_value(&[], &catalog_topics, &qos_profiles)?,
             catalog_clock.next()?,
         )
         .map_err(session_error)?;
-    let mut catalog_published = true;
+    let mut catalog_dirty = false;
 
     let subscriber_origin = moq_tokio::origin::spawn();
     let remote_consumer = subscriber_origin.consume();
@@ -853,16 +887,9 @@ async fn run_up(
 
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
     let (marker_tx, mut marker_rx) = tokio::sync::mpsc::channel(256);
-    let mut marker_subscribed = false;
-    if let Ok(remote) = remote_consumer.request("ros", None).await {
-        if let Ok(track) = remote.track("commands") {
-            tokio::spawn(consume_command_track(track, command_tx));
-        }
-        if let Ok(track) = remote.track("bridge-origin") {
-            tokio::spawn(consume_bridge_origin_track(track, marker_tx.clone()));
-            marker_subscribed = true;
-        }
-    }
+    let mut announcements = remote_consumer.clone().with_hidden(true).announced();
+    let mut command_paths = BTreeSet::<String>::new();
+    let mut marker_paths = BTreeSet::<String>::new();
     let mut ignored_bridge_writers = BTreeSet::<rustdds::GUID>::new();
     let local_participant = rtps.guid();
     let mut cmd_writer: Option<RawCdrWriter> = if schemas.get("geometry_msgs/msg/Twist").is_some() {
@@ -885,19 +912,46 @@ async fn run_up(
     };
 
     loop {
-        if !marker_subscribed
-            && let Ok(remote) = remote_consumer.request("ros", None).await
-            && let Ok(track) = remote.track("bridge-origin")
-        {
-            tokio::spawn(consume_bridge_origin_track(track, marker_tx.clone()));
-            marker_subscribed = true;
+        while let Some(event) = announcements.try_next() {
+            let moq_net::announce::Event::Present(announce) = event else {
+                continue;
+            };
+            let prefix = announce.prefix.as_str().to_owned();
+            let identity = announce.route.identity().clone();
+            if command_route(&prefix) && command_paths.insert(prefix.clone()) {
+                if let Ok(remote) = remote_consumer
+                    .request(prefix.clone(), Some(identity.clone()))
+                    .await
+                    && let Ok(track) = remote.track("commands")
+                {
+                    tokio::spawn(consume_command_track(track, command_tx.clone(), prefix));
+                }
+            } else if marker_route(&prefix)
+                && marker_paths.insert(prefix.clone())
+                && let Ok(remote) = remote_consumer.request(prefix, Some(identity)).await
+                && let Ok(track) = remote.track("bridge-origin")
+            {
+                tokio::spawn(consume_bridge_origin_track(track, marker_tx.clone()));
+            }
         }
         while let Ok((_, writer)) = marker_rx.try_recv() {
             ignored_bridge_writers.insert(writer);
         }
         while let Ok(command) = command_rx.try_recv() {
-            let command = command?;
-            let result = command_bridge.apply(&command, now_micros()?.value())?;
+            let command = match command {
+                Ok(command) => command,
+                Err(error) => {
+                    eprintln!("moq-ros: dropping malformed command: {error}");
+                    continue;
+                }
+            };
+            let result = match command_bridge.apply(&command, now_millis()) {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("moq-ros: dropping unauthorized command: {error}");
+                    continue;
+                }
+            };
             if result.accepted
                 && command.kind == CommandKind::Twist
                 && let Some(writer) = cmd_writer.as_mut()
@@ -913,7 +967,7 @@ async fn run_up(
             }
             publish_lease_snapshot(&mut lease_producer, &mut lease_clock, result.state)?;
         }
-        let timeout = command_bridge.tick(now_micros()?.value());
+        let timeout = command_bridge.tick(now_millis());
         if timeout.accepted {
             if timeout.emitted_zero_twist
                 && let Some(writer) = cmd_writer.as_mut()
@@ -967,31 +1021,29 @@ async fn run_up(
                 type_hash: schema.type_hash.clone(),
                 qos_profile: profile,
             });
+            catalog_dirty = true;
             live_topics.insert(
                 remote_name,
                 LiveTopic {
+                    dds_name: discovered.topic_name().clone(),
                     qos,
                     topic,
                     track,
                     reader: None,
                     timestamp: MonotonicTimestamp::default(),
-                    retained: BTreeSet::new(),
+                    retained: BTreeMap::new(),
                     last_emit_micros: None,
                 },
             );
         }
-        let catalog_document = catalog_value(&catalog_types, &catalog_topics, &qos_profiles)?;
-        // A relay cannot replay a group that was published before any remote
-        // subscriber existed.  Publish the first snapshot only after the
-        // catalog track reports demand, then publish subsequent graph changes.
-        let catalog_wanted = catalog.demand().wanted();
-        if !catalog_published && !catalog_wanted {
-            // Keep the rendezvous track announced while waiting for a join.
-        } else {
+        if catalog_dirty {
+            let catalog_types = schemas
+                .catalog_types_for(catalog_topics.iter().map(|topic| topic.type_name.as_str()))?;
+            let catalog_document = catalog_value(&catalog_types, &catalog_topics, &qos_profiles)?;
             catalog
                 .update(&catalog_document, catalog_clock.next()?)
                 .map_err(session_error)?;
-            catalog_published = true;
+            catalog_dirty = false;
         }
 
         for live in live_topics.values_mut() {
@@ -1015,6 +1067,18 @@ async fn run_up(
                 .reader
                 .as_mut()
                 .ok_or_else(|| CliError::Session("DDS reader was not created".into()))?;
+            if transient_local {
+                let discovered_writers = rtps
+                    .discovered_writers()
+                    .into_iter()
+                    .filter(|writer| writer.publication_topic_data.topic_name == live.dds_name)
+                    .map(|writer| writer.publication_topic_data.key)
+                    .collect::<BTreeSet<_>>();
+                if !discovered_writers.is_empty() {
+                    live.retained
+                        .retain(|writer_guid, _| discovered_writers.contains(writer_guid));
+                }
+            }
             let mut changed = false;
             while let Some(sample) = reader.take_next_sample().map_err(session_error)? {
                 let info = sample.sample_info();
@@ -1027,9 +1091,34 @@ async fn run_up(
                 let sequence: i64 = info.sample_identity().sequence_number.into();
                 let payload = Bytes::from(sample.into_value());
                 if transient_local {
-                    live.retained.insert((writer_guid, sequence, payload));
-                    while live.retained.len() > 4096 {
-                        live.retained.pop_first();
+                    let writer_samples = live.retained.entry(writer_guid).or_default();
+                    writer_samples.push_back((sequence, payload));
+                    while writer_samples.len() > MAX_RETAINED_PER_WRITER {
+                        writer_samples.pop_front();
+                    }
+                    while live.retained.values().map(VecDeque::len).sum::<usize>()
+                        > MAX_RETAINED_FRAMES
+                    {
+                        let Some((oldest_writer, _)) = live
+                            .retained
+                            .iter()
+                            .filter_map(|(guid, samples)| {
+                                samples.front().map(|(sequence, _)| (*guid, *sequence))
+                            })
+                            .min_by_key(|(_, sequence)| *sequence)
+                        else {
+                            break;
+                        };
+                        let remove_writer =
+                            live.retained
+                                .get_mut(&oldest_writer)
+                                .is_some_and(|samples| {
+                                    samples.pop_front();
+                                    samples.is_empty()
+                                });
+                        if remove_writer {
+                            live.retained.remove(&oldest_writer);
+                        }
                     }
                     changed = true;
                 } else {
@@ -1056,14 +1145,19 @@ async fn run_up(
                 }
             }
             if transient_local && changed {
-                let Some((_, _, first)) = live.retained.iter().next().cloned() else {
+                let retained = live
+                    .retained
+                    .values()
+                    .flat_map(|samples| samples.iter().map(|(_, payload)| payload.clone()))
+                    .collect::<Vec<_>>();
+                let Some(first) = retained.first().cloned() else {
                     continue;
                 };
                 let mut group = live
                     .track
                     .append_group(moq_net::frame::Frame::new(live.timestamp.next()?, first))
                     .map_err(session_error)?;
-                for (_, _, payload) in live.retained.iter().skip(1) {
+                for payload in retained.iter().skip(1) {
                     group
                         .write_frame(moq_net::frame::Frame::new(
                             live.timestamp.next()?,
@@ -1157,13 +1251,9 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                         };
                         let remote = decode_remote_catalog(snapshot.value)?;
                         if marker.is_none() {
-                            // Keep the catalog subscription on the remote
-                            // route while it resolves.  The marker shares the
-                            // `ros` broadcast path, so announcing it first can
-                            // make a relay select this empty local route.
                             let marker_route = origin
                                 .route(
-                                    moq_ros_dds::ros_bridge::broadcast_path(b""),
+                                    bridge_marker_path(rtps.guid()),
                                     moq_net::origin::RouteOptions::default(),
                                 )
                                 .map_err(session_error)?;

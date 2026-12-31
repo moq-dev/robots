@@ -193,10 +193,15 @@ impl SchemaCatalog {
         self.entries.is_empty()
     }
 
-    /// Materialize the proven RIHS01 TypeDescription documents for message
-    /// entries. Service and action wrapper definitions remain represented by
-    /// their topic hashes and can be added when their wire tracks are enabled.
-    pub fn catalog_types(&self) -> Result<Vec<CatalogType>, SchemaError> {
+    /// Materialize the proven RIHS01 TypeDescription documents needed by the
+    /// supplied message roots. Service and action wrapper definitions remain
+    /// represented by their topic hashes and can be added when their wire
+    /// tracks are enabled.
+    pub fn catalog_types_for<I, S>(&self, roots: I) -> Result<Vec<CatalogType>, SchemaError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         let definitions = self
             .entries
             .iter()
@@ -207,9 +212,27 @@ impl SchemaCatalog {
                 )
             })
             .collect::<BTreeMap<_, _>>();
+        let mut wanted = roots
+            .into_iter()
+            .map(|root| root.as_ref().to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut pending = wanted.iter().cloned().collect::<Vec<_>>();
+        while let Some(root) = pending.pop() {
+            let Some((_, definition)) = definitions.get(&root) else {
+                continue;
+            };
+            for reference in references_for(&root, definition, &definitions).split("\n===\n") {
+                let Some((name, _)) = reference.split_once('\n') else {
+                    continue;
+                };
+                if wanted.insert(name.to_owned()) {
+                    pending.push(name.to_owned());
+                }
+            }
+        }
         let mut types = Vec::new();
         for entry in self.entries.values() {
-            if !entry.type_name.contains("/msg/") {
+            if !wanted.contains(&entry.type_name) || !entry.type_name.contains("/msg/") {
                 continue;
             }
             if types.len() >= crate::catalog::MAX_CATALOG_ENTRIES {
