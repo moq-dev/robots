@@ -869,9 +869,14 @@ impl SnapshotDiff {
 
     /// End a group that was cut short: what it did not carry may still repeat.
     fn abandon(&mut self) {
-        for (payload, count) in self.current.drain() {
-            let previous = self.previous.entry(payload).or_default();
-            *previous = count.max(*previous);
+        let current = std::mem::take(&mut self.current);
+        for (payload, count) in &current {
+            let previous = self.previous.entry(payload.clone()).or_default();
+            *previous = (*previous).max(*count);
+        }
+        // A peer that never completes a group must not grow this forever.
+        if self.previous.len() > MAX_RETAINED_FRAMES {
+            self.previous = current;
         }
         self.frames = 0;
         self.fresh = false;
@@ -2011,6 +2016,15 @@ mod tests {
             diff.push(&Bytes::new()).unwrap();
         }
         assert!(diff.push(&Bytes::new()).is_err());
+
+        // Nor may groups that never complete accumulate.
+        let mut diff = SnapshotDiff::default();
+        for sample in 0..=MAX_RETAINED_FRAMES {
+            diff.push(&Bytes::from(sample.to_le_bytes().to_vec()))
+                .unwrap();
+            diff.abandon();
+        }
+        assert!(diff.previous.len() <= MAX_RETAINED_FRAMES);
     }
 
     #[test]

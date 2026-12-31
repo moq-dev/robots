@@ -1055,6 +1055,7 @@ async fn forward_remote_topic(
     track: moq_net::track::Consumer,
     marker: Arc<tokio::sync::Mutex<RawCdrWriter>>,
 ) -> Result<(), CliError> {
+    let mut reported = false;
     'outer: loop {
         while !has_local_reader(&participant, &dds_name) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1107,10 +1108,12 @@ async fn forward_remote_topic(
                         return Ok(());
                     };
                     while let Some(frame) = group.read_frame().await.map_err(session_error)? {
-                        writer.write(frame.payload.to_vec(), None).map_err(|error| {
-                            eprintln!("moq-ros: stopped forwarding {dds_name}: {error}");
-                            session_error(error)
-                        })?;
+                        // One publisher's unsupported encoding must not silence the rest.
+                        if let Err(error) = writer.write(frame.payload.to_vec(), None)
+                            && !std::mem::replace(&mut reported, true)
+                        {
+                            eprintln!("moq-ros: dropping samples on {dds_name}: {error}");
+                        }
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
