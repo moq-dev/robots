@@ -24,7 +24,6 @@ Non-goals: UI components or `<moq-ros>` web cockpit (owned by `/quest/m2/web-coc
 
 ## Required
 
-- [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - compiled to WASM via `snek js` for browser CDR decoding/encoding
 - [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - finalizes the Service/Action wire framing consumed by the browser client
 
 ## Related

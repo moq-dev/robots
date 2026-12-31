@@ -18,10 +18,6 @@ Non-goals: Services and Actions CLI subcommands (owned by `/quest/m1/services-an
 - **Agent-first ergonomics:** every command supports `--json` structured output, deterministic exit codes, and `MOQ_URL` / `MOQ_TOKEN` environment defaults.
 - **Verification:** end-to-end tests against a local `moq-relay` + `moq-ros up` verifying `topic list`, `topic info`, `topic echo`, `topic hz`, `topic pub` round-trip, and `graph` discovery without any ROS 2 binary on `PATH`.
 
-## Required
-
-- [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - decodes wire CDR to JSON for `echo` and encodes JSON to CDR for `pub`
-
 ## Related
 
 - [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - adds `service list|call` and `action list|send_goal` alongside these commands
