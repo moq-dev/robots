@@ -1445,10 +1445,11 @@ fn fence_check(
             lease: snapshot.clone(),
         });
     }
+    let operator_hash = operator_hash(dialer).to_string();
     if snapshot
         .owner
         .as_deref()
-        .is_some_and(|owner| owner != dialer && owner != &operator_hash(dialer).to_string())
+        .is_some_and(|owner| owner != dialer && owner != operator_hash)
     {
         return Err(FenceRejection {
             code: RpcStatusCode::LeaseHeld,
