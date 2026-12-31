@@ -41,3 +41,4 @@ zero-Twist CDR sample on ownership loss.
 | Lease rank and epoch fencing | `ros_bridge` reducer | rank escalation, E-Stop clear, timeout/release zero twist |
 | RIHS01 schema hashing | `ros_schema` hash functions | local definitions and catalog registration |
 | RTPS/CDR boundary | Rust envelope checks | bounded encode/decode and truncation behavior |
+<!-- /proven -->

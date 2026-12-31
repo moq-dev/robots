@@ -1,0 +1,4 @@
+- Keep `specs/Allows.antt` minimal: list only functions that allocate or drop under `fallible_allocations`—never bulk-list pure helpers.
+- In each crate's `<!-- proven -->` table, mark a claim **Proven** only when an explicit MIR `ensures`/spec theorem proves that semantic property (not merely termination/`total`).
+- Assert exact decoded/encoded values against real ROS 2 (`rosidl`/FastDDS/CycloneDDS) captures plus byte-mutation/truncation/OOM and Rust/WASM parity tests—never `.contains()` / `!is_empty()` or hand-guessed wire frames.
+- Update `quest.toml` `paths` and `rs/moq-ros-rattle/build.rs` watches when adding crate deps or fixtures; regenerate MIR on Linux (`snek prove --write --affected <crate>`), commit `rattle/*/mir/`, and publish with `just upload`.
