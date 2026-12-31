@@ -99,6 +99,18 @@ fn node_fields_reach(index: usize, target: &str, root: &Message, references: &Ve
     false
 }
 
+/// Consume one unit of a bounded graph-work budget.  The postcondition is the
+/// loop measure used by `reachable`, so every iteration is mechanically shown
+/// to make progress without underflow.
+fn consume_budget(budget: usize) -> usize
+    ensures {
+        (budget ≡ 0 → result ≡ 0) ×
+        (budget ≢ 0 → result + 1 ≡ budget)
+    }
+{
+    if budget == 0 { 0 } else { budget - 1 }
+}
+
 fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Message>) -> bool {
     let start_index = match node_index(&start.type_name, root, references) { Some(value) => value, None => return false };
     let mut work = Vec::new();
@@ -106,7 +118,7 @@ fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Mes
     let mut budget = match references.len().checked_add(1) { Some(value) => value, None => return false };
     if work.try_push(start_index).is_err() { return false; }
     while budget != 0 {
-        budget -= 1;
+        budget = consume_budget(budget);
         let index = match work.pop() { Some(value) => value, None => break };
         let name = node_name(index, root, references);
         if name.is_empty() { return false; }
@@ -134,6 +146,13 @@ fn reachable(start: &Message, target: &str, root: &Message, references: &Vec<Mes
     false
 }
 
+/// Return whether the root's bounded reference graph has no path back to the
+/// root. Keeping this guard separate makes the cycle check explicit in the
+/// resolver and gives the MIR a single bounded call site to discharge.
+fn references_are_acyclic(message: &Message, references: &Vec<Message>) -> bool {
+    !reachable(message, &message.type_name, message, references)
+}
+
 fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool {
     if references.len() > MAX_REFERENCES { return false; }
     let mut previous = "";
@@ -151,7 +170,7 @@ fn references_are_resolved(message: &Message, references: &Vec<Message>) -> bool
         if reachable(reference, &reference.type_name, message, references) { return false; }
         if !reachable(message, &reference.type_name, message, references) { return false; }
     }
-    !reachable(message, &message.type_name, message, references)
+    references_are_acyclic(message, references)
 }
 
 fn append_description(message: &Message, out: &mut String) -> bool {
@@ -240,6 +259,24 @@ pub fn hash_msg_with_references_text(type_name: &str, input: &str, references_te
         }
     }
     hash_with_references(&message, &references)
+}
+
+/// Emit the canonical RIHS01 document for a root and newline-delimited
+/// reference set. This is the differential boundary used by official ROS
+/// TypeDescription fixtures.
+pub fn canonical_json_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
+    if references_text.len() > MAX_HASH_BYTES { return String::new(); }
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    let mut references = Vec::new();
+    if !references_text.is_empty() {
+        for record in references_text.split("\n===\n") {
+            if references.len() >= MAX_REFERENCES { return String::new(); }
+            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
+            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
+            if references.try_push(reference).is_err() { return String::new(); }
+        }
+    }
+    canonical_json_with_references(&message, &references)
 }
 
 /// Hash an already canonical REP-2011 TypeDescription document. This is the

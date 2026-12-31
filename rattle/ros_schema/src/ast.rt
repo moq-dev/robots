@@ -104,7 +104,7 @@ pub fn parse_type(value: &str) -> Result<FieldType, ParseError> {
     } else { (base_with_bound, 0usize, "") };
     let primitive = primitive_id(base);
     let (name, type_id, nested) = if let Some(mut id) = primitive {
-        if !string_bound_text.is_empty() { id = if base == "string" { 20 } else { 22 }; }
+        if !string_bound_text.is_empty() { id = if base == "string" { 21 } else { 22 }; }
         (copy_string(base).ok_or(ParseError::OutOfMemory)?, id, String::new())
     } else {
         let nested = normalize_nested(base).ok_or(ParseError::InvalidType)?;
@@ -520,11 +520,27 @@ pub fn parse_action_text(type_name: &str, input: &str) -> bool { parse_action(ty
 /// Comments, module wrappers, and annotations are ignored at this boundary.
 pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
     if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
-    let (prefix, after_struct) = input.rsplit_once("struct ").ok_or(ParseError::InvalidType)?;
-    let after_open = after_struct.split_once('{').ok_or(ParseError::InvalidType)?.1;
-    let body = after_open.split_once('}').ok_or(ParseError::InvalidType)?.0;
+    let statements = split_idl_statements(input).ok_or(ParseError::InvalidType)?;
+    let mut prefix = String::new();
+    let mut body = String::new();
+    let mut found = false;
+    for statement in statements.iter() {
+        if !found {
+            if let Some((before, after_struct)) = statement.split_once("struct ") {
+                let after_open = after_struct.split_once('{').ok_or(ParseError::InvalidType)?.1;
+                if prefix.try_push_str(before).is_err() || body.try_push_str(after_open).is_err() { return Err(ParseError::OutOfMemory); }
+                found = true;
+            } else if prefix.try_push_str(statement).is_err() || prefix.try_push(';').is_err() {
+                return Err(ParseError::OutOfMemory);
+            }
+        } else {
+            if statement.trim().starts_with('}') { break; }
+            if body.try_push(';').is_err() || body.try_push_str(statement).is_err() { return Err(ParseError::OutOfMemory); }
+        }
+    }
+    if !found { return Err(ParseError::InvalidType); }
     let mut msg = Vec::new();
-    for raw in split_idl_statements(body).ok_or(ParseError::InvalidType)?.iter() {
+    for raw in split_idl_statements(&body).ok_or(ParseError::InvalidType)?.iter() {
         let line = raw.trim();
         let line = if line.starts_with('@') {
             if let Some((_, value)) = line.rsplit_once(')') {
@@ -573,7 +589,7 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
             if value.try_push_str(base).is_err() || value.try_push_str("<=").is_err() || value.try_push_str(bound).is_err() { return Err(ParseError::OutOfMemory); }
             (value, words.next())
         } else {
-            let value = if let Some(alias) = idl_alias_type(first) { alias } else if let Some(alias) = idl_alias_from_prefix(prefix, first) { alias } else if let Some(primitive) = idl_scalar_type(first) { copy_string(primitive).ok_or(ParseError::OutOfMemory)? } else { normalize_idl_name(first).ok_or(ParseError::InvalidType)? };
+            let value = if let Some(alias) = idl_alias_type(first) { alias } else if let Some(alias) = idl_alias_from_prefix(&prefix, first) { alias } else if let Some(primitive) = idl_scalar_type(first) { copy_string(primitive).ok_or(ParseError::OutOfMemory)? } else { normalize_idl_name(first).ok_or(ParseError::InvalidType)? };
             (value, words.next())
         };
         let name = match name { Some(value) => value, None => return Err(ParseError::MissingName) };

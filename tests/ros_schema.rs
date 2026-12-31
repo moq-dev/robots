@@ -1,6 +1,6 @@
 use ros_schema::{
-    canonical_json_msg, catalog_round_trip_escaped_text, catalog_round_trip_multi_text,
-    catalog_round_trip_populated_text, catalog_round_trip_text,
+    canonical_json_msg, canonical_json_with_references_text, catalog_round_trip_escaped_text,
+    catalog_round_trip_multi_text, catalog_round_trip_populated_text, catalog_round_trip_text,
     catalog_round_trip_with_references_text, hash_action_text, hash_canonical_text, hash_msg_text,
     hash_msg_with_references_text, hash_srv_text, json_schema_with_references_text,
     parse_action_text, parse_action_wrappers_text, parse_idl_text, parse_msg_text, parse_srv_text,
@@ -189,7 +189,7 @@ fn parser_matches_char_empty_defaults_and_bounded_strings() {
         "RIHS01_8a765f66778c8ff7c8ab94afcc590a2ed5325a1d9a076ffff38fbce36f458684"
     );
     let bounded = canonical_json_msg("example/msg/Bounded", "string<=10[<=5] names\n");
-    assert!(bounded.contains("\"type_id\": 116"));
+    assert!(bounded.contains("\"type_id\": 117"));
     assert!(bounded.contains("\"capacity\": 5"));
     assert!(bounded.contains("\"string_capacity\": 10"));
     assert!(hash_msg_text("example/msg/Bounded", "string<=10 name\n").starts_with("RIHS01_"));
@@ -239,6 +239,13 @@ fn official_package_corpus_and_humble_negative_control() {
             "action_msgs/msg/GoalInfo",
             "RIHS01_6398fe763154554353930716b225947f93b672f0fb2e49fdd01bb7a7e37933e9",
             include_str!("../rattle/ros_schema/fixtures/jazzy/canonical/action_msgs_GoalInfo.json"),
+        ),
+        (
+            "rcl_interfaces/msg/ParameterDescriptor",
+            "RIHS01_52175dbfda6c51153101d33d2a9da05743f66f02d5ab2ca9ec4709b46b73d704",
+            include_str!(
+                "../rattle/ros_schema/fixtures/jazzy/canonical/rcl_interfaces_ParameterDescriptor.json"
+            ),
         ),
     ];
     for (name, expected, canonical) in cases {
@@ -298,6 +305,129 @@ fn official_action_source_hash_matches_jazzy_fixture() {
 }
 
 #[test]
+fn official_parser_hashes_match_across_jazzy_and_humble() {
+    let jazzy_string =
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/std_msgs/msg/String.msg");
+    let humble_string =
+        include_str!("../rattle/ros_schema/fixtures/humble/official/std_msgs/msg/String.msg");
+    assert_eq!(
+        hash_msg_text("std_msgs/msg/String", jazzy_string),
+        hash_msg_text("std_msgs/msg/String", humble_string)
+    );
+
+    let jazzy_pose_refs = format!(
+        "geometry_msgs/msg/Point\n{}\n===\ngeometry_msgs/msg/Quaternion\n{}",
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Point.msg"),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Quaternion.msg"
+        ),
+    );
+    let humble_pose_refs = format!(
+        "geometry_msgs/msg/Point\n{}\n===\ngeometry_msgs/msg/Quaternion\n{}",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Point.msg"),
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Quaternion.msg"
+        ),
+    );
+    let jazzy_pose =
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/geometry_msgs/msg/Pose.msg");
+    let humble_pose =
+        include_str!("../rattle/ros_schema/fixtures/humble/official/geometry_msgs/msg/Pose.msg");
+    assert_eq!(
+        hash_msg_with_references_text("geometry_msgs/msg/Pose", jazzy_pose, &jazzy_pose_refs),
+        "RIHS01_d501954e9476cea2996984e812054b68026ae0bfae789d9a10b23daf35cc90fa"
+    );
+    assert_eq!(
+        hash_msg_with_references_text("geometry_msgs/msg/Pose", humble_pose, &humble_pose_refs),
+        "RIHS01_d501954e9476cea2996984e812054b68026ae0bfae789d9a10b23daf35cc90fa"
+    );
+
+    let jazzy_goal_refs = format!(
+        "builtin_interfaces/msg/Time\n{}\n===\nunique_identifier_msgs/msg/UUID\n{}",
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Time.msg"
+        ),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/unique_identifier_msgs/msg/UUID.msg"
+        ),
+    );
+    let humble_goal_refs = format!(
+        "builtin_interfaces/msg/Time\n{}\n===\nunique_identifier_msgs/msg/UUID\n{}",
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/builtin_interfaces/msg/Time.msg"
+        ),
+        include_str!(
+            "../rattle/ros_schema/fixtures/humble/official/unique_identifier_msgs/msg/UUID.msg"
+        ),
+    );
+    assert_eq!(
+        hash_msg_with_references_text(
+            "action_msgs/msg/GoalInfo",
+            include_str!(
+                "../rattle/ros_schema/fixtures/jazzy/official/action_msgs/msg/GoalInfo.msg"
+            ),
+            &jazzy_goal_refs
+        ),
+        "RIHS01_6398fe763154554353930716b225947f93b672f0fb2e49fdd01bb7a7e37933e9"
+    );
+    assert_eq!(
+        hash_msg_with_references_text(
+            "action_msgs/msg/GoalInfo",
+            include_str!(
+                "../rattle/ros_schema/fixtures/humble/official/action_msgs/msg/GoalInfo.msg"
+            ),
+            &humble_goal_refs
+        ),
+        "RIHS01_6398fe763154554353930716b225947f93b672f0fb2e49fdd01bb7a7e37933e9"
+    );
+
+    // The official rcl_interfaces descriptor exercises bounded sequences
+    // from the Jazzy corpus while its nested range records stay in the same
+    // parser and reference-resolution path.
+    let descriptor_refs = format!(
+        "rcl_interfaces/msg/FloatingPointRange\n{}\n===\nrcl_interfaces/msg/IntegerRange\n{}",
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/rcl_interfaces/msg/FloatingPointRange.msg"
+        ),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/rcl_interfaces/msg/IntegerRange.msg"
+        ),
+    );
+    let descriptor_hash = hash_msg_with_references_text(
+        "rcl_interfaces/msg/ParameterDescriptor",
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/official/rcl_interfaces/msg/ParameterDescriptor.msg"
+        ),
+        &descriptor_refs,
+    );
+    assert_eq!(
+        descriptor_hash,
+        "RIHS01_52175dbfda6c51153101d33d2a9da05743f66f02d5ab2ca9ec4709b46b73d704"
+    );
+    assert_eq!(
+        canonical_json_with_references_text(
+            "rcl_interfaces/msg/ParameterDescriptor",
+            include_str!(
+                "../rattle/ros_schema/fixtures/jazzy/official/rcl_interfaces/msg/ParameterDescriptor.msg"
+            ),
+            &descriptor_refs,
+        ),
+        include_str!(
+            "../rattle/ros_schema/fixtures/jazzy/canonical/rcl_interfaces_ParameterDescriptor.json"
+        )
+    );
+
+    assert!(parse_srv_text(
+        "std_srvs/srv/SetBool",
+        include_str!("../rattle/ros_schema/fixtures/jazzy/official/std_srvs/srv/SetBool.srv")
+    ));
+    assert!(parse_srv_text(
+        "std_srvs/srv/SetBool",
+        include_str!("../rattle/ros_schema/fixtures/humble/official/std_srvs/srv/SetBool.srv")
+    ));
+}
+
+#[test]
 fn catalog_round_trip_is_canonical() {
     assert!(catalog_round_trip_text(
         "std_msgs/msg/String",
@@ -322,6 +452,14 @@ fn catalog_round_trip_is_canonical() {
         &refs,
         7,
     ));
+    let encoded_with_references = ros_schema::catalog_encode_with_references_text(
+        "geometry_msgs/msg/Pose",
+        "Point position\nQuaternion orientation\n",
+        &refs,
+        7,
+    );
+    assert!(encoded_with_references.contains("geometry_msgs/msg/Point"));
+    assert!(ros_schema::catalog_decode_text(&encoded_with_references));
     assert!(!catalog_round_trip_text(
         "std_msgs/msg/String",
         "string[<=] data\n",
@@ -350,6 +488,18 @@ fn catalog_round_trip_is_canonical() {
     assert!(!ros_schema::catalog_decode_text(
         "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
     ));
+    assert!(!ros_schema::catalog_decode_text(
+        "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\":{\"type_name\":\"x\",\"fields\":[oops]},\"referenced_type_descriptions\":[]}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
+    ));
+    let compact_definition = canonical_json_msg("std_msgs/msg/String", "string data\n")
+        .replace(": ", ":")
+        .replace(", ", ",");
+    let compact_catalog = format!(
+        "{{\"version\":1,\"types\":[{{\"type_name\":\"std_msgs/msg/String\",\"type_hash\":\"{}\",\"definition\":{}}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}}",
+        hash_msg_text("std_msgs/msg/String", "string data\n"),
+        compact_definition,
+    );
+    assert!(ros_schema::catalog_decode_text(&compact_catalog));
     assert!(!ros_schema::catalog_decode_text(
         "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\": {\"type_name\": oops, \"fields\": []}, \"referenced_type_descriptions\": []}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
     ));
@@ -465,4 +615,30 @@ fn official_sources_are_parsed_before_fixture_hashes() {
         "tf2_msgs/action/LookupTransform",
         action
     ));
+    let time_idl = include_str!(
+        "../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Time.idl"
+    );
+    assert!(parse_idl_text("builtin_interfaces/msg/Time", time_idl));
+    assert_eq!(
+        ros_schema::hash_idl_text("builtin_interfaces/msg/Time", time_idl, ""),
+        hash_msg_text(
+            "builtin_interfaces/msg/Time",
+            include_str!(
+                "../rattle/ros_schema/fixtures/jazzy/official/builtin_interfaces/msg/Time.msg"
+            )
+        )
+    );
+    let uuid_idl = include_str!(
+        "../rattle/ros_schema/fixtures/jazzy/official/unique_identifier_msgs/msg/UUID.idl"
+    );
+    assert!(parse_idl_text("unique_identifier_msgs/msg/UUID", uuid_idl));
+    assert_eq!(
+        ros_schema::hash_idl_text("unique_identifier_msgs/msg/UUID", uuid_idl, ""),
+        hash_msg_text(
+            "unique_identifier_msgs/msg/UUID",
+            include_str!(
+                "../rattle/ros_schema/fixtures/jazzy/official/unique_identifier_msgs/msg/UUID.msg"
+            )
+        )
+    );
 }

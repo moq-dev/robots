@@ -156,6 +156,37 @@ fn parse_u32(value: &str) -> Option<u32> {
     Some(result)
 }
 
+fn compact_json(value: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for character in value.chars() {
+        if quoted {
+            out.try_push(character).ok()?;
+            if escaped { escaped = false; }
+            else if character == '\\' { escaped = true; }
+            else if character == '"' { quoted = false; }
+        } else if character == '"' {
+            quoted = true;
+            out.try_push(character).ok()?;
+        } else if character != ' ' && character != '\n' && character != '\r' && character != '\t' {
+            out.try_push(character).ok()?;
+        }
+    }
+    if quoted || escaped { return None; }
+    Some(out)
+}
+
+fn valid_description(value: &str) -> bool {
+    if !value.starts_with("{\"type_name\":\"") || !value.contains("\",\"fields\":[") || !value.ends_with("]}") { return false; }
+    let fields_text = match value.split_once(",\"fields\":[") { Some((_, rest)) => match rest.strip_suffix("]}") { Some(fields) => fields, None => return false }, None => return false };
+    let fields = match split_objects(fields_text) { Some(value) => value, None => return false };
+    for field in fields.iter() {
+        if !field.starts_with("{\"name\":\"") || !field.contains("\",\"type\":{\"type_id\":") || !field.contains(",\"capacity\":") || !field.contains(",\"string_capacity\":") || !field.contains(",\"nested_type_name\":\"") || !field.ends_with("}}") { return false; }
+    }
+    true
+}
+
 fn decimal_digit(value: u32) -> Option<char> {
     match value { 0 => Some('0'), 1 => Some('1'), 2 => Some('2'), 3 => Some('3'), 4 => Some('4'), 5 => Some('5'), 6 => Some('6'), 7 => Some('7'), 8 => Some('8'), 9 => Some('9'), _ => None }
 }
@@ -175,10 +206,15 @@ fn append_u32(out: &mut String, value: u32) -> bool {
 }
 
 fn valid_definition(value: &str) -> bool {
-    value.starts_with("{\"type_description\": {\"type_name\": \"") &&
-        value.contains(", \"fields\": [") &&
-        value.contains("}, \"referenced_type_descriptions\": [") &&
-        value.ends_with("]}") && split_objects(value).is_some()
+    let compact = match compact_json(value) { Some(value) => value, None => return false };
+    let (head, references) = match compact.split_once("]},\"referenced_type_descriptions\":[") { Some(value) => value, None => return false };
+    if !head.starts_with("{\"type_description\":{\"type_name\":\"") || !references.ends_with("]}") { return false; }
+    let description = match head.strip_prefix("{\"type_description\":") { Some(value) => { let mut result = String::new(); if result.try_push_str(value).is_err() || result.try_push_str("]}").is_err() { return false; } result }, None => return false };
+    if !valid_description(&description) { return false; }
+    let references = match references.strip_suffix("]}") { Some(value) => value, None => return false };
+    let references = match split_objects(references) { Some(value) => value, None => return false };
+    for reference in references.iter() { if !valid_description(reference) { return false; } }
+    true
 }
 
 
@@ -420,6 +456,21 @@ pub fn catalog_encode_text(type_name: &str, input: &str, version: u16) -> String
 }
 
 pub fn catalog_decode_text(value: &str) -> bool { decode(value).is_some() }
+
+pub fn catalog_encode_with_references_text(type_name: &str, input: &str, references_text: &str, version: u16) -> String {
+    if references_text.len() > crate::rihs01::MAX_HASH_BYTES { return String::new(); }
+    let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
+    let mut references = Vec::new();
+    if !references_text.is_empty() {
+        for record in references_text.split("\n===\n") {
+            if references.len() >= crate::rihs01::MAX_REFERENCES { return String::new(); }
+            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
+            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
+            if references.try_push(reference).is_err() { return String::new(); }
+        }
+    }
+    match catalog_with_references(version, &message, &references) { Some(value) => encode(&value), None => String::new() }
+}
 
 /// Canonicalize a complete catalog document at the text boundary. The input
 /// contains every catalog section, including empty sections, and the result
