@@ -11,11 +11,30 @@ api.arena(() => {
 	const escapedTopic = r.escape_topic(api.copy(new TextEncoder().encode("/camera/image")));
 	assert.equal(api.copyText(escapedTopic), "%2Fcamera%2Fimage");
 	assert.equal(api.copyText(r.unescape_topic(api.copy(new TextEncoder().encode("%2Fcamera")))), "/camera");
-	assert.equal(api.copyText(r.unranked_command_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("rank-255")))), "");
-	assert.equal(api.copyText(r.track_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("/scan")))), "ros/t/%2Fscan");
-	assert.equal(api.copyText(r.camera_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("front")))), "cam/front.hang");
-	assert.equal(api.copyText(r.command_path(api.copy(new TextEncoder().encode("")), 7, api.copy(new TextEncoder().encode("operator")))), ".ros/cmd/rank-7/operator");
-	assert.equal(r.CommandPath.split(r.parse_command_path(api.copy(new TextEncoder().encode("rank-7/operator")))).fields.rank, 7);
+	assert.equal(
+		api.copyText(
+			r.unranked_command_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("rank-255"))),
+		),
+		"",
+	);
+	assert.equal(
+		api.copyText(r.track_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("/scan")))),
+		"ros/t/%2Fscan",
+	);
+	assert.equal(
+		api.copyText(r.camera_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("front")))),
+		"cam/front.hang",
+	);
+	assert.equal(
+		api.copyText(
+			r.command_path(api.copy(new TextEncoder().encode("")), 7, api.copy(new TextEncoder().encode("operator"))),
+		),
+		".ros/cmd/rank-7/operator",
+	);
+	assert.equal(
+		r.CommandPath.split(r.parse_command_path(api.copy(new TextEncoder().encode("rank-7/operator")))).fields.rank,
+		7,
+	);
 	const demand = r.Demand.make({
 		remote_subscribers: 0n,
 		local_readers: 0n,
