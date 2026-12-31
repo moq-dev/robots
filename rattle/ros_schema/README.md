@@ -9,7 +9,7 @@ The parser refuses oversized input, malformed identifiers and types, duplicate s
 | --- | --- |
 | Every pure `ros_schema` function is total and panic-free. | **Proven** by the Rattle MIR; generated Rust and WASM are exercised by the differential tests below. |
 | Allocation and loop effects in this crate are bounded and fail closed. | **Proven** by the Rattle MIR and explicit `try_*` paths; parser and serializer failures return errors or empty bindings. |
-| Reference traversal terminates without underflow. | **Proven** by the `consume_budget` postcondition, the acyclic-guard postcondition, and the two loop-measure lemmas in `proofs/Lib.antt`; cycle rejection is checked by the differential corpus. |
+| Reference traversal terminates without underflow. | **Proven** by the `consume_budget` postcondition and the two loop-measure lemmas in `proofs/Lib.antt`; cycle rejection is checked by the differential corpus. |
 | Inputs are bounded before allocation. | **Tested** by `MAX_INPUT_BYTES`, `MAX_FIELDS`, `MAX_REFERENCES`, and fallible parser errors. |
 | Comments and defaults do not affect the canonical message hash. | **Tested** by parser normalization, default-value fixtures, and canonical JSON construction. |
 | RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
