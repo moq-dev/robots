@@ -1,6 +1,7 @@
 use ros_cdr::{
     cdr_to_json_base64_text, cdr_to_json_metadata_text, cdr_to_json_text,
     cdr_to_json_with_references_text, json_to_cdr_base64_text, json_to_cdr_text,
+    json_to_cdr_with_references_text,
 };
 
 fn references(records: &[(&str, &str)]) -> String {
@@ -76,6 +77,14 @@ fn delimited_xcdr2_frame_is_bounded() {
             "example/msg/Nested",
             "std_msgs/msg/String value\n",
             "000900000a0000000600000068656c6c6f00",
+        )
+        .is_empty()
+    );
+    assert!(
+        cdr_to_json_text(
+            "example/msg/Points",
+            "geometry_msgs/msg/Point[2] points\n",
+            "00070000",
         )
         .is_empty()
     );
@@ -175,6 +184,14 @@ fn special_float_json_is_valid_and_explicit() {
         json_to_cdr_text("example/msg/Floats", "float32 value\n", r#"{"value":null}"#),
         "000100000000c07f"
     );
+    assert_eq!(
+        cdr_to_json_text(
+            "example/msg/Floats64",
+            "float64 value\n",
+            "00010000000000000000f07f"
+        ),
+        r#"{"value":null}"#
+    );
 }
 
 #[test]
@@ -212,6 +229,47 @@ fn official_nested_twist() {
         ),
         "000100000600000068656c6c6f00"
     );
+    assert_eq!(
+        json_to_cdr_with_references_text(
+            "geometry_msgs/msg/Twist",
+            "Vector3 linear\nVector3 angular\n",
+            r#"{"linear":{"x":1.25,"y":-2.5,"z":3.75},"angular":{"x":-4.5,"y":5.25,"z":-6.75}}"#,
+            "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n",
+        ),
+        frame
+    );
+}
+
+#[test]
+fn large_float_array_round_trips_with_work_budget() {
+    let values = (0..300)
+        .map(|index| format!("{}", index as f64 + 0.5))
+        .collect::<Vec<_>>()
+        .join(",");
+    let value = format!("{{\"data\":[{values}]}}");
+    let frame = json_to_cdr_text("example/msg/Floats", "float64[] data\n", &value);
+    assert!(!frame.is_empty());
+    assert!(cdr_to_json_text("example/msg/Floats", "float64[] data\n", &frame).contains("0.5"));
+
+    let ordinary_values = std::iter::repeat("0.5")
+        .take(40_000)
+        .collect::<Vec<_>>()
+        .join(",");
+    let ordinary = format!("{{\"data\":[{ordinary_values}]}}");
+    let ordinary_frame = json_to_cdr_text("example/msg/Floats", "float64[] data\n", &ordinary);
+    assert!(!ordinary_frame.is_empty());
+    assert!(
+        !cdr_to_json_text("example/msg/Floats", "float64[] data\n", &ordinary_frame).is_empty()
+    );
+
+    let subnormals = std::iter::repeat("5e-324")
+        .take(300)
+        .collect::<Vec<_>>()
+        .join(",");
+    let hostile = format!("{{\"data\":[{subnormals}]}}");
+    let hostile_frame = json_to_cdr_text("example/msg/Floats", "float64[] data\n", &hostile);
+    assert!(!hostile_frame.is_empty());
+    assert!(cdr_to_json_text("example/msg/Floats", "float64[] data\n", &hostile_frame).is_empty());
 }
 
 #[test]
@@ -390,11 +448,13 @@ fn official_jazzy_capture_corpus_decodes() {
 #[test]
 fn byte_mutation_truncation_and_budget_fail_closed() {
     let frame = "00010000000000000000f43f00000000000004c00000000000000e4000000000000012c000000000000015400000000000001bc0";
+    let references = "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n";
     for end in 0..=frame.len() {
-        let result = cdr_to_json_text(
+        let result = cdr_to_json_with_references_text(
             "geometry_msgs/msg/Twist",
             "Vector3 linear\nVector3 angular\n",
             &frame[..end],
+            references,
         );
         assert!(result.len() <= 16 * 1024 * 1024);
     }
@@ -404,10 +464,11 @@ fn byte_mutation_truncation_and_budget_fail_closed() {
             let mut mutated = bytes.to_vec();
             mutated[index] ^= mask;
             if let Ok(value) = core::str::from_utf8(&mutated) {
-                let _ = cdr_to_json_text(
+                let _ = cdr_to_json_with_references_text(
                     "geometry_msgs/msg/Twist",
                     "Vector3 linear\nVector3 angular\n",
                     value,
+                    references,
                 );
             }
         }

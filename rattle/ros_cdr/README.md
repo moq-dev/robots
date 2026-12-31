@@ -11,17 +11,19 @@ parameter-list/mutable encodings, and over-depth nesting fail closed with an
 empty result. Mutable parameter-list decoding remains intentionally disabled
 until `ros_schema` carries the DDS-XTypes member IDs needed to map reordered or
 unknown members without guessing.
+Exact float rendering consumes a proved per-frame work budget, so expensive
+subnormal expansions fail closed while ordinary large arrays remain supported.
 
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
 | Every exported codec path is total and panic-free. | **Proven** by Rattle MIR once the crate proof cache is generated. |
 | Encapsulation, endian, alignment, sequence, string, and nesting bounds are checked before reads or allocations. | **Tested** by mutation/truncation and budget tests. |
-| Plain CDR and delimited XCDR2 frames honor their encapsulation and delimiter bounds. | **Tested** with little-endian and delimited-string fixtures. Parameter-list/mutable frames are rejected before payload decoding. |
+| Supported plain CDR and scalar-root delimited XCDR2 frames honor their encapsulation and delimiter bounds. | **Tested** with little-endian and delimited-string fixtures. XCDR2 collection and nested roots, plus parameter-list/mutable frames, are rejected before payload decoding. |
 | Rust and browser bindings share one codec implementation. | **Tested** through the `snek.toml` exports and the Rust/WASM parity test. |
 | Official ROS 2 captures for the committed corpus decode successfully. | **Tested** across the Jazzy capture corpus for supported plain CDR messages. |
-| CDR and JSON round-trip preserves supported finite scalar, string, array, and nested values. | **Tested** with generated encode/decode cases, including UTF-8 and surrogate-pair strings. |
+| CDR and JSON round-trip preserves supported finite scalar, string, array, and nested values. | **Tested** with generated encode/decode cases for a 300-element float array and nested Twist, including UTF-8 and surrogate-pair strings. |
 | Byte sequences support numeric JSON, base64 JSON, and zero-copy metadata `{offset,length}` output. | **Tested** in native Rust and browser WASM parity cases. |
 | 64-bit integers retain exact values in the JSON representation. | **Tested** with quoted JSON representations of the full signed and unsigned ranges. |
-| NaN and infinity never produce invalid JSON. | **Tested** by IEEE special-value fixtures. `null` decodes as NaN on encode. |
+| NaN and infinity never produce invalid JSON. | **Tested** by IEEE NaN and infinity fixtures. JSON `null` encodes as NaN. |
 <!-- /proven -->

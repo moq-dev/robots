@@ -5,9 +5,9 @@ from RattleGenerated.Prelude use ThisTarget, ⊤, ◌-◌, ◌≤◌, ◌<◌, �
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.ros_cdr.crate.given as given
 abbrev pub cdr-append_value-size {𝓁} : given.cdr-append_value-size-type {𝓁}
-cdr-append_value-size ty root references bytes offset header out depth binary_mode = 64 - depth
+cdr-append_value-size ty root references bytes offset header out depth binary_mode work = 64 - depth
 abbrev pub cdr-append_message-size {𝓁} : given.cdr-append_message-size-type {𝓁}
-cdr-append_message-size message root references bytes offset header out depth binary_mode = 64 - depth
+cdr-append_message-size message root references bytes offset header out depth binary_mode work = 64 - depth
 abbrev pub cdr-encode_value-size {𝓁} : given.cdr-encode_value-size-type {𝓁}
 cdr-encode_value-size ty root references value out little max_align depth binary_mode = 64 - depth
 abbrev pub cdr-encode_message-size {𝓁} : given.cdr-encode_message-size-type {𝓁}
