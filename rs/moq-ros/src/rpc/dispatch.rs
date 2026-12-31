@@ -36,7 +36,7 @@ struct Publication {
 }
 
 impl Publication {
-    fn connected(&mut self) -> bool {
+    fn connected(&mut self, participant: &rustdds::DomainParticipant) -> bool {
         while let Some(event) = self.writer.try_recv_status() {
             if let DataWriterStatus::PublicationMatched {
                 reader, current, ..
@@ -50,6 +50,16 @@ impl Publication {
                     self.matched.insert(reader);
                 }
             }
+        }
+        // RustDDS has a bounded status channel. A lost removal event
+        // cannot authorize a write to a reader that left discovery.
+        if !self.matched.is_empty() {
+            let readers = participant.discovered_readers();
+            self.matched.retain(|guid| {
+                readers
+                    .iter()
+                    .any(|r| r.subscription_topic_data.key() == *guid)
+            });
         }
         !self.matched.is_empty()
     }
@@ -346,8 +356,11 @@ impl Call<'_> {
                     }));
                 }
                 let publication = slot.as_mut().ok_or(Code::Timeout)?;
-                while !publication.connected() {
+                while !publication.connected(self.participant) {
                     if Instant::now() >= deadline {
+                        // A lost match event is recovered by discovery on a
+                        // fresh writer on the next call. Never repeat a write.
+                        *slot = None;
                         return Err(Code::Timeout);
                     }
                     std::thread::park_timeout(Duration::from_millis(2));
@@ -357,8 +370,9 @@ impl Call<'_> {
                     .writer
                     .wait_for_acknowledgments(deadline.saturating_duration_since(Instant::now()))
                     .map_err(dds_error)?
-                    || !publication.connected()
+                    || !publication.connected(self.participant)
                 {
+                    *slot = None;
                     return Err(Code::Timeout);
                 }
                 Ok(self.status(RpcStatus::ok()))

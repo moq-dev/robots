@@ -388,12 +388,30 @@ async fn advance(
     (uuid, call, event)
 }
 
+#[derive(Clone, Copy)]
+enum RequestRoute {
+    New,
+    Goal { owned: bool },
+}
+
+impl RequestRoute {
+    fn yield_to_peer(self, native: bool, lower_guid: bool) -> bool {
+        match self {
+            // Only elect a proxy for new work. A later join cannot take
+            // ownership of an existing goal or answer on its behalf.
+            Self::New => native || lower_guid,
+            Self::Goal { owned } => !owned,
+        }
+    }
+}
+
 // Only process requests originating in a native ROS node. Every up/join
 // participant also owns the bridge marker writer, regardless of its namespace.
-fn bridge_request(
+fn skip_request(
     participant: &rustdds::DomainParticipant,
     id: RequestId,
     local_reply: &str,
+    route: RequestRoute,
 ) -> bool {
     let writers = participant.discovered_writers();
     let bridges: BTreeSet<_> = writers
@@ -401,8 +419,6 @@ fn bridge_request(
         .filter(|w| w.publication_topic_data.topic_name == BRIDGE_MARKER_DDS_TOPIC)
         .map(|w| w.publication_topic_data.key.prefix)
         .collect();
-    // A native server always wins. Among multiple joined copies of the
-    // same endpoint, elect a single proxy by participant GUID prefix.
     let local = participant.guid().prefix;
     bridges.contains(&id.identity.writer_guid.prefix)
         || writers.iter().any(|w| {
@@ -410,7 +426,7 @@ fn bridge_request(
             let peer = topic.key.prefix;
             topic.topic_name == local_reply
                 && peer != local
-                && (!bridges.contains(&peer) || peer < local)
+                && route.yield_to_peer(!bridges.contains(&peer), peer < local)
         })
 }
 
@@ -467,7 +483,7 @@ async fn forward_local_action_proxy(
                     eprintln!("moq-ros: truncated DDS request header");
                     continue;
                 };
-                if bridge_request(&participant, id, &local_reply) {
+                if skip_request(&participant, id, &local_reply, RequestRoute::New) {
                     continue;
                 }
                 let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else {
@@ -518,7 +534,11 @@ async fn forward_local_action_proxy(
                     eprintln!("moq-ros: truncated DDS request header");
                     continue;
                 };
-                if bridge_request(&participant, id, &local_reply) {
+                let owned = data.get(4..20).is_some_and(|target| {
+                    goals.contains_key(target)
+                        || (target == [0; 16] && goals.values().any(|goal| goal.status == 2))
+                });
+                if skip_request(&participant, id, &local_reply, RequestRoute::Goal { owned }) {
                     continue;
                 }
                 let mut pending = Cancellation::default();
@@ -553,7 +573,8 @@ async fn forward_local_action_proxy(
                     eprintln!("moq-ros: truncated DDS request header");
                     continue;
                 };
-                if bridge_request(&participant, id, &local_reply) {
+                let owned = data.get(4..20).is_some_and(|uuid| goals.contains_key(uuid));
+                if skip_request(&participant, id, &local_reply, RequestRoute::Goal { owned }) {
                     continue;
                 }
                 if let Some(uuid) = data.get(4..20)
@@ -729,7 +750,7 @@ async fn forward_local_service_proxy(
                     eprintln!("moq-ros: truncated DDS request header");
                     continue;
                 };
-                if bridge_request(&participant, id, &local_reply) {
+                if skip_request(&participant, id, &local_reply, RequestRoute::New) {
                     continue;
                 }
                 let frame = request_frame(

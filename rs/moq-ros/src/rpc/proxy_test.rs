@@ -82,3 +82,13 @@ fn action_result_response_round_trips_through_full_schema() {
         "{\"status\":4,\"result\":{\"value\":7}}"
     );
 }
+
+#[test]
+fn joining_mid_goal_only_changes_election_for_new_requests() {
+    for lower in [false, true] {
+        assert_eq!(RequestRoute::New.yield_to_peer(false, lower), lower);
+        assert!(RequestRoute::New.yield_to_peer(true, lower));
+        assert!(!RequestRoute::Goal { owned: true }.yield_to_peer(false, lower));
+        assert!(RequestRoute::Goal { owned: false }.yield_to_peer(false, lower));
+    }
+}
