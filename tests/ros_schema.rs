@@ -1,8 +1,8 @@
 use ros_schema::{
     canonical_json_msg, canonical_json_with_references_text, hash_action_text, hash_canonical_text,
-    hash_msg_text, hash_msg_with_references_text, hash_srv_text, json_schema_with_references_text,
-    parse_action_text, parse_action_wrappers_text, parse_idl_text, parse_msg_text, parse_srv_text,
-    parse_srv_wrappers_text,
+    hash_idl_text, hash_msg_text, hash_msg_with_references_text, hash_srv_text,
+    json_schema_with_references_text, parse_action_text, parse_action_wrappers_text,
+    parse_idl_text, parse_msg_text, parse_srv_text, parse_srv_wrappers_text,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -146,6 +146,10 @@ fn idl_subset_and_json_schema_hardening() {
         "example/msg/Idl",
         "struct Idl { sequence<char> c; sequence<wchar> w; sequence<wstring> s; sequence<string<8>, 4> bounded; }"
     ));
+    assert_ne!(
+        hash_idl_text("example/msg/Char", "struct Char { char value; };", ""),
+        hash_msg_text("example/msg/Char", "char value\n")
+    );
     assert!(parse_idl_text(
         "example/msg/Empty",
         "module example { struct Empty {}; };"

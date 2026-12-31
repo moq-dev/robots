@@ -69,7 +69,7 @@ fn normalized_nested(value: &str) -> bool {
     if second == "msg" || second == "srv" || second == "action" {
         let third = match parts.next() { Some(value) => value, None => return false };
         valid_identifier(third) && parts.next().is_none()
-    } else { valid_identifier(second) && parts.next().is_none() }
+    } else { false }
 }
 
 fn local_field_valid(field: &Field) -> bool {
@@ -82,18 +82,18 @@ fn local_field_valid(field: &Field) -> bool {
     if capacity != field.ty.capacity { return false; }
     if !canonical_decimal(&field.ty.capacity_text) || !canonical_decimal(&field.ty.string_capacity_text) { return false; }
     if field.ty.capacity_text.parse::<usize>().ok() != Some(field.ty.capacity) || field.ty.string_capacity_text.parse::<usize>().ok() != Some(field.ty.string_capacity) { return false; }
-    if tag == 0 && field.ty.capacity != 0 { return false; }
+    if (tag == 0 && field.ty.capacity != 0) || ((tag == 1 || tag == 2) && field.ty.capacity == 0) { return false; }
     if !field.ty.nested_type_name.is_empty() {
-        if field.ty.type_id % 48 != 1 || !normalized_nested(&field.ty.nested_type_name) { return false; }
+        if field.ty.name != "nested_type" || field.ty.type_id != 1 + tag as u16 * 48 || !normalized_nested(&field.ty.nested_type_name) { return false; }
     } else {
         let base_id = match field.ty.name.as_str() { "int8" => 2, "uint8" | "char" => 3, "int16" => 4, "uint16" => 5, "int32" => 6, "uint32" => 7, "int64" => 8, "uint64" => 9, "float32" => 10, "float64" => 11, "wchar" => 14, "bool" => 15, "byte" => 16, "string" => if field.ty.string_capacity > 0 { 21 } else { 17 }, "wstring" => if field.ty.string_capacity > 0 { 22 } else { 18 }, _ => return false };
-        if field.ty.type_id != base_id + tag as u16 * 48 { return false; }
+        if field.ty.type_id != base_id + tag as u16 * 48 && !(field.ty.name == "char" && field.ty.type_id == 13 + tag as u16 * 48) { return false; }
     }
     true
 }
 
 fn local_message_valid(message: &Message) -> bool {
-    if message.type_name.len() > crate::ast::MAX_TEXT_BYTES || message.fields.len() > crate::ast::MAX_FIELDS || message.type_name.is_empty() { return false; }
+    if message.type_name.len() > crate::ast::MAX_TEXT_BYTES || message.fields.len() > crate::ast::MAX_FIELDS || !normalized_nested(&message.type_name) { return false; }
     for (index, field) in message.fields.iter().enumerate() {
         if !local_field_valid(field) { return false; }
     }

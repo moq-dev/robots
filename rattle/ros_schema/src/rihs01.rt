@@ -194,13 +194,6 @@ pub fn references_are_resolved(message: &Message, references: &[Message]) -> boo
             if !field.ty.nested_type_name.is_empty() && field.ty.nested_type_name != message.type_name && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
         }
     }
-    for target in 1..=references.len() {
-        let mut incoming = false;
-        for source in 0..=references.len() {
-            if node_has_edge(source, target, message, references) { incoming = true; break; }
-        }
-        if !incoming { return false; }
-    }
     references_are_acyclic(message, references)
 }
 
@@ -222,6 +215,11 @@ pub fn canonical_json_with_references(message: &Message, references: &[Message])
     for reference in references.iter() {
         if !previous.is_empty() && previous >= reference.type_name.as_str() { return String::new(); }
         previous = &reference.type_name;
+    }
+    for target in 1..=references.len() {
+        let mut incoming = false;
+        for source in 0..=references.len() { if node_has_edge(source, target, message, references) { incoming = true; break; } }
+        if !incoming { return String::new(); }
     }
     let mut out = String::new();
     if !append(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append(&mut out, ", \"referenced_type_descriptions\": [") { return String::new(); }

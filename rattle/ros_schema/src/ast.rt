@@ -625,8 +625,11 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
             if let Some((_, value)) = line.rsplit_once(')') {
                 let value = value.trim();
                 if value.starts_with('@') {
-                    let value = value.split_once(' ').or_else(|| value.split_once('\t')).map(|(_, rest)| rest.trim()).unwrap_or("");
-                    if value.starts_with('@') { value.split_once(' ').or_else(|| value.split_once('\t')).map(|(_, rest)| rest.trim()).unwrap_or("") } else { value }
+                    let value = value.split_once(' ').or_else(|| value.split_once('\t')).or_else(|| value.split_once('\n')).map(|(_, rest)| rest.trim()).unwrap_or("");
+                    if value.starts_with('@') {
+                        let value = value.split_once(' ').or_else(|| value.split_once('\t')).or_else(|| value.split_once('\n')).map(|(_, rest)| rest.trim()).unwrap_or("");
+                        if value.starts_with('@') { value.split_once(' ').or_else(|| value.split_once('\t')).or_else(|| value.split_once('\n')).map(|(_, rest)| rest.trim()).unwrap_or("") } else { value }
+                    } else { value }
                 } else { value }
             } else if let Some((_, value)) = line.split_once(' ') {
                 value.trim()
