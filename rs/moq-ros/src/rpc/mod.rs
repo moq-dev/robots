@@ -19,7 +19,7 @@ pub const MAX_RPC_PATH_BYTES: usize = 4096;
 pub const MAX_RPC_ACCEPTED_INCARNATIONS: usize = 1024;
 pub const MAX_RPC_CONCURRENCY: usize = 64;
 pub const MAX_RPC_FRAMES_PER_CALL: usize = 4096;
-const RPC_RESPONSE_LINGER: std::time::Duration = std::time::Duration::from_millis(250);
+const RPC_RESPONSE_LINGER: std::time::Duration = std::time::Duration::from_secs(5);
 const MAGIC: &[u8; 4] = b"MRPC";
 const VERSION: u8 = 1;
 
@@ -1237,7 +1237,13 @@ where
         let Some((path, dialer)) = callback.rsplit_once("/.client/") else {
             continue;
         };
-        if path.is_empty() || dialer.is_empty() || dialer.contains('/') {
+        if path.is_empty()
+            || dialer.is_empty()
+            || dialer.contains('/')
+            || !(path.starts_with(".ros/srv/")
+                || path.starts_with(".ros/act/")
+                || path.starts_with(".ros/pub/"))
+        {
             continue;
         }
         let path = path.to_owned();
@@ -1294,7 +1300,12 @@ where
         return Err(RpcError::Replay);
     }
     let context = RpcDialContext::new(path, dialer, incarnation)?;
-    let responses = handler(RpcRequest { context, frame })?;
+    let responses = tokio::task::spawn_blocking({
+        let handler = handler.clone();
+        move || handler(RpcRequest { context, frame })
+    })
+    .await
+    .map_err(|_| RpcError::Closed)??;
     let route = origin
         .route(
             format!("{callback}/.server"),
@@ -1491,7 +1502,7 @@ fn fence_check(
             lease: snapshot.clone(),
         });
     }
-    let operator = moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes());
+    let operator = verified_operator(dialer);
     let operator_hash = operator_hash(&operator).to_string();
     if snapshot
         .owner
@@ -1525,6 +1536,15 @@ fn operator_hash(operator: &str) -> u64 {
         hash = hash.wrapping_mul(1099511628211);
     }
     hash.max(1)
+}
+
+fn verified_operator(dialer: &str) -> String {
+    moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes())
+        .split_once('~')
+        .map_or_else(
+            || moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes()),
+            |(operator, _)| operator.to_owned(),
+        )
 }
 impl FenceGate {
     pub fn new(snapshot: LeaseSnapshot) -> Self {
@@ -1581,7 +1601,7 @@ impl FenceGate {
         let id = state.next_action;
         state.next_action = state.next_action.saturating_add(1);
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let operator = moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes());
+        let operator = verified_operator(dialer);
         state
             .active_actions
             .insert(id, (operator, cancelled.clone()));
@@ -1611,7 +1631,7 @@ impl FenceGate {
     }
 
     pub fn cancel_actions_for(&self, dialer: &str) {
-        let operator = moq_ros_dds::ros_bridge::unescape_topic(dialer.as_bytes());
+        let operator = verified_operator(dialer);
         if let Ok(state) = self.state.lock() {
             for (owner, cancelled) in state.active_actions.values() {
                 if owner_matches(owner, &operator) {
