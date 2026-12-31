@@ -497,6 +497,15 @@ fn catalog_round_trip_is_canonical() {
     assert!(!ros_schema::catalog_decode_text(
         "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\":{\"type_name\":\"x\",\"fields\":[{\"name\":\"a\",\"type\":{\"type_id\":1 0,\"capacity\":0,\"string_capacity\":0,\"nested_type_name\":\"\"}}]},\"referenced_type_descriptions\":[]}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
     ));
+    assert!(!ros_schema::catalog_decode_text(
+        "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\":{\"type_name\":\"x\",\"fields\":[{\"name\":\"a\",oops,\"b\",\"type\":{\"type_id\":17,\"capacity\":0,\"string_capacity\":0,\"nested_type_name\":\"\"}}]},\"referenced_type_descriptions\":[]}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
+    ));
+    assert!(!ros_schema::catalog_decode_text(
+        "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\":{\"type_name\":\"x\",oops,\"y\",\"fields\":[]},\"referenced_type_descriptions\":[]}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
+    ));
+    assert!(!ros_schema::catalog_decode_text(
+        "{\"version\":1,\"types\":[{\"type_name\":\"x\",\"type_hash\":\"RIHS01_bad\",\"definition\":{\"type_description\":{\"type_name\":\"x\",\"fields\":[{\"name\":\"a\",\"type\":{\"type_id\":017,\"capacity\":0,\"string_capacity\":0,\"nested_type_name\":\"\"}}]},\"referenced_type_descriptions\":[]}}],\"topics\":[],\"services\":[],\"actions\":[],\"cameras\":[],\"qos_profiles\":[]}"
+    ));
     let compact_definition = canonical_json_msg("std_msgs/msg/String", "string data\n")
         .replace(": ", ":")
         .replace(", ", ",");

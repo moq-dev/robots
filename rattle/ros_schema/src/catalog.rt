@@ -189,18 +189,28 @@ fn compact_json(value: &str) -> Option<String> {
 
 fn valid_field(value: &str) -> bool {
     if !value.starts_with("{\"name\":\"") || !value.contains("\",\"type\":{\"type_id\":") { return false; }
-    let (_, rest) = match value.split_once("\",\"type\":{\"type_id\":") { Some(value) => value, None => return false };
+    let (name, rest) = match value.split_once("\",\"type\":{\"type_id\":") { Some(value) => value, None => return false };
+    let name = match name.strip_prefix("{\"name\":\"") { Some(value) => value, None => return false };
+    if json_unescape(name).is_none() { return false; }
     let (type_id, rest) = match rest.split_once(",\"capacity\":") { Some(value) => value, None => return false };
     let (capacity, rest) = match rest.split_once(",\"string_capacity\":") { Some(value) => value, None => return false };
     let (string_capacity, rest) = match rest.split_once(",\"nested_type_name\":\"") { Some(value) => value, None => return false };
-    if parse_usize(type_id).is_none() || parse_usize(capacity).is_none() || parse_usize(string_capacity).is_none() { return false; }
+    if !valid_decimal(type_id) || !valid_decimal(capacity) || !valid_decimal(string_capacity) { return false; }
     let nested = match rest.strip_suffix("\"}}") { Some(value) => value, None => return false };
     json_unescape(nested).is_some()
 }
 
+fn valid_decimal(value: &str) -> bool {
+    if value.len() > 1 && value.starts_with('0') { return false; }
+    parse_usize(value).is_some()
+}
+
 fn valid_description(value: &str) -> bool {
     if !value.starts_with("{\"type_name\":\"") || !value.contains("\",\"fields\":[") || !value.ends_with("]}") { return false; }
-    let fields_text = match value.split_once(",\"fields\":[") { Some((_, rest)) => match rest.strip_suffix("]}") { Some(fields) => fields, None => return false }, None => return false };
+    let (type_name, fields_text) = match value.split_once(",\"fields\":[") { Some(value) => value, None => return false };
+    let type_name = match type_name.strip_prefix("{\"type_name\":\"").and_then(|value| value.strip_suffix('"')) { Some(value) => value, None => return false };
+    if json_unescape(type_name).is_none() { return false; }
+    let fields_text = match fields_text.strip_suffix("]}") { Some(fields) => fields, None => return false };
     let fields = match split_objects(fields_text) { Some(value) => value, None => return false };
     for field in fields.iter() { if !valid_field(field) { return false; } }
     true
@@ -256,6 +266,7 @@ fn json_unescape(value: &str) -> Option<String> {
             match character { '"' => out.try_push('"').ok()?, '\\' => out.try_push('\\').ok()?, '/' => out.try_push('/').ok()?, 'b' => out.try_push('\u{8}').ok()?, 'f' => out.try_push('\u{c}').ok()?, 'n' => out.try_push('\n').ok()?, 'r' => out.try_push('\r').ok()?, 't' => out.try_push('\t').ok()?, 'u' => { unicode_digits = 4; unicode_value = 0; }, _ => return None }
         } else if character == '\\' { escaped = true; }
         else if character == '"' { return None; }
+        else if (character as u32) < 32 { return None; }
         else { out.try_push(character).ok()?; }
     }
     if escaped || unicode_digits != 0 { return None; }
