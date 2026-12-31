@@ -1390,4 +1390,12 @@ mod tests {
         assert_eq!(config.priority, Some(42));
         assert!(BridgeConfigFile::parse("unknown = 1").is_err());
     }
+
+    #[test]
+    fn bridge_marker_survives_rtps_padding() {
+        let guid = rustdds::GUID::from_bytes([7; 16]);
+        let mut payload = writer_guid_bytes(guid);
+        payload.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(is_bridge_marker(&payload), Some(guid));
+    }
 }
