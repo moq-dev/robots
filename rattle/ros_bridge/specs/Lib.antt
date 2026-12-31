@@ -1,0 +1,34 @@
+pub mod Allows
+
+from Rattle.ros_bridge.types use demand-DemandOrigin, qos-TrackKind, lease-Lease
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from std.Option use Option, none, some
+from Prim.Native.Nat use ◌+◌, ◌<◌
+from std.Path use ◌≡◌
+
+abbrev pub OriginLocal : demand-DemandOrigin → Type 0
+OriginLocal Rattle.ros_bridge.types.Local = Unit
+OriginLocal Rattle.ros_bridge.types.Remote = ⊥
+
+abbrev pub OriginRemote : demand-DemandOrigin → Type 0
+OriginRemote Rattle.ros_bridge.types.Local = ⊥
+OriginRemote Rattle.ros_bridge.types.Remote = Unit
+
+abbrev pub KindLatched : qos-TrackKind → Type 0
+KindLatched Rattle.ros_bridge.types.Datagram = ⊥
+KindLatched Rattle.ros_bridge.types.Ascending = ⊥
+KindLatched Rattle.ros_bridge.types.Descending = ⊥
+KindLatched Rattle.ros_bridge.types.LatchedSnapshot = Unit
+
+abbrev pub KindDatagram : qos-TrackKind → Type 0
+KindDatagram Rattle.ros_bridge.types.Datagram = Unit
+KindDatagram Rattle.ros_bridge.types.Ascending = ⊥
+KindDatagram Rattle.ros_bridge.types.Descending = ⊥
+KindDatagram Rattle.ros_bridge.types.LatchedSnapshot = ⊥
+
+abbrev pub EpochMatches : lease-Lease → Option ℕ → Type 0
+EpochMatches state none = Unit
+EpochMatches state (some epoch) = state.lease_epoch ≡ epoch
+
+abbrev pub Expired : lease-Lease → ℕ → Type 0
+Expired state now = state.ttl_ms < now - state.last_heartbeat

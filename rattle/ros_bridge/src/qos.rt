@@ -1,0 +1,138 @@
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reliability { BestEffort, Reliable }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Durability { Volatile, TransientLocal }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TopicClass { Lease, CmdVel, Transform, Sensor, PointCloud, Other }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind { Datagram, Ascending, Descending, LatchedSnapshot }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TrackPolicy {
+    pub allowed: bool,
+    pub kind: TrackKind,
+    pub priority: u8,
+    pub max_age_ms: u64,
+    pub max_rate_hz: u64,
+    pub history_depth: u64,
+    pub rate_protected: bool,
+    pub reliable: bool,
+    pub latched: bool,
+}
+
+pub fn policy(reliability: Reliability, durability: Durability, class: TopicClass, payload_bytes: u64, history_depth: u64) -> TrackPolicy {
+    if class == TopicClass::Lease { return TrackPolicy { allowed: true, kind: TrackKind::LatchedSnapshot, priority: 127, max_age_ms: 0, max_rate_hz: 0, history_depth, rate_protected: true, reliable: true, latched: true }; }
+    if class == TopicClass::CmdVel { return TrackPolicy { allowed: true, kind: if payload_bytes <= 1200 { TrackKind::Datagram } else { TrackKind::Descending }, priority: 120, max_age_ms: 0, max_rate_hz: 0, history_depth, rate_protected: false, reliable: false, latched: false }; }
+    if durability == Durability::TransientLocal {
+        let priority = if class == TopicClass::Transform { 100 } else if class == TopicClass::PointCloud { 20 } else { 60 };
+        TrackPolicy { allowed: true, kind: TrackKind::LatchedSnapshot, priority, max_age_ms: 0, max_rate_hz: 0, history_depth, rate_protected: true, reliable: true, latched: true }
+    } else if class == TopicClass::Transform { TrackPolicy { allowed: true, kind: TrackKind::Ascending, priority: 100, max_age_ms: 0, max_rate_hz: 0, history_depth, rate_protected: true, reliable: true, latched: false } }
+    else if class == TopicClass::PointCloud { TrackPolicy { allowed: true, kind: TrackKind::Descending, priority: 20, max_age_ms: 1000, max_rate_hz: 0, history_depth, rate_protected: false, reliable: false, latched: false } }
+    else if reliability == Reliability::Reliable { TrackPolicy { allowed: true, kind: TrackKind::Ascending, priority: 60, max_age_ms: 0, max_rate_hz: 0, history_depth, rate_protected: false, reliable: true, latched: false } }
+    else { TrackPolicy { allowed: true, kind: if payload_bytes <= 1200 { TrackKind::Datagram } else { TrackKind::Descending }, priority: 60, max_age_ms: 0, max_rate_hz: 0, history_depth, rate_protected: false, reliable: false, latched: false } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PolicyOverride {
+    pub allowed: bool,
+    pub max_age_ms: Option<u64>,
+    pub max_rate_hz: Option<u64>,
+    pub priority: Option<u8>,
+    pub force_datagram: bool,
+    pub force_reliable: bool,
+}
+
+/// Prefix grants are segment-aware. `/scan` matches `/scan` and `/scan/raw`,
+/// while it does not match `/scanner`.
+pub fn prefix_matches(topic: &[u8], prefix: &[u8]) -> bool {
+    topic == prefix || (prefix.len() > 0 && prefix[prefix.len().saturating_sub(1)] == b'/' && topic.starts_with(prefix)) || (topic.starts_with(prefix) && topic.len() > prefix.len() && topic[prefix.len()] == b'/')
+}
+
+pub fn topic_allowed(topic: &[u8], allow_prefix: &[u8], deny_prefix: &[u8]) -> bool {
+    (deny_prefix.len() == 0 || !prefix_matches(topic, deny_prefix)) && (allow_prefix.len() == 0 || prefix_matches(topic, allow_prefix))
+}
+
+pub fn policy_for_topic(base: TrackPolicy, topic: &[u8], allow_prefix: &[u8], deny_prefix: &[u8], override_policy: PolicyOverride) -> TrackPolicy {
+    policy_with_override(base, PolicyOverride { allowed: override_policy.allowed && topic_allowed(topic, allow_prefix, deny_prefix), ..override_policy })
+}
+
+pub fn policy_with_override(base: TrackPolicy, override_policy: PolicyOverride) -> TrackPolicy
+    ensures { override_policy.allowed ≡ false → result.allowed ≡ false }
+    ensures { (result.allowed ≡ true) × (base.priority ≡ 127) → result.priority ≡ 127 }
+    ensures { (result.allowed ≡ true) × (base.priority ≡ 127) → result.reliable ≡ true }
+    ensures { (result.allowed ≡ true) × (base.priority ≡ 127) → result.latched ≡ true }
+    ensures { (result.allowed ≡ true) × ¬ (base.priority ≡ 127) → result.priority ≤ 126 }
+    ensures { (result.allowed ≡ true) × (result.latched ≡ true) → specs.KindLatched result.kind }
+    ensures { (result.allowed ≡ true) × (override_policy.force_datagram ≡ true) × ¬ (specs.KindLatched base.kind) × ¬ (base.priority ≡ 127) → specs.KindDatagram result.kind }
+    ensures { (result.allowed ≡ true) × (override_policy.force_datagram ≡ true) × ¬ (specs.KindLatched base.kind) × ¬ (base.priority ≡ 127) → result.reliable ≡ false }
+    ensures { (result.allowed ≡ true) × (override_policy.force_datagram ≡ true) × ¬ (specs.KindLatched base.kind) × ¬ (base.priority ≡ 127) → result.latched ≡ false }
+    ensures { (result.allowed ≡ true) × (override_policy.force_reliable ≡ true) × (override_policy.force_datagram ≡ false) × ¬ (specs.KindLatched base.kind) → result.reliable ≡ true }
+{
+    if !override_policy.allowed { return TrackPolicy { allowed: false, kind: TrackKind::Descending, priority: 0, max_age_ms: 0, max_rate_hz: 0, history_depth: base.history_depth, rate_protected: base.rate_protected, reliable: false, latched: false }; }
+    let safety_critical = base.priority == 127;
+    let force_datagram = override_policy.force_datagram && base.kind != TrackKind::LatchedSnapshot && !safety_critical;
+    let force_reliable = override_policy.force_reliable && base.kind != TrackKind::LatchedSnapshot && !safety_critical;
+    let kind = if safety_critical { TrackKind::LatchedSnapshot } else if force_datagram { TrackKind::Datagram } else if force_reliable { TrackKind::Ascending } else { base.kind };
+    let reliable = if safety_critical { true } else if force_datagram { false } else { base.reliable || force_reliable };
+    let latched = if safety_critical { true } else if force_datagram { false } else { base.latched && base.kind == TrackKind::LatchedSnapshot };
+    let priority_value = override_policy.priority.unwrap_or(base.priority);
+    let priority = if safety_critical { 127 } else if priority_value > 126 { 126 } else { priority_value };
+    let protected_stream = base.rate_protected;
+    let max_age_ms = if safety_critical || protected_stream { base.max_age_ms } else { override_policy.max_age_ms.unwrap_or(base.max_age_ms) };
+    let max_rate_hz = if safety_critical || protected_stream { base.max_rate_hz } else { override_policy.max_rate_hz.unwrap_or(base.max_rate_hz) };
+    TrackPolicy { allowed: true, kind, priority, max_age_ms, max_rate_hz, history_depth: base.history_depth, rate_protected: base.rate_protected, reliable, latched }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WriterSlot { pub gid: u64, pub frames: u64, pub bytes: u64, pub live: bool }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotBounds { pub writers: u64, pub frames: u64, pub bytes: u64 }
+
+pub fn snapshot_within_bounds(bounds: SnapshotBounds, max_writers: u64, max_frames: u64, max_bytes: u64) -> bool
+    ensures { result ≡ true → (bounds.writers ≤ max_writers) × (bounds.frames ≤ max_frames) × (bounds.bytes ≤ max_bytes) }
+{
+    bounds.writers <= max_writers && bounds.frames <= max_frames && bounds.bytes <= max_bytes
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotResult { pub snapshot: SnapshotBounds, pub accepted: bool }
+
+/// Add one live writer's retained frames atomically. A rejected update returns the old snapshot, so a late joiner never sees
+/// a partially evicted multi-writer group.
+pub fn snapshot_add(snapshot: SnapshotBounds, frames: u64, bytes: u64, writer_depth: u64, max_writers: u64, max_frames: u64, max_bytes: u64) -> SnapshotResult
+    ensures { result.accepted ≡ true → (result.snapshot.writers ≤ max_writers) × (result.snapshot.frames ≤ max_frames) × (result.snapshot.bytes ≤ max_bytes) }
+    ensures { result.accepted ≡ false → result.snapshot ≡ snapshot }
+    ensures { result.accepted ≡ true × ¬ (writer_depth ≡ 0) → frames ≤ writer_depth }
+{
+    if snapshot.writers >= max_writers || (writer_depth != 0 && frames > writer_depth) || frames > max_frames || bytes > max_bytes || snapshot.frames > max_frames.saturating_sub(frames) || snapshot.bytes > max_bytes.saturating_sub(bytes) { SnapshotResult { snapshot, accepted: false } }
+    else { SnapshotResult { snapshot: SnapshotBounds { writers: snapshot.writers + 1, frames: snapshot.frames + frames, bytes: snapshot.bytes + bytes }, accepted: true } }
+}
+
+pub fn snapshot_replace(snapshot: SnapshotBounds, old_frames: u64, old_bytes: u64, frames: u64, bytes: u64, writer_depth: u64, max_frames: u64, max_bytes: u64) -> SnapshotResult
+    ensures { result.accepted ≡ true → (result.snapshot.frames ≤ max_frames) × (result.snapshot.bytes ≤ max_bytes) }
+    ensures { result.accepted ≡ false → result.snapshot ≡ snapshot }
+    ensures { result.accepted ≡ true × ¬ (writer_depth ≡ 0) → frames ≤ writer_depth }
+{
+    let base = SnapshotBounds { writers: snapshot.writers, frames: snapshot.frames.saturating_sub(old_frames), bytes: snapshot.bytes.saturating_sub(old_bytes) };
+    if (writer_depth != 0 && frames > writer_depth) || frames > max_frames || bytes > max_bytes || base.frames > max_frames.saturating_sub(frames) || base.bytes > max_bytes.saturating_sub(bytes) { SnapshotResult { snapshot, accepted: false } }
+    else { SnapshotResult { snapshot: SnapshotBounds { writers: base.writers, frames: base.frames + frames, bytes: base.bytes + bytes }, accepted: true } }
+}
+
+pub fn snapshot_remove(snapshot: SnapshotBounds, frames: u64, bytes: u64) -> SnapshotBounds
+    ensures { result.writers ≤ snapshot.writers }
+    ensures { result.frames ≤ snapshot.frames }
+    ensures { result.bytes ≤ snapshot.bytes }
+{
+    SnapshotBounds { writers: snapshot.writers.saturating_sub(1), frames: snapshot.frames.saturating_sub(frames), bytes: snapshot.bytes.saturating_sub(bytes) }
+}
+
+pub fn snapshot_upsert(snapshot: SnapshotBounds, existing_gid: u64, gid: u64, old_frames: u64, old_bytes: u64, frames: u64, bytes: u64, writer_depth: u64, max_writers: u64, max_frames: u64, max_bytes: u64) -> SnapshotResult {
+    if existing_gid == gid { snapshot_replace(snapshot, old_frames, old_bytes, frames, bytes, writer_depth, max_frames, max_bytes) }
+    else { snapshot_add(snapshot, frames, bytes, writer_depth, max_writers, max_frames, max_bytes) }
+}
+
+pub fn writer_update(snapshot: SnapshotBounds, slot: WriterSlot, gid: u64, frames: u64, bytes: u64, writer_depth: u64, max_writers: u64, max_frames: u64, max_bytes: u64) -> SnapshotResult {
+    if slot.live && slot.gid == gid { snapshot_replace(snapshot, slot.frames, slot.bytes, frames, bytes, writer_depth, max_frames, max_bytes) }
+    else { snapshot_add(snapshot, frames, bytes, writer_depth, max_writers, max_frames, max_bytes) }
+}

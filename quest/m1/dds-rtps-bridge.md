@@ -33,10 +33,6 @@ Implementation guidance:
    - In-process mock-relay tests covering bidirectional lazy demand (0 bytes uploaded while unwatched; immediate subscribe/unsubscribe on reader attach/detach), >1 MiB latched topic delivery, multi-publisher `/tf_static` late-joiner completeness (2 independent DDS writers), loop prevention, reliable E-stop survival under simulated datagram loss, rank-escalation rejection (low-privilege operator attempting higher payload rank or clearing a higher-rank E-stop—including after a dead-man timeout—is refused), atomic `expected_lease_epoch` claim and `clear_estop` rejection, robot-side zero-Twist emission on `release`/`takeover`/`timeout`/`estop`, E-stop gating on command-broadcast publishes, and dead-man E-stop timeout.
    - Containerized ROS 2 integration test (`jazzy` publisher ↔ `moq-ros up` ↔ `moq-relay` ↔ `moq-ros join` ↔ `humble` subscriber) verifying cross-distro CDR + `/tf_static` + `/cmd_vel` round-trips.
 
-## Required
-
-- [Proven sans-IO ROS-over-MoQ bridge core (ros_bridge)](/quest/m0/ros-bridge-core.md) - provides path layout, lazy demand, QoS policy, and teleop lease state machine
-
 ## Related
 
 - [Proven Rattle bidirectional CDR/XCDR codec (ros_cdr)](/quest/m0/ros-cdr-codec.md) - used by `remote-cli.md` and `js-ros-sdk.md` on the same CDR tracks
