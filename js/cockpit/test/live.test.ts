@@ -227,14 +227,9 @@ test("the packaged cockpit against moq-relay, moq-ros up and a ROS node", async 
 		await button("Take control").click();
 		await button("Release").waitFor();
 		await page.keyboard.down("w");
-		await rig.until((events) =>
-			events.find((e) => (e.cmd_vel as { linear: { x: number } } | undefined)?.linear.x === 0.2),
-		);
-		const moving = rig.events.length;
+		await rig.velocity(0.2);
 		await page.keyboard.down("Meta");
-		await rig.until((events) =>
-			events.slice(moving).find((e) => (e.cmd_vel as { linear: { x: number } } | undefined)?.linear.x === 0),
-		);
+		await rig.velocity(0);
 		await page.keyboard.up("w");
 		await page.keyboard.up("Meta");
 		await time.focus();
@@ -264,10 +259,13 @@ test("the packaged cockpit against moq-relay, moq-ros up and a ROS node", async 
 		await button("Take control").click();
 		await button("Release").waitFor();
 		await until(witness.lease, (l) => !!l?.owner && !l.estop);
+		// Remove the cockpit while driving. A previous stop must not count.
+		await page.keyboard.down("s");
+		await rig.velocity(-0.2);
 		await host.evaluate((el) => el.remove());
 		await until(witness.lease, (l) => !!l?.estop);
 		await until(cam.wanted, (v) => !v);
-		expect(rig.events.findLast((e) => e.cmd_vel)?.cmd_vel).toMatchObject({ linear: { x: 0 } });
+		await rig.velocity(0);
 		expect(
 			await loan.evaluate((connection) => {
 				const open = connection.enabled.peek() && !!connection.origin.peek();

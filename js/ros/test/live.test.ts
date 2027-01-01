@@ -1,15 +1,17 @@
 /** The SDK against a real `moq-relay`, a real `moq-ros up`, and a real ROS 2 node. Run it with `just test-js-ros`. */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import type { Getter } from "@moq/signals";
-import { type Camera, discoverFleet, Robot, RpcError } from "../src/index.js";
-import { Rig } from "./rig.js";
+import { type Camera, type Catalog, discoverFleet, Robot, RpcError } from "../src/index.js";
+import { type PeerEvent, Rig } from "./rig.js";
 
 let rig: Rig;
 let robot: Robot;
+let catalog: Catalog;
 
 beforeAll(async () => {
 	rig = await Rig.start();
 	robot = await Robot.connect({ url: rig.url });
+	catalog = await seen(robot.catalog, all);
 });
 afterAll(async () => {
 	await robot?.close();
@@ -38,7 +40,6 @@ const all = (catalog: ReturnType<Robot["catalog"]["peek"]>) =>
 	catalog && catalog.topics.length >= 3 && catalog.services.length > 0 && catalog.actions.length > 0 && catalog;
 
 test("discovers the robot and its catalog", async () => {
-	const catalog = await seen(robot.catalog, all);
 	expect(catalog.topics.map((topic) => topic.name)).toEqual(expect.arrayContaining(["/chatter", "/cloud", "/state"]));
 	expect(catalog.services.map((service) => service.name)).toContain("/arm");
 	expect(catalog.actions.map((action) => action.name)).toContain("/count");
@@ -75,10 +76,7 @@ test("drives the robot, which then only takes the operator's calls", async () =>
 	const epoch = await teleop.claim();
 	expect(robot.lease.peek()).toMatchObject({ lease_epoch: epoch, rank: 5 });
 	teleop.send({ linear: { x: 0.25, y: 0, z: 0 }, angular: { x: 0, y: 0, z: -1 } });
-	const moved = await rig.until((events) =>
-		events.find((event) => (event.cmd_vel as { linear: { x: number } } | undefined)?.linear.x === 0.25),
-	);
-	expect(moved.cmd_vel).toMatchObject({ angular: { z: -1 } });
+	expect(await rig.velocity(0.25)).toMatchObject({ angular: { z: -1 } });
 	expect(await robot.callService<{ message: string }>("/arm", { data: true })).toMatchObject({ message: "armed" });
 
 	const other = await Robot.connect({ url: rig.url, operatorId: "mallory" });
@@ -87,27 +85,37 @@ test("drives the robot, which then only takes the operator's calls", async () =>
 	await other.close();
 
 	await teleop.estop();
+	await rig.velocity(0);
 	expect((await failure(robot.callService("/arm", { data: false }))).code).toBe("ESTOP_ACTIVE");
 	await teleop.clearEstop();
 	await teleop.claim();
+	// Move again so the earlier E-stop's zero cannot satisfy the release check.
+	teleop.send({ linear: { x: -0.25, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } });
+	await rig.velocity(-0.25);
 	await teleop.close();
 	expect(robot.lease.peek()).toMatchObject({ owner: 0n, estop: false });
-	// The release stopped the robot.
-	expect(rig.events.findLast((event) => event.cmd_vel)?.cmd_vel).toMatchObject({ linear: { x: 0 } });
+	await rig.velocity(0);
 	expect(rig.events.filter((event) => event.arm !== undefined).map((event) => event.arm)).toEqual([true]);
 });
 
 test("calls services at once, and refuses what the catalog or the fence rules out", async () => {
+	const start = rig.events.length;
+	const arms = (events: PeerEvent[]) =>
+		events
+			.slice(start)
+			.filter((event) => event.arm !== undefined)
+			.map((event) => event.arm);
+	const requests = Array.from({ length: 12 }, (_, index) => index % 2 === 0);
 	const answers = await Promise.all(
-		Array.from({ length: 12 }, (_, index) =>
-			robot.callService<{ success: boolean; message: string }>("/arm", { data: index % 2 === 0 }),
-		),
+		requests.map((data) => robot.callService<{ success: boolean; message: string }>("/arm", { data })),
 	);
-	expect(answers.map((answer) => answer.message)).toEqual(
-		Array.from({ length: 12 }, (_, index) => (index % 2 === 0 ? "armed" : "safe")),
-	);
-	const arms = () => rig.events.filter((event) => event.arm !== undefined).length;
-	const before = arms();
+	expect(answers.map((answer) => answer.message)).toEqual(requests.map((data) => (data ? "armed" : "safe")));
+	// The relay can beat stdout. Concurrent calls can reach DDS in any order.
+	const accepted = await rig.until((events) => {
+		const values = arms(events);
+		return values.length >= requests.length ? values : undefined;
+	});
+	expect(accepted.toSorted()).toEqual(requests.toSorted());
 	expect((await failure(robot.callService("/nope", {}))).code).toBe("UNKNOWN_SERVICE");
 	const stale = await failure(robot.callService("/arm", { data: true }, { expectedLeaseEpoch: 999n }));
 	expect(stale.code).toBe("STALE_FENCE");
@@ -118,7 +126,14 @@ test("calls services at once, and refuses what the catalog or the fence rules ou
 	expect(
 		await robot.callService("/arm", { data: true }, { signal: AbortSignal.abort(reason) }).catch((error) => error),
 	).toBe(reason);
-	expect(arms()).toBe(before);
+	// All refused /arm calls requested true. Wait through a distinct valid
+	// call on the same peer before checking the complete event sequence.
+	expect(await robot.callService("/arm", { data: false })).toMatchObject({ message: "safe" });
+	const throughBarrier = await rig.until((events) => {
+		const values = arms(events);
+		return values.slice(accepted.length).includes(false) ? values : undefined;
+	});
+	expect(throughBarrier).toEqual([...accepted, false]);
 });
 
 test("two handles on one connection can call as one operator at once", async () => {
@@ -184,8 +199,9 @@ test("follows the robot through a crash, which ends control for good", async () 
 	const chatter = robot.subscribe<{ data: string }>("/chatter");
 	const samples = chatter[Symbol.asyncIterator]();
 	await samples.next();
-	const pending = failure(robot.sendAction("/count", { target: 1_000_000 }));
-	await rig.until((events) => events.findLast((event) => event.goal !== undefined));
+	const target = 1_000_001;
+	const pending = failure(robot.sendAction("/count", { target }));
+	await rig.until((events) => events.find((event) => event.goal === target));
 
 	await rig.restartBridge();
 	const lease = await seen(robot.lease, (lease) => lease && lease.broadcast_identity !== before && lease);

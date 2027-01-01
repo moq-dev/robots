@@ -15,7 +15,7 @@ pub(super) fn list(options: &Options) -> Result<Vec<Tool>> {
     let limit = |max: u64| json!({"type":"integer","minimum":1,"maximum":max});
     let bytes = limit(256 * 1024);
     let wait = json!({"type":"integer","minimum":0,"maximum":15000});
-    let fence = json!({"type":"object","properties":{"broadcast_identity":string,"lease_epoch":uint,"deadline_ms":uint},"required":["broadcast_identity","lease_epoch"],"additionalProperties":false});
+    let fence = json!({"type":"object","properties":{"broadcast_identity":string,"lease_epoch":uint,"deadline_ms":{"type":"integer","minimum":0,"description":"Absolute Unix milliseconds on the MCP server clock, checked locally before dispatch."}},"required":["broadcast_identity","lease_epoch"],"additionalProperties":false});
     let message = json!({"type":"object"});
     let mut add = |name: &str,
                    description: &str,
@@ -275,7 +275,7 @@ impl Session {
         if matches!(name, "action_status" | "action_cancel") {
             let id = text(args, "action_id")?;
             let (state, cancel) = {
-                let actions = self.actions.lock().unwrap();
+                let actions = self.actions.lock();
                 let a = actions
                     .get(id)
                     .filter(|a| a.robot == prefix)
@@ -424,7 +424,7 @@ impl Session {
         let (cancel, mut requests) = mpsc::channel::<oneshot::Sender<()>>(1);
         // Reserve before sending the goal. No local capacity error may leave
         // a goal dispatched without a corresponding handle.
-        let slot = self.action_slots.clone().try_acquire_owned()?;
+        let slot = self.reserve(&self.action_slots)?;
         let mut call = self.dial(&path, request)?;
         let accepted = call.next().await?.context("missing goal acceptance")?;
         if let Some(s) = accepted.status {
@@ -435,7 +435,7 @@ impl Session {
             "invalid goal acceptance"
         );
         {
-            let mut actions = self.actions.lock().unwrap();
+            let mut actions = self.actions.lock();
             if actions.len() >= LIMIT {
                 actions.retain(|_, a| a.state.borrow()["state"] == "running")
             }

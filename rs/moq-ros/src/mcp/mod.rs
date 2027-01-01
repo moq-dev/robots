@@ -11,12 +11,13 @@ use crate::{CliError, RelayUrl, cli, rpc, session_error};
 use anyhow::{Context, Result, bail, ensure};
 use moq_net::{broadcast, origin, track};
 use moq_ros_dds::{CatalogDocument, CommandKind, CommandMessage, MAX_CATALOG_BYTES, ros_bridge};
+use parking_lot::Mutex;
 use rpc::{LeaseSnapshot as Lease, MAX_RPC_CONCURRENCY as LIMIT};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::sync::{RwLock, Semaphore, mpsc};
@@ -169,7 +170,7 @@ impl Bridge {
         })
     }
     fn interlock(&self, prefix: &str) -> Arc<RwLock<()>> {
-        let mut locks = self.motion.lock().unwrap();
+        let mut locks = self.motion.lock();
         locks.retain(|_, v| v.strong_count() != 0);
         if let Some(lock) = locks.get(prefix).and_then(Weak::upgrade) {
             return lock;
@@ -224,7 +225,21 @@ impl Bridge {
     }
 }
 
+// Keep completed operations and detached goals from counting as idle
+// while they were running. Update the timestamp before returning the slot.
+struct Activity {
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    touched: Arc<Mutex<tokio::time::Instant>>,
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        *self.touched.lock() = tokio::time::Instant::now();
+    }
+}
+
 struct Session {
+    touched: Arc<Mutex<tokio::time::Instant>>,
     bridge: Arc<Bridge>,
     closed: CancellationToken,
     events: mpsc::Sender<Value>,
@@ -238,6 +253,7 @@ impl Session {
         let (events, rx) = mpsc::channel(LIMIT);
         (
             Arc::new(Self {
+                touched: Arc::new(Mutex::new(tokio::time::Instant::now())),
                 closed: bridge.shutdown.child_token(),
                 bridge,
                 events,
@@ -248,10 +264,16 @@ impl Session {
             rx,
         )
     }
+    fn reserve(&self, pool: &Arc<Semaphore>) -> Result<Activity> {
+        Ok(Activity {
+            _slot: pool.clone().try_acquire_owned()?,
+            touched: self.touched.clone(),
+        })
+    }
     fn close(&self) {
         self.closed.cancel();
-        self.resources.lock().unwrap().clear();
-        self.actions.lock().unwrap().clear();
+        self.resources.lock().clear();
+        self.actions.lock().clear();
     }
 }
 impl Drop for Session {
@@ -300,7 +322,10 @@ async fn serve(mut options: Options) -> Result<()> {
         commands: Mutex::default(),
     });
     let result = tokio::select! {
-        result=connection.closed()=>return result.map_err(Into::into),
+        result=connection.closed()=>{
+            bridge.shutdown.cancel();
+            return result.map_err(Into::into)
+        },
         _=cli::shutdown_signal()=>Ok(()),
         result=transport::serve(bridge.clone(),listen)=>result,
     };
@@ -309,7 +334,7 @@ async fn serve(mut options: Options) -> Result<()> {
         // Wait for every request guard (notably Motion::drop) before closing
         // the reliable stream carrying the release.
         let _drained = bridge.operations.acquire_many(LIMIT as u32).await?;
-        let commands = std::mem::take(&mut *bridge.commands.lock().unwrap());
+        let commands = std::mem::take(&mut *bridge.commands.lock());
         let _finished = commands
             .values()
             .map(|c| c.finish())

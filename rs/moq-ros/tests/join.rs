@@ -167,9 +167,9 @@ impl Rig {
         }
     }
 
-    async fn join(&mut self) -> (Join, moq_net::Session) {
+    fn spawn(&self) -> Join {
         let url = format!("tcp://{}", self.server.tcp_local_addr().unwrap());
-        let child = Join(
+        Join(
             Command::new(env!("CARGO_BIN_EXE_moq-ros"))
                 .args([
                     "join",
@@ -185,7 +185,11 @@ impl Rig {
                 .env("ROS_LOCALHOST_ONLY", "1")
                 .spawn()
                 .unwrap(),
-        );
+        )
+    }
+
+    async fn join(&mut self) -> (Join, moq_net::Session) {
+        let child = self.spawn();
         (child, self.accept().await)
     }
 
@@ -303,6 +307,10 @@ impl Rig {
 
     fn subscribe(&self, name: &str, ty: &str) -> Reader {
         let qos = rustdds::QosPolicyBuilder::new().best_effort().build();
+        self.reader_for(name, ty, qos)
+    }
+
+    fn reader_for(&self, name: &str, ty: &str, qos: rustdds::QosPolicies) -> Reader {
         let topic = self
             .observer
             .create_topic(
@@ -521,11 +529,25 @@ async fn sigterm_while_waiting_for_robot() {
     let (mut join, _session) = rig.join().await;
     observe(|| rig.writers(MARKER).first().copied()).await;
     join.terminate().await;
+
+    // The marker can also be visible before the relay finishes the handshake.
+    // Hold the next connection at that boundary until the child exits.
+    let mut connecting = rig.spawn();
+    let _pending = timeout(DEADLINE, rig.server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    connecting.terminate().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finite_recording_replays_from_start_then_yields_to_live_robot() {
     let mut rig = Rig::new(100).await;
+    // The writer can match before the reader discovers it. Only reliable
+    // DDS can recover the first sample in that order. Keep both samples.
+    let profile = "reliable|volatile|2";
+    rig.catalog["qos_profiles"] = json!([profile]);
+    rig.catalog["topics"][0]["qos_profile"] = json!(profile);
     let mut robot = rig.robot();
     robot.start(1);
     robot.track.write_frame(sample(1000, b'a')).unwrap();
@@ -535,7 +557,11 @@ async fn finite_recording_replays_from_start_then_yields_to_live_robot() {
     let _catalog = robot.catalog.finish().unwrap();
     let (_join, _session) = rig.join().await;
     rig.elected().await;
-    let mut reader = rig.reader();
+    let qos = rustdds::QosPolicyBuilder::new()
+        .reliable(DEADLINE.into())
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 2 })
+        .build();
+    let mut reader = rig.reader_for("/cloud", "std_msgs::msg::dds_::String_", qos);
     // The first group predates the live edge and is only sent on replay.
     for expected in b"ab" {
         let received = observe(|| reader.take_next_sample().unwrap()).await;

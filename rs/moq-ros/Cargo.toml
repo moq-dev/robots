@@ -10,6 +10,9 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+parking_lot = "0.12"
 axum = { version = "0.8", default-features = false, features = [
   "http1",
   "tokio",
@@ -52,6 +55,7 @@ speedy = "0.8"
 rustdds = { version = "0.15.1", default-features = false, features = [
   "mio_08",
 ] }
+tokio-io-timeout = "1.2.1"
 tokio-stream = "0.1"
 tokio-util = "0.7"
 tokio-tungstenite = "0.30"
@@ -71,6 +75,10 @@ url = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = [
+  "json",
+  "stream",
+] }
 tokio = { version = "1", features = ["test-util"] }
 kio = { version = "0.7.4", features = ["sim"] }
 moq-net = { version = "0.22.6", features = ["test-support"] }

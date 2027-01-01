@@ -26,7 +26,9 @@ pub(super) fn reject(code: &str, lease: &Lease) -> anyhow::Error {
     Refusal(json!({"code":code,"lease":lease})).into()
 }
 pub(super) fn status(status: rpc::RpcStatus) -> anyhow::Error {
-    Refusal(json!(status)).into()
+    let mut data = json!(status);
+    data["untrusted"] = json!(true);
+    Refusal(data).into()
 }
 
 pub(super) fn token(lease: &Lease) -> Value {
@@ -182,13 +184,13 @@ impl Commands {
         })
     }
     pub(super) fn finish(&self) -> Result<track::Finished> {
-        let w = self.writer.lock().unwrap();
+        let w = self.writer.lock();
         w.velocity.clone().finish();
         Ok(w.track.clone().finish()?)
     }
     async fn ready(&self, motion: bool) -> Result<()> {
         let (mut demand, mut velocity) = {
-            let w = self.writer.lock().unwrap();
+            let w = self.writer.lock();
             (w.track.demand(), w.velocity.clone())
         };
         while !demand.wanted() {
@@ -206,7 +208,7 @@ impl Commands {
         epoch: Option<u64>,
         grant_id: Option<u64>,
     ) -> Result<()> {
-        let mut w = self.writer.lock().unwrap();
+        let mut w = self.writer.lock();
         let mut command = json!({"kind":kind,"expected_broadcast_identity":identity});
         if let Some(epoch) = epoch {
             command["expected_lease_epoch"] = json!(epoch);
@@ -222,7 +224,7 @@ impl Commands {
     }
     fn twist(&self, epoch: u64, payload: &[u8]) -> Result<()> {
         let frame = CmdVelFrame::new(epoch, payload)?.encode()?;
-        let mut w = self.writer.lock().unwrap();
+        let mut w = self.writer.lock();
         ensure!(w.velocity.priority().is_some(), "velocity subscriber lost");
         let time = w.clock.next()?;
         Ok(w.velocity
@@ -330,24 +332,26 @@ pub(super) async fn control(
     } else {
         None
     };
-    let mut reader = snapshots(robot, "lease")?;
-    let before = next(&mut reader).await?;
-    if !robot.live(&before) {
-        return Err(reject("HISTORICAL", &before));
-    }
     let clear = args["action"] == "clear";
-    if motion || clear {
-        ensure!(args.get("fence").is_some(), "a current fence is required");
-        robot.check(&before, args, clear)?;
-    }
-    if clear && command.rank < before.estop_rank {
-        return Err(reject("INSUFFICIENT_RANK", &before));
-    }
-    if clear && !before.estop {
-        return Err(reject("STALE_FENCE", &before));
-    }
+    let validate = |lease: &Lease| -> Result<()> {
+        if !robot.live(lease) {
+            return Err(reject("HISTORICAL", lease));
+        }
+        if motion || clear {
+            ensure!(args.get("fence").is_some(), "a current fence is required");
+            robot.check(lease, args, clear)?;
+        }
+        if clear && command.rank < lease.estop_rank {
+            return Err(reject("INSUFFICIENT_RANK", lease));
+        }
+        if clear && !lease.estop {
+            return Err(reject("STALE_FENCE", lease));
+        }
+        Ok(())
+    };
+    validate(&robot.lease().await?)?;
     let commands = {
-        let mut map = bridge.commands.lock().unwrap();
+        let mut map = bridge.commands.lock();
         if let Some(c) = map.get(&robot.prefix) {
             c.clone()
         } else {
@@ -364,6 +368,11 @@ pub(super) async fn control(
     };
     let payload = motion.then(|| velocity(args)).transpose()?;
     commands.ready(motion).await?;
+    // A new cursor reads the current state even if nothing changed during
+    // ready(). Keep that cursor for the echo so no intervening epoch is lost.
+    let mut reader = snapshots(robot, "lease")?;
+    let before = crate::parse_rpc_lease(reader.latest().await?.context("lease ended")?.value)?;
+    validate(&before)?;
     let identity = &before.broadcast_identity;
     let epoch = before
         .lease_epoch
@@ -380,7 +389,6 @@ pub(super) async fn control(
                 && duration.as_millis() < u128::from(before.ttl_ms),
             "invalid duration for robot TTL"
         );
-        robot.check(&before, args, false)?;
         let grant_id = crate::grant_id()?;
         commands.control("claim", identity, Some(before.lease_epoch), Some(grant_id))?;
         let mut movement = Motion {
@@ -421,9 +429,6 @@ pub(super) async fn control(
         }
         released
     } else {
-        if clear {
-            robot.check(&before, args, true)?;
-        }
         commands.control(
             if clear { "clear_estop" } else { "estop" },
             identity,

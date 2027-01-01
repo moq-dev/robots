@@ -2,6 +2,60 @@ use super::*;
 use base64::Engine;
 use moq_mux::container::Container;
 use moq_video::decode::Decoder;
+use tokio::time::Instant;
+
+// up encodes at 30 fps with moq-video's default two-second join interval.
+// Allow one GOP of preroll plus the tool's entire eight-image strip.
+const MAX_FRAMES: usize = 30 * 2 + 8;
+
+fn dimensions(width: u32, height: u32) -> Result<()> {
+    // One RGBA surface must fit in the bridge's 64 MiB raw image budget.
+    ensure!(
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= cli::MAX_CDR as u64 / 4,
+        "invalid or oversized image dimensions"
+    );
+    Ok(())
+}
+
+struct Capture {
+    cancel: CancellationToken,
+    deadline: Instant,
+}
+
+impl Capture {
+    fn check(&self) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "capture canceled");
+        ensure!(Instant::now() < self.deadline, "capture timed out");
+        Ok(())
+    }
+
+    fn encode(
+        &self,
+        image: &image::DynamicImage,
+        format: image::ImageFormat,
+        budget: &mut usize,
+    ) -> Result<String> {
+        // Padded base64 consumes four bytes per three input bytes.
+        // PNG writes IEND in Drop and can swallow a short write. Leave
+        // one extra byte to detect truncation even if write_to succeeds.
+        let mut bytes = vec![0; *budget / 4 * 3 + 1];
+        let mut out = std::io::Cursor::new(bytes.as_mut_slice());
+        image.write_to(&mut out, format)?;
+        self.check()?;
+        let len = usize::try_from(out.position())?;
+        ensure!(len < bytes.len(), "snapshot limit exceeded");
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes[..len]);
+        charge(budget, data.len())?;
+        Ok(data)
+    }
+}
+
+fn charge(remaining: &mut usize, amount: usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(amount)
+        .context("snapshot limit exceeded")?;
+    Ok(())
+}
 
 pub(super) struct Camera {
     pub broadcast: broadcast::Consumer,
@@ -122,6 +176,10 @@ impl Robot {
             from: window.from,
             to: window.to,
         };
+        let capture = Capture {
+            cancel,
+            deadline: Instant::now() + crate::MAX_DDS_RPC_WAIT,
+        };
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -132,12 +190,19 @@ impl Robot {
                 oldest: None,
                 width,
                 png,
+                capture: &capture,
+                outputs: MAX_FRAMES,
                 budget: rpc::MAX_RPC_FRAME_BYTES,
                 max,
             };
             let read = async {
-                let mut examined = 0;
+                // Bound both the wire objects and access units (a container
+                // can carry several), and admit at most one CDR budget in total.
+                let mut packets = MAX_FRAMES;
+                let mut inputs = MAX_FRAMES;
+                let mut bytes = cli::MAX_CDR;
                 for (index, (start_ns, selected)) in tracks.iter().enumerate() {
+                    capture.check()?;
                     let from = window.from.unwrap_or(0);
                     let next = tracks.get(index + 1).map(|(start, _)| start / 1000);
                     if next.is_some_and(|end| end <= from) || start_ns / 1000 > window.to {
@@ -154,28 +219,33 @@ impl Robot {
                     } else {
                         None
                     };
+                    dimensions(
+                        selected.config.coded_width.unwrap_or(0),
+                        selected.config.coded_height.unwrap_or(0),
+                    )?;
                     let wire = moq_mux::catalog::hang::Wire::try_from(&selected.config)?;
                     let mut decoder = Decoder::new(&selected.config, &Default::default())?;
                     // Decode the enclosing GOP from frame zero, even if only a
                     // later picture is in range. Keep the edge in wire positions.
                     'groups: while let Some(item) = reader.next_item().await? {
+                        capture.check()?;
                         let mut group = match item {
                             track::Item::Group(g) => g,
                             track::Item::Gap { error, .. } => bail!("SUBSCRIBE_DROP: {error}"),
                             _ => bail!("unexpected video item"),
                         };
                         while let Some(mut input) = group.next_frame().await? {
-                            examined += 1;
-                            ensure!(
-                                examined <= crate::MAX_RETAINED_FRAMES,
-                                "too many video frames"
-                            );
-                            ensure!(input.size <= cli::MAX_CDR as u64, "oversized video frame");
+                            capture.check()?;
+                            charge(&mut packets, 1)?;
+                            charge(&mut bytes, usize::try_from(input.size)?)?;
                             let packet = moq_net::frame::Frame::new(
                                 input.timestamp,
                                 input.read_all().await?,
                             );
+                            capture.check()?;
                             for frame in wire.decode(packet)? {
+                                capture.check()?;
+                                charge(&mut inputs, 1)?;
                                 if wire.end(&frame).is_some() {
                                     continue;
                                 }
@@ -202,6 +272,7 @@ impl Robot {
                         }
                     }
                     // B-frame capable decoders may buffer even the last IDR.
+                    capture.check()?;
                     decoder.flush()?;
                     if strip.receive(&mut decoder, &range)? {
                         break;
@@ -211,11 +282,12 @@ impl Robot {
             };
             handle.block_on(async {
                 tokio::select! {
-                    _ = cancel.cancelled() => bail!("capture canceled"),
-                    result = tokio::time::timeout(crate::MAX_DDS_RPC_WAIT,read) => result??,
+                    _ = capture.cancel.cancelled() => bail!("capture canceled"),
+                    result = tokio::time::timeout_at(capture.deadline,read) => result??,
                 }
                 Ok::<_, anyhow::Error>(())
             })?;
+            capture.check()?;
             ensure!(!strip.images.is_empty(), "no decodable frame in range");
             let data = json!({"frames":strip.frames,"media_ts":strip.oldest});
             Ok((
@@ -230,7 +302,9 @@ impl Robot {
     }
 }
 
-struct Strip {
+struct Strip<'a> {
+    capture: &'a Capture,
+    outputs: usize,
     frames: Vec<Value>,
     images: Vec<Value>,
     oldest: Option<u64>,
@@ -240,37 +314,36 @@ struct Strip {
     max: usize,
 }
 
-impl Strip {
+impl Strip<'_> {
     fn receive(&mut self, decoder: &mut Decoder, window: &Window) -> Result<bool> {
-        while let Some(frame) = decoder.receive()? {
+        loop {
+            self.capture.check()?;
+            let Some(frame) = decoder.receive()? else {
+                return Ok(false);
+            };
+            charge(&mut self.outputs, 1)?;
+            let size = frame.size();
+            dimensions(size.width, size.height)?;
             let ts = micros(frame.timestamp)?;
             if ts > window.to || ts < window.from.unwrap_or(0) {
                 continue;
             }
-            ensure!(
-                frame.size().pixels() <= cli::MAX_CDR as u64 / 4,
-                "decoded image too large"
-            );
+            self.capture.check()?;
             let rgba = frame.surface.to_rgba(&Default::default())?;
+            self.capture.check()?;
             let bitmap = image::RgbaImage::from_raw(rgba.width(), rgba.height(), rgba.into_data())
                 .context("invalid image")?;
             let mut image = image::DynamicImage::ImageRgba8(bitmap);
             if image.width() > self.width || image.height() > 1920 {
                 image = image.resize(self.width, 1920, image::imageops::FilterType::Triangle);
             }
+            self.capture.check()?;
             let format = if self.png {
                 image::ImageFormat::Png
             } else {
                 image::ImageFormat::Jpeg
             };
-            let mut out = std::io::Cursor::new(Vec::new());
-            image.write_to(&mut out, format)?;
-            let bytes = out.into_inner();
-            self.budget = self
-                .budget
-                .checked_sub(bytes.len())
-                .context("snapshot byte limit")?;
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let data = self.capture.encode(&image, format, &mut self.budget)?;
             self.images.push(json!({
                 "type":"image","data":data,"mimeType":format.to_mime_type(),
                 "_meta":{"media_ts":ts,"untrusted":true}
@@ -282,6 +355,8 @@ impl Strip {
                 return Ok(true);
             }
         }
-        Ok(false)
     }
 }
+
+#[cfg(test)]
+mod test;

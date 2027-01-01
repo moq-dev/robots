@@ -4623,19 +4623,30 @@ pub async fn run(command: Command) -> Result<(), CliError> {
         } => {
             let (dds, mut schemas, config_file) = load_runtime(config, &msg_paths)?;
             ensure_join_media_schemas(&mut schemas)?;
-            let (graph, discovery) = graph::open(rmw, &dds, &schemas, false).await?;
+            // Arm shutdown before the DDS marker or the relay connection can
+            // make this join visible. Keep the same listener through handover.
+            let shutdown = cli::shutdown_signal();
+            tokio::pin!(shutdown);
+            let (graph, discovery) = tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                opened = graph::open(rmw, &dds, &schemas, false) => opened?,
+            };
             let origin = moq_tokio::origin::spawn();
             let subscriber_origin = cli::history_origin();
             let consumer = subscriber_origin.consume();
             let client = moq_tokio::connect::Config::default()
                 .init(Default::default())
                 .map_err(session_error)?;
-            let connection = client
+            let connect = client
                 .with_publisher(origin.consume().with_hidden(true))
                 .with_subscriber(subscriber_origin)
-                .connect(Url::parse(url.as_str()).map_err(session_error)?)
-                .await
-                .map_err(session_error)?;
+                .connect(Url::parse(url.as_str()).map_err(session_error)?);
+            let connection = tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                connected = connect => connected.map_err(session_error)?,
+            };
             let mut following = consumer
                 .follow(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
                 .map_err(session_error)?;
@@ -4658,9 +4669,8 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 consumer,
                 transport,
             };
-            let shutdown = cli::shutdown_signal();
             let disconnected = join_relay_closed(&connection);
-            tokio::pin!(shutdown, disconnected);
+            tokio::pin!(disconnected);
             let mut robot = None;
             loop {
                 // The same wait interrupts initial lease acquisition, live forwarding

@@ -74,6 +74,7 @@ build-js-sdk:
     bun install --frozen-lockfile
     bun run --cwd js/ros build
 
+# Native MCP HTTP and stdio scenarios run under cargo test -p moq-ros --test mcp.
 # The `@moq/ros` SDK against the Rust codecs, and against a live relay, bridge, and ROS 2 node. Every intermediate goes
 # to its own directory, so this can run beside the other suites.
 test-js-ros: build-js-sdk

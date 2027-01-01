@@ -162,3 +162,85 @@ async fn a_camera_viewer_moves_past_a_retired_track() {
         .unwrap();
     assert_eq!(selected.name, "video.g2");
 }
+
+pub(super) fn bridge() -> Arc<Bridge> {
+    let options = Options::parse(
+        RelayUrl::parse("tcp://localhost/bot").unwrap(),
+        ["--allow-teleop", "--command-path", ".ros/cmd/rank-1/agent"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap();
+    let outbound = moq_tokio::origin::spawn();
+    Arc::new(Bridge {
+        options,
+        remote: outbound.consume(),
+        outbound,
+        rpc: None,
+        tools: vec![],
+        shutdown: CancellationToken::new(),
+        operations: Semaphore::new(LIMIT),
+        subscriptions: Arc::new(Semaphore::new(LIMIT)),
+        motion: Mutex::default(),
+        commands: Mutex::default(),
+    })
+}
+
+#[tokio::test]
+async fn clear_rechecks_the_lease_after_waiting_for_command_demand() {
+    let bridge = bridge();
+    let identity = moq_net::Identity::random();
+    let ros = bridge
+        .outbound
+        .route(
+            "ros",
+            origin::RouteOptions::default().with_identity(identity.clone(), 0),
+        )
+        .unwrap();
+    let track = ros
+        .broadcast()
+        .create_track(
+            "lease",
+            track::Info::default().with_timescale(moq_net::Timescale::MICRO),
+        )
+        .unwrap();
+    let mut producer = crate::snapshot_producer(track);
+    let mut lease = crate::rpc_lease_snapshot(
+        moq_ros_dds::LiveCommandBridge::new(Default::default()).lease(),
+        identity.as_str(),
+    );
+    lease.estop = true;
+    lease.estop_rank = 1;
+    producer
+        .update(&json!(lease), moq_net::Timestamp::from_micros(1).unwrap())
+        .unwrap();
+    let robot = bridge.robot(String::new()).await.unwrap();
+    let args = json!({"action":"clear","fence":fence::token(&lease)});
+    let mut announced = bridge.remote.clone().with_hidden(true).announced();
+    let control = fence::control(&bridge, &robot, &args, false);
+    tokio::pin!(control);
+    let path = ".ros/cmd/rank-1/agent";
+    loop {
+        tokio::select! {
+            result = &mut control => panic!("control before demand: {result:?}"),
+            event = announced.next() => if let moq_net::announce::Event::Present(a) = event.unwrap()
+                && a.prefix.as_str() == path { break }
+        }
+    }
+    lease.lease_epoch += 1;
+    producer
+        .update(&json!(lease), moq_net::Timestamp::from_micros(2).unwrap())
+        .unwrap();
+    let command = bridge
+        .remote
+        .request(path, None)
+        .await
+        .unwrap()
+        .track("lease")
+        .unwrap();
+    let mut subscription = command.subscribe(None).await.unwrap().ordered();
+    tokio::select! {
+        result = control => assert_eq!(fence::error_data(&result.unwrap_err())["code"],"STALE_FENCE"),
+        item = subscription.next_group() => panic!("stale clear was dispatched: {}", item.is_ok()),
+    }
+}

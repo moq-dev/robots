@@ -40,7 +40,7 @@ impl Session {
                 let id = escape(&robot);
                 ensure!(!id.is_empty(), "robot name too long");
                 for kind in ["catalog", "lease"] {
-                    let entry = json!({"name":format!("{robot} {kind}"),"uri":format!("ros://{id}/{kind}"),"mimeType":"application/json"});
+                    let entry = json!({"name":format!("{robot} {kind}"),"_meta":{"untrusted":true},"uri":format!("ros://{id}/{kind}"),"mimeType":"application/json"});
                     budget = budget
                         .checked_sub(entry.to_string().len())
                         .context("resource listing too large")?;
@@ -52,7 +52,7 @@ impl Session {
         let uri = text(params, "uri")?;
         ensure!(uri.len() <= 2 * 4096 + 32, "URI too long");
         if method == "resources/unsubscribe" {
-            self.resources.lock().unwrap().remove(uri);
+            self.resources.lock().remove(uri);
             return Ok(json!({}));
         }
         let (robot, resource) = uri
@@ -104,7 +104,7 @@ impl Session {
         let mut reader = subscriber.ordered();
         let event = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}});
         let events = self.events.clone();
-        let mut resources = self.resources.lock().unwrap();
+        let mut resources = self.resources.lock();
         ensure!(!self.closed.is_cancelled(), "session closed");
         let task = tokio::spawn(async move {
             let _hold = (permit, robot);

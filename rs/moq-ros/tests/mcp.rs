@@ -1,5 +1,9 @@
-//! Test lazy upstream demand at the DDS writers. A latched writer stays
-//! matched by design. Ordinary topics and cameras must lose their readers.
+#[path = "mcp/http.rs"]
+mod http;
+#[path = "../../moq-ros-dds/examples/ros_peer/node.rs"]
+mod node;
+// Test lazy upstream demand at the DDS writers. A latched writer stays
+// matched by design. Ordinary topics and cameras must lose their readers.
 #[path = "common/process.rs"]
 mod process;
 use futures_util::StreamExt;
@@ -85,6 +89,37 @@ async fn matched(writer: &Writer, n: i32) {
         }
     }
     panic!("writer closed")
+}
+
+// A DDS write can return before up republishes the retained group. Observe
+// each replacement at the relay before asking MCP for the latest snapshot.
+async fn watch_tf(url: &str) -> (moq_tokio::Connection, moq_net::track::Ordered) {
+    let origin = moq_tokio::origin::spawn();
+    let connection = moq_tokio::connect::Config::default()
+        .init(Default::default())
+        .unwrap()
+        .with_subscriber(origin.clone())
+        .connect(url.parse::<url::Url>().unwrap())
+        .await
+        .unwrap();
+    let robot = origin
+        .consume()
+        .follow("ros", None)
+        .unwrap()
+        .available()
+        .await
+        .unwrap()
+        .unwrap();
+    let track = robot.track("t/%2Ftf_static").unwrap();
+    (connection, track.subscribe(None).await.unwrap().ordered())
+}
+
+async fn snapshot(groups: &mut moq_net::track::Ordered, frames: usize) {
+    let mut group = groups.next_group().await.unwrap().unwrap();
+    for _ in 0..frames {
+        group.read_frame().await.unwrap().unwrap();
+    }
+    assert!(group.read_frame().await.unwrap().is_none());
 }
 
 #[test]
@@ -191,7 +226,6 @@ async fn live() {
         .unwrap();
     for writer in &tf {
         matched(writer, 1).await;
-        writer.write(empty.clone(), None).unwrap();
     }
     let catalog = json!({"uri":"ros://robot/catalog"});
     client.send(1, "resources/subscribe", catalog.clone());
@@ -249,6 +283,11 @@ async fn live() {
     assert!(!validator.is_valid(&json!({})));
     assert!(!validator.is_valid(&json!({"transforms":[{}]})));
 
+    let (_connection, mut groups) = watch_tf(&url).await;
+    for (i, writer) in tf.iter().enumerate() {
+        writer.write(empty.clone(), None).unwrap();
+        snapshot(&mut groups, i + 1).await;
+    }
     client.tool(4, "topic_sample", json!({"topic":"/tf_static"}));
     let batch = client.receive(4).await;
     assert_eq!(batch["structuredContent"]["returned_frames"], 2, "{batch}");
@@ -316,6 +355,7 @@ async fn live() {
 
     // One new writer cannot make the other writer's old sample current.
     tf[0].write(empty, None).unwrap();
+    snapshot(&mut groups, 2).await;
     client.tool(13, "topic_sample", json!({"topic":"/tf_static"}));
     let batch = client.receive(13).await;
     assert_eq!(batch["structuredContent"]["returned_frames"], 2);

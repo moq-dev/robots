@@ -6,6 +6,7 @@
 import { createSocket } from "node:dgram";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
+import type { Twist } from "../src/index.js";
 
 // `@moq/net` logs every subscription at this level, which would bury a failure.
 console.debug = () => {};
@@ -163,6 +164,14 @@ export class Rig {
 	/** Wait for the ROS node to see something. */
 	until<T>(find: (events: PeerEvent[]) => T | undefined): Promise<T> {
 		return this.#events.until((lines) => find(lines.map((line) => JSON.parse(line))));
+	}
+
+	/** Wait for the peer's latest Twist, even if the lease echo arrived first. */
+	velocity(x: number): Promise<Twist> {
+		return this.until((events) => {
+			const twist = events.findLast((event) => event.cmd_vel)?.cmd_vel as Twist | undefined;
+			return twist?.linear.x === x ? twist : undefined;
+		});
 	}
 
 	async stop(): Promise<void> {
