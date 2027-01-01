@@ -4,7 +4,7 @@
 
 Rewrite the buggy float decimal formatter, ad-hoc JSON parser, and restricted XCDR2 path in `rattle/ros_cdr` (plus its Rust binding in `rs/moq-ros-rattle`) so CDR1 and XCDR2 frames transcode compactly, strictly, and within tight incremental memory/CPU bounds across Rust (`mir2rs`) and browser WASM (`snek js`).
 
-Non-goals: mutable/parameter-list XCDR2 (requires DDS-XTypes member IDs in `ros_schema`), `ros_schema` parser/IDL/descriptor-decode changes (owned by `/quest/m0/ros-schema-parser-hardening.md`), or `ros_bridge` changes (owned by `/quest/m0/ros-bridge-safety-hardening.md`).
+Non-goals: mutable/parameter-list XCDR2 (requires DDS-XTypes member IDs in `ros_schema`), or `ros_bridge` changes (owned by `/quest/m0/ros-bridge-safety-hardening.md`).
 
 ## Plan
 
@@ -44,5 +44,4 @@ Implementation guidance:
 
 ## Related
 
-- [Harden ros_schema parser, IDL subset, JSON Schema, and descriptor decode](/quest/m0/ros-schema-parser-hardening.md) - strengthens the upstream `ros_schema` descriptor and AST invariants consumed by `ros_cdr`
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - consumes the pruned `ros_cdr` WASM exports in browsers and Node/Bun
