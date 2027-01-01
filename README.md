@@ -32,6 +32,10 @@ moq-ros join https://relay.example.com/fleet/bot-42 --prefix /bot42
 - `rs/` — Rust IO shell and static `moq-ros` CLI/bridge binary (`moq-net`, `moq-tokio`, `moq-video`, `moq-audio`, `moq-archive`, RTPS/DDS, Zenoh).
 - `js/` — [`@moq/ros`](js/ros/README.md) TypeScript/WASM SDK and the planned `<moq-ros>` embeddable web cockpit.
 
+## Benchmarks
+
+[`bench/`](bench/README.md) runs `moq-ros`, LiveKit ROS Portal, and `zenoh-bridge-ros2dds` over the same bufferbloated link. See the [measured results](bench/RESULTS.md).
+
 ## License
 
 Dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.

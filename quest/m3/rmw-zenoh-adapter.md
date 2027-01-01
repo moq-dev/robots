@@ -16,7 +16,3 @@ Non-goals: replacing `zenohd` for intra-robot LAN Zenoh routing, or adding C/C++
   - Reuse `$AMENT_PREFIX_PATH` schema scanning + `rattle/ros_schema` so RIHS01 hashes match `rmw_zenoh`'s native key-expression hashes directly (enabling even `rmw_zenoh` ↔ MoQ ↔ DDS cross-middleware bridging!).
 - **Verification:**
   - Containerized integration test bridging a `rmw_zenoh_cpp` robot graph (`moq-ros up --rmw zenoh`) over `moq-relay` to both a browser (`@moq/ros`) and a DDS operator graph (`moq-ros join --rmw dds`), verifying topics, latched `/tf_static`, Services, and Actions end-to-end.
-
-## Related
-
-- [Head-to-head bufferbloat and fan-out benchmark vs LiveKit and Zenoh](/quest/m3/livekit-benchmark.md) - compares WAN video/telemetry performance against standalone Zenoh

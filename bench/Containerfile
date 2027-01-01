@@ -1,0 +1,11 @@
+# ROS graph, measurement, and link-impairment image shared by every leg.
+FROM docker.io/library/ros:jazzy-ros-core@sha256:885b17f20c86b1217a9d4f4caee65069828fa0141d8d64e1bb3b85fa8af61765
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        iproute2 \
+        python3-av \
+        python3-numpy \
+        python3-pil \
+        ros-jazzy-foxglove-msgs \
+        ros-jazzy-tf2-msgs \
+    && rm -rf /var/lib/apt/lists/*

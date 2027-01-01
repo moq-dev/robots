@@ -10,15 +10,11 @@ Non-goals: implementing QUIC multipath state machines or Linux socket striping i
 
 - Add `--interfaces <iface[:available|backup],...>` to `moq-ros up` (and matching `[network.paths]` in `moq-ros.toml`) wired directly into `moq-tokio`'s multipath path-management API once upstream ships it.
 - Publish live per-path RTT, loss, and active/backup state onto `<prefix>/ros` diagnostics (or `/diagnostics` locally) so `<moq-ros>` and `moq-ros graph` show which cellular/Wi-Fi/Starlink links are carrying traffic.
-- Extend `bench/` (`m3/livekit-benchmark.md`) with a link-cutover scenario (dropping the primary interface mid-teleop while a backup 5G path is live) asserting zero session reset and bounded control-latency spike compared to LiveKit WebRTC ICE restart.
+- Extend [`bench/`](/bench/README.md) with a link-cutover scenario (dropping the primary interface mid-teleop while a backup 5G path is live) asserting zero session reset and bounded control-latency spike compared to LiveKit WebRTC ICE restart.
 
 ## Waiting
 
 - moq-dev/moq: wire `kuic`'s RFC 10069 multipath API into `moq-tokio` and `moq-relay` Linux drivers with striping (check `moq-dev/moq` `quest/0.23.x/quic-multipath/` and published `moq-tokio` release)
-
-## Related
-
-- [Head-to-head bufferbloat and fan-out benchmark vs LiveKit and Zenoh](/quest/m3/livekit-benchmark.md) - adds the link-cutover multipath comparison axis
 
 ## Hosts
 

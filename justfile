@@ -3,6 +3,16 @@ set shell := ["sh", "-eu", "-c"]
 default:
     @just --list
 
+# Run the on-demand ROS 2 transport benchmark. Use --smoke for a bounded 10 s harness check.
+[positional-arguments]
+bench-ros *args:
+    python3 bench/run.py "$@"
+
+# Record Jetson Orin NX encoder, GPU, and power samples during the video leg.
+[positional-arguments]
+bench-jetson *args:
+    bash bench/jetson.sh "$@"
+
 check:
     quest check
     quest test --tier gate --all --tag check

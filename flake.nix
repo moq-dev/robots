@@ -67,6 +67,7 @@
               pkgs.rust-bin.stable.${(builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel}.rustfmt
               pkgs.just
               pkgs.biome
+              pkgs.python3
             ];
           };
           shell = {
@@ -78,6 +79,7 @@
               pkgs.binaryen
               pkgs.nodejs_24
               pkgs.pkg-config
+              pkgs.python3
             ];
           };
         };
