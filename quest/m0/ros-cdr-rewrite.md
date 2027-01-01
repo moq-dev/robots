@@ -44,5 +44,4 @@ Implementation guidance:
 
 ## Related
 
-- [Zero-ROS remote CLI (topic list, echo, pub, hz)](/quest/m1/remote-cli.md) - consumes `moq-ros-rattle::CompiledSchema` for live `topic echo` and `topic pub`
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - consumes the pruned `ros_cdr` WASM exports in browsers and Node/Bun

@@ -83,6 +83,34 @@ AMENT_PREFIX_PATH="${AMENT_PREFIX_PATH:-}" ROS_DOMAIN_ID="$ROS_DOMAIN_ID" \
 join_pid=$!
 sleep 3
 
+echo "Checking zero-ROS remote CLI commands"
+AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic list "$RELAY_URL" --types --qos --json >/tmp/moq-ros-topic-list.json
+AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic info "$RELAY_URL" /cmd_vel --json >/tmp/moq-ros-topic-info.json
+AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic echo "$RELAY_URL" /cmd_vel --once --json >/tmp/moq-ros-topic-echo.ndjson
+AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic hz "$RELAY_URL" /cmd_vel --window 2 --json >/tmp/moq-ros-topic-hz.json
+AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" graph "$RELAY_URL" --json >/tmp/moq-ros-graph.json
+AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic pub "$RELAY_URL" /cmd_vel geometry_msgs/msg/Twist \
+    '{"linear":{"x":0.01,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.01}}' --once --lease \
+    --command-path .ros/cmd/interop --json >/tmp/moq-ros-topic-pub.json
+# Without --lease a motion publish must fail before it claims or sends anything.
+status=0
+AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic pub "$RELAY_URL" /cmd_vel geometry_msgs/msg/Twist '{}' --once \
+    --command-path .ros/cmd/interop --json >/tmp/moq-ros-topic-pub-unleased.out 2>&1 || status=$?
+[[ "$status" == 2 ]]
+grep -q 'requires --lease' /tmp/moq-ros-topic-pub-unleased.out
+grep -q '"/cmd_vel"' /tmp/moq-ros-topic-list.json
+grep -q 'geometry_msgs/msg/Twist' /tmp/moq-ros-topic-info.json
+grep -q '"linear"' /tmp/moq-ros-topic-echo.ndjson
+python3 - <<'PY'
+import json
+
+graph = json.load(open('/tmp/moq-ros-graph.json', encoding='utf-8'))
+assert any(robot.get('prefix') == 'ros' or robot.get('prefix', '').endswith('/ros') for robot in graph['robots'])
+hz = json.load(open('/tmp/moq-ros-topic-hz.json', encoding='utf-8'))
+assert hz['rate_hz'] > 0
+PY
+grep -q '"published":true' /tmp/moq-ros-topic-pub.json
+
 echo "Checking Humble subscribers for /interop/cmd_vel and /interop/tf_static"
 $ENGINE exec "$humble_container" bash -lc '
   set -e

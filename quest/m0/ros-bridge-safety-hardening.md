@@ -41,5 +41,4 @@ Implementation guidance:
 
 ## Related
 
-- [Zero-ROS remote CLI (topic list, echo, pub, hz)](/quest/m1/remote-cli.md) - uses `ros_bridge` path and lease bindings
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - consumes the cleaned-up `Lease` and `PolicyOverride` WASM bindings

@@ -26,6 +26,7 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+mod cli;
 pub mod rpc;
 use rpc::{cli::*, dispatch::Dispatch, proxy::Proxies};
 
@@ -36,6 +37,12 @@ Usage: moq-ros [command]
 Usage:
   moq-ros up <url> [--token <jwt>] [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros join <url> [--prefix <path>] [--config <moq-ros.toml>] [--msg-path <dir>]...
+  moq-ros topic list [<url>] [--types] [--qos] [--json]
+  moq-ros topic info [<url>] <topic> [--json]
+  moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt>]
+  moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
+  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] --command-path <path> [--msg-path <dir>]... [--token <jwt>]
+  moq-ros graph [<url>] [--json] [--token <jwt>]
   moq-ros service list <url>
   moq-ros service call <url> <srv> [json] [--lease-epoch <u64>]
   moq-ros action list <url>
@@ -45,6 +52,12 @@ Usage:
 Commands:
   up          Publish the local ROS 2 graph to a MoQ relay on demand
   join        Lazily mount a remote ROS 2 graph into the local DDS domain
+  topic list  List topics from a remote ROS graph
+  topic info  Show topic type, QoS, track metadata, and JSON Schema
+  topic echo  Decode remote ROS samples as JSON or raw CDR
+  topic hz    Measure remote sample rate, frame size, and jitter
+  topic pub   Publish a remote ROS sample, holding the robot's lease with --lease
+  graph       Discover ROS broadcasts under a fleet prefix
   service     List or call remote ROS 2 Services without a ROS installation
   action      List or send a goal to remote ROS 2 Actions without a ROS installation
 
@@ -53,8 +66,12 @@ Options:
   --prefix    Local ROS namespace for a joined graph (default: /)
   --config    Optional topic/QoS overrides. No config file is required.
   --msg-path  Additional ROS schema directory. May be repeated.
+  --lease     Claim motion control while publishing, then release it. Required for
+              /cmd_vel, and may preempt a lower-ranked operator.
 
 Environment:
+  MOQ_URL          Relay URL for topic and graph commands when <url> is omitted.
+  MOQ_TOKEN        Relay JWT for topic and graph commands when --token is omitted.
   MOQ_OPERATOR_ID  Callback identity covered by the relay grant (default random).";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,8 +80,10 @@ pub struct RelayUrl(String);
 impl RelayUrl {
     pub fn parse(value: &str) -> Result<Self, CliError> {
         let (scheme, rest) = value.split_once("://").ok_or(CliError::InvalidUrl)?;
-        if !matches!(scheme, "http" | "https" | "quic" | "moq" | "tcp" | "tls")
-            || rest.is_empty()
+        if !matches!(
+            scheme,
+            "http" | "https" | "quic" | "moq" | "moqt" | "tcp" | "tls"
+        ) || rest.is_empty()
             || rest.bytes().any(|byte| byte.is_ascii_whitespace())
         {
             return Err(CliError::InvalidUrl);
@@ -275,7 +294,7 @@ fn validate_qos_override(
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Up {
         url: RelayUrl,
@@ -289,6 +308,7 @@ pub enum Command {
         config: Option<PathBuf>,
         msg_paths: Vec<PathBuf>,
     },
+    Remote(cli::Command),
     ServiceList {
         url: RelayUrl,
         token: Option<String>,
@@ -379,6 +399,13 @@ where
     let Some(command) = args.next() else {
         return Ok(Command::Help);
     };
+    if command == "topic" || command == "graph" {
+        let rest = args.collect::<Vec<_>>();
+        if rest.iter().any(|value| value == "--help") {
+            return Ok(Command::Help);
+        }
+        return cli::parse(std::iter::once(command).chain(rest)).map(Command::Remote);
+    }
     if command == "--help" {
         return Ok(Command::Help);
     }
@@ -561,6 +588,9 @@ where
 pub fn execute(command: Command) -> Result<String, CliError> {
     match command {
         Command::Help => Ok(HELP.to_owned()),
+        Command::Remote(_) => Err(CliError::Session(
+            "remote command requires an async session".into(),
+        )),
         Command::Version => Ok(format!("moq-ros {}", env!("CARGO_PKG_VERSION"))),
         Command::Up {
             url,
@@ -570,16 +600,7 @@ pub fn execute(command: Command) -> Result<String, CliError> {
         } => {
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
-            // Schema discovery is optional when no ROS installation is present,
-            // while an explicitly set AMENT_PREFIX_PATH remains fail-closed.
-            let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-                SchemaCatalog::from_env()?
-            } else {
-                SchemaCatalog::new()
-            };
-            for path in &msg_paths {
-                schemas.scan_prefix(path)?;
-            }
+            let schemas = load_schemas(&msg_paths)?;
             Ok(format!(
                 "moq-ros up {} domain={} schemas={} config={}",
                 url.redacted(),
@@ -596,14 +617,7 @@ pub fn execute(command: Command) -> Result<String, CliError> {
         } => {
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
-            let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-                SchemaCatalog::from_env()?
-            } else {
-                SchemaCatalog::new()
-            };
-            for path in &msg_paths {
-                schemas.scan_prefix(path)?;
-            }
+            let schemas = load_schemas(&msg_paths)?;
             Ok(format!(
                 "moq-ros join {} prefix={} domain={} schemas={} config={}",
                 url.redacted(),
@@ -668,20 +682,27 @@ fn session_error(error: impl fmt::Display) -> CliError {
     CliError::Session(error.to_string())
 }
 
+/// Load the ambient ROS schemas with `msg_paths` layered on top.
+///
+/// Discovery is optional when no ROS installation is present, while an
+/// explicitly set `AMENT_PREFIX_PATH` remains fail-closed.
+fn load_schemas(msg_paths: &[PathBuf]) -> Result<SchemaCatalog, CliError> {
+    let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
+        SchemaCatalog::from_env()?
+    } else {
+        SchemaCatalog::new()
+    };
+    schemas.scan_prefixes(msg_paths.iter().filter(|path| !path.as_os_str().is_empty()))?;
+    Ok(schemas)
+}
+
 fn load_runtime(
     config: Option<PathBuf>,
     msg_paths: &[PathBuf],
 ) -> Result<(DdsConfig, SchemaCatalog, Option<BridgeConfigFile>), CliError> {
     let config_file = config.map(BridgeConfigFile::read).transpose()?;
     let dds = DdsConfig::from_env()?;
-    let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-        SchemaCatalog::from_env()?
-    } else {
-        SchemaCatalog::new()
-    };
-    for path in msg_paths {
-        schemas.scan_prefix(path)?;
-    }
+    let schemas = load_schemas(msg_paths)?;
     Ok((dds, schemas, config_file))
 }
 
@@ -1212,15 +1233,32 @@ fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, Cl
     Ok(command)
 }
 
+/// A marker sample is a CDR frame holding the 16 GUID bytes.
 fn writer_guid_bytes(guid: rustdds::GUID) -> Vec<u8> {
-    guid.to_bytes().to_vec()
+    let mut frame = vec![0, 1, 0, 0];
+    frame.extend_from_slice(&guid.to_bytes());
+    frame
 }
 
 fn is_bridge_marker(value: &[u8]) -> Option<rustdds::GUID> {
-    let bytes = value.get(..16)?;
+    let bytes = value.get(4..20)?;
     let mut guid = [0u8; 16];
     guid.copy_from_slice(bytes);
     Some(rustdds::GUID::from_bytes(guid))
+}
+
+/// Publish each value as its own group rather than as deltas.
+///
+/// A reader joins at the latest group and replays it from the start. With
+/// deltas that first yields superseded values, such as the empty startup catalog
+/// or a lease grant that was since released, and nothing marks where they end.
+fn snapshot_producer(
+    track: moq_net::track::Producer,
+) -> moq_json::snapshot::Producer<serde_json::Value> {
+    moq_json::snapshot::Producer::new(
+        track,
+        moq_json::snapshot::Config::default().with_deltas(false),
+    )
 }
 
 fn publish_lease_snapshot(
@@ -1366,6 +1404,7 @@ async fn forward_remote_topic(
     track: moq_net::track::Consumer,
     marker: Arc<tokio::sync::Mutex<RawCdrWriter>>,
 ) -> Result<(), CliError> {
+    let mut reported = false;
     'outer: loop {
         while !has_local_reader(&participant, &dds_name) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1418,9 +1457,12 @@ async fn forward_remote_topic(
                         return Ok(());
                     };
                     while let Some(frame) = group.read_frame().await.map_err(session_error)? {
-                        writer
-                            .write(frame.payload.to_vec(), None)
-                            .map_err(session_error)?;
+                        // One publisher's unsupported encoding must not silence the rest.
+                        if let Err(error) = writer.write(frame.payload.to_vec(), None)
+                            && !std::mem::replace(&mut reported, true)
+                        {
+                            eprintln!("moq-ros: dropping samples on {dds_name}: {error}");
+                        }
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
@@ -1472,18 +1514,39 @@ async fn consume_cmd_vel_track(
     trusted_path: String,
 ) {
     let mut last_timestamp = None;
+    let mut next_datagram_lookup = Instant::now();
     loop {
         if broadcast.is_closed() {
             return;
         }
-        let Ok(mut datagrams) = broadcast.datagrams("cmd_vel") else {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            continue;
+        if Instant::now() < next_datagram_lookup {
+            tokio::time::sleep(next_datagram_lookup.saturating_duration_since(Instant::now()))
+                .await;
+        }
+        let mut datagrams = match broadcast.datagrams("cmd_vel") {
+            Ok(datagrams) => datagrams,
+            Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
+                next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
+                continue;
+            }
+            Err(_) => {
+                next_datagram_lookup = Instant::now() + std::time::Duration::from_millis(20);
+                continue;
+            }
         };
+        next_datagram_lookup = Instant::now();
         loop {
             let datagram = match datagrams.recv().await {
                 Ok(Some(datagram)) => datagram,
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
+                    next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
+                    break;
+                }
+                Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)) | Err(_) => {
+                    next_datagram_lookup = Instant::now() + std::time::Duration::from_millis(20);
+                    break;
+                }
             };
             // QUIC datagrams can arrive out of order. Keep the newest timestamp
             // across a source handover so a late packet cannot move the robot
@@ -1594,7 +1657,7 @@ async fn run_up(
     route.announce().map_err(session_error)?;
     let mut catalog_clock = MonotonicTimestamp::default();
     let mut lease_clock = MonotonicTimestamp::default();
-    let mut catalog = moq_json::snapshot::Producer::new(catalog_track, Default::default());
+    let mut catalog = snapshot_producer(catalog_track);
     let subscriber = rtps
         .create_subscriber(&topic_qos())
         .map_err(session_error)?;
@@ -1629,7 +1692,7 @@ async fn run_up(
     let dispatch = Dispatch::new(marker_writer.clone());
     let mut qos_profiles = BTreeSet::<String>::new();
     let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
-    let mut lease_producer = moq_json::snapshot::Producer::new(lease_track, Default::default());
+    let mut lease_producer = snapshot_producer(lease_track);
     publish_lease_snapshot(
         &mut lease_producer,
         &mut lease_clock,
@@ -1748,9 +1811,10 @@ async fn run_up(
                 && command.kind == CommandKind::Twist
                 && let Some(writer) = cmd_writer.as_mut()
             {
-                writer
-                    .write(command.payload.clone(), None)
-                    .map_err(session_error)?;
+                // An operator picks the encoding, so a bad one must not end the bridge.
+                if let Err(error) = writer.write(command.payload.clone(), None) {
+                    eprintln!("moq-ros: dropping cmd_vel: {error}");
+                }
             }
             if result.accepted && command.kind == CommandKind::Publish {
                 let publish_result: Result<(), CliError> = (|| {
@@ -2338,6 +2402,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             }
             Ok(())
         }
+        Command::Remote(command) => cli::run(command).await,
         Command::ServiceList { url, token } => run_service_list(url, token).await,
         Command::ServiceCall {
             url,

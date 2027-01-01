@@ -100,6 +100,12 @@ impl SchemaCatalog {
         for prefix in prefixes {
             collect_files(prefix.as_ref(), 0, &mut count, &mut files)?;
         }
+        Self::from_definitions(files)
+    }
+
+    /// Hash every definition against the complete set, so a type may reference
+    /// a package that came from a different root.
+    fn from_definitions(files: BTreeMap<String, (PathBuf, String)>) -> Result<Self, SchemaError> {
         let mut catalog = Self::new();
         let definitions = files.clone();
         for (type_name, (source, definition)) in files {
@@ -130,11 +136,32 @@ impl SchemaCatalog {
         Ok(catalog)
     }
 
-    pub fn scan_prefix(&mut self, prefix: &Path) -> Result<(), SchemaError> {
-        let scanned = Self::from_prefixes([prefix])?;
-        for (name, entry) in scanned.entries {
-            self.entries.entry(name).or_insert(entry);
+    /// Layer explicit schema roots over the current entries, later roots
+    /// winning. Hashes are computed once, over the merged set: roots may depend
+    /// on each other in any order, and overriding a nested type re-hashes its
+    /// parents. The catalog is unchanged on error.
+    pub fn scan_prefixes<I, P>(&mut self, prefixes: I) -> Result<(), SchemaError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut count = 0usize;
+        for prefix in prefixes {
+            let mut files = BTreeMap::new();
+            collect_files(prefix.as_ref(), 0, &mut count, &mut files)?;
+            definitions.extend(files);
         }
+        *self = Self::from_definitions(definitions)?;
         Ok(())
     }
 
@@ -558,7 +585,12 @@ fn collect_files(
     Ok(())
 }
 
-fn references_for(
+/// Return only the transitive message definitions needed by a message root.
+///
+/// Schema discovery also sees service, action, and IDL files. Those are useful
+/// to the bridge catalog, but they must never become references for a `.msg`
+/// compiler simply because they happen to share a package name.
+pub fn references_for(
     root: &str,
     definition: &str,
     all: &BTreeMap<String, (PathBuf, String)>,
@@ -606,6 +638,9 @@ fn references_for(
                 format!("{package}/msg/{token}")
             };
             if candidate == root || wanted.contains(&candidate) {
+                continue;
+            }
+            if !candidate.contains("/msg/") {
                 continue;
             }
             if let Some((_, nested)) = all.get(&candidate) {
@@ -734,6 +769,68 @@ mod tests {
             "std_srvs/srv/SetBool",
             "bool data # e.g. for hardware enabling / disabling\n---\nbool success\nstring message\n",
         ));
+    }
+
+    #[test]
+    fn references_for_excludes_service_and_action_entries() {
+        let mut definitions = BTreeMap::new();
+        definitions.insert(
+            "example/msg/Root".into(),
+            (PathBuf::new(), "example/Child child".into()),
+        );
+        definitions.insert(
+            "example/msg/Child".into(),
+            (PathBuf::new(), "string value".into()),
+        );
+        definitions.insert(
+            "example/srv/Child".into(),
+            (PathBuf::new(), "string value\n---\nstring result".into()),
+        );
+        let refs = references_for("example/msg/Root", "example/Child child", &definitions);
+        assert!(refs.contains("example/msg/Child"));
+        assert!(!refs.contains("example/srv/Child"));
+    }
+
+    #[test]
+    fn schema_roots_resolve_each_other_in_any_order() {
+        let base = env::temp_dir().join(format!("moq-ros-schema-roots-{}", std::process::id()));
+        let status = base.join("a/my_msgs/msg");
+        let header = base.join("b/std_msgs/msg");
+        let overlay = base.join("c/std_msgs/msg");
+        for (dir, file, text) in [
+            (&status, "Status.msg", "std_msgs/Header header\n"),
+            (&header, "Header.msg", "string frame_id\n"),
+            (&overlay, "Header.msg", "string frame_id\nuint32 seq\n"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let scan = |roots: &[&str]| {
+            let mut catalog = SchemaCatalog::new();
+            let result = catalog.scan_prefixes(roots.iter().map(|root| base.join(root)));
+            (catalog, result)
+        };
+        let hash = |catalog: &SchemaCatalog| {
+            let entry = catalog.get("my_msgs/msg/Status").unwrap();
+            entry.type_hash.clone()
+        };
+
+        let (forward, result) = scan(&["a", "b"]);
+        result.unwrap();
+        let (backward, result) = scan(&["b", "a"]);
+        result.unwrap();
+        assert_eq!(hash(&forward), hash(&backward));
+
+        // Overriding only the nested type must re-hash its parent.
+        let mut overlaid = forward.clone();
+        overlaid.scan_prefixes([base.join("c")]).unwrap();
+        assert_ne!(hash(&forward), hash(&overlaid));
+
+        // A dependency missing from every root still fails, changing nothing.
+        let (missing, result) = scan(&["a"]);
+        assert!(matches!(result, Err(SchemaError::InvalidDefinition { .. })));
+        assert!(missing.is_empty());
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
