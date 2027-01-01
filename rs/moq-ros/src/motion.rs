@@ -1,0 +1,82 @@
+//! Motion control of `up`: the teleop lease, the RPC fence that follows it, and the `/cmd_vel` writer that they gate.
+use super::*;
+use moq_ros_dds::{BridgeError, CommandResult};
+
+/// How long a stopping bridge waits for the last `/cmd_vel` to be acknowledged. RustDDS repeats an unacknowledged sample
+/// every 100 ms, so this allows for a few losses. `main` adds its own `SHUTDOWN`, and Docker kills after 10 seconds.
+const ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub(super) struct Motion {
+    pub bridge: LiveCommandBridge,
+    pub gate: rpc::FenceGate,
+    pub clock: moq_mux::Clock,
+    pub robot: moq_net::Identity,
+    pub leases: moq_json::snapshot::Producer<serde_json::Value>,
+    pub lease_clock: MonotonicTimestamp,
+    pub writer: Option<graph::Writer>,
+    /// A zero Twist could not be written, which ends the bridge. The lease is gone by then, so only this asks for another.
+    pub unsent_stop: bool,
+}
+
+impl Motion {
+    pub fn apply(&mut self, command: &CommandMessage) -> Result<CommandResult, BridgeError> {
+        self.transition(|bridge, now| bridge.apply(command, now))
+    }
+
+    /// Revoke a lease whose operator went silent.
+    pub fn tick(&mut self) -> CommandResult {
+        self.transition(LiveCommandBridge::tick)
+    }
+
+    fn transition<T>(&mut self, apply: impl FnOnce(&mut LiveCommandBridge, u64) -> T) -> T {
+        self.gate.transition(|| {
+            let result = apply(&mut self.bridge, bridge_millis(&self.clock));
+            let lease = rpc_lease_snapshot(self.bridge.lease(), self.robot.as_str());
+            (result, lease)
+        })
+    }
+
+    /// Publish the current lease to remote operators.
+    pub fn publish(&mut self) -> Result<(), CliError> {
+        publish_lease_snapshot(
+            &mut self.leases,
+            &mut self.lease_clock,
+            self.bridge.lease(),
+            self.robot.as_str(),
+        )
+    }
+
+    /// Write one zero Twist.
+    pub fn stop(&mut self) -> Result<(), CliError> {
+        if let Some(writer) = &self.writer {
+            self.unsent_stop = true;
+            writer.write(moq_ros_dds::zero_twist_payload())?;
+            self.unsent_stop = false;
+        }
+        Ok(())
+    }
+
+    /// Leave the robot stopped, whatever ended the bridge. Nothing here fails, so the caller can report why it ended.
+    pub async fn shutdown(&mut self) {
+        let result = self.transition(LiveCommandBridge::shutdown);
+        if result.accepted {
+            // The relay may already be gone.
+            let _ = self.publish();
+        }
+        if (result.emitted_zero_twist || self.unsent_stop)
+            && let Err(error) = self.stop()
+        {
+            eprintln!("moq-ros: could not stop /cmd_vel: {error}");
+        }
+        // This also covers a stop that was written just before the bridge ended.
+        if let Some(writer) = &self.writer
+            && !writer.wait_for_ack(ACK_TIMEOUT).await
+        {
+            eprintln!("moq-ros: a /cmd_vel reader did not acknowledge the last command");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "motion_test.rs"]
+mod test;

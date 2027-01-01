@@ -15,6 +15,8 @@ moq-ros topic pub /cmd_vel geometry_msgs/msg/Twist '{"linear":{"x":0.2,"y":0,"z"
 
 Publishing to `/cmd_vel` requires `--lease`. The flag claims motion control, renews it while publishing and releases it on exit, and it may preempt a lower-ranked operator. Without it the command exits with status 2 before connecting. Other topics publish without a lease unless `--lease` is passed.
 
+If an operator holds the lease when `moq-ros up` stops, by a signal or an error, the bridge revokes the lease, cancels running actions and writes one zero Twist. It then waits up to 500 ms for reliable `/cmd_vel` readers to acknowledge that Twist. It cannot do this after `SIGKILL`, a crash or a power loss, so a robot base still needs its own `/cmd_vel` watchdog.
+
 ## Foxglove Studio and Lichtblick
 
 Run `moq-ros foxglove "$MOQ_URL"` on the computer running Studio or Lichtblick. Open a Foxglove WebSocket connection to `ws://127.0.0.1:8765`. No ROS install or extension is needed. Both `foxglove.sdk.v1` and `foxglove.websocket.v1` use the robot's ROS 2 schemas and encapsulated CDR. The bridge follows graph changes and pulls data only while a panel subscribes. On a slow link, a panel skips samples more than one second behind live, except on transient-local topics. A topic or service whose type the bridge cannot describe is skipped with a warning. For an image topic such as `/front`, select `/front/compressed_video` for native H.264, H.265 or AV1. Direct cameras appear under `/cam/`. Pointed at a `moq-ros replay` URL, the bridge plays the recording instead: each connection has its own playhead, which starts with its first panel, so reconnect to watch again. If a camera name conflicts with a native topic, the video uses a numbered suffix such as `/moq_video_1`.

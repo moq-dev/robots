@@ -376,3 +376,33 @@ fn a_stale_session_cannot_release_or_renew_a_reclaimed_lease() {
     assert!(apply(command(CommandKind::Heartbeat, None), 5).accepted);
     assert!(apply(command(CommandKind::Release, Some(new.lease_epoch)), 6).accepted);
 }
+
+#[test]
+fn shutdown_revokes_an_active_lease_once() {
+    let mut bridge = LiveCommandBridge::new(BridgeConfig::default());
+    let idle = bridge.lease();
+    let result = bridge.shutdown(1);
+    assert!(!result.accepted && !result.emitted_zero_twist);
+    assert_eq!(result.state, idle);
+    assert_eq!(bridge.lease(), idle);
+
+    let path = "robot/.ros/cmd/rank-3/operator";
+    let claim = CommandMessage::from_relay_path(path, CommandKind::Claim, []).unwrap();
+    let held = bridge.apply(&claim, 10).unwrap().state;
+    assert_ne!(held.owner, 0);
+    // Even a clock that went backward must not keep the robot moving.
+    let result = bridge.shutdown(5);
+    assert!(result.accepted && result.emitted_zero_twist);
+    assert!(result.state.estop);
+    assert_eq!(result.state.owner, 0);
+    assert!(result.state.lease_epoch > held.lease_epoch);
+    assert_eq!(bridge.lease(), result.state);
+    let twist = CommandMessage::from_relay_path(path, CommandKind::Twist, zero_twist_payload())
+        .unwrap()
+        .with_expected_epoch(held.lease_epoch);
+    assert!(bridge.apply(&twist, 11).is_err());
+
+    let again = bridge.shutdown(12);
+    assert!(!again.accepted && !again.emitted_zero_twist);
+    assert_eq!(again.state, result.state);
+}

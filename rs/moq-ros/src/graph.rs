@@ -430,6 +430,17 @@ impl Writer {
             Self::Zenoh(_) => None,
         }
     }
+    /// Wait until every matched reliable reader has acknowledged everything written so far, and return whether they did
+    /// in time. It returns at once when there is no such reader, and for Zenoh, which has no acknowledgements.
+    pub async fn wait_for_ack(&self, timeout: std::time::Duration) -> bool {
+        match self {
+            Self::Dds(w) => matches!(
+                tokio::time::timeout(timeout, w.async_wait_for_acknowledgments()).await,
+                Ok(Ok(true))
+            ),
+            Self::Zenoh(_) => true,
+        }
+    }
     pub async fn matched(&self) {
         if let Self::Dds(w) = self {
             let mut status = w.as_async_status_stream();

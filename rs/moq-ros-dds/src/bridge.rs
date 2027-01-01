@@ -235,6 +235,21 @@ impl LiveCommandBridge {
         }
     }
 
+    /// Revoke the lease, if any, because the bridge is stopping. The caller
+    /// still has to write the zero Twist that the result asks for.
+    pub fn shutdown(&mut self, now: u64) -> CommandResult {
+        let result = proven::disconnect(self.lease, self.lease.owner, now);
+        if result.state_changed {
+            self.lease = result.state;
+        }
+        CommandResult {
+            accepted: result.accepted,
+            event: result.event,
+            emitted_zero_twist: result.emit_zero_twist,
+            state: self.lease.into(),
+        }
+    }
+
     fn operator_id(&mut self, operator: &str) -> u64 {
         if let Some(value) = self.operator_ids.get(operator) {
             return *value;
