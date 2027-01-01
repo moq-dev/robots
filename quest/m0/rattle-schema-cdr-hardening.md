@@ -4,7 +4,7 @@
 
 Fix verified correctness and contract bugs in `rattle/ros_schema` and `rattle/ros_cdr`—missing `"required"` arrays in generated JSON Schema, fragile `split_idl_struct` matching (including multi-struct `.idl` files), 5× duplicated reference parsing, and `ByteInput::Base64` pre-check order—while pruning the 11 zero-caller/redundant `ros_schema` exports (including the unused `descriptor::encode_text` unsorted path).
 
-Non-goals: changing RIHS01 hash outputs for valid messages, adding full OMG IDL preprocessor/module support, adding per-frame sorting overhead to `descriptor::decode`, or touching `rattle/sha256` (tracked in `/quest/m0/external-sha256-crate.md`).
+Non-goals: changing RIHS01 hash outputs for valid messages, adding full OMG IDL preprocessor/module support, adding per-frame sorting overhead to `descriptor::decode`, or touching `rattle/sha256` (tracked in `/quest/m3/external-sha256-crate.md`).
 
 ## Plan
 
@@ -33,4 +33,4 @@ Implementation guidance:
 
 ## Related
 
-- [Replace vendored rattle/sha256 with external.sha256](/quest/m0/external-sha256-crate.md) - touches `ros_schema` and `ros_cdr` MIR manifests
+- [Replace vendored rattle/sha256 with external.sha256](/quest/m3/external-sha256-crate.md) - touches `ros_schema` and `ros_cdr` MIR manifests

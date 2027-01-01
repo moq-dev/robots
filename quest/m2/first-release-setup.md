@@ -8,9 +8,9 @@ Non-goals: redesigning `.github/workflows/release.yml`, changing the strict `X.Y
 
 ## Plan
 
-Decided 2027-01-01 (maintainer `/quest-import` triage of `#62`):
+Decided 2027-01-01 (maintainer `/quest-import` triage of `#62`, updated in maintainer `/quest-plan` vision audit):
 
-- **Track the one-time registry bootstrap and post-tag verification as an `[XS]` quest in `m2` gated on `/quest/m2/release-packaging.md` and `Maintainer (action):` steps.** Keeps post-tag verification (signed-out multi-arch GHCR execution and browser `esm.sh` WASM loading, plus any packaging/export fix if `esm.sh` surfaces a snag) tracked in the quest tree rather than drifting in an unscheduled issue (rejected: keeping `#62` as a GitHub-only checklist issue without quest-tree tracking for post-tag verification).
+- **Track the one-time registry bootstrap and post-tag verification as an `[XS]` quest in `m2`, gated on pre-`v0.1.0` breaking wire/packaging/reliability fixes and `Maintainer (action):` steps.** ✅ Keeps post-tag verification (signed-out multi-arch GHCR execution and browser `esm.sh` WASM loading, plus any packaging/export fix if `esm.sh` surfaces a snag) tracked in the quest tree while ensuring `v0.1.0` does not cut before breaking lease-fencing (`#69`), `.ros/cmd` publish removal, `operator_key` FNV-1a fix, `@moq/ros-cockpit` tarball fix, action-feedback (`#73`), and join-restart (`#74`) fixes land (rejected: keeping `#62` as a GitHub-only checklist issue; leaving `first-release-setup` ungated ahead of breaking wire and safety fixes).
 
 Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First release" workflow and `.github/workflows/release.yml` introduced by PR `#59`):
 
@@ -31,6 +31,7 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
 ## Required
 
 - [Consolidate operator_key and MRPC into ros_bridge, prune demand.rt, and wire prefix_matches + snapshot bounds](/quest/m0/rattle-bridge-boundary.md) - fixes `operator_key`'s truncated FNV-1a constant on `ros/lease` before `v0.1.0`
+- [Fence teleop lease releases by per-claim grant ID](/quest/m1/fenced-lease-release.md) - breaking `ros-command.v1` and Rattle lease ABI change that should ship in `v0.1.0` rather than immediately after
 - [Delete legacy .ros/cmd CommandKind::Publish and enforce .ros/pub + Foxglove write guards](/quest/m1/remove-legacy-cmd-publish.md) - removes legacy `publish` from `ros-command.v1.schema.json` before `v0.1.0`
 - [Fix @moq/ros bulk blobs, int8[], bounds/leaks, @moq/ros-cockpit tarball bloat & UX bugs, and release polish](/quest/m2/js-sdk-and-cockpit-fixes.md) - fixes `@moq/ros` `Int8Array` decoding, removes `dist/page/` from `@moq/ros-cockpit`'s npm tarball, and fixes `release.yml`/`nix/image.nix` before publishing immutable `0.1.0`
 
@@ -38,7 +39,7 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
 
 - Maintainer (action): as an `@moq` scope owner, run `nix develop --command release/npm.sh .tmp/release` and manually `npm publish --access public` on `@moq/ros` and then `@moq/ros-cockpit`, ensuring the version on `main` (`Cargo.toml`, `js/ros/package.json`, `js/cockpit/package.json`, plus lockfiles) is a higher strict-semver `X.Y.Z` than the bootstrapped npm version before tagging (verify: `npm view @moq/ros version` and `npm view @moq/ros-cockpit version` both return the bootstrapped version, and `release/version.sh` on `main` prints a newer `X.Y.Z`)
 - Maintainer (action): before pushing the first `v*` tag, add npm trusted publishers (`moq-dev/robots`, workflow `release.yml`, environment `npm`, publish allowed) to both `@moq/ros` and `@moq/ros-cockpit`, restrict the GitHub `npm` environment to `v*` tags, and add a GitHub ruleset restricting `v*` tag creation (verify: `gh api repos/moq-dev/robots/environments/npm/deployment-branch-policies` lists `v*`, `gh api repos/moq-dev/robots/rulesets` shows the `v*` tag ruleset, and both npm packages list `moq-dev/robots` / `release.yml` / `npm` under Trusted Publishers)
-- Maintainer (action): push the first `v*` tag from `main` so `.github/workflows/release.yml` completes and, once the OCI image is pushed, change `ghcr.io/moq-dev/robots` package visibility to public (verify: the `v*` `Release` workflow run succeeded, `npm view @moq/ros version` and `npm view @moq/ros-cockpit version` match the tag, and an unauthenticated `docker manifest inspect ghcr.io/moq-dev/robots:latest` succeeds)
+- Maintainer (action): once `/quest/m3/action-feedback-demuxer.md` (PR `#73`) and `/quest/m3/join-publisher-restart.md` (PR `#74`) have also merged to `main`, push the first `v*` tag from `main` so `.github/workflows/release.yml` completes and, once the OCI image is pushed, change `ghcr.io/moq-dev/robots` package visibility to public (verify: `test ! -e quest/m3/action-feedback-demuxer.md && test ! -e quest/m3/join-publisher-restart.md`, the `v*` `Release` workflow run succeeded, `npm view @moq/ros version` and `npm view @moq/ros-cockpit version` match the tag, and an unauthenticated `docker manifest inspect ghcr.io/moq-dev/robots:latest` succeeds)
 
 ## Closes
 

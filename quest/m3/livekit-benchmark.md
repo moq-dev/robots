@@ -1,36 +1,38 @@
-# [M] Re-run transport benchmark post-#56 and add browser fan-out + Jetson numbers
+# [M] Re-run x86_64 transport benchmark post-#56 and add browser fan-out
 
 ## Goal
 
-Replace the stale, contended pre-`#56` numbers in [`bench/RESULTS.md`](/bench/RESULTS.md) with a clean, serialized (`--jobs 1`, `n >= 3`) measurement run after PR `#56`'s topic-expiry fix, harden `bench/analyze.py`, and finish the two missing benchmark dimensions: headless browser viewers in `fanout`, and real Jetson Orin NX hardware-encode measurements.
+Replace the stale, contended pre-`#56` numbers in [`bench/RESULTS.md`](/bench/RESULTS.md) with a clean, serialized (`--jobs 1`, `n >= 3`) x86_64 measurement run after PR `#56`'s topic-expiry fix, harden `bench/analyze.py` and `bench/run.py`, and add headless browser viewers to the `fanout` scenario—decoupled from `aarch64` Jetson hardware so Linux x86_64 hosts can run it immediately.
 
-Non-goals: building a continuous CI benchmark runner or benchmarking non-ROS transports.
+Non-goals: Jetson Orin NX hardware-encode sampling (split into `/quest/m3/jetson-hardware-benchmark.md`), building a continuous CI benchmark runner, or benchmarking non-ROS transports.
 
 ## Plan
 
-Decided 2027-01-01 with the maintainer (`/quest-plan` audit):
+Decided 2027-01-01 with the maintainer (`/quest-plan` audit and vision audit):
 
-- **Re-run `bench/RESULTS.md` post-`#56` serialized at `n >= 3`, fix `bench/analyze.py` edge cases, and keep Jetson scripts out of tree until tested on real Orin NX hardware.** ✅ The published `RESULTS.md` numbers (`896ad43b30c7`) dropped 100% of `/pointcloud` and 100% of `/imu` at 4× BDP—handing `moq-ros` video >1 Mbit/s of extra headroom—and ran 3 cells concurrently at `n = 1` on a busy host, contradicting `bench/README.md:14` (rejected: leaving stale numbers linked from `README.md`; keeping broken untested `bench/jetson.sh` + `bench/tegrastats.py` in-tree).
+- **Split x86_64 re-run + browser fan-out away from `aarch64` Jetson Orin NX measurements.** ✅ Removes the `aarch64` host lock that prevented x86_64 Linux hosts from replacing the invalidated pre-`#56` `bench/RESULTS.md` (which dropped 100% of `/pointcloud` and 100% of `/imu` at 4× BDP and ran 3 cells concurrently at `n = 1` on a busy host) while keeping Jetson hardware measurements tracked separately (rejected: keeping x86_64 and Jetson bundled in one `aarch64`-gated quest).
 
 Implementation guidance:
 
-1. **Fix `bench/analyze.py` and `bench/run.py` bugs:**
-   - Guard empty `in_window` in `bench/analyze.py:113-114` so cells with no link samples inside `[start, end]` return `None` instead of raising `IndexError`/`ValueError`.
-   - Fix `recovery_ms` (`bench/analyze.py:70`) so trailing silence is not credited via a synthetic `(end_ns, 0.0)` point and require a realistic interactive frame-rate floor rather than allowing a 2.5 fps trickle to qualify as recovered.
-   - Support cgroup v1 fallback or handle non-path `CgroupPath` in `bench/run.py:293` (`cpu_seconds`), and add pure-Python unit tests in `bench/test_bench.py` for `bench/node.py`'s `stamp_sequence`/`read_sequence` and the new `analyze.py` edge cases.
-2. **Re-run all four x86_64 scenarios cleanly (`bench/RESULTS.md`):**
-   - Run `idle`, `teleop-bufferbloat`, `fanout`, and `latched-video` serialized (`--jobs 1`, `n >= 3`) on a quiet Linux host against post-`#56` `moq-ros`, reporting median + spread (min/max or IQR across runs) and removing the staleness notice at its top.
-   - Disclose the H.264-passthrough vs LiveKit-JPEG-transcode asymmetry directly in `bench/RESULTS.md`'s `Latched state and H.264 offload` table (not only in `bench/README.md:48`), and note the `/cmd_vel` DDS-hop asymmetry of `bench_operator.rs` (or replace `bench_operator.rs` once `join`/`topic pub` can drive `/cmd_vel` over local DDS).
-3. **Browser viewers (`fanout`):**
-   - Add headless browser viewers to `fanout` at 1, 5, and 20 viewers inside the cloud namespace, reporting join-to-first-decoded-frame separately from ROS viewers. Read the frame number from pixels as `bench/node.py` does. Use `@moq/ros` for `moq-ros` and the LiveKit browser SDK for ROS Portal; record Zenoh as unsupported rather than substituting another gateway.
-4. **Jetson Orin NX hardware numbers:**
-   - Re-introduce a tested `just bench-jetson` + `tegrastats` recorder (properly stopping `tegrastats` and tolerating truncated final JSONL lines before summarizing, unlike the removed PR `#44` scripts), run on a real Jetson Orin NX verifying NVENC utilization via `tegrastats`, and add idle, transcode, and H.264 passthrough numbers to `bench/RESULTS.md`.
+1. **Fix `bench/analyze.py` and `bench/run.py` edge cases:**
+   - Guard empty `in_window` in `analyze` (`bench/analyze.py`) so cells with no link samples inside `[start, end]` return `None` instead of raising `IndexError`/`ValueError`.
+   - Fix `recovery_ms` in `bench/analyze.py` so trailing silence is not credited via a synthetic `(end_ns, 0.0)` point and require an interactive frame-rate floor rather than letting a 2.5 fps trickle qualify as recovered.
+   - Handle cgroup v1 fallback / non-path `CgroupPath` in `Cell.cpu_seconds` (`bench/run.py`), and add pure-Python unit tests in `bench/test_bench.py` for `bench/node.py`'s `stamp_sequence`/`read_sequence` and the `analyze.py` edge cases.
+2. **Add headless browser viewers (`fanout`):**
+   - Add headless browser viewers to `fanout` at 1, 5, and 20 viewers inside the cloud namespace, reporting join-to-first-decoded-frame separately from ROS viewers.
+   - Read the frame number from the decoded pixels, as `bench/node.py` does. Use `@moq/ros` for `moq-ros` and the LiveKit browser SDK for ROS Portal; record Zenoh as unsupported rather than substituting another gateway.
+3. **Re-run all four x86_64 scenarios cleanly (`bench/RESULTS.md`):**
+   - Run `idle-fleet`, `teleop-bufferbloat`, `fanout` (ROS + browser viewers), and `latched-video` serialized (`--jobs 1`, `n >= 3`) on a quiet Linux host against post-`#56` `moq-ros`, reporting median + spread (min/max or IQR across runs) and removing the staleness notice at the top of `bench/RESULTS.md`.
+   - Disclose the H.264-passthrough vs LiveKit-JPEG-transcode asymmetry directly in `bench/RESULTS.md`'s `Latched state and H.264 offload` table (not only in `bench/README.md`), and note the `/cmd_vel` DDS-hop asymmetry of `bench_operator.rs` (or replace it once `/quest/m3/join-bidirectional-publish.md` lands).
 
 ## Related
 
+- [Jetson Orin NX hardware-encode numbers for the transport benchmark](/quest/m3/jetson-hardware-benchmark.md) - runs the `aarch64` Jetson Orin NX hardware measurements into the same `bench/RESULTS.md`
+- [Make moq-ros up event-driven for commands, announcements, and local graph samples](/quest/m1/event-driven-up-loop.md) - removes the 20 ms poll sleep behind the +10 ms `/cmd_vel` latency and 1.2% idle CPU overhead
+- [Bridge local-to-remote topic publications and leased /cmd_vel in moq-ros join](/quest/m3/join-bidirectional-publish.md) - lets `moq-ros` cross the same local DDS hop as LiveKit and Zenoh instead of `examples/bench_operator.rs`
 - [RFC 10069 multipath bonding across Wi-Fi, 5G, and Starlink](/quest/m3/multipath-bonding.md) - adds a link-cutover scenario to the same harness
 
 ## Hosts
 
 - linux - needs network namespaces, `tc`, and rootless Podman
-- aarch64 - the hardware numbers need a Jetson Orin NX
+- x86_64 - reproduces and replaces the x86_64 reference numbers in `bench/RESULTS.md`
