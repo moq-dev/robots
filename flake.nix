@@ -31,6 +31,34 @@
         let
           snekTool = snek.packages.${system}.snek;
           llvm = snek.devShells.${system}.llvm;
+          # The released relay that the live tests run against.
+          relayTarget =
+            {
+              x86_64-linux = {
+                triple = "x86_64-unknown-linux-gnu";
+                sha256 = "469488d3eb38123565f27c93f1fbdfa33c0db43892fd1d030daf4430633387de";
+              };
+              aarch64-linux = {
+                triple = "aarch64-unknown-linux-gnu";
+                sha256 = "47a36af4264b48926f5aa9fdb32ace33c4b20b660dfed3e82194ce2cda3dbc55";
+              };
+              aarch64-darwin = {
+                triple = "aarch64-apple-darwin";
+                sha256 = "1fc5ed8e9c28374dbb399149855912189e89893d5a0b25036f8e69dfc52a6bf9";
+              };
+            }
+            .${system};
+          relay = pkgs.stdenvNoCC.mkDerivation rec {
+            pname = "moq-relay";
+            version = "0.22.6";
+            src = pkgs.fetchurl {
+              url = "https://github.com/moq-dev/moq/releases/download/moq-relay-v${version}/moq-relay-v${version}-${relayTarget.triple}.tar.gz";
+              inherit (relayTarget) sha256;
+            };
+            nativeBuildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.autoPatchelfHook;
+            buildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.stdenv.cc.cc.lib;
+            installPhase = "install -Dm755 bin/moq-relay $out/bin/moq-relay";
+          };
         in
         {
           devShells.check = pkgs.mkShell {
@@ -46,6 +74,7 @@
             inherit (llvm) MIR2LLVM_CLANG;
             packages = [
               snekTool
+              relay
               pkgs.binaryen
               pkgs.nodejs_24
               pkgs.pkg-config

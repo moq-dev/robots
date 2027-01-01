@@ -38,6 +38,58 @@ fn framing_rejects_every_truncation_and_oversize_length() {
     assert_eq!(RpcFrame::decode(&bytes), Err(RpcError::TooLarge));
 }
 
+/// `js/ros/test/mrpc.test.ts` holds the browser client to the same frames.
+#[test]
+fn golden_frames_decode_and_encode_exactly() {
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/ros_rpc/mrpc.json")).unwrap();
+    let bytes = |value: &serde_json::Value| {
+        let text = value.as_str().unwrap();
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let valid = golden["valid"].as_array().unwrap();
+    assert!(!valid.is_empty());
+    for case in valid {
+        let name = &case["name"];
+        let input = bytes(&case["hex"]);
+        let frame = RpcFrame::decode(&input).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(format!("{:?}", frame.kind), case["kind"], "{name}");
+        assert_eq!(frame.type_hash, case["type_hash"], "{name}");
+        assert_eq!(
+            frame.fence.expected_broadcast_identity, case["identity"],
+            "{name}"
+        );
+        assert_eq!(
+            frame.fence.expected_lease_epoch.to_string(),
+            case["epoch"],
+            "{name}"
+        );
+        assert_eq!(frame.payload, bytes(&case["payload"]), "{name}");
+        let status = frame.status.as_ref().map_or(serde_json::Value::Null, |s| {
+            serde_json::json!({
+                "code": s.code,
+                "message": s.message,
+                "lease_epoch": s.lease.as_ref().map(|lease| lease.lease_epoch.to_string()),
+                "owner": s.lease.as_ref().map(|lease| lease.owner.to_string()),
+            })
+        });
+        assert_eq!(status, case["status"], "{name}");
+        assert_eq!(frame.encode().unwrap(), input, "{name}");
+    }
+    let invalid = golden["invalid"].as_array().unwrap();
+    assert!(!invalid.is_empty());
+    for case in invalid {
+        assert!(
+            RpcFrame::decode(&bytes(&case["hex"])).is_err(),
+            "{}",
+            case["name"]
+        );
+    }
+}
+
 // Two independent clients connected over loopback TCP/qmux to a shared relay
 // origin. Their outgoing origins cannot resolve their own incoming paths.
 struct Peer {

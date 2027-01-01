@@ -162,7 +162,12 @@ platforms = ["linux/x86_64", "linux/aarch64"]
 paths = [".gitattributes", "snek.toml", "rattle/**"]
 run = "just prove"
 
+[setup.install]
+inputs = ["package.json", "bun.lock", "js/*/package.json"]
+run = "bun install --frozen-lockfile"
+
 [tests.smoke]
+after = ["install"]
 tier = "gate"
 tags = ["test"]
 paths = [
@@ -172,14 +177,37 @@ paths = [
   "package.json",
   "bun.lock",
   "tsconfig.json",
-  "js/**",
+  "js/smoke/**",
 ]
 run = '''
 just test-crate ros_smoke
-bun install --frozen-lockfile
-bun run check
-bun test js
+tsc -p js/smoke
+bun test js/smoke
 '''
+
+# Holds the SDK to the Rust codecs, and drives a real relay, bridge, and ROS 2 node with it.
+[tests.js_ros]
+after = ["install"]
+dev_shell = "default"
+tier = "gate"
+tags = ["test"]
+paths = [
+  "js/ros/**",
+  "schemas/**",
+  "tests/fixtures/**",
+  "tests/ros_cdr.rs",
+  "rattle/**",
+  "snek.toml",
+  "rs/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "package.json",
+  "bun.lock",
+  "tsconfig.json",
+  "flake.nix",
+  "flake.lock",
+]
+run = "just test-js-ros"
 
 [tests.ros_bridge]
 tier = "gate"
@@ -196,6 +224,7 @@ paths = [
   "rs/**",
   "schemas/**",
   "tests/fixtures/ros_catalog/**",
+  "tests/fixtures/ros_rpc/**",
   "snek.toml",
   "rattle/*/snek.toml",
   "rattle/*/mir/**",

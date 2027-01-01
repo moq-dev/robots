@@ -20,10 +20,6 @@ Non-goals: replacing RViz/Foxglove's full 3D plugin ecosystem (handled by `/ques
 - **Verification:**
   - Headless-Chromium + local `moq-relay` + `moq-ros up` smoke test verifying: zero topic subscriptions while idle/unclicked, camera canvas frame paint, topic click → decoded JSON render, Service call + Action feedback/cancel, teleop `cmd_vel` delivery + E-stop on disconnect, and embed lifecycle cleanup.
 
-## Required
-
-- [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - provides catalog, CDR decoding, teleop leases, and Service/Action APIs
-
 ## Related
 
 - [Static binary, OCI image, and npm release pipeline](/quest/m2/release-packaging.md) - publishes `@moq/ros-cockpit` alongside `@moq/ros` and `moq-ros`

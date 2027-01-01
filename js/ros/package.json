@@ -1,0 +1,38 @@
+{
+	"name": "@moq/ros",
+	"version": "0.1.0",
+	"description": "Discover, subscribe to, and drive ROS 2 robots over Media over QUIC from browsers, Node, Bun, and Deno.",
+	"license": "(MIT OR Apache-2.0)",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/moq-dev/robots.git",
+		"directory": "js/ros"
+	},
+	"type": "module",
+	"sideEffects": false,
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"imports": {
+		"#core": "./dist/core/index.mjs"
+	},
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"core": "bun scripts/core.ts",
+		"build": "bun run core && tsc -p tsconfig.build.json",
+		"prepack": "bun run build"
+	},
+	"dependencies": {
+		"@moq/clock": "^0.22.1",
+		"@moq/net": "^0.22.3",
+		"@moq/signals": "^0.22.1"
+	},
+	"devDependencies": {
+		"fast-check": "^4.3.0"
+	}
+}

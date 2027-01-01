@@ -1,0 +1,332 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import { Time, type Track } from "@moq/net";
+import { Core } from "../src/core.js";
+import { Robot, type Sample } from "../src/index.js";
+import { MessageType, TWIST } from "../src/message.js";
+import { SnapshotDiff } from "../src/topic.js";
+import { catalogOf, connection, FakeRobot } from "./fake.js";
+
+const core = await Core.load();
+const twist = new MessageType(core, TWIST);
+const frame = (x: number) => twist.encode({ linear: { x, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } });
+const catalog = (qos_profile: string, type_hash = TWIST.type_hash) =>
+	catalogOf({
+		types: [TWIST],
+		topics: [{ name: "/odom", type_name: TWIST.type_name, type_hash, qos_profile }],
+		clock: { unix_origin_us: 1_000_000 },
+	});
+
+let clock: Manual;
+let installed: Installed;
+let cleanup: (() => unknown)[];
+
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+	cleanup = [];
+});
+
+afterEach(async () => {
+	for (const run of cleanup.reverse()) await clock.drive(Promise.resolve(run()));
+	installed.close();
+});
+
+async function setup(qos = "reliable") {
+	const { origin, table } = connection();
+	const fake = new FakeRobot(core, table, { catalog: catalog(qos) });
+	const robot = await Robot.connect({ connection: { origin } });
+	cleanup.push(
+		() => fake.stop(),
+		() => robot.close(),
+	);
+	const settle = () => clock.advance(Duration.millis(1));
+	await settle();
+	return { origin, table, fake, robot, settle };
+}
+
+const x = (sample: unknown) =>
+	((sample as Sample | undefined)?.value as { linear: { x: number } } | undefined)?.linear.x;
+
+/** Collect what an iteration yields until it ends, without awaiting it. */
+function collect(samples: AsyncIterable<Sample>) {
+	const seen: Sample[] = [];
+	const done = (async () => {
+		for await (const sample of samples) seen.push(sample);
+	})();
+	done.catch(() => {});
+	return { seen, done };
+}
+
+const write = (track: Track.Producer, at: number, ...values: number[]) => {
+	const [first, ...rest] = values.map((value, index) => ({
+		timestamp: Time.Timestamp.fromMicros(at + index),
+		payload: frame(value),
+	}));
+	const group = track.appendGroup(first);
+	for (const frame of rest) group.writeFrame(frame);
+	group.finish();
+};
+
+test("samples carry the robot's stamp, and the raw frame only when asked for", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	const plain = collect(robot.subscribe("/odom"));
+	const raw = collect(robot.subscribe("/odom", { rawBytes: true }));
+	await settle();
+	write(track, 5_000_000, 1);
+	write(track, 5_000_100, 2);
+	await settle();
+	expect(plain.seen.map(x)).toEqual([1, 2]);
+	expect(plain.seen.map((sample) => sample.stamp)).toEqual([5_000_000n, 5_000_100n]);
+	expect(plain.seen[0]).not.toHaveProperty("raw");
+	expect(raw.seen[1].raw).toEqual(frame(2));
+});
+
+test("a topic can appear later, and follows the robot through a restart", async () => {
+	const { table, fake, robot, settle } = await setup();
+	fake.publishCatalog(catalogOf());
+	await settle();
+	const subscription = robot.subscribe("/odom");
+	const { seen } = collect(subscription);
+	expect(subscription.latest.peek()).toBeUndefined();
+	await settle();
+	const track = fake.topic(core, "/odom");
+	fake.publishCatalog(catalog("reliable"));
+	await settle();
+	write(track, 9_000_000, 1);
+	await settle();
+	expect(seen.map(x)).toEqual([1]);
+	fake.stop();
+	await settle();
+	expect(robot.online.peek()).toBe(false);
+	expect(robot.catalog.peek()).toBeUndefined();
+
+	// The new process counts its clock from zero again, so older stamps are new samples.
+	const next = new FakeRobot(core, table, { identity: "robot-2", catalog: catalog("reliable") });
+	cleanup.push(() => next.stop());
+	write(next.topic(core, "/odom"), 1_000, 2);
+	await clock.advance(Duration.secs(2));
+	expect(seen.map(x)).toEqual([1, 2]);
+	expect(x(subscription.latest.peek())).toBe(2);
+});
+
+test("a track lost under a robot that stays is read again without repeating a sample", async () => {
+	const { fake, robot, settle } = await setup();
+	const subscription = robot.subscribe("/odom");
+	const { seen } = collect(subscription);
+	const track = fake.topic(core, "/odom");
+	await settle();
+	write(track, 1_000, 1);
+	await settle();
+	track.close();
+	await settle();
+	expect(subscription.error.peek()).toBeInstanceOf(Error);
+	const again = fake.topic(core, "/odom");
+	write(again, 1_000, 1);
+	await clock.advance(Duration.secs(2));
+	write(again, 2_000, 2);
+	await settle();
+	expect(seen.map(x)).toEqual([1, 2]);
+	expect(subscription.error.peek()).toBeUndefined();
+});
+
+test("a reader that skips nothing also gets what an outage held back", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	const all = collect(robot.subscribe("/odom"));
+	const newest = collect(robot.subscribe("/odom", { maxDelay: 0 }));
+	await settle();
+	write(track, 1_000, 1);
+	await settle();
+	track.close();
+	await settle();
+	const again = fake.topic(core, "/odom");
+	for (let value = 1; value <= 4; value++) write(again, value * 1_000, value);
+	await clock.advance(Duration.secs(2));
+	expect(all.seen.map(x)).toEqual([1, 2, 3, 4]);
+	expect(newest.seen.map(x)).toEqual([1, 4]);
+});
+
+test("maxDelay zero skips to the newest sample, and by default none is skipped", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	const all = robot.subscribe("/odom")[Symbol.asyncIterator]();
+	const newest = robot.subscribe("/odom", { maxDelay: 0 })[Symbol.asyncIterator]();
+	const first = Promise.all([all.next(), newest.next()]);
+	await settle();
+	write(track, 1_000_000, 0);
+	expect((await clock.drive(first)).map((result) => x(result.value))).toEqual([0, 0]);
+	// Neither reader takes these as they come.
+	for (let index = 1; index <= 5; index++) {
+		write(track, 1_000_000 + index * 100_000, index);
+		await settle();
+	}
+	const rest: unknown[] = [];
+	for (let index = 0; index < 5; index++) rest.push(x((await clock.drive(all.next())).value));
+	expect(rest).toEqual([1, 2, 3, 4, 5]);
+	expect(x((await clock.drive(newest.next())).value)).toBe(5);
+	expect(() => robot.subscribe("/odom", { maxDelay: -1 })).toThrow(RangeError);
+	expect(() => robot.subscribe("/odom", { maxDelay: Number.NaN })).toThrow(RangeError);
+});
+
+test("fromTime starts at the sample that was current then", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	for (let index = 0; index < 5; index++) write(track, index * 1_000_000, index);
+	await settle();
+	const late = collect(robot.subscribe("/odom"));
+	const back = collect(robot.subscribe("/odom", { fromTime: 2_000_000n }));
+	// The catalog's clock starts one second after the epoch.
+	const wall = collect(robot.subscribe("/odom", { fromTime: new Date(4_000) }));
+	await settle();
+	expect(late.seen.map(x)).toEqual([4]);
+	expect(back.seen.map(x)).toEqual([2, 3, 4]);
+	expect(wall.seen.map(x)).toEqual([3, 4]);
+	expect(() => robot.subscribe("/odom", { fromTime: -1n })).toThrow(RangeError);
+	expect(() => robot.subscribe("/odom", { fromTime: new Date(Number.NaN) })).toThrow(RangeError);
+});
+
+test("a malformed frame throws, and a catalog that lies about a type never decodes", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	const broken = collect(robot.subscribe("/odom"));
+	await settle();
+	track.writeFrame({ timestamp: Time.Timestamp.fromMicros(1), payload: Uint8Array.of(0, 1, 0, 0, 9) });
+	const error = await clock.drive(broken.done.catch((error) => error));
+	expect(String(error)).toContain("InvalidFrame");
+
+	fake.publishCatalog(catalog("reliable", `RIHS01_${"0".repeat(64)}`));
+	await settle();
+	const lying = collect(robot.subscribe("/odom"));
+	expect(String(await clock.drive(lying.done.catch((error) => error)))).toContain("MessageTypeError");
+});
+
+test("a malformed snapshot is an error that clears, and never a stale value", async () => {
+	const { fake, robot, settle } = await setup();
+	expect(robot.catalog.peek()).toBeDefined();
+	fake.publishCatalog(new Uint8Array(2 * 1024 * 1024));
+	await settle();
+	expect(robot.catalog.peek()).toBeUndefined();
+	expect(String(robot.error.peek())).toContain("above");
+	fake.publishCatalog(new TextEncoder().encode("{}"));
+	await settle();
+	expect(robot.error.peek()?.name).toBe("CatalogError");
+	expect(robot.online.peek()).toBe(true);
+	fake.publishCatalog(catalog("reliable"));
+	await settle();
+	expect(robot.catalog.peek()?.topics).toHaveLength(1);
+	expect(robot.error.peek()).toBeUndefined();
+	fake.publishLease(new TextEncoder().encode("{}"));
+	await settle();
+	expect(robot.lease.peek()).toBeUndefined();
+	expect(robot.error.peek()?.name).toBe("LeaseError");
+	expect(robot.catalog.peek()).toBeDefined();
+});
+
+test("close ends every iteration, and the robot closes its subscriptions", async () => {
+	const { fake, robot, settle } = await setup();
+	fake.topic(core, "/odom");
+	const [first, second] = [robot.subscribe("/odom"), robot.subscribe("/other")];
+	const ends = [collect(first).done, collect(first).done, collect(second).done];
+	await settle();
+	first.close();
+	first.close();
+	await clock.drive(Promise.all(ends.slice(0, 2)));
+	await clock.drive(robot.close());
+	await clock.drive(ends[2]);
+	expect(() => robot.subscribe("/odom")).toThrow("closed");
+});
+
+test("close ends an iteration in the middle of a group", async () => {
+	const { fake, robot, settle } = await setup("reliable_transient_local");
+	const track = fake.topic(core, "/odom");
+	write(track, 1_000, 1, 2, 3);
+	const subscription = robot.subscribe("/odom");
+	const seen: unknown[] = [];
+	const done = (async () => {
+		for await (const sample of subscription) {
+			seen.push(x(sample));
+			subscription.close();
+		}
+	})();
+	await clock.drive(done);
+	expect(seen).toEqual([1]);
+
+	// A group that stalls after its first frame.
+	track.appendGroup({ timestamp: Time.Timestamp.fromMicros(2_000), payload: frame(4) });
+	const stalled = robot.subscribe("/odom");
+	const reading = collect(stalled);
+	await settle();
+	expect(reading.seen.map(x)).toEqual([4]);
+	stalled.close();
+	await clock.drive(reading.done);
+});
+
+test("a restart is noticed while the old process's catalog is stalled", async () => {
+	const { table, fake, robot, settle } = await setup();
+	fake.stallCatalog();
+	await settle();
+	const next = new FakeRobot(core, table, { identity: "robot-2", catalog: catalog("best_effort") });
+	cleanup.push(() => next.stop());
+	await clock.advance(Duration.secs(2));
+	expect(robot.catalog.peek()?.topics[0].qos_profile).toBe("best_effort");
+	expect(robot.lease.peek()?.broadcast_identity).toBe("robot-2");
+});
+
+test("a transient_local topic gives each retained sample once", async () => {
+	const { fake, robot, settle } = await setup("reliable_transient_local");
+	const track = fake.topic(core, "/odom");
+	write(track, 1_000, 1, 2);
+	await settle();
+	const { seen } = collect(robot.subscribe("/odom"));
+	await settle();
+	write(track, 2_000, 1, 2, 3);
+	await settle();
+	// A publisher said 3 again.
+	write(track, 3_000, 1, 2, 3);
+	await settle();
+	expect(seen.map(x)).toEqual([1, 2, 3, 3]);
+});
+
+test("samples that differ in one or two bits are told apart", () => {
+	const base = new Uint8Array(67).map((_, index) => index * 37);
+	const flipped = (...bits: number[]) => {
+		const payload = base.slice();
+		for (const bit of bits) payload[bit >> 3] ^= 1 << (bit & 7);
+		return payload;
+	};
+	const payloads = [base];
+	for (let bit = 0; bit < base.length * 8; bit++) payloads.push(flipped(bit));
+	// The top bits of two words, such as the signs of two floats, are what a weak hash cancels out.
+	for (let first = 31; first < 512; first += 32) {
+		for (let second = first + 32; second < 512; second += 32) payloads.push(flipped(first, second));
+	}
+	// Each is new to an empty snapshot only if no payload before it had the same key.
+	const previous = new SnapshotDiff();
+	for (const payload of payloads) expect(previous.push({ stamp: 0n, payload })).toBe(true);
+	previous.finish();
+	for (const payload of payloads) expect(previous.push({ stamp: 0n, payload })).toBe(false);
+	// Two payloads under one key would have counted as two of the first, and let it repeat.
+	for (const payload of payloads) expect(previous.push({ stamp: 0n, payload })).toBe(true);
+});
+
+test("retained samples are told apart by content and count", () => {
+	const diff = new SnapshotDiff();
+	const push = (...values: number[]) =>
+		values.filter((value, index) => diff.push({ stamp: BigInt(index), payload: Uint8Array.of(value) }));
+	expect(push(1, 1, 2)).toEqual([1, 1, 2]);
+	expect(diff.finish()).toBeUndefined();
+	expect(push(1, 2, 2)).toEqual([2]);
+	expect(diff.finish()).toBeUndefined();
+	expect(push(2, 2)).toEqual([]);
+	expect(diff.finish()?.payload).toEqual(Uint8Array.of(2));
+	// What a cut group did not reach is still known.
+	expect(push(2)).toEqual([]);
+	expect(diff.abandon()).toBeUndefined();
+	expect(push(2, 2, 3)).toEqual([3]);
+	expect(() => {
+		for (let index = 0; index < 5000; index++) diff.push({ stamp: 0n, payload: Uint8Array.of(1) });
+	}).toThrow(RangeError);
+});

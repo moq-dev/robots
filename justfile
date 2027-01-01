@@ -64,6 +64,36 @@ test-crate crate:
     snek js --out "$out/wasm32" "$crate"
     node "tests/$crate.mjs"
 
+# The `@moq/ros` SDK against the Rust codecs, and against a live relay, bridge, and ROS 2 node. Every intermediate goes
+# to its own directory, so this can run beside the other suites.
+test-js-ros:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$(mktemp -d)
+    trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$out"' EXIT
+    # Every call of the Rust codec tests, for the WASM build to repeat.
+    parity() {
+        snek fetch ros_cdr
+        snek rs emit ros_cdr --out "$out/generated"
+        rustc --edition=2024 --crate-type=lib --crate-name ros_cdr "$out/generated/lib.rs" --out-dir "$out"
+        rustc --edition=2024 --test tests/ros_cdr.rs --extern "ros_cdr=$out/libros_cdr.rlib" -o "$out/ros_cdr"
+        "$out/ros_cdr" --quiet
+    }
+    parity &
+    parity=$!
+    cargo build --locked -p moq-ros -p moq-ros-dds --bin moq-ros --example ros_peer &
+    cargo=$!
+    bun run --cwd js/ros build
+    tsc -p js/ros
+    wait "$parity"
+    wait "$cargo"
+    target=$(cargo metadata --locked --no-deps --format-version 1 | bun -e 'console.log((await Bun.stdin.json()).target_directory)')
+    RIG_RELAY=$(command -v moq-relay) \
+        RIG_BRIDGE="$target/debug/moq-ros" \
+        RIG_PEER="$target/debug/examples/ros_peer" \
+        ROS_CDR_PARITY="$out/parity.tsv" \
+        bun test js/ros
+
 [positional-arguments]
 ci *args:
     quest check

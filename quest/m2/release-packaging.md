@@ -20,5 +20,4 @@ Non-goals: per-ROS-distro `.deb` / `rosdistro` bloom packages (unnecessary by de
 
 ## Required
 
-- [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - first npm package published by this pipeline
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - second npm package published by this pipeline
