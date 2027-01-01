@@ -38,5 +38,4 @@ Implementation guidance:
 
 ## Related
 
-- [Fence teleop lease releases by per-claim grant ID](/quest/m1/fenced-lease-release.md) - also modifies `rattle/ros_bridge` and regenerates its MIR
 - [Delete dead moq-ros-dds mocks, split lib.rs, extract moq-ros-client, and feature-gate operator tools](/quest/m1/split-moq-ros-and-delete-mocks.md) - touches `rs/moq-ros/src/lib.rs` and `rs/moq-ros-dds/src/bridge.rs`

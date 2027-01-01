@@ -12,6 +12,7 @@ const api = await ros_bridge();
 
 type KernelLease = {
 	lease_epoch: bigint;
+	grant_id: bigint;
 	owner: bigint;
 	owner_rank: number;
 	verified_owner_rank: number;
@@ -25,6 +26,7 @@ type KernelLease = {
 export interface Command {
 	kind: string;
 	expected_lease_epoch?: bigint | null;
+	grant_id?: bigint | null;
 }
 
 /** `rattle/ros_bridge/src/lease.rt` with plain values, as `LiveCommandBridge` drives it. */
@@ -36,6 +38,7 @@ export class Kernel {
 	constructor(ttl: bigint) {
 		this.state = {
 			lease_epoch: 0n,
+			grant_id: 0n,
 			owner: 0n,
 			owner_rank: 0,
 			verified_owner_rank: 0,
@@ -51,26 +54,29 @@ export class Kernel {
 	apply(command: Command, operator: string, rank: number, now: bigint): boolean {
 		const { ros_bridge: bridge, types } = api;
 		const owner = operatorKey(operator);
-		// As in the Rust reducers, these apply only to the grant they name, if any.
-		const fenced = command.kind === "heartbeat" || command.kind === "release";
-		const expected = command.expected_lease_epoch;
-		if (fenced && typeof expected === "bigint" && expected !== this.state.lease_epoch) return false;
-		const epoch = () =>
-			typeof command.expected_lease_epoch === "bigint"
-				? types.Option_u64.make("Some", { _0: command.expected_lease_epoch })
-				: types.Option_u64.make("None", {});
+		const option = (value?: bigint | null) =>
+			typeof value === "bigint" ? types.Option_u64.make("Some", { _0: value }) : types.Option_u64.make("None", {});
 		return this.#step((lease) => {
 			switch (command.kind) {
+				case "takeover":
 				case "claim":
-					return bridge.claim(lease, owner, rank, rank, epoch(), now);
+					return bridge.claim(
+						lease,
+						owner,
+						rank,
+						rank,
+						option(command.expected_lease_epoch),
+						option(command.grant_id),
+						now,
+					);
 				case "heartbeat":
-					return bridge.heartbeat(lease, owner, now);
+					return bridge.heartbeat(lease, owner, option(command.expected_lease_epoch), option(command.grant_id), now);
 				case "release":
-					return bridge.release(lease, owner, now);
+					return bridge.release(lease, owner, option(command.expected_lease_epoch), option(command.grant_id), now);
 				case "estop":
 					return bridge.estop(lease, owner, rank, now);
 				case "clear_estop":
-					return bridge.clear_estop(lease, owner, rank, epoch(), now);
+					return bridge.clear_estop(lease, owner, rank, option(command.expected_lease_epoch), now);
 				default:
 					throw new Error(`unexpected command ${command.kind}`);
 			}
@@ -82,14 +88,14 @@ export class Kernel {
 	}
 
 	/** Whether the robot would act on a motion command. */
-	admits(operator: string, epoch: bigint, now: bigint): boolean {
+	admits(operator: string, rank: number, epoch: bigint, now: bigint): boolean {
 		return api.arena(() =>
-			api.ros_bridge.admit_cmd_at(api.ros_bridge.Lease.make(this.state), operatorKey(operator), epoch, now),
+			api.ros_bridge.admit_cmd_at(api.ros_bridge.Lease.make(this.state), operatorKey(operator), rank, epoch, now),
 		);
 	}
 
 	snapshot(identity: string): Lease {
-		const { owner_rank, verified_owner_rank: _, last_heartbeat: __, ...lease } = this.state;
+		const { owner_rank, verified_owner_rank: _, last_heartbeat: __, grant_id: ___, ...lease } = this.state;
 		return { ...lease, rank: owner_rank, broadcast_identity: identity };
 	}
 
@@ -235,7 +241,9 @@ export class FakeRobot {
 						const command = JSON.parse(
 							new TextDecoder().decode(frame.payload),
 							(key, value, context?: { source: string }) =>
-								key === "expected_lease_epoch" && value !== null ? BigInt(context?.source ?? value) : value,
+								(key === "expected_lease_epoch" || key === "grant_id") && value !== null
+									? BigInt(context?.source ?? value)
+									: value,
 						);
 						this.commands.push({ ...command, operator, rank });
 						if (this.kernel.apply(command, operator, rank, this.#now())) this.publishLease();
@@ -245,7 +253,7 @@ export class FakeRobot {
 					for (let sample = await motion.recv(); sample; sample = await motion.recv()) {
 						const { payload } = sample;
 						const epoch = new DataView(payload.buffer, payload.byteOffset).getBigUint64(0, true);
-						const admitted = this.kernel.admits(operator, epoch, this.#now());
+						const admitted = this.kernel.admits(operator, rank, epoch, this.#now());
 						this.motion.push({ operator, epoch, cdr: payload.slice(8), admitted });
 					}
 				});

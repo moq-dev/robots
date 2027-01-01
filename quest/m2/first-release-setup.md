@@ -31,7 +31,6 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
 ## Required
 
 - [Consolidate operator_key and MRPC into ros_bridge, prune demand.rt, and wire prefix_matches + snapshot bounds](/quest/m0/rattle-bridge-boundary.md) - fixes `operator_key`'s truncated FNV-1a constant on `ros/lease` before `v0.1.0`
-- [Fence teleop lease releases by per-claim grant ID](/quest/m1/fenced-lease-release.md) - breaking `ros-command.v1` and Rattle lease ABI change that should ship in `v0.1.0` rather than immediately after
 - [Delete legacy .ros/cmd CommandKind::Publish and enforce .ros/pub + Foxglove write guards](/quest/m1/remove-legacy-cmd-publish.md) - removes legacy `publish` from `ros-command.v1.schema.json` before `v0.1.0`
 - [Fix @moq/ros bulk blobs, int8[], bounds/leaks, @moq/ros-cockpit tarball bloat & UX bugs, and release polish](/quest/m2/js-sdk-and-cockpit-fixes.md) - fixes `@moq/ros` `Int8Array` decoding, removes `dist/page/` from `@moq/ros-cockpit`'s npm tarball, and fixes `release.yml`/`nix/image.nix` before publishing immutable `0.1.0`
 

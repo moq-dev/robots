@@ -18,6 +18,7 @@ Path builders use bounded, single-pass percent encoding and fallible `String` al
 | Removing a writer is monotonically non-increasing in writer, frame, and byte counts. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM snapshot tests. |
 | Lease epoch, rank ceiling, verified-rank dead-man fencing, optional epoch fences, E-stop clear gate, timeout fencing, and zero-twist ownership-loss signals are deterministic. Callers retain the returned state whenever `state_changed` is true, including rejected timeout claims. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM transition tests. |
 | Dead-man and latched E-stop admission gates reject unsafe commands. | **Proven** by MIR postconditions and **tested** by randomized Rust/WASM transition sequences. |
+| A heartbeat or release with the wrong epoch or grant leaves the state unchanged and emits no stop, even past expiry. Omitted grant IDs match only legacy claims. Motion requires the owning rank. | **Proven** by MIR postconditions and **tested** in Rust and WASM. |
 | Transition helpers preserve lease target fields and accepted claims clamp rank to the verified ceiling. | **Proven** by MIR postconditions. |
 | Path parsing and all public state transitions remain bounded and panic-free, and a path of the longest length fits a 128 KiB stack. | **Proven** by MIR termination and panic-freedom checks. Stack use is **tested** in unoptimized generated Rust. |
 | Topic escaping and path construction are bounded and fail closed on invalid input or OOM. | **Proven** with fallible allocation allowances and **tested** by generated Rust/WASM parity tests. |
@@ -28,6 +29,6 @@ Path builders use bounded, single-pass percent encoding and fallible `String` al
 | `escape_topic` returns at most 4096 bytes, and `unescape_topic` at most the length of its input. | **Proven** by MIR postconditions. |
 | An empty allowlist prefix matches no topic. | **Proven** by a MIR postcondition and **tested** by Rust/WASM parity. |
 | Every lease transition keeps `last_heartbeat` monotonic. A regressed clock is refused by claims, heartbeats, timeouts, E-stop clears and command admission. | **Proven** by MIR postconditions and **tested** by randomized clocks and Rust/WASM parity. |
-| A disconnect or release by the owner, and an E-stop by any operator, is accepted and emits a zero twist at any clock, clamped to the last heartbeat, unless the 64-bit epoch is exhausted. | **Proven** by MIR postconditions and **tested** by randomized clocks and Rust/WASM parity. |
+| A disconnect by the owner, an owner release matching the grant and optional epoch, or an E-stop by any operator, is accepted and emits a zero twist at any clock, clamped to the last heartbeat, unless the 64-bit epoch is exhausted. | **Proven** by MIR postconditions and **tested** by randomized clocks and Rust/WASM parity. |
 | Snapshot updates conserve frames and bytes exactly. A replacement is rejected without a live writer, above the writer cap, or when it would underflow. | **Proven** by MIR postconditions and **tested** by Rust/WASM parity. |
 <!-- /proven -->

@@ -1,0 +1,8 @@
+{"kind":"claim","grant_id":0}
+{"kind":"heartbeat","grant_id":-1}
+{"kind":"release","grant_id":0.5}
+{"kind":"claim","grant_id":"1"}
+{"kind":"claim","grant_id":18446744073709551616}
+{"kind":"claim","grant_id":true}
+{"kind":"release","grant_id":1,"rank":5}
+{"kind":"release","target_topic":"/foo"}

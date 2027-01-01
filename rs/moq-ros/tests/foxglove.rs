@@ -600,8 +600,8 @@ async fn contract() {
         let mut group = groups.next_group().await.unwrap().unwrap();
         let frame = group.read_frame().await.unwrap().unwrap();
         let retained: Value = serde_json::from_slice(&frame.payload).unwrap();
-        assert_eq!(retained["kind"], "claim");
-        assert_eq!(retained["expected_lease_epoch"], u64::MAX);
+        assert_eq!(retained["kind"], "heartbeat");
+        assert_eq!(retained["expected_lease_epoch"], 0);
         assert_eq!(
             retained["expected_broadcast_identity"],
             lease.broadcast_identity

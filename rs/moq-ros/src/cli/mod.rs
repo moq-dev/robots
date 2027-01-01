@@ -1355,6 +1355,7 @@ async fn run_pub(
     let mut lease_ttl_ms = 2_000u64;
     let mut lease_estop = false;
     let mut expected_owner = 0u64;
+    let mut expected_rank = 0u8;
     let mut lease_initial_owner = 0u64;
     let mut lease_initial_rank = 0u8;
     let mut interrupted = false;
@@ -1456,14 +1457,18 @@ async fn run_pub(
             interrupted = true;
         }
     }
-    let mut send = |kind: &str, epoch: u64| -> Result<(), CliError> {
+    let grant_id = lease.then(crate::grant_id).transpose()?;
+    let mut send = |kind: &str, epoch: Option<u64>| -> Result<(), CliError> {
         if kind == "publish"
             && let Some(datagrams) = cmd_vel.as_mut()
         {
-            let frame = CmdVelFrame::new(epoch, cdr.clone())
-                .map_err(|error| CliError::Session(error.to_string()))?
-                .encode()
-                .map_err(|error| CliError::Session(error.to_string()))?;
+            let frame = CmdVelFrame::new(
+                epoch.ok_or_else(|| session_error("missing velocity epoch"))?,
+                cdr.clone(),
+            )
+            .map_err(|error| CliError::Session(error.to_string()))?
+            .encode()
+            .map_err(|error| CliError::Session(error.to_string()))?;
             datagrams
                 .write(moq_net::datagram::Datagram::new(clock.next()?, frame))
                 .map_err(session_error)?;
@@ -1472,7 +1477,7 @@ async fn run_pub(
         let payload = if kind == "publish" {
             serde_json::json!({"kind": kind, "topic": topic, "type": type_name, "type_hash": target_hash, "payload": cdr})
         } else {
-            serde_json::json!({"kind": kind, "expected_lease_epoch": epoch})
+            serde_json::json!({"kind": kind, "expected_lease_epoch": epoch, "grant_id": grant_id})
         };
         let bytes = serde_json::to_vec(&payload).map_err(session_error)?;
         track
@@ -1497,14 +1502,8 @@ async fn run_pub(
                 [],
             )
             .map_err(|error| CliError::Session(error.to_string()))?;
-            expected_owner = {
-                let mut hash = 1469598103934665603u64;
-                for byte in command.operator.bytes() {
-                    hash ^= u64::from(byte);
-                    hash = hash.wrapping_mul(1099511628211);
-                }
-                hash.max(1)
-            };
+            expected_owner = moq_ros_dds::operator_key(&command.operator);
+            expected_rank = command.rank;
             if lease_initial_owner != 0
                 && lease_initial_owner != expected_owner
                 && lease_initial_rank >= command.rank
@@ -1513,7 +1512,7 @@ async fn run_pub(
                     "another operator already holds the lease".into(),
                 ));
             }
-            send("claim", lease_epoch)?;
+            send("claim", Some(lease_epoch))?;
             claim_sent = true;
             let old_epoch = lease_epoch;
             let reader = lease_reader
@@ -1529,7 +1528,6 @@ async fn run_pub(
                         .get("lease_epoch")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    let owner = snapshot.get("owner").and_then(|v| v.as_u64());
                     let estop = snapshot
                         .get("estop")
                         .and_then(|v| v.as_bool())
@@ -1539,7 +1537,12 @@ async fn run_pub(
                             "robot is e-stopped and rejected the lease claim".into(),
                         ));
                     }
-                    if next_epoch > old_epoch && owner == Some(expected_owner) {
+                    if next_epoch > old_epoch {
+                        if old_epoch.checked_add(1) != Some(next_epoch)
+                            || !lease_matches(&snapshot, expected_owner, expected_rank, next_epoch)
+                        {
+                            return Err(session_error("another session won the lease"));
+                        }
                         lease_epoch = next_epoch;
                         return Ok(true);
                     }
@@ -1554,7 +1557,7 @@ async fn run_pub(
             }
             lease_owned = true;
         }
-        send("publish", lease_epoch)?;
+        send("publish", Some(lease_epoch))?;
         if !once && let Some(rate) = rate {
             let mut publish_tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
             publish_tick.tick().await;
@@ -1562,8 +1565,8 @@ async fn run_pub(
                 tokio::time::interval(Duration::from_millis((lease_ttl_ms / 3).max(1)));
             loop {
                 tokio::select! {
-                    _ = publish_tick.tick() => send("publish", lease_epoch)?,
-                    _ = heartbeat_tick.tick(), if lease => send("heartbeat", lease_epoch)?,
+                    _ = publish_tick.tick() => send("publish", Some(lease_epoch))?,
+                    _ = heartbeat_tick.tick(), if lease => send("heartbeat", Some(lease_epoch))?,
                     _ = &mut signal => { interrupted = true; break; }
                     snapshot = async {
                         if let Some(reader) = lease_reader.as_mut() {
@@ -1576,8 +1579,7 @@ async fn run_pub(
                         if snapshot.get("estop").and_then(|v| v.as_bool()).unwrap_or(false) {
                             return Err(CliError::Session("lease was lost because the robot is e-stopped".into()));
                         }
-                        if snapshot.get("owner").and_then(|v| v.as_u64()) != Some(expected_owner)
-                            || snapshot.get("lease_epoch").and_then(|v| v.as_u64()) != Some(lease_epoch)
+                        if !lease_matches(&snapshot, expected_owner, expected_rank, lease_epoch)
                         {
                             return Err(CliError::Session("lease was lost to another operator".into()));
                         }
@@ -1596,15 +1598,9 @@ async fn run_pub(
         Ok(())
     }
     .await;
-    if claim_sent {
-        // A claim still in flight is granted the epoch after the one it names.
-        let granted = if lease_owned {
-            lease_epoch
-        } else {
-            lease_epoch.saturating_add(1)
-        };
-        let _ = send("release", granted);
-    }
+    let released = claim_sent
+        .then(|| send("release", lease_owned.then_some(lease_epoch)))
+        .transpose();
     // The robot reads both tracks for as long as they are open, so either one
     // left unfinished keeps the session busy until the drain times out.
     let finished = track.finish().map_err(session_error);
@@ -1617,6 +1613,7 @@ async fn run_pub(
         .map_err(session_error);
     // Why publishing stopped matters more than how the session closed.
     run_result?;
+    released?;
     let _ = finished?;
     drained?;
     if json {
@@ -1628,12 +1625,29 @@ async fn run_pub(
     Ok(())
 }
 
+fn lease_matches(snapshot: &serde_json::Value, owner: u64, rank: u8, epoch: u64) -> bool {
+    snapshot["owner"].as_u64() == Some(owner)
+        && snapshot["rank"].as_u64() == Some(u64::from(rank))
+        && snapshot["lease_epoch"].as_u64() == Some(epoch)
+        && snapshot["estop"] == false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The owner id the robot derives for operator `alice`.
     const ALICE: u64 = 12291101616808316325;
+
+    #[test]
+    fn claim_and_active_echo_require_the_command_rank() {
+        let mut snapshot =
+            serde_json::json!({"lease_epoch":3,"owner":ALICE,"rank":7,"estop":false});
+        assert!(lease_matches(&snapshot, ALICE, 7, 3));
+        assert!(!lease_matches(&snapshot, ALICE, 3, 3));
+        snapshot["rank"] = serde_json::Value::Null;
+        assert!(!lease_matches(&snapshot, ALICE, 0, 3));
+    }
 
     fn test_catalog() -> (CatalogDocument, String, Vec<u8>) {
         let definition = CatalogDefinition {
@@ -1887,6 +1901,7 @@ mod tests {
                 .ordered();
             let mut got_datagram = false;
             let mut got_release = false;
+            let mut grant = None;
             // Like the real robot, read both tracks until the CLI ends them.
             let mut lease_open = true;
             let mut datagrams_open = true;
@@ -1901,6 +1916,8 @@ mod tests {
                         let value: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
                         if value["kind"] == "claim" {
                             assert_eq!(value["expected_lease_epoch"], 2);
+                            grant = value["grant_id"].as_u64();
+                            assert!(grant.unwrap() > 0);
                             command_lease
                                 .update(
                                     &serde_json::json!({"lease_epoch":3,"owner":ALICE,"rank":0,"estop":false,"ttl_ms":2000}),
@@ -1909,6 +1926,8 @@ mod tests {
                                 .unwrap();
                         }
                         if value["kind"] == "release" {
+                            assert_eq!(value["grant_id"].as_u64(), grant);
+                            assert_eq!(value["expected_lease_epoch"], 3);
                             got_release = true;
                         }
                     }

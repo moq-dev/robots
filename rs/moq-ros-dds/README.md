@@ -14,9 +14,18 @@ contains two dedicated tracks. `lease` is a reliable, ordered stream with priori
 127. It carries the bounded JSON objects defined by
 [`schemas/ros-command.v1.schema.json`](../../schemas/ros-command.v1.schema.json),
 which are limited to `claim`, `heartbeat`, `release`, `takeover`, `estop`,
-`clear_estop`, and non-motion `publish`. A `heartbeat` or `release` that carries
-`expected_lease_epoch` applies only to that grant. A `twist` JSON object is invalid on this
-track and cannot bypass the motion gate.
+`clear_estop`, and non-motion `publish`. Each claim or takeover can supply a
+fresh non-zero 64-bit `grant_id`. Its heartbeats and release must repeat that ID.
+Only a legacy claim without an ID accepts either command without one. A supplied
+`expected_lease_epoch` must also match. Before the echo, release by ID alone.
+The nonce stays off lease snapshots and velocity datagrams. Two publishers
+sharing the exact same operator and rank cannot distinguish their motion on
+that path. A `twist` JSON object is invalid on this track and cannot bypass
+the motion gate.
+
+**Upgrade `moq-ros up` on the robot before deploying grant-aware clients.**
+Older robots ignore `grant_id`. A release sent before the claim echo can then
+end another session of the same operator.
 
 `cmd_vel` is a separate priority-120 newest-first datagram track with `max_age = 0`.
 Its complete frame is exactly the following bytes, with no JSON envelope or length
@@ -30,7 +39,7 @@ offset 8..N   raw CDR geometry_msgs/msg/Twist payload, including its 4-byte CDR
 
 Frames are bounded to 64 KiB of CDR, rejected when shorter than 8 bytes, when the
 CDR body is empty, when E-stop is latched, or when
-`ros_bridge::lease::admit_cmd_at` rejects the epoch, operator, or dead-man window.
+`ros_bridge::lease::admit_cmd_at` rejects the epoch, operator, path rank, or dead-man window.
 The newest frame replaces older pending velocity frames, so loss never makes a
 stale velocity wait behind reliable lease history. Lease transitions still emit a
 zero-Twist CDR sample on ownership loss.
@@ -39,7 +48,7 @@ zero-Twist CDR sample on ownership loss.
 | Invariant | MIR proves | Tests cover |
 | --- | --- | --- |
 | Demand and source-bridge fences | `ros_bridge` reducer supplies the loop predicate | lazy upload, attach/detach, and mirrored-source filtering |
-| Lease rank and epoch fencing | `ros_bridge` reducer | rank escalation, E-Stop clear, timeout/release zero twist |
+| Lease rank, grant and epoch fencing | `ros_bridge` reducer | rank escalation, E-Stop clear, timeout/release zero twist |
 | RIHS01 schema hashing | `ros_schema` hash functions | local definitions and catalog registration |
 | RTPS/CDR boundary | Rust envelope checks | bounded encode/decode and truncation behavior |
 <!-- /proven -->

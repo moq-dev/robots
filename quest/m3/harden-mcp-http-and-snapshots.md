@@ -36,4 +36,3 @@ Implementation guidance:
 ## Related
 
 - [Delete dead moq-ros-dds mocks, split lib.rs, extract moq-ros-client, and feature-gate operator tools](/quest/m1/split-moq-ros-and-delete-mocks.md) - caches compiled schemas/validators used by `mcp/tools.rs` and `mcp/fence.rs` and fixes passthrough `"video"` rollover
-- [Fence teleop lease releases by per-claim grant ID](/quest/m1/fenced-lease-release.md) - updates `mcp/fence.rs` release fencing

@@ -138,6 +138,7 @@ paths = [
   "rs/**",
   "schemas/**",
   "tests/fixtures/ros_catalog/**",
+  "tests/fixtures/ros_command/**",
   "tests/fixtures/ros_rpc/**",
   "snek.toml",
   "rattle/*/snek.toml",

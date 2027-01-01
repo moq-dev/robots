@@ -99,23 +99,6 @@ pub struct CommandResult {
     pub state: LeaseSnapshot,
 }
 
-fn rejected(state: Lease) -> LeaseResult {
-    LeaseResult {
-        state,
-        event: LeaseEvent::Rejected,
-        emit_zero_twist: false,
-        accepted: false,
-        state_changed: false,
-    }
-}
-
-/// Whether a heartbeat or release names a grant other than the current one, as
-/// when another session of the same operator has reclaimed control. Commands
-/// without an epoch stay unfenced.
-fn stale(lease: &Lease, expected: Option<u64>) -> bool {
-    expected.is_some_and(|epoch| epoch != lease.lease_epoch)
-}
-
 /// Lease and command admission state for the live RTPS edge.
 ///
 /// DDS publication is deliberately kept outside this reducer.  The caller owns
@@ -160,15 +143,23 @@ impl LiveCommandBridge {
                 verified_rank,
                 command.rank,
                 command.expected_lease_epoch,
+                command.grant_id,
                 now,
             ),
-            CommandKind::Heartbeat | CommandKind::Release
-                if stale(&self.lease, command.expected_lease_epoch) =>
-            {
-                rejected(self.lease)
-            }
-            CommandKind::Heartbeat => proven::heartbeat(self.lease, operator, now),
-            CommandKind::Release => proven::release(self.lease, operator, now),
+            CommandKind::Heartbeat => proven::heartbeat(
+                self.lease,
+                operator,
+                command.expected_lease_epoch,
+                command.grant_id,
+                now,
+            ),
+            CommandKind::Release => proven::release(
+                self.lease,
+                operator,
+                command.expected_lease_epoch,
+                command.grant_id,
+                now,
+            ),
             CommandKind::Estop => proven::estop(self.lease, operator, verified_rank, now),
             CommandKind::ClearEstop => proven::clear_estop(
                 self.lease,
@@ -187,7 +178,7 @@ impl LiveCommandBridge {
                 let expected_epoch = command
                     .expected_lease_epoch
                     .ok_or(BridgeError::InvalidCommand)?;
-                if !proven::admit_cmd_at(self.lease, operator, expected_epoch, now) {
+                if !proven::admit_cmd_at(self.lease, operator, command.rank, expected_epoch, now) {
                     return Err(BridgeError::Unauthorized);
                 }
                 LeaseResult {
@@ -709,15 +700,23 @@ impl CommandBridge {
                 verified_rank,
                 command.rank,
                 command.expected_lease_epoch,
+                command.grant_id,
                 now,
             ),
-            CommandKind::Heartbeat | CommandKind::Release
-                if stale(&self.lease, command.expected_lease_epoch) =>
-            {
-                rejected(self.lease)
-            }
-            CommandKind::Heartbeat => proven::heartbeat(self.lease, operator, now),
-            CommandKind::Release => proven::release(self.lease, operator, now),
+            CommandKind::Heartbeat => proven::heartbeat(
+                self.lease,
+                operator,
+                command.expected_lease_epoch,
+                command.grant_id,
+                now,
+            ),
+            CommandKind::Release => proven::release(
+                self.lease,
+                operator,
+                command.expected_lease_epoch,
+                command.grant_id,
+                now,
+            ),
             CommandKind::Estop => proven::estop(self.lease, operator, verified_rank, now),
             CommandKind::ClearEstop => proven::clear_estop(
                 self.lease,
@@ -736,7 +735,7 @@ impl CommandBridge {
                 let expected_epoch = command
                     .expected_lease_epoch
                     .ok_or(BridgeError::InvalidCommand)?;
-                if !proven::admit_cmd_at(self.lease, operator, expected_epoch, now) {
+                if !proven::admit_cmd_at(self.lease, operator, command.rank, expected_epoch, now) {
                     return Err(BridgeError::Unauthorized);
                 }
                 if let Some(writer) = self.cmd_writer.as_mut() {

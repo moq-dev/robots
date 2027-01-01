@@ -29,7 +29,7 @@ fn bridge_binding_advances_demand() {
 
 #[test]
 fn bridge_binding_claims_empty_lease() {
-    let result = ros_bridge::claim(ros_bridge::empty_lease(100), 7, 5, 5, None, 10);
+    let result = ros_bridge::claim(ros_bridge::empty_lease(100), 7, 5, 5, None, None, 10);
     assert!(result.accepted);
     assert_eq!(result.state.owner, 7);
     assert_eq!(result.event, ros_bridge::LeaseEvent::Claim);
@@ -76,9 +76,9 @@ fn bridge_binding_forces_transport() {
 
 #[test]
 fn bridge_binding_stops_on_a_regressed_clock() {
-    let held = ros_bridge::claim(ros_bridge::empty_lease(100), 7, 5, 5, None, 10).state;
-    assert!(!ros_bridge::heartbeat(held, 7, 9).accepted);
-    assert!(!ros_bridge::admit_cmd_at(held, 7, held.lease_epoch, 9));
+    let held = ros_bridge::claim(ros_bridge::empty_lease(100), 7, 5, 5, None, None, 10).state;
+    assert!(!ros_bridge::heartbeat(held, 7, None, None, 9).accepted);
+    assert!(!ros_bridge::admit_cmd_at(held, 7, 5, held.lease_epoch, 9));
     let stopped = ros_bridge::disconnect(held, 7, 9);
     assert!(stopped.accepted && stopped.emit_zero_twist && stopped.state.estop);
     assert_eq!(stopped.state.last_heartbeat, 10);

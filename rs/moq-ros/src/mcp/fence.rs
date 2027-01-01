@@ -199,11 +199,20 @@ impl Commands {
         }
         Ok(())
     }
-    fn control(&self, kind: &str, identity: &str, epoch: u64) -> Result<()> {
+    fn control(
+        &self,
+        kind: &str,
+        identity: &str,
+        epoch: Option<u64>,
+        grant_id: Option<u64>,
+    ) -> Result<()> {
         let mut w = self.writer.lock().unwrap();
         let mut command = json!({"kind":kind,"expected_broadcast_identity":identity});
-        if kind != "estop" {
-            command["expected_lease_epoch"] = json!(epoch)
+        if let Some(epoch) = epoch {
+            command["expected_lease_epoch"] = json!(epoch);
+        }
+        if let Some(grant_id) = grant_id {
+            command["grant_id"] = json!(grant_id);
         }
         let time = w.clock.next()?;
         Ok(w.track.write_frame(moq_net::frame::Frame::new(
@@ -222,20 +231,22 @@ impl Commands {
 }
 
 // Armed before the first await after sending a claim, even when its echo
-// never arrives. The robot checks both the epoch and owner on release.
+// never arrives. Only send velocity once the robot confirms the rank and epoch.
 struct Motion<'a> {
     commands: &'a Commands,
     identity: &'a str,
-    epoch: u64,
+    grant_id: u64,
+    epoch: Option<u64>,
     armed: bool,
 }
 impl Motion<'_> {
     fn stop(&mut self) -> Result<()> {
-        let zero = self
-            .commands
-            .twist(self.epoch, &moq_ros_dds::zero_twist_payload());
+        let zero = self.epoch.map_or(Ok(()), |epoch| {
+            self.commands
+                .twist(epoch, &moq_ros_dds::zero_twist_payload())
+        });
         self.commands
-            .control("release", self.identity, self.epoch)?;
+            .control("release", self.identity, self.epoch, Some(self.grant_id))?;
         self.armed = false;
         zero
     }
@@ -370,20 +381,24 @@ pub(super) async fn control(
             "invalid duration for robot TTL"
         );
         robot.check(&before, args, false)?;
-        commands.control("claim", identity, before.lease_epoch)?;
+        let grant_id = crate::grant_id()?;
+        commands.control("claim", identity, Some(before.lease_epoch), Some(grant_id))?;
         let mut movement = Motion {
             commands: &commands,
             identity,
-            epoch,
+            grant_id,
+            epoch: None,
             armed: true,
         };
         let granted = changed(&mut reader, &before).await?;
         if granted.lease_epoch != epoch
             || granted.owner != operator_key(&command.operator)
+            || granted.rank != command.rank
             || granted.estop
         {
             return Err(lost(&granted));
         }
+        movement.epoch = Some(epoch);
         let deadline = Instant::now() + duration;
         // Match the robot's 20 ms dispatch interval. Never catch up missed ticks.
         let mut tick = tokio::time::interval(Duration::from_millis(20));
@@ -412,7 +427,8 @@ pub(super) async fn control(
         commands.control(
             if clear { "clear_estop" } else { "estop" },
             identity,
-            before.lease_epoch,
+            clear.then_some(before.lease_epoch),
+            None,
         )?;
         let mut echo = changed(&mut reader, &before).await?;
         if clear {

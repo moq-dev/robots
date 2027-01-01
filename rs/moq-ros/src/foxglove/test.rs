@@ -302,13 +302,14 @@ impl Robot {
     }
 
     /// Apply the next command, returning its kind, epoch and whether it was accepted.
-    async fn apply(&mut self) -> (String, u64, bool) {
+    async fn apply(&mut self) -> (String, Option<u64>, bool) {
         let frame = self.read().await;
         let wire: Value = serde_json::from_slice(&frame).unwrap();
         let command = crate::decode_command(&frame, ".ros/cmd/driver", "test").unwrap();
+        assert!(command.grant_id.is_some_and(|grant| grant > 0));
         (
             wire["kind"].as_str().unwrap().into(),
-            wire["expected_lease_epoch"].as_u64().unwrap(),
+            wire["expected_lease_epoch"].as_u64(),
             self.kernel.apply(&command, 0).unwrap().accepted,
         )
     }
@@ -334,21 +335,21 @@ async fn a_teleop_panel_reopened_before_its_first_grant_echo_claims_again() {
             writer.unadvertise(vec![9]).unwrap();
             open_teleop(&mut writer);
         }
-        assert_eq!(robot.apply().await, ("claim".into(), 0, true));
+        assert_eq!(robot.apply().await, ("claim".into(), Some(0), true));
         if echo_grant {
             robot.echo();
         }
-        assert_eq!(robot.apply().await, ("release".into(), 1, true));
+        assert_eq!(robot.apply().await, ("release".into(), None, true));
         if !echo_grant {
             robot.echo();
         }
         assert!(writer.event().await.unwrap().is_none());
-        assert_eq!(robot.apply().await, ("claim".into(), 2, true));
+        assert_eq!(robot.apply().await, ("claim".into(), Some(2), true));
         robot.echo();
         // The grant is live, so the next thing due is its heartbeat.
         assert!(writer.event().await.unwrap().is_none());
         writer.unadvertise(vec![9]).unwrap();
-        assert_eq!(robot.apply().await, ("release".into(), 3, true));
+        assert_eq!(robot.apply().await, ("release".into(), Some(3), true));
     }
 }
 
@@ -365,5 +366,42 @@ async fn a_claim_that_is_never_echoed_holds_the_next_one_only_for_a_lease() {
         assert_eq!(wire["kind"], kind);
     }
     assert!(writer.event().await.unwrap().is_none());
-    assert_eq!(robot.apply().await, ("claim".into(), 0, true));
+    assert_eq!(robot.apply().await, ("claim".into(), Some(0), true));
+}
+
+#[tokio::test]
+async fn cross_rank_winner_survives_panel_close_before_or_after_echo() {
+    for close_first in [false, true] {
+        let (mut robot, bridge) = Robot::new(60_000).await;
+        let mut writer = Writer::new(&bridge).await.unwrap();
+        open_teleop(&mut writer);
+        let pending =
+            crate::decode_command(&robot.read().await, ".ros/cmd/driver", "test").unwrap();
+        assert_eq!(pending.expected_lease_epoch, Some(0));
+        let other = moq_ros_dds::CommandMessage::from_relay_path(
+            ".ros/cmd/rank-5/driver",
+            moq_ros_dds::CommandKind::Claim,
+            [],
+        )
+        .unwrap()
+        .with_expected_epoch(0)
+        .with_grant_id(if pending.grant_id == Some(1) { 2 } else { 1 });
+        let winner = robot.kernel.apply(&other, 0).unwrap();
+        assert!(winner.accepted);
+        assert!(!robot.kernel.apply(&pending, 0).unwrap().accepted);
+        if close_first {
+            writer.unadvertise(vec![9]).unwrap();
+            assert_eq!(robot.apply().await, ("release".into(), None, false));
+        } else {
+            robot.echo();
+            let status = writer.event().await.unwrap().unwrap();
+            let status: Value = serde_json::from_str(status.to_text().unwrap()).unwrap();
+            assert_eq!(status["level"], 2);
+            assert_eq!(
+                status["message"],
+                crate::session_error("motion lease lost").to_string()
+            );
+        }
+        assert_eq!(robot.kernel.lease(), winner.state);
+    }
 }

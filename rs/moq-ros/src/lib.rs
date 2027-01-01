@@ -2007,19 +2007,32 @@ const MAX_PENDING_PUBLISH_AGE_MS: u64 = 5_000;
 const BRIDGE_MARKER_DDS_TOPIC: &str = "rt/__moq_ros_bridge_origin";
 const BRIDGE_MARKER_DDS_TYPE: &str = "moq::ros::BridgeOrigin";
 
+/// A fresh nonce for one claim, including any release sent before its echo.
+fn grant_id() -> Result<u64, CliError> {
+    loop {
+        let id = getrandom::u64().map_err(session_error)?;
+        if id != 0 {
+            return Ok(id);
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CommandWire {
     kind: String,
     expected_broadcast_identity: Option<String>,
     #[serde(default)]
     expected_lease_epoch: Option<u64>,
     #[serde(default)]
+    grant_id: Option<u64>,
+    #[serde(default)]
     payload: Vec<u8>,
     #[serde(default)]
     payload_base64: Option<String>,
-    #[serde(default, alias = "topic", alias = "target_topic")]
+    #[serde(default, rename = "topic")]
     publish_topic: Option<String>,
-    #[serde(default, alias = "type", alias = "type_name")]
+    #[serde(default, rename = "type")]
     publish_type: Option<String>,
     #[serde(default)]
     type_hash: Option<String>,
@@ -2047,6 +2060,9 @@ fn decode_command(
         return Err(CliError::Session("command frame exceeds 1 MiB".into()));
     }
     let mut wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
+    if wire.grant_id == Some(0) {
+        return Err(session_error("grant_id must be non-zero"));
+    }
     // A new robot can join the retained command track before the previous
     // robot's route has gone offline. Check the fence at the receiver.
     if let Some(identity) = &wire.expected_broadcast_identity
@@ -2099,6 +2115,7 @@ fn decode_command(
         });
     }
     command.expected_lease_epoch = wire.expected_lease_epoch;
+    command.grant_id = wire.grant_id;
     Ok(command)
 }
 
@@ -5741,6 +5758,34 @@ mod tests {
             matches!(up, Command::Up { cameras, .. } if cameras.iter().map(|camera| camera.name.as_str()).collect::<Vec<_>>() == ["front", "rear"])
         );
         assert!(parse_args(["up", "https://relay.example", "--camera", "bad"]).is_err());
+    }
+
+    #[test]
+    fn command_grant_schema_matches_decoder() {
+        let schema =
+            serde_json::from_str(include_str!("../../../schemas/ros-command.v1.schema.json"))
+                .unwrap();
+        let validator = jsonschema::draft202012::new(&schema).unwrap();
+        for (valid, fixtures) in [
+            (
+                true,
+                include_str!("../../../tests/fixtures/ros_command/valid.jsonl"),
+            ),
+            (
+                false,
+                include_str!("../../../tests/fixtures/ros_command/invalid.jsonl"),
+            ),
+        ] {
+            for line in fixtures.lines() {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(validator.is_valid(&value), valid, "schema: {line}");
+                let decoded = decode_command(line.as_bytes(), ".ros/cmd/operator", "test");
+                assert_eq!(decoded.is_ok(), valid, "decoder: {line}");
+                if let Ok(command) = decoded {
+                    assert_eq!(command.grant_id, value["grant_id"].as_u64());
+                }
+            }
+        }
     }
 
     #[test]

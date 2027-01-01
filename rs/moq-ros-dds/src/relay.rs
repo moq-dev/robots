@@ -167,6 +167,8 @@ pub struct CommandMessage {
     pub rank: u8,
     pub kind: CommandKind,
     pub expected_lease_epoch: Option<u64>,
+    /// Non-zero per-claim nonce, repeated on heartbeats and release.
+    pub grant_id: Option<u64>,
     pub payload: Vec<u8>,
     pub publish: Option<PublishTarget>,
     /// Set only by the relay after it authenticates the publish prefix.
@@ -231,10 +233,16 @@ impl CommandMessage {
             rank: parsed.rank,
             kind,
             expected_lease_epoch: None,
+            grant_id: None,
             payload: payload.into(),
             publish: None,
             relay_authorized: false,
         })
+    }
+
+    pub fn with_grant_id(mut self, grant_id: u64) -> Self {
+        self.grant_id = Some(grant_id);
+        self
     }
 
     pub fn with_expected_epoch(mut self, epoch: u64) -> Self {

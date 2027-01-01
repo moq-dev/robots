@@ -378,6 +378,72 @@ fn a_stale_session_cannot_release_or_renew_a_reclaimed_lease() {
 }
 
 #[test]
+fn competing_claims_of_one_operator_only_release_their_own_grant() {
+    for losing_rank in [3, 5, 7] {
+        let mut live = LiveCommandBridge::new(BridgeConfig::default());
+        let mut mock = CommandBridge::new(
+            DdsParticipant::new(DdsConfig::default()),
+            MockRelay::new(),
+            BridgeConfig::default(),
+        );
+        let command = |rank, kind| {
+            CommandMessage::from_relay_path(
+                format!("robot/.ros/cmd/rank-{rank}/operator"),
+                kind,
+                [0, 1, 0, 0, 9],
+            )
+            .unwrap()
+        };
+        let mut apply = |cmd: CommandMessage| {
+            let result = live.apply(&cmd, 1);
+            let other = mock.apply(cmd, 1);
+            assert_eq!(result.as_ref().ok(), other.as_ref().ok());
+            result
+        };
+        let winner = apply(
+            command(5, CommandKind::Claim)
+                .with_expected_epoch(0)
+                .with_grant_id(11),
+        )
+        .unwrap();
+        assert!(winner.accepted);
+        let epoch = winner.state.lease_epoch;
+        let lost = apply(
+            command(losing_rank, CommandKind::Claim)
+                .with_expected_epoch(0)
+                .with_grant_id(12),
+        )
+        .unwrap();
+        assert!(!lost.accepted && !lost.emitted_zero_twist);
+        for kind in [CommandKind::Release, CommandKind::Heartbeat] {
+            for grant in [None, Some(0), Some(12)] {
+                let mut cmd = command(losing_rank, kind);
+                cmd.grant_id = grant;
+                let denied = apply(cmd).unwrap();
+                assert!(!denied.accepted && !denied.emitted_zero_twist);
+                assert_eq!(denied.state, winner.state);
+            }
+        }
+        if losing_rank != 5 {
+            assert!(
+                apply(command(losing_rank, CommandKind::Twist).with_expected_epoch(epoch)).is_err()
+            );
+        }
+        assert!(
+            apply(command(5, CommandKind::Twist).with_expected_epoch(epoch))
+                .unwrap()
+                .accepted
+        );
+        let release = command(5, CommandKind::Release).with_grant_id(11);
+        let stopped = apply(release.clone()).unwrap();
+        assert!(stopped.accepted && stopped.emitted_zero_twist);
+        let duplicate = apply(release).unwrap();
+        assert!(!duplicate.accepted && !duplicate.emitted_zero_twist);
+        assert_eq!(duplicate.state, stopped.state);
+    }
+}
+
+#[test]
 fn shutdown_revokes_an_active_lease_once() {
     let mut bridge = LiveCommandBridge::new(BridgeConfig::default());
     let idle = bridge.lease();

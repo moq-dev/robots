@@ -33,6 +33,7 @@
 		"@moq/signals": "^0.22.1"
 	},
 	"devDependencies": {
+		"ajv": "^8",
 		"fast-check": "^4.3.0"
 	}
 }

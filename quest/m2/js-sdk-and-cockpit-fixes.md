@@ -40,6 +40,5 @@ Implementation guidance:
 
 ## Related
 
-- [Fence teleop lease releases by per-claim grant ID](/quest/m1/fenced-lease-release.md) - also updates `js/ros/src/teleop.ts`
 - [Consolidate operator_key and MRPC into ros_bridge, prune demand.rt, and wire prefix_matches + snapshot bounds](/quest/m0/rattle-bridge-boundary.md) - moves `operatorKey` and `mrpc.ts` into Rattle WASM
 - [Set up npm, the npm environment, and GHCR for the first release](/quest/m2/first-release-setup.md) - requires this quest before cutting `v0.1.0`

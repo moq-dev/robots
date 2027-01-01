@@ -37,10 +37,6 @@ Implementation guidance:
      4. **Two-`join` same-DDS-domain loop test:** run two `moq-ros join` instances in the same DDS domain (default prefix `/`), with the second passing `--allow-teleop --command-path ...`, while the robot publishes `/cmd_vel` and an allowlisted topic; verify the second `join` ignores the first `join`'s mirrored writers and neither claims the lease nor replays `/cmd_vel` or the allowlisted topic back to the robot.
    - Run `nix develop --command just ci`.
 
-## Required
-
-- [Fence teleop lease releases by per-claim grant ID](/quest/m1/fenced-lease-release.md) - defines the per-claim `grant_id` lease claim/heartbeat/release contract that `join --allow-teleop` must use
-
 ## Related
 
 - [Re-run x86_64 transport benchmark post-#56 and add browser fan-out](/quest/m3/livekit-benchmark.md) - can replace `examples/bench_operator.rs` once `join --allow-teleop` lands

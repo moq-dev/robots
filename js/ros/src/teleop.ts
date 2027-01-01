@@ -88,6 +88,7 @@ export interface Twist {
 export interface LeaseCommand {
 	kind: "claim" | "heartbeat" | "release" | "estop" | "clear_estop";
 	epoch?: bigint;
+	grant?: bigint;
 }
 
 /** The echoed lease that a request was made against. Only a later one can answer it. */
@@ -109,6 +110,7 @@ export interface TeleopState {
 	readonly status: TeleopStatus;
 	/** The grant while `active`, or what the pending request was made against. */
 	readonly base?: Base;
+	readonly grant?: bigint;
 	readonly lease?: Lease;
 	/** Why the last request failed or the grant ended. */
 	readonly reason?: TeleopErrorCode;
@@ -117,7 +119,7 @@ export interface TeleopState {
 /** @internal */
 export type TeleopEvent =
 	| { kind: "lease"; lease?: Lease }
-	| { kind: "claim"; expected?: bigint }
+	| { kind: "claim"; grant: bigint; expected?: bigint }
 	| { kind: "estop" }
 	| { kind: "clear" }
 	| { kind: "beat" }
@@ -145,7 +147,10 @@ const moved = (base: Base | undefined, lease: Lease) =>
 export function teleopStep(state: TeleopState, event: TeleopEvent): { state: TeleopState; send?: LeaseCommand } {
 	if (state.status === "closed") return { state };
 	const { lease } = state;
-	const to = (status: TeleopStatus, rest: { base?: Base; reason?: TeleopErrorCode } = {}): TeleopState => ({
+	const to = (
+		status: TeleopStatus,
+		rest: { base?: Base; grant?: bigint; reason?: TeleopErrorCode } = {},
+	): TeleopState => ({
 		owner: state.owner,
 		rank: state.rank,
 		status,
@@ -160,11 +165,12 @@ export function teleopStep(state: TeleopState, event: TeleopEvent): { state: Tel
 			if (next.status === state.status) return { state: next };
 			// The relay keeps the newest command for a robot that joins late. Follow an answered request with one that means
 			// nothing to a robot that restarted, or it would act on the request again.
-			if (next.status === "active") return { state: next, send: { kind: "heartbeat", epoch: next.base?.epoch } };
+			if (next.status === "active")
+				return { state: next, send: { kind: "heartbeat", epoch: next.base?.epoch, grant: next.grant } };
 			if (state.status === "active") return { state: next };
-			// A release names only the operator, so it would end the control of another session of theirs.
-			const mine = next.lease?.owner === next.owner;
-			return { state: next, send: mine ? { kind: "heartbeat", epoch: next.lease?.lease_epoch } : { kind: "release" } };
+			if (state.status === "claiming") return { state: next, send: { kind: "release", grant: state.grant } };
+			// No owner can hold epoch zero, even on a newly restarted robot.
+			return { state: next, send: { kind: "heartbeat", epoch: 0n } };
 		}
 		case "claim":
 			if (!lease) return { state: fail("OFFLINE") };
@@ -176,8 +182,8 @@ export function teleopStep(state: TeleopState, event: TeleopEvent): { state: Tel
 			}
 			// Always fenced, so that a claim that arrives late can't take control from an operator it never saw.
 			return {
-				state: to("claiming", { base: baseOf(lease) }),
-				send: { kind: "claim", epoch: lease.lease_epoch },
+				state: to("claiming", { base: baseOf(lease), grant: event.grant }),
+				send: { kind: "claim", epoch: lease.lease_epoch, grant: event.grant },
 			};
 		case "estop":
 			// Anyone may stop the robot, whoever is in control and whatever else is in flight.
@@ -192,24 +198,33 @@ export function teleopStep(state: TeleopState, event: TeleopEvent): { state: Tel
 				send: { kind: "clear_estop", epoch: lease.lease_epoch },
 			};
 		case "beat":
-			if (state.status === "active") return { state, send: { kind: "heartbeat", epoch: state.base?.epoch } };
+			if (state.status === "active")
+				return { state, send: { kind: "heartbeat", epoch: state.base?.epoch, grant: state.grant } };
 			if (state.status === "stopping") return { state, send: { kind: "estop" } };
 			return { state };
 		case "expire":
 			// The claim may still be granted, and a grant without heartbeats would latch the E-stop.
-			if (state.status === "claiming") return { state: fail("TIMEOUT"), send: { kind: "release" } };
+			if (state.status === "claiming") return { state: fail("TIMEOUT"), send: { kind: "release", grant: state.grant } };
 			return { state: state.status === "clearing" ? fail("TIMEOUT") : state };
 		case "close":
 			return {
 				state: to("closed", { reason: "CLOSED" }),
-				...(state.status === "active" || state.status === "claiming" ? { send: { kind: "release" } } : {}),
+				send:
+					state.status === "active"
+						? { kind: "release", grant: state.grant, epoch: state.base?.epoch }
+						: state.status === "claiming"
+							? { kind: "release", grant: state.grant }
+							: undefined,
 			};
 	}
 }
 
 function echoed(state: TeleopState, lease: Lease | undefined): TeleopState {
 	const { owner, rank, status, base } = state;
-	const next = (status: TeleopStatus, rest: { base?: Base; reason?: TeleopErrorCode } = {}): TeleopState => ({
+	const next = (
+		status: TeleopStatus,
+		rest: { base?: Base; grant?: bigint; reason?: TeleopErrorCode } = {},
+	): TeleopState => ({
 		owner,
 		rank,
 		status,
@@ -226,10 +241,11 @@ function echoed(state: TeleopState, lease: Lease | undefined): TeleopState {
 	if (status === "clearing") return next("idle", lease.estop ? { reason: "ESTOP_ACTIVE" } : {});
 	if (lease.estop) return next("idle", { reason: "ESTOP_ACTIVE" });
 	// The same operator at another rank is another session, whose grant this isn't.
-	if (status === "claiming" && lease.owner === owner && lease.rank === rank) {
-		return next("active", { base: baseOf(lease) });
+	if (status === "claiming" && lease.lease_epoch === base.epoch + 1n && lease.owner === owner && lease.rank === rank) {
+		return next("active", { base: baseOf(lease), grant: state.grant });
 	}
-	if (status === "active" && lease.owner === owner && lease.lease_epoch === base.epoch) return keep;
+	if (status === "active" && lease.owner === owner && lease.rank === rank && lease.lease_epoch === base.epoch)
+		return keep;
 	return next("idle", { reason: "LEASE_LOST" });
 }
 
@@ -393,7 +409,9 @@ export class Teleop {
 				(lease) => (lease && (expected === undefined || lease.lease_epoch >= expected) ? true : undefined),
 				signal,
 			);
-			send({ kind: "claim", expected });
+			let grant = 0n;
+			while (grant === 0n) grant = crypto.getRandomValues(new BigUint64Array(1))[0];
+			send({ kind: "claim", expected, grant });
 			this.#expected = undefined;
 			return until(
 				this.#state,
@@ -494,25 +512,28 @@ export class Teleop {
 		run: (signal: AbortSignal, send: (event: TeleopEvent) => void) => Promise<T>,
 	): Promise<T> {
 		this.#idle();
-		let sent = false;
 		const done = new AbortController();
 		const signal = timeoutSignal(ECHO_WAIT, {
 			signal: AbortSignal.any([done.signal, this.#effect.abort, ...(caller ? [caller] : [])]),
 		});
+		// Expire synchronously so an echo queued before the rejected wait's
+		// catch handler cannot activate an already cancelled claim.
+		const expire = () => this.#dispatch({ kind: "expire" });
 		try {
 			return await run(signal, (event) => {
 				// Another request may have gone first while this one waited for the robot.
 				this.#idle();
-				sent = true;
+				signal.throwIfAborted();
+				signal.addEventListener("abort", expire);
 				this.#dispatch(event);
 			});
 		} catch (error) {
-			if (sent && signal.aborted) this.#dispatch({ kind: "expire" });
 			if (error instanceof TeleopError || !signal.aborted) throw error;
 			if (caller?.aborted) throw caller.reason;
 			if (this.#closing) throw new TeleopError("CLOSED");
 			throw new TeleopError(this.#ready.peek() && this.#lease.peek() ? "TIMEOUT" : "OFFLINE");
 		} finally {
+			signal.removeEventListener("abort", expire);
 			done.abort();
 		}
 	}
@@ -564,9 +585,11 @@ export class Teleop {
 }
 
 /** A `lease` frame. */
-function commandFrame({ kind, epoch }: LeaseCommand): Uint8Array {
+function commandFrame({ kind, epoch, grant }: LeaseCommand): Uint8Array {
 	// By hand, since JSON.stringify can't write a u64.
-	return new TextEncoder().encode(`{"kind":"${kind}","expected_lease_epoch":${epoch ?? null}}`);
+	return new TextEncoder().encode(
+		`{"kind":"${kind}","expected_lease_epoch":${epoch ?? null},"grant_id":${grant ?? null}}`,
+	);
 }
 
 /**

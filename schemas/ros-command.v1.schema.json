@@ -21,6 +21,12 @@
 			"type": ["integer", "null"],
 			"minimum": 0
 		},
+		"grant_id": {
+			"description": "Optional non-zero per-claim nonce binding a claim or takeover to its matching heartbeats and release.",
+			"type": ["integer", "null"],
+			"minimum": 1,
+			"maximum": 18446744073709551615
+		},
 		"payload": {
 			"type": "array",
 			"maxItems": 65536,

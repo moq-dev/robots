@@ -102,8 +102,15 @@ async fn main() -> Result<()> {
         origin: Instant::now(),
         last: 0,
     };
+    let grant_id = loop {
+        let id = getrandom::u64().map_err(|error| error.to_string())?;
+        if id != 0 {
+            break id;
+        }
+    };
     let mut send_lease = |kind: &str, epoch: u64, at: moq_net::Timestamp| -> Result<()> {
-        let body = serde_json::json!({"kind": kind, "expected_lease_epoch": epoch});
+        let body =
+            serde_json::json!({"kind": kind, "expected_lease_epoch": epoch, "grant_id": grant_id});
         lease.write_frame(moq_net::frame::Frame::new(at, serde_json::to_vec(&body)?))?;
         Ok(())
     };
@@ -111,10 +118,18 @@ async fn main() -> Result<()> {
     let owner = operator_key(&operator);
     loop {
         let snapshot = leases.next().await?.ok_or("lease snapshot ended")?.value;
-        if snapshot["owner"].as_u64() == Some(owner) {
-            epoch = snapshot["lease_epoch"].as_u64().ok_or("lease epoch")?;
-            break;
+        let next = snapshot["lease_epoch"].as_u64().ok_or("lease epoch")?;
+        if next <= epoch {
+            continue;
         }
+        if Some(next) != epoch.checked_add(1)
+            || snapshot["owner"].as_u64() != Some(owner)
+            || snapshot["rank"] != 0
+        {
+            return Err("claim lost".into());
+        }
+        epoch = next;
+        break;
     }
     println!("ready");
 
@@ -143,7 +158,7 @@ async fn main() -> Result<()> {
             _ = heartbeat.tick() => send_lease("heartbeat", epoch, clock.next()?)?,
             snapshot = leases.next() => {
                 let value = snapshot?.ok_or("lease snapshot ended")?.value;
-                if value["owner"].as_u64() != Some(owner) {
+                if value["owner"].as_u64() != Some(owner) || value["rank"] != 0 || value["lease_epoch"] != epoch {
                     return Err("the robot revoked the lease".into());
                 }
             }

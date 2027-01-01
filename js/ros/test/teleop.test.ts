@@ -72,7 +72,14 @@ test("opening a session takes nothing, and a claim is active only once the robot
 	expect(await clock.drive(claim)).toBe(1n);
 	expect(teleop.status.peek()).toBe("active");
 	expect(robot.lease.peek()).toMatchObject({ owner: operatorKey("alice"), rank: 5, lease_epoch: 1n });
-	expect(fake.commands[0]).toEqual({ kind: "claim", expected_lease_epoch: 0n, operator: "alice", rank: 5 });
+	expect(fake.commands[0].grant_id).toBeGreaterThan(0n);
+	expect(fake.commands[0]).toEqual({
+		kind: "claim",
+		grant_id: fake.kernel.state.grant_id,
+		expected_lease_epoch: 0n,
+		operator: "alice",
+		rank: 5,
+	});
 
 	teleop.send(twist(0.5));
 	await settle();
@@ -186,11 +193,53 @@ test("one operator's sessions at two ranks never take or end each other's grant"
 test("a claim that another session of the operator won is not released", () => {
 	const lease: Lease = { ...new Kernel(300n).snapshot("r"), owner: 0n };
 	const idle: TeleopState = { owner: operatorKey("bob"), rank: 3, status: "idle", lease };
-	const claiming = teleopStep(idle, { kind: "claim" }).state;
+	const claiming = teleopStep(idle, { kind: "claim", grant: 42n }).state;
 	const won = { ...lease, owner: idle.owner, rank: 7, lease_epoch: 1n };
 	const { state, send } = teleopStep(claiming, { kind: "lease", lease: won });
 	expect(state).toMatchObject({ status: "idle", reason: "LEASE_LOST" });
-	expect(send).toEqual({ kind: "heartbeat", epoch: 1n });
+	expect(send).toEqual({ kind: "release", grant: 42n });
+});
+
+test("offline, abort, timeout and close before echo can only release this attempt", () => {
+	for (const event of [{ kind: "lease" }, { kind: "expire" }, { kind: "close" }] as const) {
+		for (const winner of [
+			{ rank: 3, grant: 7n },
+			{ rank: 3, grant: 8n },
+			{ rank: 5, grant: 8n },
+		]) {
+			const kernel = new Kernel(300n);
+			const idle: TeleopState = { owner: operatorKey("bob"), rank: 3, status: "idle", lease: kernel.snapshot("r") };
+			const pending = teleopStep(idle, { kind: "claim", grant: 7n });
+			expect(pending.send).toEqual({ kind: "claim", epoch: 0n, grant: 7n });
+			const exit = teleopStep(pending.state, event);
+			expect(exit.send).toEqual({ kind: "release", grant: 7n });
+			if (event.kind === "lease") expect(exit.state.reason).toBe("OFFLINE");
+			const apply = (command: LeaseCommand, rank: number) =>
+				kernel.apply(
+					{ kind: command.kind, grant_id: command.grant, expected_lease_epoch: command.epoch },
+					"bob",
+					rank,
+					1n,
+				);
+			expect(apply({ kind: "claim", epoch: 0n, grant: winner.grant }, winner.rank)).toBe(true);
+			const echo = kernel.snapshot("r");
+			if (!pending.send || !exit.send) throw new Error("missing claim or release");
+			expect(apply(pending.send, 3)).toBe(false);
+			expect(apply(exit.send, 3)).toBe(winner.grant === 7n);
+			expect(apply(exit.send, 3)).toBe(false);
+			expect(teleopStep(exit.state, { kind: "lease", lease: echo }).state.status).not.toBe("active");
+			if (winner.grant === 7n) {
+				expect(kernel.tick(302n)).toBe(false);
+				expect(kernel.state).toMatchObject({ owner: 0n, grant_id: 0n, estop: false });
+				expect(kernel.stops).toBe(1);
+			} else {
+				expect(kernel.snapshot("r")).toEqual(echo);
+				expect(kernel.state.grant_id).toBe(winner.grant);
+				expect(kernel.stops).toBe(0);
+				expect(kernel.admits("bob", 3, 1n, 2n)).toBe(winner.rank === 3);
+			}
+		}
+	}
 });
 
 test("a command path is open once per connection, whichever robot handle opened it", async () => {
@@ -255,7 +304,7 @@ test("an E-stop works without the lease, ends every session, and takes the rank 
 	expect(alice.reason.peek()?.code).toBe("ESTOP_ACTIVE");
 	expect(await refusal(alice.claim())).toBe("ESTOP_ACTIVE");
 	expect(await refusal(carol.clearEstop())).toBe("RANK_TOO_LOW");
-	expect(kinds(fake, "carol")).toEqual(["estop", "release"]);
+	expect(kinds(fake, "carol")).toEqual(["estop", "heartbeat"]);
 
 	await clock.drive(alice.clearEstop());
 	expect(robot.lease.peek()).toMatchObject({ estop: false, owner: 0n });
@@ -292,6 +341,8 @@ test("close releases once, waits for the echo, and leaves the caller's origin op
 	await clock.drive(first);
 	expect(fake.kernel.state).toMatchObject({ owner: 0n, estop: false });
 	expect(fake.kernel.stops).toBe(stops + 1);
+	expect(fake.commands.map((command) => command.grant_id)).toEqual(Array(3).fill(fake.commands[0].grant_id));
+	expect(fake.commands[2].expected_lease_epoch).toBe(1n);
 	expect(kinds(fake)).toEqual(["claim", "heartbeat", "release"]);
 	expect(teleop.status.peek()).toBe("closed");
 	expect(() => teleop.send(twist(1))).toThrow(TeleopError);
@@ -395,6 +446,7 @@ test("under any interleaving, control follows the robot's echo and an E-stop alw
 		fc.property(fc.array(step, { maxLength: 60, size: "max" }), (steps) => {
 			const kernel = new Kernel(300n);
 			let now = 0n;
+			let grant = 0n;
 			const sides: Side[] = [
 				{ name: "alice", rank: 5 },
 				{ name: "bob", rank: 7 },
@@ -432,7 +484,7 @@ test("under any interleaving, control follows the robot's echo and an E-stop alw
 				const command = side.out.shift();
 				if (!command) return;
 				const changed = kernel.apply(
-					{ kind: command.kind, expected_lease_epoch: command.epoch ?? null },
+					{ kind: command.kind, expected_lease_epoch: command.epoch ?? null, grant_id: command.grant },
 					side.name,
 					command.rank,
 					now,
@@ -453,6 +505,7 @@ test("under any interleaving, control follows the robot's echo and an E-stop alw
 					now += 101n;
 					if (kernel.tick(now)) publish();
 				} else if ((act === "claim" || act === "clear") && !idle) continue;
+				else if (act === "claim") send(side, { kind: act, grant: ++grant });
 				else send(side, { kind: act });
 			}
 			// Let the queues drain without another heartbeat.

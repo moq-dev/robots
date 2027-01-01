@@ -23,6 +23,7 @@ pub(super) struct Advertisement {
 pub(super) struct Access {
     transport: rpc::MoqSocketTransport,
     owner: u64,
+    rank: u8,
     teleop: bool,
     commands: Mutex<Commands>,
 }
@@ -88,6 +89,7 @@ impl Access {
             transport: rpc::MoqSocketTransport::new(origin, remote, &command.operator)
                 .map_err(session_error)?,
             owner: moq_ros_dds::operator_key(&command.operator),
+            rank: command.rank,
             teleop,
             commands: Mutex::new(Commands {
                 route,
@@ -127,15 +129,21 @@ impl Commands {
             .map_err(session_error)
     }
 
-    fn control(&mut self, kind: &str, identity: &str, epoch: u64) -> Result<()> {
-        self.send(json!({"kind":kind,"expected_broadcast_identity":identity,"expected_lease_epoch":epoch}))
+    fn control(
+        &mut self,
+        kind: &str,
+        identity: &str,
+        epoch: Option<u64>,
+        grant_id: u64,
+    ) -> Result<()> {
+        self.send(json!({"kind":kind,"expected_broadcast_identity":identity,"expected_lease_epoch":epoch,"grant_id":grant_id}))
     }
 
     // The robot rereads the newest command when the path reconnects, so leave
     // one that can't match any lease instead of a publish that would run again.
     fn publish(&mut self, value: Value, identity: &str) -> Result<()> {
         self.send(value)?;
-        self.control("claim", identity, u64::MAX)
+        self.send(json!({"kind":"heartbeat","expected_broadcast_identity":identity,"expected_lease_epoch":0}))
     }
 
     fn twist(&mut self, epoch: u64, cdr: &[u8]) -> Result<()> {
@@ -162,6 +170,8 @@ impl Commands {
 struct Motion<'a> {
     commands: MutexGuard<'a, Commands>,
     identity: String,
+    rank: u8,
+    grant_id: u64,
     stage: Stage,
     latest: Option<Bytes>,
     heartbeat: Duration,
@@ -185,7 +195,11 @@ impl Drop for Motion<'_> {
         let (Stage::Claimed(epoch) | Stage::Granted(epoch)) = self.stage else {
             return;
         };
-        match self.commands.control("release", &self.identity, epoch) {
+        let confirmed = matches!(self.stage, Stage::Granted(_)).then_some(epoch);
+        match self
+            .commands
+            .control("release", &self.identity, confirmed, self.grant_id)
+        {
             Ok(()) => {
                 self.commands.released = Some(Release {
                     epoch,
@@ -218,7 +232,11 @@ impl Motion<'_> {
             }
             // Our release is ordered before this claim and advances the epoch,
             // so there is no need to wait for its echo too.
-            Some(last) if lease.lease_epoch == last.epoch && lease.owner == owner => {
+            Some(last)
+                if lease.lease_epoch == last.epoch
+                    && lease.owner == owner
+                    && lease.rank == self.rank =>
+            {
                 last.epoch.checked_add(1)
             }
             _ if lease.owner == owner => return Err(unavailable()),
@@ -227,7 +245,8 @@ impl Motion<'_> {
         let exhausted = || session_error("lease epoch exhausted");
         let base = base.ok_or_else(exhausted)?;
         let epoch = base.checked_add(1).ok_or_else(exhausted)?;
-        self.commands.control("claim", &self.identity, base)?;
+        self.commands
+            .control("claim", &self.identity, Some(base), self.grant_id)?;
         self.stage = Stage::Claimed(epoch);
         self.deadline = Instant::now() + self.heartbeat * 3;
         Ok(())
@@ -238,7 +257,10 @@ impl Motion<'_> {
             Stage::Held if !lease.estop => return self.claim(lease, owner),
             Stage::Claimed(epoch) if lease.lease_epoch < epoch && !lease.estop => return Ok(()),
             Stage::Claimed(epoch) | Stage::Granted(epoch)
-                if !lease.estop && lease.lease_epoch == epoch && lease.owner == owner =>
+                if !lease.estop
+                    && lease.lease_epoch == epoch
+                    && lease.owner == owner
+                    && lease.rank == self.rank =>
             {
                 epoch
             }
@@ -275,7 +297,8 @@ impl Motion<'_> {
                 return Err(session_error("motion grant or WebSocket heartbeat missing"));
             }
         };
-        self.commands.control("heartbeat", &self.identity, epoch)?;
+        self.commands
+            .control("heartbeat", &self.identity, Some(epoch), self.grant_id)?;
         self.deadline = Instant::now() + self.heartbeat;
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce).map_err(session_error)?;
@@ -448,6 +471,8 @@ impl<'a> Writer<'a> {
             let mut motion = Motion {
                 commands,
                 identity: lease.broadcast_identity.clone(),
+                rank: state.access.rank,
+                grant_id: crate::grant_id()?,
                 stage: Stage::Held,
                 latest: None,
                 heartbeat: ttl / 3,

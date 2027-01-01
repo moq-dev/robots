@@ -32,7 +32,3 @@ Implementation guidance:
 4. **Verification:**
    - Add regression tests proving: (a) a raw `{"kind":"publish",...}` frame on `.ros/cmd` is rejected by `moq-ros up`; (b) `foxglove --allow-write` cannot publish to `/robot/cmd_vel`, `Twist`, or topics omitted from `publish_topics`, and succeeds on allowlisted topics via `.ros/pub`; (c) `foxglove --listen 0.0.0.0:8765 --allow-write` fails closed without `--allow-remote-write` and succeeds with it; (d) `moq-ros topic pub` succeeds on allowlisted topics over one MoQ connection on both DDS and `rmw_zenoh` (requiring a matching Zenoh subscriber via liveliness and failing closed when absent) and still drives `/cmd_vel` zero-YAML via lease.
    - Run `nix develop --command just ci`.
-
-## Related
-
-- [Fence teleop lease releases by per-claim grant ID](/quest/m1/fenced-lease-release.md) - also updates `schemas/ros-command.v1.schema.json`, `foxglove/write.rs`, and `cli/mod.rs`
