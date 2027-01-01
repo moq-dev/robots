@@ -505,6 +505,8 @@ struct Endpoint<'a> {
     owner: Ownership,
     poll: tokio::time::Interval,
     held: VecDeque<(RequestId, Vec<u8>)>,
+    #[cfg(test)]
+    probe: Option<test::Probe>,
 }
 
 impl<'a> Endpoint<'a> {
@@ -517,7 +519,17 @@ impl<'a> Endpoint<'a> {
             owner: Ownership::default(),
             poll,
             held: VecDeque::new(),
+            #[cfg(test)]
+            probe: None,
         }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(probe) = &self.probe {
+            return probe.now();
+        }
+        Instant::now()
     }
 
     // Take one consistent discovery snapshot for both election and filtering
@@ -535,10 +547,14 @@ impl<'a> Endpoint<'a> {
                 peers.insert(peer);
             }
         }
-        self.owner
-            .observe(&self.reply, Instant::now(), local, peers, &bridges);
+        let now = self.now();
+        self.owner.observe(&self.reply, now, local, peers, &bridges);
         if self.owner.phase == Phase::Draining {
             self.held.clear();
+        }
+        #[cfg(test)]
+        if let Some(probe) = &self.probe {
+            probe.record(&self.owner, self.held.len());
         }
         request.is_none_or(|id| {
             id.identity.writer_guid.prefix != local.prefix
@@ -765,17 +781,38 @@ async fn forward_local_action_proxy<F: Future<Output = ()>>(
     let local = local_topic_name(&prefix, &definition.name)
         .ok_or_else(|| CliError::Session("remote action has an invalid local name".into()))?;
     let mut endpoint = Endpoint::new(&participant, format!("rr{local}/_action/send_goalReply"));
+    run_action(
+        &mut endpoint,
+        &local,
+        &transport,
+        &definition,
+        &result_spec,
+        &lease,
+        &marker,
+    )
+    .await
+}
+
+async fn run_action<F: Future<Output = ()>>(
+    endpoint: &mut Endpoint<'_>,
+    local: &str,
+    transport: &impl RpcTransport,
+    definition: &moq_ros_dds::CatalogAction,
+    result_spec: &ActionResultSpec<impl Fn() -> F>,
+    lease: &Lease,
+    marker: &Marker,
+) -> Result<(), CliError> {
     loop {
         endpoint.promote().await;
-        let proxy = create_action_proxy(&participant, &definition, &local)?;
+        let proxy = create_action_proxy(endpoint.participant, definition, local)?;
         serve_action(
-            &mut endpoint,
+            endpoint,
             proxy,
-            &transport,
-            &definition,
-            &result_spec,
-            &lease,
-            &marker,
+            transport,
+            definition,
+            result_spec,
+            lease,
+            marker,
         )
         .await?;
     }
@@ -1040,17 +1077,28 @@ async fn forward_local_service_proxy(
     let local = local_topic_name(&prefix, &definition.name)
         .ok_or_else(|| CliError::Session("remote service has an invalid local name".into()))?;
     let mut endpoint = Endpoint::new(&participant, format!("rr{local}Reply"));
+    run_service(
+        &mut endpoint,
+        &local,
+        &transport,
+        &definition,
+        &lease,
+        &marker,
+    )
+    .await
+}
+
+async fn run_service(
+    endpoint: &mut Endpoint<'_>,
+    local: &str,
+    transport: &impl RpcTransport,
+    definition: &moq_ros_dds::CatalogService,
+    lease: &Lease,
+    marker: &Marker,
+) -> Result<(), CliError> {
     loop {
         endpoint.promote().await;
-        serve_service(
-            &mut endpoint,
-            &local,
-            &transport,
-            &definition,
-            &lease,
-            &marker,
-        )
-        .await?;
+        serve_service(endpoint, local, transport, definition, lease, marker).await?;
     }
 }
 

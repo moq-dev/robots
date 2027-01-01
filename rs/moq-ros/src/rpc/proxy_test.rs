@@ -353,6 +353,63 @@ fn until(mut condition: impl FnMut() -> bool) -> impl Future<Output = ()> {
     }
 }
 
+/// Freezes an endpoint's confirmation clock and reports each ownership decision.
+#[derive(Clone)]
+pub(super) struct Probe {
+    now: Arc<std::sync::Mutex<Instant>>,
+    seen: Arc<tokio::sync::watch::Sender<Seen>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Seen {
+    phase: Phase,
+    peers: usize,
+    held: usize,
+}
+
+impl Probe {
+    fn new() -> Self {
+        Self {
+            now: Arc::new(std::sync::Mutex::new(Instant::now())),
+            seen: Default::default(),
+        }
+    }
+
+    pub(super) fn now(&self) -> Instant {
+        *self.now.lock().unwrap()
+    }
+
+    pub(super) fn record(&self, owner: &Ownership, held: usize) {
+        self.seen.send_replace(Seen {
+            phase: owner.phase,
+            peers: owner.peers.len(),
+            held,
+        });
+    }
+
+    /// Expire the window of every writer being confirmed.
+    fn confirm(&self) {
+        *self.now.lock().unwrap() += MARKER_WINDOW;
+    }
+
+    #[track_caller]
+    fn reached(&self, phase: Phase, peers: usize, held: usize) -> impl Future<Output = ()> {
+        let caller = std::panic::Location::caller();
+        let want = Seen { phase, peers, held };
+        let mut seen = self.seen.subscribe();
+        async move {
+            let reached = timeout(MAX_DDS_RPC_WAIT, seen.wait_for(|s| *s == want))
+                .await
+                .is_ok_and(|s| s.is_ok());
+            assert!(
+                reached,
+                "endpoint never reached {want:?} at {caller}, last {:?}",
+                *seen.borrow()
+            );
+        }
+    }
+}
+
 fn writers(node: &DomainParticipant, name: &str) -> Vec<GUID> {
     node.discovered_writers()
         .into_iter()
@@ -728,14 +785,29 @@ async fn native_action_preempts_then_leaves_during_drain() {
     let reply_topic = format!("rr{}/_action/send_goalReply", action.name);
     let server = create_action_proxy(&native, &action, &action.name).unwrap();
     let robot = Robot::default();
-    let task = join(&bridge, &robot);
+    // Discover the native server first, so the bridge cannot miss it.
     until(|| writers(&bridge, &reply_topic) == [native.guid()]).await;
-    let settle = Instant::now() + MARKER_WINDOW + DISCOVERY_POLL;
-    until(|| {
-        assert!(writers(&native, &reply_topic).is_empty());
-        Instant::now() >= settle
-    })
-    .await;
+    let probe = Probe::new();
+    let task = tokio::spawn({
+        let (bridge, robot, probe) = (bridge.clone(), robot.clone(), probe.clone());
+        let (reply, action) = (reply_topic.clone(), action.clone());
+        async move {
+            let mut endpoint = Endpoint::new(&bridge, reply);
+            endpoint.probe = Some(probe);
+            run_action(
+                &mut endpoint,
+                &action.name,
+                &robot,
+                &action,
+                &result_spec(|| tokio::time::sleep(MAX_DDS_RPC_WAIT)),
+                &lease(),
+                &marker(&bridge),
+            )
+            .await
+        }
+    });
+    probe.reached(Phase::Passive, 1, 0).await;
+    assert!(writers(&native, &reply_topic).is_empty());
     drop(server);
     let mut client = ActionClient::new(&node);
     client.matched(1).await;
@@ -752,8 +824,10 @@ async fn native_action_preempts_then_leaves_during_drain() {
         .goal
         .expect(id, native.guid(), &action_rejected_response())
         .await;
-    let confirmed = Instant::now() + MARKER_WINDOW + DISCOVERY_POLL;
-    until(|| Instant::now() >= confirmed).await;
+    // The bridge holds its copy of the goal until it confirms the server.
+    probe.reached(Phase::Active, 1, 1).await;
+    probe.confirm();
+    probe.reached(Phase::Draining, 1, 0).await;
     assert_eq!(robot.calls.load(Ordering::SeqCst), 1);
     drop(server);
     until(|| writers(&bridge, &reply_topic).is_empty()).await;
@@ -781,14 +855,24 @@ async fn service_holds_for_marker_and_flushes_accepted_call_before_withdrawal() 
     };
     let reply_topic = format!("rr{name}Reply");
     let robot = Robot::default();
-    let task = tokio::spawn(forward_local_service_proxy(
-        bridge.clone(),
-        robot.clone(),
-        String::new(),
-        definition,
-        lease(),
-        marker(&bridge),
-    ));
+    let probe = Probe::new();
+    let task = tokio::spawn({
+        let (bridge, robot, probe) = (bridge.clone(), robot.clone(), probe.clone());
+        let reply = reply_topic.clone();
+        async move {
+            let mut endpoint = Endpoint::new(&bridge, reply);
+            endpoint.probe = Some(probe);
+            run_service(
+                &mut endpoint,
+                &definition.name,
+                &robot,
+                &definition,
+                &lease(),
+                &marker(&bridge),
+            )
+            .await
+        }
+    });
     let mut client = Client::new(&node, &name, "demo::srv::dds_::Set");
     client.matched(1).await;
     let other = writer(&peer, reply_topic.clone(), "demo::srv::dds_::Set_Response_");
@@ -796,8 +880,7 @@ async fn service_holds_for_marker_and_flushes_accepted_call_before_withdrawal() 
     let data = vec![0, 1, 0, 0, 42, 0, 0, 0];
     let first = client.send(data.clone());
     // A delayed marker releases the held request, without mutual withdrawal.
-    let before_marker = Instant::now() + DISCOVERY_POLL;
-    until(|| Instant::now() >= before_marker).await;
+    probe.reached(Phase::Active, 1, 1).await;
     assert_eq!(robot.calls.load(Ordering::SeqCst), 0);
     let delayed = marker(&peer);
     until(|| robot.calls.load(Ordering::SeqCst) == 1).await;
@@ -806,8 +889,9 @@ async fn service_holds_for_marker_and_flushes_accepted_call_before_withdrawal() 
     // remote call open through confirmation, then verify its final reply.
     until(|| writers(&bridge, BRIDGE_MARKER_DDS_TOPIC).is_empty()).await;
     client.send(data.clone());
-    let confirmed = Instant::now() + MARKER_WINDOW + DISCOVERY_POLL;
-    until(|| Instant::now() >= confirmed).await;
+    probe.reached(Phase::Active, 1, 1).await;
+    probe.confirm();
+    probe.reached(Phase::Draining, 1, 0).await;
     robot.finish.notify_one();
     client.expect(first, bridge.guid(), &data).await;
     until(|| writers(&node, &reply_topic) == [peer.guid()]).await;
