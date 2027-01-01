@@ -271,3 +271,27 @@ paths = [
   "justfile",
 ]
 run = "just test-crate ros_cdr"
+
+[tests.js_cockpit]
+after = ["install"]
+dev_shell = "default"
+tier = "gate"
+tags = ["test"]
+platforms = ["linux/x86_64", "linux/aarch64"]
+paths = [
+  "js/cockpit/**",
+  "js/ros/**",
+  "schemas/**",
+  "tests/fixtures/**",
+  "rattle/**",
+  "snek.toml",
+  "rs/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "package.json",
+  "bun.lock",
+  "tsconfig.json",
+  "flake.nix",
+  "flake.lock",
+]
+run = "just test-js-cockpit"

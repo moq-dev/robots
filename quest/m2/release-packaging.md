@@ -17,7 +17,3 @@ Non-goals: per-ROS-distro `.deb` / `rosdistro` bloom packages (unnecessary by de
   - Pack and publish `@moq/ros` and `@moq/ros-cockpit` (including their `.wasm` artifacts) via OIDC trusted publishing, gated by a `dry-run` pack check verifying clean ESM imports, TypeScript `.d.ts` declarations, and browser WASM loading.
 - **Verification:**
   - `just release-dry-run` checks Nix package build, OCI image smoke (`moq-ros --version`), and `npm pack --dry-run` + tarball smoke import in CI.
-
-## Required
-
-- [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - second npm package published by this pipeline

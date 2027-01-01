@@ -108,3 +108,32 @@ test-js-ros:
 ci *args:
     quest check
     quest test --tier gate "$@"
+
+# Build a private workspace so the SDK's generated core is never swapped under another suite.
+test-js-cockpit:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+    mkdir -p "$out/js/"{ros/test,cockpit,smoke}
+    cp package.json tsconfig.json bun.lock snek.toml "$out"
+    # snek enumerates sources through git ls-files, including untracked files.
+    git init -q "$out"
+    git ls-files -coz --exclude-standard -- rattle | tar --null -T - -cf - | tar -C "$out" -xf -
+    ln -s "$PWD"/{schemas,tests} "$out"
+    cp js/smoke/package.json "$out/js/smoke"
+    cp -R js/ros/{src,scripts,*.json} "$out/js/ros"
+    cp js/ros/test/rig.ts "$out/js/ros/test"
+    cp -R js/cockpit/{src,test,*.json,index.html} "$out/js/cockpit"
+    cargo build --locked -p moq-ros -p moq-ros-dds --bin moq-ros --example ros_peer
+    target=$(cargo metadata --locked --no-deps --format-version 1 | bun -e 'console.log((await Bun.stdin.json()).target_directory)')
+    RIG_RELAY=$(command -v moq-relay)
+    export RIG_BRIDGE="$target/debug/moq-ros" RIG_PEER="$target/debug/examples/ros_peer"
+    RIG_CHROME=$(nix shell --inputs-from . nixpkgs#chromium --command which chromium)
+    export RIG_RELAY RIG_CHROME
+    cd "$out"
+    bun install --frozen-lockfile
+    bun run --cwd js/ros build
+    bun run --cwd js/cockpit build
+    tsc -p js/cockpit
+    bun test js/cockpit

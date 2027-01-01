@@ -1,0 +1,46 @@
+{
+	"name": "@moq/ros-cockpit",
+	"version": "0.1.0",
+	"description": "An embeddable ROS 2 camera, telemetry and control cockpit over Media over QUIC.",
+	"license": "(MIT OR Apache-2.0)",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/moq-dev/robots.git",
+		"directory": "js/cockpit"
+	},
+	"type": "module",
+	"sideEffects": [
+		"./dist/element.js"
+	],
+	"exports": {
+		"./element": {
+			"types": "./dist/element.d.ts",
+			"default": "./dist/element.js"
+		},
+		"./embed": {
+			"types": "./dist/embed.d.ts",
+			"default": "./dist/embed.js"
+		}
+	},
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json && vite build --base ./ --outDir dist/page",
+		"prepack": "bun run build"
+	},
+	"dependencies": {
+		"@moq/clock": "^0.22.1",
+		"@moq/net": "^0.22.3",
+		"@moq/ros": "workspace:^",
+		"@moq/signals": "^0.22.1",
+		"@moq/watch": "^0.22.1"
+	},
+	"devDependencies": {
+		"@moq/hang": "^0.22.2",
+		"@moq/json": "^0.22.2",
+		"playwright-core": "^1.66.1",
+		"vite": "^8.4.6",
+		"fast-check": "^4.3.0"
+	}
+}

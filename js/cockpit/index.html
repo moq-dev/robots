@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>ROS cockpit · MoQ</title>
+		<style>
+			body { background:#0f172a; color:#eef2f8; font:16px system-ui; max-width:1440px; margin:4vw auto; padding:0 3vw }
+			form { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:24px }
+			input,button { background:#131d33; border:1px solid #2c3a57; padding:12px; border-radius:8px; color:inherit; font:inherit }
+			input { flex:1; min-width:0 } button { cursor:pointer; background:#22c55e; color:#052e14; font-weight:650 }
+		</style>
+	</head>
+	<body>
+		<form>
+			<label for="url">Robot URL</label>
+			<input required type="url" id="url" name="url" placeholder="https://relay.example.org/robot" />
+			<button type="submit">Connect</button>
+		</form>
+		<moq-ros hidden></moq-ros>
+		<script type="module" src="./dist/page.js"></script>
+	</body>
+</html>
