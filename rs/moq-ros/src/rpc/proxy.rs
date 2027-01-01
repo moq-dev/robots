@@ -17,15 +17,16 @@ type Lease = Arc<std::sync::Mutex<Option<rpc::LeaseSnapshot>>>;
 
 struct Proxy<T> {
     definition: T,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::AbortHandle,
 }
 
 fn spawn_proxy(
+    tasks: &mut tokio::task::JoinSet<()>,
     name: &str,
     work: impl Future<Output = Result<(), CliError>> + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::AbortHandle {
     let name = name.to_owned();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         if let Err(error) = work.await {
             eprintln!("moq-ros: local proxy {name} stopped: {error}");
         }
@@ -38,11 +39,35 @@ impl<T> Drop for Proxy<T> {
     }
 }
 
+// RpcCall owns the join handle (and consumes its result). Keep the
+// cancellation handles until even a dropped call's exchange has stopped.
+#[derive(Clone)]
+struct ProxyTransport {
+    socket: rpc::MoqSocketTransport,
+    exchanges: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl RpcTransport for ProxyTransport {
+    fn dial(&self, path: &str, request: rpc::RpcFrame) -> Result<rpc::RpcCall, rpc::RpcError> {
+        let mut exchanges = self.exchanges.lock().map_err(|_| rpc::RpcError::Closed)?;
+        exchanges.retain(|task| !task.is_finished());
+        if exchanges.len() >= rpc::MAX_RPC_CONCURRENCY {
+            return Err(rpc::RpcError::Busy);
+        }
+        let call = self.socket.dial(path, request)?;
+        if let Some(task) = &call.task {
+            exchanges.push(task.abort_handle());
+        }
+        Ok(call)
+    }
+}
+
 pub(crate) struct Proxies {
+    tasks: tokio::task::JoinSet<()>,
     graph: RpcGraph,
     local_services: Vec<moq_ros_dds::CatalogService>,
     local_actions: Vec<moq_ros_dds::CatalogAction>,
-    transport: rpc::MoqSocketTransport,
+    transport: ProxyTransport,
     prefix: String,
     lease: Lease,
     services: BTreeMap<String, Proxy<moq_ros_dds::CatalogService>>,
@@ -57,14 +82,37 @@ impl Proxies {
         schemas: &SchemaCatalog,
     ) -> Self {
         Self {
+            tasks: tokio::task::JoinSet::new(),
             graph,
             local_services: schemas.services(),
             local_actions: schemas.actions(),
-            transport,
+            transport: ProxyTransport {
+                socket: transport,
+                exchanges: Default::default(),
+            },
             prefix,
             lease: Default::default(),
             services: Default::default(),
             actions: Default::default(),
+        }
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        self.tasks.shutdown().await;
+        // No proxy can dial again. RpcCall::drop has already requested
+        // cancellation. Tokio reports completion only after dropping the
+        // exchange future, including its route and shared socket permit.
+        let exchanges = std::mem::take(
+            &mut *self
+                .transport
+                .exchanges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for task in exchanges {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -74,6 +122,7 @@ impl Proxies {
     }
 
     pub(crate) fn update(&mut self, catalog: &CatalogDocument) -> Result<(), CliError> {
+        while self.tasks.try_join_next().is_some() {}
         // Replace withdrawn or changed definitions before adding new endpoints.
         // Dropping an active proxy also resets its remote socket.
         let services: BTreeMap<_, _> = catalog.services.iter().map(|s| (&s.name, s)).collect();
@@ -101,7 +150,7 @@ impl Proxies {
             {
                 continue;
             }
-            let task = spawn_proxy(name, async move {
+            let task = spawn_proxy(&mut self.tasks, name, async move {
                 match graph {
                     RpcGraph::Dds(p, Some(marker)) => {
                         forward_local_service_proxy(p, transport, prefix, def, lease, marker).await
@@ -155,7 +204,7 @@ impl Proxies {
             {
                 continue;
             }
-            let task = spawn_proxy(name, async move {
+            let task = spawn_proxy(&mut self.tasks, name, async move {
                 match graph {
                     RpcGraph::Dds(p, Some(marker)) => {
                         forward_local_action_proxy(p, transport, prefix, def, spec, lease, marker)

@@ -1,13 +1,54 @@
-//! Exercise process shutdown against real DDS discovery and a TCP MoQ origin.
-//! tests/ros_rpc_interop.sh also drives calls through the promoted process.
+//! Exercise publisher generations and process shutdown against real DDS and a TCP MoQ origin.
 #![cfg(unix)]
 
-use moq_ros_dds::{DdsConfig, open_rtps_participant};
-use std::process::{Child, Command};
+use moq_ros::rpc;
+use moq_ros_dds::{DdsConfig, RawCdrAdapter, open_rtps_participant};
+use serde_json::{Value, json};
+use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 use tokio::time::timeout;
 
+// One ordinary ROS RPC deadline, well inside the 50 s participant lease.
+const DEADLINE: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(20);
+const MARKER: &str = "rt/__moq_ros_bridge_origin";
+type Snapshot = moq_json::snapshot::Producer<Value>;
+type Reader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
+
+async fn observe<T>(mut read: impl FnMut() -> Option<T>) -> T {
+    timeout(DEADLINE, async {
+        let mut tick = tokio::time::interval(POLL);
+        loop {
+            tick.tick().await;
+            if let Some(value) = read() {
+                return value;
+            }
+        }
+    })
+    .await
+    .expect("DDS or process state did not change")
+}
+
 struct Join(Child);
+
+impl Join {
+    async fn exit(&mut self) -> ExitStatus {
+        observe(|| self.0.try_wait().unwrap()).await
+    }
+
+    async fn terminate(&mut self) {
+        assert!(
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(self.0.id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let exit = self.exit().await;
+        assert!(exit.success(), "{exit}");
+    }
+}
 
 impl Drop for Join {
     fn drop(&mut self) {
@@ -16,316 +57,627 @@ impl Drop for Join {
     }
 }
 
-/// Publish one JSON snapshot track.
-fn snapshot(
-    route: &moq_net::origin::Route,
-    name: &str,
-    value: serde_json::Value,
-) -> moq_json::snapshot::Producer<serde_json::Value> {
-    let track = route
-        .broadcast()
-        .create_track(name, track_info().with_max_age(None))
-        .unwrap();
-    let mut producer = moq_json::snapshot::Producer::new(
-        track,
-        moq_json::snapshot::Config::default().with_deltas(false),
-    );
-    producer
-        .update(&value, moq_net::Timestamp::from_micros(1).unwrap())
-        .unwrap();
-    producer
-}
-
 fn track_info() -> moq_net::track::Info {
     moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sigterm_disposes_reply_writer_and_standby_promotes() {
-    let mut listen = moq_tokio::listen::Config::default();
-    listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-    let mut server = listen
-        .init(Default::default())
-        .unwrap()
-        .listen()
-        .await
+fn snapshot(route: &moq_net::origin::Route, name: &str) -> Snapshot {
+    let track = route
+        .broadcast()
+        .create_track(name, track_info().with_max_age(None))
         .unwrap();
-    let url = format!("tcp://{}", server.tcp_local_addr().unwrap());
-    let origin = moq_tokio::origin::spawn();
-    let route = origin
-        .route(
-            moq_ros_dds::ros_bridge::broadcast_path(b""),
-            moq_net::origin::RouteOptions::hidden(),
+    Snapshot::new(
+        track,
+        moq_json::snapshot::Config::default().with_deltas(false),
+    )
+}
+
+fn lease(generation: u64) -> Value {
+    json!({
+        "broadcast_identity":format!("robot-{generation}"), "lease_epoch":generation, "owner":0,
+        "rank":0, "estop":false, "estop_rank":0, "changed_at":0, "ttl_ms":0
+    })
+}
+
+struct Robot {
+    route: moq_net::origin::Route,
+    lease: Snapshot,
+    catalog: Snapshot,
+    track: moq_net::track::Producer,
+}
+
+impl Robot {
+    fn start(&mut self, generation: u64) {
+        self.lease
+            .update(
+                &lease(generation),
+                moq_net::Timestamp::from_micros(1).unwrap(),
+            )
+            .unwrap();
+        self.route.announce().unwrap();
+    }
+}
+
+struct Rig {
+    domain: u16,
+    prefix: String,
+    observer: rustdds::DomainParticipant,
+    server: moq_tokio::Listener,
+    origin: moq_net::origin::Producer,
+    schemas: tempfile::TempDir,
+    catalog: Value,
+}
+
+impl Rig {
+    async fn new(domain: u16) -> Self {
+        Self::listen(domain, moq_tokio::listen::Config::default()).await
+    }
+
+    async fn listen(domain: u16, mut listen: moq_tokio::listen::Config) -> Self {
+        listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+        let server = listen
+            .init(Default::default())
+            .unwrap()
+            .listen()
+            .await
+            .unwrap();
+        let observer = open_rtps_participant(&DdsConfig {
+            domain_id: domain.into(),
+            localhost_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let schemas = tempfile::tempdir().unwrap();
+        let package = schemas.path().join("share/std_msgs/msg");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("String.msg"),
+            include_str!(
+                "../../../tests/fixtures/ros_schema/jazzy/official/std_msgs/msg/String.msg"
+            ),
         )
         .unwrap();
-    let _lease = snapshot(
-        &route,
-        "lease",
-        serde_json::json!({
-            "broadcast_identity":"test", "lease_epoch":1, "owner":0, "rank":0, "estop":false,
-            "estop_rank":0, "changed_at":0, "ttl_ms":0
-        }),
-    );
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/ros_catalog/valid.json"
-    ))
-    .unwrap();
-    let _catalog = snapshot(
-        &route,
-        "catalog",
-        serde_json::json!({
-            "version":1, "types":[], "topics":[], "services":fixture["services"], "actions":[], "cameras":[], "qos_profiles":[]
-        }),
-    );
-    route.announce().unwrap();
-    let prefix = format!("/test_{}", std::process::id());
-    let observer = open_rtps_participant(&DdsConfig {
-        domain_id: 95,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
-    let writers = |name: &str| {
-        observer
+        let hash = moq_ros_dds::SchemaCatalog::from_prefixes([schemas.path()])
+            .unwrap()
+            .get("std_msgs/msg/String")
+            .unwrap()
+            .type_hash
+            .clone();
+        let mut catalog: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/ros_catalog/valid.json"
+        ))
+        .unwrap();
+        // Give /move a concrete result so the action proxy can compile its codec.
+        let result = catalog["actions"][0]["result_type"].clone();
+        catalog["types"][0]["type_name"] = result.clone();
+        catalog["types"][0]["definition"]["type_description"]["type_name"] = result;
+        catalog["cameras"] = json!([]);
+        catalog["audio"] = json!([]);
+        let qos = "best_effort|volatile|64";
+        catalog["qos_profiles"] = json!([qos]);
+        catalog["topics"] = json!([{"name":"/cloud", "type_name":"std_msgs/msg/String", "type_hash":hash, "qos_profile":qos}]);
+        Self {
+            domain,
+            prefix: format!("/test_{}_{}", std::process::id(), domain),
+            observer,
+            server,
+            origin: moq_tokio::origin::spawn(),
+            schemas,
+            catalog,
+        }
+    }
+
+    async fn join(&mut self) -> (Join, moq_net::Session) {
+        let url = format!("tcp://{}", self.server.tcp_local_addr().unwrap());
+        let child = Join(
+            Command::new(env!("CARGO_BIN_EXE_moq-ros"))
+                .args([
+                    "join",
+                    &url,
+                    "--rmw",
+                    "dds",
+                    "--prefix",
+                    &self.prefix,
+                    "--msg-path",
+                ])
+                .arg(self.schemas.path())
+                .env("ROS_DOMAIN_ID", self.domain.to_string())
+                .env("ROS_LOCALHOST_ONLY", "1")
+                .spawn()
+                .unwrap(),
+        );
+        (child, self.accept().await)
+    }
+
+    async fn accept(&mut self) -> moq_net::Session {
+        timeout(DEADLINE, async {
+            self.server
+                .accept()
+                .await
+                .unwrap()
+                .with_publisher(&self.origin)
+                .with_subscriber(self.origin.clone())
+                .ok()
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    fn robot(&self) -> Robot {
+        let route = self
+            .origin
+            .route(
+                moq_ros_dds::ros_bridge::broadcast_path(b""),
+                moq_net::origin::RouteOptions::hidden(),
+            )
+            .unwrap();
+        let lease = snapshot(&route, "lease");
+        let mut catalog = snapshot(&route, "catalog");
+        catalog
+            .update(&self.catalog, moq_net::Timestamp::from_micros(1).unwrap())
+            .unwrap();
+        let track = route
+            .broadcast()
+            .create_track("t/%2Fcloud", track_info().with_max_age(None))
+            .unwrap();
+        Robot {
+            route,
+            lease,
+            catalog,
+            track,
+        }
+    }
+
+    async fn check_fence(&self, generation: u64) {
+        use futures_util::StreamExt;
+        use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
+
+        let snapshot = serde_json::from_value(lease(generation)).unwrap();
+        let (sent, mut received) = tokio::sync::mpsc::channel(1);
+        let mut server = rpc::RpcServer::new(
+            self.origin.clone(),
+            self.origin.consume(),
+            rpc::FenceGate::new(snapshot),
+            std::sync::Arc::new(move |request, reply, _| {
+                sent.try_send(request.frame.fence.clone())
+                    .map_err(|_| rpc::RpcError::Busy)?;
+                reply
+                    .try_send(rpc::RpcFrame {
+                        kind: rpc::RpcKind::ServiceResponse,
+                        payload: vec![0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+                        ..request.frame
+                    })
+                    .map_err(|_| rpc::RpcError::Closed)
+            }),
+        )
+        .unwrap();
+        server
+            .update([rpc::service_track_path("", "/set").unwrap()].into())
+            .unwrap();
+        let qos = rustdds::QosPolicyBuilder::new()
+            .reliable(DEADLINE.into())
+            .build();
+        let topic = self
+            .observer
+            .create_topic(
+                format!("rq{}/setRequest", self.prefix),
+                "std_srvs::srv::dds_::SetBool_Request_".to_owned(),
+                &qos,
+                rustdds::TopicKind::NoKey,
+            )
+            .unwrap();
+        let writer = self
+            .observer
+            .create_publisher(&qos)
+            .unwrap()
+            .create_datawriter_no_key::<Vec<u8>, moq_ros_dds::rpc::RpcCdr>(&topic, Some(qos))
+            .unwrap();
+        timeout(DEADLINE, async {
+            let mut status = writer.as_async_status_stream();
+            while let Some(event) = status.next().await {
+                if let DataWriterStatus::PublicationMatched { current, .. } = event
+                    && current.count() > 0
+                {
+                    break;
+                }
+            }
+            writer.write(vec![0, 1, 0, 0, 1], None).unwrap();
+            let fence = received.recv().await.unwrap();
+            assert_eq!(
+                fence,
+                rpc::CausalFence::new(format!("robot-{generation}"), generation).unwrap()
+            );
+        })
+        .await
+        .expect("service request did not pass the robot's fence");
+    }
+
+    fn reader(&self) -> Reader {
+        self.subscribe("/cloud", "std_msgs::msg::dds_::String_")
+    }
+
+    fn subscribe(&self, name: &str, ty: &str) -> Reader {
+        let qos = rustdds::QosPolicyBuilder::new().best_effort().build();
+        let topic = self
+            .observer
+            .create_topic(
+                format!("rt{}{name}", self.prefix),
+                ty.to_owned(),
+                &qos,
+                rustdds::TopicKind::NoKey,
+            )
+            .unwrap();
+        self.observer
+            .create_subscriber(&qos)
+            .unwrap()
+            .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
+            .unwrap()
+    }
+
+    fn writers(&self, name: &str) -> Vec<rustdds::GUID> {
+        self.observer
             .discovered_writers()
             .into_iter()
             .map(|w| w.publication_topic_data)
             .filter(|t| t.topic_name == name)
             .map(|t| t.key)
-            .collect::<Vec<_>>()
-    };
-    let topic = format!("rr{prefix}/setReply");
-    let spawn = || {
-        Join(
-            Command::new(env!("CARGO_BIN_EXE_moq-ros"))
-                .args(["join", &url, "--prefix", &prefix])
-                .env("ROS_DOMAIN_ID", "95")
-                .env("ROS_LOCALHOST_ONLY", "1")
-                .spawn()
-                .unwrap(),
-        )
-    };
+            .collect()
+    }
 
-    // RustDDS advertises a 50 s participant lease. Require disposal and
-    // promotion inside one ordinary 5 s ROS RPC deadline.
-    let deadline = Duration::from_secs(5);
-    let mut owner = spawn();
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
-    let accept = |request: moq_tokio::server::Request| {
-        request
-            .with_publisher(&origin)
-            .with_subscriber(origin.clone())
-            .ok()
-    };
-    let _first = timeout(deadline, async {
-        accept(server.accept().await.unwrap()).await.unwrap()
-    })
-    .await
-    .unwrap();
-    let original = timeout(deadline, async {
-        loop {
-            tick.tick().await;
-            if let [writer] = writers(&topic).as_slice() {
-                break *writer;
+    fn replies(&self) -> [Vec<rustdds::GUID>; 2] {
+        ["/setReply", "/move/_action/send_goalReply"]
+            .map(|suffix| self.writers(&format!("rr{}{suffix}", self.prefix)))
+    }
+
+    async fn elected(&self) -> [rustdds::GUID; 2] {
+        observe(|| {
+            let [service, action] = self.replies();
+            match (&service[..], &action[..]) {
+                ([s], [a]) => Some([*s, *a]),
+                _ => None,
+            }
+        })
+        .await
+    }
+
+    async fn withdrawn(&self) {
+        observe(|| {
+            (self.replies().iter().all(Vec::is_empty)
+                && self.writers(&format!("rt{}/cloud", self.prefix)).is_empty())
+            .then_some(())
+        })
+        .await;
+    }
+}
+
+fn sample(ms: u64, phase: u8) -> moq_net::frame::Frame {
+    moq_net::frame::Frame::new(
+        moq_net::Timestamp::from_millis(ms).unwrap(),
+        bytes::Bytes::from(vec![0, 1, 0, 0, 2, 0, 0, 0, phase, 0, 0, 0]),
+    )
+}
+
+// A best-effort writer drops whatever it sends before it matches the reader.
+async fn deliver(
+    reader: &mut Reader,
+    track: &mut moq_net::track::Producer,
+    mut ms: u64,
+    phase: u8,
+) -> u64 {
+    observe(|| {
+        track.write_frame(sample(ms, phase)).unwrap();
+        ms += 20;
+        while let Some(received) = reader.take_next_sample().unwrap() {
+            let value = received.into_value()[8];
+            assert_ne!(value, b'!', "sample from a withdrawn publisher");
+            if value == phase {
+                return Some(ms);
             }
         }
+        None
     })
     .await
-    .unwrap();
-    let _standby = spawn();
-    let _second = timeout(deadline, async {
-        accept(server.accept().await.unwrap()).await.unwrap()
-    })
-    .await
-    .unwrap();
-    timeout(deadline, async {
-        while writers("rt/__moq_ros_bridge_origin")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_disposes_reply_writer_and_standby_promotes() {
+    let mut rig = Rig::new(95).await;
+    let mut robot = rig.robot();
+    robot.start(1);
+    let (mut owner, _first) = rig.join().await;
+    let original = rig.elected().await;
+    let (_standby, _second) = rig.join().await;
+    observe(|| {
+        rig.writers(MARKER)
             .iter()
-            .all(|w| w.prefix == original.prefix)
-        {
-            tick.tick().await;
-        }
-        // Observe through the initial discovery interval, verifying that
-        // starting the second process never replaces the original writer.
-        let end = tokio::time::Instant::now() + Duration::from_millis(400);
-        while tokio::time::Instant::now() < end {
-            tick.tick().await;
-            assert_eq!(writers(&topic), [original]);
-        }
+            .any(|w| w.prefix != original[0].prefix)
+            .then_some(())
     })
-    .await
-    .unwrap();
-    assert!(
-        Command::new("kill")
-            .arg("-TERM")
-            .arg(owner.0.id().to_string())
-            .status()
-            .unwrap()
-            .success()
-    );
-    timeout(deadline, async {
-        loop {
-            tick.tick().await;
-            if let Some(exit) = owner.0.try_wait().unwrap() {
-                assert!(exit.success(), "{exit}");
-                if let [writer] = writers(&topic).as_slice()
-                    && writer.prefix != original.prefix
-                {
-                    break;
-                }
-            }
-        }
+    .await;
+    // Observe for two marker confirmation windows.
+    let end = tokio::time::Instant::now() + Duration::from_millis(400);
+    let mut tick = tokio::time::interval(POLL);
+    while tokio::time::Instant::now() < end {
+        tick.tick().await;
+        assert_eq!(rig.replies(), original.map(|id| vec![id]));
+    }
+    owner.terminate().await;
+    observe(|| {
+        rig.replies()
+            .iter()
+            .all(|writers| matches!(&writers[..],[w] if w.prefix != original[0].prefix))
+            .then_some(())
     })
-    .await
-    .unwrap();
-}
-
-/// A schema directory holding only `std_msgs/msg/String`, removed on drop.
-struct Schemas(std::path::PathBuf);
-
-impl Schemas {
-    fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("moq-ros-join-{}", std::process::id()));
-        let package = root.join("share/std_msgs/msg");
-        std::fs::create_dir_all(&package).unwrap();
-        let definition = include_str!(
-            "../../../tests/fixtures/ros_schema/jazzy/official/std_msgs/msg/String.msg"
-        );
-        std::fs::write(package.join("String.msg"), definition).unwrap();
-        Self(root)
-    }
-}
-
-impl Drop for Schemas {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_joined_topic_survives_an_expired_group_and_a_recreated_track() {
-    let mut listen = moq_tokio::listen::Config::default();
-    listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-    let mut server = listen
-        .init(Default::default())
-        .unwrap()
-        .listen()
-        .await
-        .unwrap();
-    let url = format!("tcp://{}", server.tcp_local_addr().unwrap());
-    let origin = moq_tokio::origin::spawn();
-    let route = origin
-        .route(
-            moq_ros_dds::ros_bridge::broadcast_path(b""),
-            moq_net::origin::RouteOptions::hidden(),
-        )
-        .unwrap();
-    let schemas = Schemas::new();
-    let hash = moq_ros_dds::SchemaCatalog::from_prefixes([&schemas.0])
-        .unwrap()
-        .get("std_msgs/msg/String")
-        .unwrap()
-        .type_hash
-        .clone();
-    let _lease = snapshot(
-        &route,
-        "lease",
-        serde_json::json!({
-            "broadcast_identity":"test", "lease_epoch":1, "owner":0, "rank":0, "estop":false,
-            "estop_rank":0, "changed_at":0, "ttl_ms":0
-        }),
-    );
-    let qos = "best_effort|volatile|64";
-    let _catalog = snapshot(
-        &route,
-        "catalog",
-        serde_json::json!({
-            "version":1, "types":[], "services":[], "actions":[], "cameras":[], "qos_profiles":[qos],
-            "topics":[{"name":"/cloud", "type_name":"std_msgs/msg/String", "type_hash":hash, "qos_profile":qos}]
-        }),
-    );
+    let mut rig = Rig::new(96).await;
+    let mut reader = rig.reader();
+    let mut robot = rig.robot();
+    drop(robot.track);
     let publish = || {
         let info = track_info().with_max_age(Duration::from_secs(1));
-        route.broadcast().create_track("t/%2Fcloud", info).unwrap()
+        robot
+            .route
+            .broadcast()
+            .create_track("t/%2Fcloud", info)
+            .unwrap()
     };
     let mut track = publish();
-    route.announce().unwrap();
-
-    let prefix = format!("/cloud_{}", std::process::id());
-    let observer = open_rtps_participant(&DdsConfig {
-        domain_id: 96,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
-    let dds_qos = rustdds::QosPolicyBuilder::new().best_effort().build();
-    let topic = observer
-        .create_topic(
-            format!("rt{prefix}/cloud"),
-            "std_msgs::msg::dds_::String_".to_owned(),
-            &dds_qos,
-            rustdds::TopicKind::NoKey,
-        )
+    robot
+        .lease
+        .update(&lease(1), moq_net::Timestamp::from_micros(1).unwrap())
         .unwrap();
-    let mut reader = observer
-        .create_subscriber(&dds_qos)
-        .unwrap()
-        .create_datareader_no_key::<Vec<u8>, moq_ros_dds::RawCdrAdapter>(&topic, Some(dds_qos))
-        .unwrap();
-    let _join = Join(
-        Command::new(env!("CARGO_BIN_EXE_moq-ros"))
-            .args(["join", &url, "--prefix", &prefix, "--msg-path"])
-            .arg(&schemas.0)
-            .env("ROS_DOMAIN_ID", "96")
-            .env("ROS_LOCALHOST_ONLY", "1")
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Duration::from_secs(10);
-    let _session = timeout(deadline, async {
-        let request = server.accept().await.unwrap();
-        request
-            .with_publisher(&origin)
-            .with_subscriber(origin.clone())
-            .ok()
-            .await
-            .unwrap()
-    })
-    .await
-    .unwrap();
-
-    let sample = |ms: u64, phase: u8| {
-        moq_net::frame::Frame::new(
-            moq_net::Timestamp::from_millis(ms).unwrap(),
-            bytes::Bytes::from(vec![0, 1, 0, 0, 2, 0, 0, 0, phase, 0, 0, 0]),
-        )
-    };
-    // Each phase publishes until one of its samples comes out of DDS, since a
-    // best-effort writer drops whatever it sends before it matches the reader.
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
-    let mut deliver = async |track: &mut moq_net::track::Producer, mut ms: u64, phase: u8| {
-        timeout(deadline, async {
-            loop {
-                tick.tick().await;
-                track.write_frame(sample(ms, phase)).unwrap();
-                ms += 20;
-                while let Some(received) = reader.take_next_sample().unwrap() {
-                    if received.into_value()[8] == phase {
-                        return ms;
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("phase {phase} never arrived"))
-    };
-    let ms = deliver(&mut track, 60_000, b'a').await;
+    robot.route.announce().unwrap();
+    let (_join, _session) = rig.join().await;
+    let ms = deliver(&mut reader, &mut track, 60_000, b'a').await;
     let _stalled = track.append_group(sample(ms, b's')).unwrap();
     // Long enough for join to be reading the stalled group when newer ones expire it.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let ms = deliver(&mut track, ms + 2_000, b'b').await;
+    let ms = deliver(&mut reader, &mut track, ms + 2_000, b'b').await;
 
     // One broadcast identity names one key space, so its keys keep moving forward.
     drop(track);
-    deliver(&mut publish(), ms, b'c').await;
+    deliver(&mut reader, &mut publish(), ms, b'c').await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_and_restarts_gate_topics_and_proxies_on_each_new_lease() {
+    let mut rig = Rig::new(97).await;
+    let mut reader = rig.reader();
+    let (_join, _session) = rig.join().await;
+    let marker = observe(|| rig.writers(MARKER).first().copied()).await;
+    let mut old = rig.robot();
+    old.start(9);
+    let original = rig.elected().await;
+    let ms = deliver(&mut reader, &mut old.track, 60_000, b'a').await;
+
+    rig.check_fence(9).await;
+    old.route.withdraw();
+    rig.withdrawn().await;
+    let incomplete = rig.robot();
+    incomplete.route.set_cost(1_u64).unwrap();
+    incomplete.route.announce().unwrap();
+    observe(|| incomplete.lease.demand().wanted().then_some(())).await;
+    assert!(!incomplete.catalog.demand().wanted());
+    assert!(rig.replies().iter().all(Vec::is_empty));
+    // A lower-cost announcement takes over without an intervening withdrawal.
+    let mut next = rig.robot();
+    next.start(1);
+    let replacement = rig.elected().await;
+    assert!(!incomplete.lease.demand().wanted());
+    for (before, after) in original.into_iter().zip(replacement) {
+        assert_ne!(before, after);
+        assert_eq!(after.prefix, marker.prefix);
+    }
+    assert!(!old.track.demand().wanted());
+    old.track.write_frame(sample(ms, b'!')).unwrap();
+    deliver(&mut reader, &mut next.track, 1, b'b').await;
+    rig.check_fence(1).await;
+    assert_eq!(rig.writers(MARKER), [marker]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_restarts_elect_one_service_and_action_writer() {
+    let mut rig = Rig::new(98).await;
+    let (_first, _a) = rig.join().await;
+    let (_second, _b) = rig.join().await;
+    for generation in 1..=3 {
+        let mut robot = rig.robot();
+        robot.start(generation);
+        // Concurrent candidates discover each other through SEDP. Require a
+        // stable election over two marker confirmation windows.
+        let mut stable = None;
+        observe(|| {
+            let replies = rig.replies();
+            if replies.iter().any(|writers| writers.len() != 1) {
+                stable = None;
+                return None;
+            }
+            let (writers, since) =
+                stable.get_or_insert_with(|| (replies.clone(), tokio::time::Instant::now()));
+            if *writers != replies {
+                stable = None;
+                return None;
+            }
+            (since.elapsed() >= Duration::from_millis(400)).then_some(())
+        })
+        .await;
+        robot.route.withdraw();
+        rig.withdrawn().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_while_waiting_for_robot() {
+    let mut rig = Rig::new(99).await;
+    let (mut join, _session) = rig.join().await;
+    observe(|| rig.writers(MARKER).first().copied()).await;
+    join.terminate().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finite_recording_replays_from_start_then_yields_to_live_robot() {
+    let mut rig = Rig::new(100).await;
+    let mut robot = rig.robot();
+    robot.start(1);
+    robot.track.write_frame(sample(1000, b'a')).unwrap();
+    robot.track.write_frame(sample(1200, b'b')).unwrap();
+    let _track = robot.track.finish().unwrap();
+    let _lease = robot.lease.finish().unwrap();
+    let _catalog = robot.catalog.finish().unwrap();
+    let (_join, _session) = rig.join().await;
+    rig.elected().await;
+    let mut reader = rig.reader();
+    // The first group predates the live edge and is only sent on replay.
+    for expected in b"ab" {
+        let received = observe(|| reader.take_next_sample().unwrap()).await;
+        assert_eq!(received.into_value()[8], *expected);
+    }
+    robot.route.withdraw();
+    rig.withdrawn().await;
+    let mut live = rig.robot();
+    live.start(2);
+    deliver(&mut reader, &mut live.track, 1, b'c').await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_disconnect_interrupts_initial_lease() {
+    let mut rig = Rig::new(101).await;
+    let robot = rig.robot();
+    robot.route.announce().unwrap();
+    let (mut join, session) = rig.join().await;
+    observe(|| robot.lease.demand().wanted().then_some(())).await;
+    drop(session);
+    let exit = join.exit().await;
+    assert!(exit.success(), "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_control_frames_fail_closed() {
+    let mut rig = Rig::new(102).await;
+    for bad in ["lease", "catalog"] {
+        let route = rig
+            .origin
+            .route(
+                moq_ros_dds::ros_bridge::broadcast_path(b""),
+                moq_net::origin::RouteOptions::hidden(),
+            )
+            .unwrap();
+        let mut lease_track = (bad != "lease").then(|| snapshot(&route, "lease"));
+        if let Some(track) = &mut lease_track {
+            track
+                .update(&lease(1), moq_net::Timestamp::from_micros(1).unwrap())
+                .unwrap();
+        }
+        let mut broken = route.broadcast().create_track(bad, track_info()).unwrap();
+        broken
+            .write_frame(moq_net::frame::Frame::new(
+                moq_net::Timestamp::from_micros(1).unwrap(),
+                bytes::Bytes::from_static(b"{"),
+            ))
+            .unwrap();
+        route.announce().unwrap();
+        let (mut join, _session) = rig.join().await;
+        assert_eq!(join.exit().await.code(), Some(2), "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_lease_track_retires_proxies_before_the_route_changes() {
+    let mut rig = Rig::new(103).await;
+    let mut robot = rig.robot();
+    robot.start(1);
+    let (_join, _session) = rig.join().await;
+    rig.elected().await;
+    drop(robot.lease);
+    rig.withdrawn().await;
+    robot.route.withdraw();
+    let mut replacement = rig.robot();
+    replacement.start(2);
+    rig.elected().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_handover_keeps_join_online() {
+    let mut rig = Rig::new(104).await;
+    let mut robot = rig.robot();
+    robot.start(1);
+    let mut reader = rig.reader();
+    let (_join, first) = rig.join().await;
+    let ms = deliver(&mut reader, &mut robot.track, 1, b'a').await;
+    first.goaway(moq_net::goaway::Goaway::new()).unwrap();
+    let _next = rig.accept().await;
+    timeout(DEADLINE, first.closed()).await.unwrap();
+    deliver(&mut reader, &mut robot.track, ms, b'b').await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_camera_cannot_supply_a_new_robot() {
+    let mut rig = Rig::new(105).await;
+    let path = "cam/front.hang";
+    rig.catalog["cameras"] =
+        json!([{"name":"front","track":path,"source_kind":"device","source":"/dev/video0"}]);
+    let _reader = rig.subscribe("/cam/front", "foxglove_msgs::msg::dds_::CompressedVideo_");
+    let camera = |robot: &Robot| {
+        let route = rig
+            .origin
+            .route(
+                path,
+                moq_net::origin::RouteOptions::default().with_identity(robot.route.identity(), 0),
+            )
+            .unwrap();
+        let catalog = route
+            .broadcast()
+            .create_track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME, track_info())
+            .unwrap();
+        (route, catalog)
+    };
+    let mut old = rig.robot();
+    let (old_route, old_catalog) = camera(&old);
+    old.start(1);
+    let mut next = rig.robot();
+    let (new_route, new_catalog) = camera(&next);
+    new_route.set_cost(1_u64).unwrap();
+    let (_join, _session) = rig.join().await;
+    observe(|| old_catalog.demand().wanted().then_some(())).await;
+    old.route.withdraw();
+    next.start(2);
+    // Only the cheaper camera is announced to the client. The replacement
+    // robot can serve calls, but must not pull that old camera.
+    observe(|| next.catalog.demand().wanted().then_some(())).await;
+    rig.check_fence(2).await;
+    assert!(!old_catalog.demand().wanted());
+    old_route.withdraw();
+    observe(|| new_catalog.demand().wanted().then_some(())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_media_on_lite06_has_independent_route_identities() {
+    let mut listen = moq_tokio::listen::Config::default();
+    listen.version = vec!["moq-lite-06".parse().unwrap()];
+    let mut rig = Rig::listen(106, listen).await;
+    let path = "cam/mic.hang";
+    rig.catalog["audio"] =
+        json!([{"name":"mic","track":path,"source_kind":"device","source":"mic"}]);
+    let _reader = rig.subscribe("/audio/mic", "foxglove_msgs::msg::dds_::CompressedAudio_");
+    let mut robot = rig.robot();
+    let audio = rig
+        .origin
+        .route(
+            path,
+            moq_net::origin::RouteOptions::default().with_identity(robot.route.identity(), 0),
+        )
+        .unwrap();
+    let catalog = audio
+        .broadcast()
+        .create_track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME, track_info())
+        .unwrap();
+    robot.start(1);
+    let (_join, _session) = rig.join().await;
+    observe(|| catalog.demand().wanted().then_some(())).await;
 }

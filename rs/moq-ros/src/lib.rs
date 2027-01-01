@@ -2394,10 +2394,7 @@ async fn forward_remote_topic(
 
 /// Abort the tasks whose track left the catalog, and forget the finished ones so their
 /// track can be forwarded again.
-fn retain_tasks(
-    tasks: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
-    active: &BTreeSet<String>,
-) {
+fn retain_tasks(tasks: &mut BTreeMap<String, tokio::task::AbortHandle>, active: &BTreeSet<String>) {
     tasks.retain(|track, task| {
         let keep = active.contains(track);
         if !keep {
@@ -2643,20 +2640,19 @@ fn rgba_image_json(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn forward_remote_camera(
     graph: &graph::Graph,
     prefix: &str,
     camera: &moq_ros_dds::CatalogCamera,
-    consumer: &moq_net::origin::Consumer,
+    media: &JoinMedia,
     schema: &moq_ros_rattle::CompiledSchema,
     decode_image: bool,
     rendition: Option<&str>,
-    replay: &tokio::sync::watch::Receiver<Option<bag::Playback>>,
 ) -> Result<(), CliError> {
+    let replay = &media.playback;
     let local_topic = local_topic_name(prefix, &camera_topic_name(camera, decode_image))
         .ok_or_else(|| CliError::Session("invalid camera topic in remote catalog".into()))?;
-    let broadcast = match consumer.request(camera.track.clone(), None).await {
+    let broadcast = match media.request(&camera.track).await {
         Ok(broadcast) => broadcast,
         Err(error) if clean_media_route_error(&error) => return Ok(()),
         Err(error) => {
@@ -2889,12 +2885,12 @@ async fn forward_remote_audio(
     graph: &graph::Graph,
     prefix: &str,
     audio: &moq_ros_dds::CatalogAudio,
-    consumer: &moq_net::origin::Consumer,
+    media: &JoinMedia,
     schema: &moq_ros_rattle::CompiledSchema,
 ) -> Result<(), CliError> {
     let local_topic = local_topic_name(prefix, &audio_topic_name(audio))
         .ok_or_else(|| CliError::Session("invalid audio topic in remote catalog".into()))?;
-    let broadcast = match consumer.request(audio.track.clone(), None).await {
+    let broadcast = match media.request(&audio.track).await {
         Ok(broadcast) => broadcast,
         Err(error) if clean_media_route_error(&error) => return Ok(()),
         Err(error) => {
@@ -4004,6 +4000,409 @@ async fn run_up(
     result
 }
 
+// A GOAWAY can hand over to another session while the old one still
+// serves. Only a gap in service (even between observations) ends join.
+async fn join_relay_closed(connection: &moq_tokio::Connection) -> Result<(), CliError> {
+    use moq_tokio::connection::Phase;
+    let monitor = connection.monitor();
+    let mut state = monitor.state();
+    let result = loop {
+        if state.disconnects != 0 {
+            break match state.phase {
+                Phase::Disconnected { failure, .. } | Phase::Closed { failure, .. } => {
+                    failure.map_or(Ok(()), Err)
+                }
+                _ => return Err(session_error("join relay disconnected")),
+            };
+        }
+        tokio::select! {
+            biased;
+            closed = connection.closed() => break closed,
+            next = monitor.lifecycle_changed(state.lifecycle_revision) => {
+                state = next.map_err(session_error)?;
+            }
+        }
+    };
+    match result {
+        Ok(())
+        | Err(moq_tokio::Error::MoqNet(moq_net::Error::Session(moq_net::SessionError::Cancel))) => {
+            Ok(())
+        }
+        Err(error) => Err(session_error(format!("join connection closed: {error}"))),
+    }
+}
+
+// The convenience snapshot consumer skips malformed frames until another
+// group. A corrupt lease must instead stop the old fence from serving RPCs.
+fn join_snapshots(
+    track: moq_net::track::Consumer,
+    limit: usize,
+) -> futures_util::stream::BoxStream<'static, Result<serde_json::Value, moq_json::Error>> {
+    use moq_net::track::{Range, Start, Subscription};
+    Box::pin(async_stream::try_stream! {
+        let mut config = moq_json::snapshot::consumer::Config::default();
+        config.max_size = Some(limit);
+        let mut decoder = moq_json::snapshot::Decoder::<serde_json::Value>::new(config);
+        let subscription = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
+        let mut groups = track.subscribe(subscription).await?.ordered();
+        while let Some(mut group) = groups.next_group().await? {
+            let mut first = true;
+            loop {
+                tokio::task::consume_budget().await;
+                // As in moq_json::snapshot::Consumer, losing a group only
+                // skips to the next full snapshot. next_group reports track loss.
+                let Ok(Some(frame)) = group.read_frame().await else { break };
+                if std::mem::take(&mut first) {
+                    decoder.snapshot(&frame.payload)?;
+                } else {
+                    decoder.delta(&frame.payload)?;
+                }
+                if let Some(value) = decoder.decode()? {
+                    yield value;
+                }
+            }
+        }
+    })
+}
+
+// Live up routes share the ROS identity on moq-lite-07. Older protocols
+// mint one per path, and recordings also use independent media routes.
+#[derive(Clone)]
+struct JoinMedia {
+    origin: moq_net::origin::Consumer,
+    identity: moq_net::Identity,
+    playback: tokio::sync::watch::Receiver<Option<bag::Playback>>,
+}
+
+impl JoinMedia {
+    async fn request(&self, path: &str) -> moq_net::Result<moq_net::broadcast::Consumer> {
+        let pin = !self.identity.is_minted() && self.playback.borrow().is_none();
+        self.origin
+            .request(path, pin.then(|| self.identity.clone()))
+            .await
+    }
+}
+
+enum JoinEvent {
+    Robot(Option<moq_net::broadcast::Consumer>),
+    Stop(Result<(), CliError>),
+}
+
+impl From<moq_net::Error> for JoinEvent {
+    fn from(error: moq_net::Error) -> Self {
+        if error.retry() == moq_net::Retry::Never {
+            return Self::Stop(Err(session_error(error)));
+        }
+        // Only Following can supply the next handle. Never reopen a failed
+        // track in a tight loop on the same announcement.
+        eprintln!("moq-ros join: lost robot: {error}");
+        Self::Robot(None)
+    }
+}
+
+impl From<CliError> for JoinEvent {
+    fn from(error: CliError) -> Self {
+        Self::Stop(Err(error))
+    }
+}
+
+impl From<moq_json::Error> for JoinEvent {
+    fn from(error: moq_json::Error) -> Self {
+        match error {
+            moq_json::Error::Net(error) => Self::from(error),
+            error => Self::Stop(Err(session_error(error))),
+        }
+    }
+}
+
+struct JoinSession {
+    graph: graph::Graph,
+    discovery: graph::Discovery,
+    consumer: moq_net::origin::Consumer,
+    transport: rpc::MoqSocketTransport,
+    schemas: SchemaCatalog,
+    config_file: Option<BridgeConfigFile>,
+    prefix: String,
+    decode_image: bool,
+    rendition: Option<String>,
+}
+
+impl JoinSession {
+    async fn join_broadcast(
+        &mut self,
+        broadcast: moq_net::broadcast::Consumer,
+        change: impl Future<Output = JoinEvent>,
+    ) -> JoinEvent {
+        let mut proxies = Proxies::new(
+            self.graph.rpc(),
+            self.transport.clone(),
+            self.prefix.clone(),
+            &self.schemas,
+        );
+        // Keep ownership even when a catalog removes a task and drops its
+        // abort handle. A cancelled task may still be disposing its writer.
+        let mut tasks = tokio::task::JoinSet::new();
+        // Keep the sender alive until all receivers have stopped.
+        let (replay, _) = tokio::sync::watch::channel(None);
+        let event = tokio::select! {
+            biased;
+            event = change => event,
+            Err(event) = self.forward_broadcast(broadcast, &mut proxies, &mut tasks, &replay) => event,
+        };
+        tokio::join!(tasks.shutdown(), proxies.shutdown());
+        event
+    }
+
+    async fn forward_broadcast(
+        &mut self,
+        broadcast: moq_net::broadcast::Consumer,
+        proxies: &mut Proxies,
+        tasks: &mut tokio::task::JoinSet<()>,
+        replay: &tokio::sync::watch::Sender<Option<bag::Playback>>,
+    ) -> Result<(), JoinEvent> {
+        use futures_util::TryStreamExt;
+
+        let graph = &self.graph;
+        let consumer = &self.consumer;
+        let schemas = &mut self.schemas;
+        let config_file = self.config_file.as_ref();
+        let prefix = self.prefix.as_str();
+        let decode_image = self.decode_image;
+        let rendition = &self.rendition;
+        let mut lease_reader = join_snapshots(broadcast.track("lease")?, 64 * 1024);
+        let initial = lease_reader
+            .try_next()
+            .await?
+            .ok_or_else(|| session_error("ros/lease ended before a snapshot"))?;
+        proxies.lease(parse_rpc_lease(initial)?)?;
+        let mut catalog_reader = join_snapshots(broadcast.track("catalog")?, MAX_CATALOG_BYTES);
+        let mode = replay.subscribe();
+        let media = JoinMedia {
+            origin: consumer.clone(),
+            identity: broadcast
+                .info()
+                .identity
+                .clone()
+                .ok_or_else(|| session_error("missing ROS route identity"))?,
+            playback: mode.clone(),
+        };
+        let mut volatile = BTreeSet::<String>::new();
+        let mut cameras = BTreeMap::<String, moq_ros_dds::CatalogCamera>::new();
+        let mut catalog_done = false;
+        let mut lease_done = false;
+        // Live topics whose track finished, waiting for a catalog or playback.
+        let ended = EndedTopics::default();
+        let mut topic_definitions = BTreeMap::<String, CatalogTopic>::new();
+        let mut topic_tasks = BTreeMap::<String, tokio::task::AbortHandle>::new();
+        // Topics already reported as skipped, so each catalog update stays quiet.
+        let mut skipped_topics = BTreeSet::<String>::new();
+        let mut media_tasks = BTreeMap::<String, tokio::task::AbortHandle>::new();
+
+        while !catalog_done || !lease_done {
+            graph.observe(&mut self.discovery)?;
+            tokio::select! {
+                snapshot = lease_reader.try_next(), if !lease_done => {
+                    if let Some(snapshot) = snapshot? {
+                        proxies.lease(parse_rpc_lease(snapshot)?)?;
+                    } else {
+                        lease_done = true;
+                    }
+                }
+                snapshot = catalog_reader.try_next(), if !catalog_done => {
+                    let Some(snapshot) = snapshot? else {
+                        catalog_done = true;
+                        continue;
+                    };
+                    while tasks.try_join_next().is_some() {}
+                    let remote = decode_remote_catalog(snapshot)?;
+                    proxies.update(&remote)?;
+                    let active_media = remote
+                        .cameras
+                        .iter()
+                        .map(|camera| camera.track.clone())
+                        .chain(remote.audio.iter().map(|audio| audio.track.clone()))
+                        .collect::<BTreeSet<_>>();
+                    retain_tasks(&mut media_tasks, &active_media);
+                    cameras.retain(|track, _| active_media.contains(track));
+                    for track in std::mem::take(
+                        &mut *ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                    ) {
+                        if let Some(task) = topic_tasks.remove(&track) {
+                            task.abort();
+                        }
+                    }
+                    let active_topics = remote
+                        .topics
+                        .iter()
+                        .map(|entry| topic_track_name(&entry.name))
+                        .collect::<BTreeSet<_>>();
+                    retain_tasks(&mut topic_tasks, &active_topics);
+                    topic_definitions.retain(|track, _| active_topics.contains(track));
+                    skipped_topics.retain(|track| active_topics.contains(track));
+                    volatile.retain(|track| active_topics.contains(track));
+                    for camera in remote.cameras.iter().cloned() {
+                        if media_tasks.contains_key(&camera.track) {
+                            continue;
+                        }
+                        if config_file
+                            .is_some_and(|file| {
+                                !file.allows_topic(&camera_source_topic_name(&camera))
+                            })
+                        {
+                            continue;
+                        }
+                        let camera_rendition = rendition.clone();
+                        let schema = match schemas.compiled(camera_message_type(decode_image)) {
+                            Ok(schema) => schema,
+                            Err(error) => {
+                                eprintln!("moq-ros: skipping camera {}: {error}", camera.name);
+                                continue;
+                            }
+                        };
+                        let media = media.clone();
+                        let task_graph = graph.clone();
+                        let task_prefix = prefix.to_owned();
+                        let track_name = camera.track.clone();
+                        cameras.insert(track_name.clone(), camera.clone());
+                        let task = tasks.spawn(async move {
+                            forward_with_retry(&camera.name, || {
+                                forward_remote_camera(
+                                    &task_graph,
+                                    &task_prefix,
+                                    &camera,
+                                    &media,
+                                    &schema,
+                                    decode_image,
+                                    camera_rendition.as_deref(),
+                                )
+                            })
+                            .await;
+                        });
+                        media_tasks.insert(track_name, task);
+                    }
+                    for audio in remote.audio.iter().cloned() {
+                        if media_tasks.contains_key(&audio.track) {
+                            continue;
+                        }
+                        if config_file
+                            .is_some_and(|file| {
+                                !file.allows_topic(&audio_source_topic_name(&audio))
+                            })
+                        {
+                            continue;
+                        }
+                        let audio_schema = match schemas
+                            .compiled("foxglove_msgs/msg/CompressedAudio")
+                        {
+                            Ok(schema) => schema,
+                            Err(error) => {
+                                eprintln!("moq-ros: skipping audio {}: {error}", audio.name);
+                                continue;
+                            }
+                        };
+                        let media = media.clone();
+                        let task_graph = graph.clone();
+                        let task_prefix = prefix.to_owned();
+                        let track_name = audio.track.clone();
+                        let task = tasks.spawn(async move {
+                            forward_with_retry(&audio.name, || {
+                                forward_remote_audio(
+                                    &task_graph,
+                                    &task_prefix,
+                                    &audio,
+                                    &media,
+                                    &audio_schema,
+                                )
+                            })
+                            .await;
+                        });
+                        media_tasks.insert(track_name, task);
+                    }
+                    for entry in remote.topics {
+                        let track_name = topic_track_name(&entry.name);
+                        if topic_tasks.contains_key(&track_name) && topic_definitions.get(&track_name) == Some(&entry) {
+                            continue;
+                        }
+                        if let Some(task) = topic_tasks.remove(&track_name) {
+                            task.abort();
+                            volatile.remove(&track_name);
+                        }
+                        if config_file
+                            .is_some_and(|file| !file.allows_topic(&entry.name))
+                        {
+                            continue;
+                        }
+                        let mut skip = |reason: &str| {
+                            if skipped_topics.insert(track_name.clone()) {
+                                eprintln!("moq-ros: skipping {:?}: {reason}", entry.name);
+                            }
+                        };
+                        let Some(local_name) = local_topic_name(prefix, &entry.name) else {
+                            skip("its name is invalid");
+                            continue;
+                        };
+                        let Some(schema) = schemas.get(&entry.type_name) else {
+                            skip(&format!(
+                                "{} is not installed locally",
+                                entry.type_name
+                            ));
+                            continue;
+                        };
+                        if schema.type_hash != entry.type_hash {
+                            skip("its RIHS01 hash does not match");
+                            continue;
+                        }
+                        let (durability, reliability, history_depth) =
+                            parse_qos_profile(&entry.qos_profile);
+                        let remote_qos = qos_with_override(
+                            &remote_topic_qos(durability, reliability, history_depth),
+                            &entry.name,
+                            config_file,
+                        );
+                        let track = broadcast.track(&track_name)?;
+                        if durability != Some("transient_local") {
+                            volatile.insert(track_name.clone());
+                        }
+                        topic_definitions.insert(track_name.clone(), entry.clone());
+                        let task_graph = graph.clone();
+                        let replay = mode.clone();
+                        let ended = ended.clone();
+                        let task = tasks.spawn(async move {
+                            if let Err(error) = forward_remote_topic(
+                                task_graph,
+                                local_name,
+                                entry.type_name,
+                                remote_qos,
+                                track,
+                                replay,
+                                ended,
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "moq-ros: joined topic {} stopped: {error}",
+                                    entry.name
+                                );
+                            }
+                        });
+                        topic_tasks.insert(track_name, task);
+                    }
+                }
+            }
+        }
+
+        // Two clean EOFs on an announced route mean a finite recording.
+        replay.send_replace(Some(bag::Playback::new(bag::Sources {
+            ros: broadcast,
+            volatile: volatile.into_iter().collect(),
+            origin: consumer.clone(),
+            cameras: cameras.into_values().collect(),
+            rendition: rendition.clone(),
+        })));
+        std::future::pending().await
+    }
+}
+
 /// Start the long-lived MoQ session for a parsed command.
 ///
 /// The synchronous [`execute`] function remains useful for validation and
@@ -4038,7 +4437,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
         } => {
             let (dds, mut schemas, config_file) = load_runtime(config, &msg_paths)?;
             ensure_join_media_schemas(&mut schemas)?;
-            let (graph, mut discovery) = graph::open(rmw, &dds, &schemas, false).await?;
+            let (graph, discovery) = graph::open(rmw, &dds, &schemas, false).await?;
             let origin = moq_tokio::origin::spawn();
             let subscriber_origin = cli::history_origin();
             let consumer = subscriber_origin.consume();
@@ -4051,29 +4450,9 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 .connect(Url::parse(url.as_str()).map_err(session_error)?)
                 .await
                 .map_err(session_error)?;
-            let broadcast = consumer
-                .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-                .await
-                .map_err(|error| {
-                    CliError::Session(format!("ros broadcast request failed: {error}"))
-                })?;
-            let catalog_track = broadcast.track("catalog").map_err(|error| {
-                CliError::Session(format!("ros catalog track is unavailable: {error}"))
-            })?;
-            let mut catalog_config = moq_json::snapshot::consumer::Config::default();
-            catalog_config.max_size = Some(MAX_CATALOG_BYTES);
-            let mut catalog_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
-                catalog_track,
-                catalog_config,
-            );
-            let mut lease_config = moq_json::snapshot::consumer::Config::default();
-            lease_config.max_size = Some(64 * 1024);
-            let mut lease_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
-                broadcast.track("lease").map_err(|error| {
-                    CliError::Session(format!("ros lease track is unavailable: {error}"))
-                })?,
-                lease_config,
-            );
+            let mut following = consumer
+                .follow(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+                .map_err(session_error)?;
             let transport = rpc_transport(origin.clone(), consumer.clone())?;
             println!(
                 "moq-ros join connected {} prefix={} domain={} schemas={}",
@@ -4082,260 +4461,49 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 dds.domain_id,
                 schemas.len()
             );
-            let (replay, mode) = tokio::sync::watch::channel(None);
-            let mut volatile = BTreeSet::<String>::new();
-            let mut cameras = BTreeMap::<String, moq_ros_dds::CatalogCamera>::new();
-            let mut catalog_done = false;
-            let mut lease_done = false;
-            // Live topics whose track finished, waiting for a catalog or playback.
-            let ended = EndedTopics::default();
-            let mut topic_definitions = BTreeMap::<String, CatalogTopic>::new();
-            let mut topic_tasks = BTreeMap::<String, tokio::task::JoinHandle<()>>::new();
-            // Topics already reported as skipped, so each catalog update stays quiet.
-            let mut skipped_topics = BTreeSet::<String>::new();
-            let mut media_tasks = BTreeMap::<String, tokio::task::JoinHandle<()>>::new();
-            let mut proxies = Proxies::new(graph.rpc(), transport, prefix.clone(), &schemas);
-            let initial = lease_reader
-                .next()
-                .await
-                .map_err(session_error)?
-                .ok_or_else(|| session_error("ros/lease ended before a snapshot"))?;
-            proxies.lease(parse_rpc_lease(initial.value)?)?;
+            let mut session = JoinSession {
+                graph,
+                discovery,
+                schemas,
+                config_file,
+                prefix,
+                decode_image,
+                rendition,
+                consumer,
+                transport,
+            };
             let shutdown = cli::shutdown_signal();
-            tokio::pin!(shutdown);
+            let disconnected = join_relay_closed(&connection);
+            tokio::pin!(shutdown, disconnected);
+            let mut robot = None;
             loop {
-                graph.observe(&mut discovery)?;
-                tokio::select! {
-                    _ = &mut shutdown => break,
-                    snapshot = catalog_reader.next(), if !catalog_done => {
-                        let Some(snapshot) = snapshot.map_err(|error| {
-                            CliError::Session(format!("ros catalog snapshot failed: {error}"))
-                        })? else {
-                            catalog_done = true;
-                            if lease_done {
-                                replay.send_replace(Some(bag::Playback::new(bag::Sources {
-                                    ros: broadcast.clone(),
-                                    volatile: std::mem::take(&mut volatile).into_iter().collect(),
-                                    origin: consumer.clone(),
-                                    cameras: std::mem::take(&mut cameras).into_values().collect(),
-                                    rendition: rendition.clone(),
-                                })));
-                            }
-                            continue;
-                        };
-                        let remote = decode_remote_catalog(snapshot.value)?;
-                        proxies.update(&remote)?;
-                        let active_media = remote
-                            .cameras
-                            .iter()
-                            .map(|camera| camera.track.clone())
-                            .chain(remote.audio.iter().map(|audio| audio.track.clone()))
-                            .collect::<BTreeSet<_>>();
-                        retain_tasks(&mut media_tasks, &active_media);
-                        cameras.retain(|track, _| active_media.contains(track));
-                        for track in std::mem::take(
-                            &mut *ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-                        ) {
-                            if let Some(task) = topic_tasks.remove(&track) {
-                                task.abort();
-                            }
-                        }
-                        let active_topics = remote
-                            .topics
-                            .iter()
-                            .map(|entry| topic_track_name(&entry.name))
-                            .collect::<BTreeSet<_>>();
-                        retain_tasks(&mut topic_tasks, &active_topics);
-                        topic_definitions.retain(|track, _| active_topics.contains(track));
-                        skipped_topics.retain(|track| active_topics.contains(track));
-                        volatile.retain(|track| active_topics.contains(track));
-                        for camera in remote.cameras.iter().cloned() {
-                            if media_tasks.contains_key(&camera.track) {
-                                continue;
-                            }
-                            if config_file
-                                .as_ref()
-                                .is_some_and(|file| {
-                                    !file.allows_topic(&camera_source_topic_name(&camera))
-                                })
-                            {
-                                continue;
-                            }
-                            let camera_rendition = rendition.clone();
-                            let schema = match schemas.compiled(camera_message_type(decode_image)) {
-                                Ok(schema) => schema,
-                                Err(error) => {
-                                    eprintln!("moq-ros: skipping camera {}: {error}", camera.name);
-                                    continue;
-                                }
-                            };
-                            let task_consumer = consumer.clone();
-                            let task_graph = graph.clone();
-                            let task_prefix = prefix.clone();
-                            let track_name = camera.track.clone();
-                            cameras.insert(track_name.clone(), camera.clone());
-                            let replay = mode.clone();
-                            let task = tokio::spawn(async move {
-                                forward_with_retry(&camera.name, || {
-                                    forward_remote_camera(
-                                        &task_graph,
-                                        &task_prefix,
-                                        &camera,
-                                        &task_consumer,
-                                        &schema,
-                                        decode_image,
-                                        camera_rendition.as_deref(),
-                                        &replay,
-                                    )
-                                })
-                                .await;
-                            });
-                            media_tasks.insert(track_name, task);
-                        }
-                        for audio in remote.audio.iter().cloned() {
-                            if media_tasks.contains_key(&audio.track) {
-                                continue;
-                            }
-                            if config_file
-                                .as_ref()
-                                .is_some_and(|file| {
-                                    !file.allows_topic(&audio_source_topic_name(&audio))
-                                })
-                            {
-                                continue;
-                            }
-                            let audio_schema = match schemas
-                                .compiled("foxglove_msgs/msg/CompressedAudio")
-                            {
-                                Ok(schema) => schema,
-                                Err(error) => {
-                                    eprintln!("moq-ros: skipping audio {}: {error}", audio.name);
-                                    continue;
-                                }
-                            };
-                            let task_consumer = consumer.clone();
-                            let task_graph = graph.clone();
-                            let task_prefix = prefix.clone();
-                            let track_name = audio.track.clone();
-                            let task = tokio::spawn(async move {
-                                forward_with_retry(&audio.name, || {
-                                    forward_remote_audio(
-                                        &task_graph,
-                                        &task_prefix,
-                                        &audio,
-                                        &task_consumer,
-                                        &audio_schema,
-                                    )
-                                })
-                                .await;
-                            });
-                            media_tasks.insert(track_name, task);
-                        }
-                        for entry in remote.topics {
-                            let track_name = topic_track_name(&entry.name);
-                            if topic_tasks.contains_key(&track_name) && topic_definitions.get(&track_name) == Some(&entry) {
-                                continue;
-                            }
-                            if let Some(task) = topic_tasks.remove(&track_name) {
-                                task.abort();
-                                volatile.remove(&track_name);
-                            }
-                            if config_file
-                                .as_ref()
-                                .is_some_and(|file| !file.allows_topic(&entry.name))
-                            {
-                                continue;
-                            }
-                            let mut skip = |reason: &str| {
-                                if skipped_topics.insert(track_name.clone()) {
-                                    eprintln!("moq-ros: skipping {:?}: {reason}", entry.name);
-                                }
-                            };
-                            let Some(local_name) = local_topic_name(&prefix, &entry.name) else {
-                                skip("its name is invalid");
-                                continue;
-                            };
-                            let Some(schema) = schemas.get(&entry.type_name) else {
-                                skip(&format!(
-                                    "{} is not installed locally",
-                                    entry.type_name
-                                ));
-                                continue;
-                            };
-                            if schema.type_hash != entry.type_hash {
-                                skip("its RIHS01 hash does not match");
-                                continue;
-                            }
-                            let (durability, reliability, history_depth) =
-                                parse_qos_profile(&entry.qos_profile);
-                            let remote_qos = qos_with_override(
-                                &remote_topic_qos(durability, reliability, history_depth),
-                                &entry.name,
-                                config_file.as_ref(),
-                            );
-                            let track = broadcast.track(&track_name).map_err(|error| {
-                                CliError::Session(format!("topic track {track_name} is unavailable: {error}"))
-                            })?;
-                            if durability != Some("transient_local") {
-                                volatile.insert(track_name.clone());
-                            }
-                            topic_definitions.insert(track_name.clone(), entry.clone());
-                            let task_graph = graph.clone();
-                            let replay = mode.clone();
-                            let ended = ended.clone();
-                            let task = tokio::spawn(async move {
-                                if let Err(error) = forward_remote_topic(
-                                    task_graph,
-                                    local_name,
-                                    entry.type_name,
-                                    remote_qos,
-                                    track,
-                                    replay,
-                                    ended,
-                                )
-                                .await
-                                {
-                                    eprintln!(
-                                        "moq-ros: joined topic {} stopped: {error}",
-                                        entry.name
-                                    );
-                                }
-                            });
-                            topic_tasks.insert(track_name, task);
-                        }
+                // The same wait interrupts initial lease acquisition, live forwarding
+                // and playback. A replacement returned here is already consumed.
+                let change = async {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => JoinEvent::Stop(Ok(())),
+                        result = &mut disconnected => JoinEvent::Stop(result),
+                        next = following.available() => match next {
+                            Ok(next) => JoinEvent::Robot(next),
+                            // Closed here means the origin itself has ended.
+                            Err(moq_net::Error::Closed) => JoinEvent::Stop(Err(session_error("join origin closed"))),
+                            Err(error) => JoinEvent::from(error),
+                        },
                     }
-                    snapshot = lease_reader.next(), if !lease_done => {
-                        let Some(snapshot) = snapshot.map_err(|error| {
-                            CliError::Session(format!("ros lease snapshot failed: {error}"))
-                        })? else {
-                            lease_done = true;
-                            if catalog_done {
-                                replay.send_replace(Some(bag::Playback::new(bag::Sources {
-                                    ros: broadcast.clone(),
-                                    volatile: std::mem::take(&mut volatile).into_iter().collect(),
-                                    origin: consumer.clone(),
-                                    cameras: std::mem::take(&mut cameras).into_values().collect(),
-                                    rendition: rendition.clone(),
-                                })));
-                            }
-                            continue;
-                        };
-                        let lease = parse_rpc_lease(snapshot.value)?;
-                        proxies.lease(lease)?;
-                    }
-                    result = connection.closed() => {
-                        result.map_err(|error| {
-                            CliError::Session(format!("join connection closed: {error}"))
-                        })?;
-                        break;
-                    }
+                };
+                let event = if let Some(broadcast) = robot {
+                    eprintln!("moq-ros join: robot online");
+                    session.join_broadcast(broadcast, change).await
+                } else {
+                    eprintln!("moq-ros join: waiting for robot");
+                    change.await
+                };
+                match event {
+                    JoinEvent::Robot(next) => robot = next,
+                    JoinEvent::Stop(result) => return result,
                 }
             }
-            for task in topic_tasks.into_values().chain(media_tasks.into_values()) {
-                task.abort();
-                let _ = task.await;
-            }
-            Ok(())
         }
         Command::Remote(command) => cli::run(command).await,
         Command::ServiceList { url, token } => run_service_list(url, token).await,
@@ -4372,17 +4540,18 @@ mod tests {
         let (cancelled, aborted) = tokio::sync::oneshot::channel();
         let guard = Cancelled(Some(cancelled));
         let mut tasks = BTreeMap::new();
-        let removed = tokio::spawn(async move {
+        let mut workers = tokio::task::JoinSet::new();
+        let removed = workers.spawn(async move {
             let _guard = guard;
             std::future::pending::<()>().await;
         });
-        let finished = tokio::spawn(async {});
+        let finished = workers.spawn(async {});
         while !finished.is_finished() {
             tokio::task::yield_now().await;
         }
         tasks.insert("removed".to_owned(), removed);
         tasks.insert("finished".to_owned(), finished);
-        tasks.insert("kept".to_owned(), tokio::spawn(std::future::pending()));
+        tasks.insert("kept".to_owned(), workers.spawn(std::future::pending()));
         let active = ["finished", "kept", "new"].map(str::to_owned).into();
         retain_tasks(&mut tasks, &active);
         // Only a topic without an entry is spawned, so a finished one starts again.
