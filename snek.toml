@@ -2,3 +2,8 @@
 targets = ["host", "wasm32"]
 repository = "moq-dev/robots"
 mir-url = "https://mir.moq.dev"
+
+[external.sha256]
+git = "https://github.com/kixel-ai/snek"
+rev = "157cfe5a1630f6bee08a5e1969dc14da9aa0bf0e"
+path = "rattle/sha256"

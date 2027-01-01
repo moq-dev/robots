@@ -14,9 +14,6 @@ fn main() {
         println!("cargo:rerun-if-changed=../../rattle/{crate_name}/snek.toml");
         emit_watch_path(&Path::new("../../rattle").join(crate_name).join("mir"));
     }
-    // `ros_schema` compiles this library into its own MIR. The library commits no `mir/` of its own, and Cargo reruns a
-    // script on every build for a watched path that is missing, so watch the whole crate, which covers a later `mir/`.
-    emit_watch_path(Path::new("../../rattle/sha256"));
 
     let manifest_dir_value = env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let out_dir_value = env::var_os("OUT_DIR").expect("OUT_DIR");

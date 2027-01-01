@@ -185,7 +185,6 @@ tier = "gate"
 tags = ["test"]
 paths = [
   "rattle/ros_schema/**",
-  "rattle/sha256/**",
   "tests/ros_schema.*",
   "tests/fixtures/ros_schema/**",
   "snek.toml",

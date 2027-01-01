@@ -14,7 +14,7 @@ fn id_text(value: u16) -> &'static str { match value { 0 => "0", 1 => "1", 2 => 
 
 fn bounded_digest(text: &str) -> Option<[u8; 32]> {
     if text.len() > MAX_HASH_BYTES { return None; }
-    Some(sha256::sha256_borrowed(text.as_bytes()))
+    Some(sha256::sha256(text.as_bytes()))
 }
 
 fn fits(out: &String, added: usize) -> bool {

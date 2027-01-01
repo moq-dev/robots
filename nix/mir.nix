@@ -16,7 +16,7 @@ let
       line = lib.findFirst (lib.hasSuffix "  rpkg.json") (throw "${crate} has no rpkg.json digest") lines;
     in
     lib.removeSuffix "  rpkg.json" line;
-  # A library that other crates compile into theirs, such as `sha256`, has no MIR of its own.
+  # Libraries compiled into their consumers need no separate MIR package.
   crates = lib.filter (crate: builtins.pathExists (rattle + "/${crate}/mir")) (
     lib.attrNames (builtins.readDir rattle)
   );
