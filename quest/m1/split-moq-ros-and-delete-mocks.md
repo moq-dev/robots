@@ -4,7 +4,7 @@
 
 Eliminate ~1,600 lines of dead mock bridge/DDS/relay code in `rs/moq-ros-dds`, break up the 5,485-line `rs/moq-ros/src/lib.rs` god-file and 4 fragmented CLI parsers, extract a single shared `rs/moq-ros-client` crate (removing 7× duplicated client plumbing and the unverified `rpc/codec.rs` schema parser), and Cargo-feature-gate operator/cloud subcommands (`archive`/`cloud-store` for `dump`/`record`/`replay`/`export`, `foxglove`, `mcp`) while keeping robot-side `up --ring` and `join` playback working under `--no-default-features` and keeping the default `moq-ros` CLI a single binary.
 
-Non-goals: splitting `moq-ros` into multiple published binaries, replacing `redb`/`moq-ros-mcap` (tracked in `/quest/m3/replace-redb-and-harden-bag.md`), or refactoring `rpc/proxy.rs`/`rpc/dispatch.rs` internals (tracked in `/quest/m1/rpc-async-dispatch-and-proxy-scaling.md`).
+Non-goals: splitting `moq-ros` into multiple published binaries or refactoring `rpc/proxy.rs`/`rpc/dispatch.rs` internals (tracked in `/quest/m1/rpc-async-dispatch-and-proxy-scaling.md`).
 
 ## Plan
 
@@ -35,12 +35,11 @@ Implementation guidance:
    - Consolidate the 4 hand-rolled CLI parsers (`lib.rs`, `cli/mod.rs`, `bag/mod.rs`, `mcp/mod.rs`) into one shared argument parser so `MOQ_URL`/`MOQ_TOKEN`/`--token` work consistently across every subcommand (including `join`), and fix the concrete CLI bugs: `service list` error message typo (`lib.rs:568`), `topic echo --json` silently ignored (`cli/mod.rs:1005`), `topic info` hardcoding `"mode":"reliable"` (`cli/mod.rs:545`), `topic list --json` dumping the whole catalog (`cli/mod.rs:470-478`), and `catalog()` opening the `ros` broadcast twice (`cli/mod.rs:437-455`).
 4. **Cargo-feature-gate operator/cloud subcommands without breaking `up --ring` or `join`:**
    - Move `bag::Ring`, `bag::Budget`, `bag::ring::watch`, and `bag::Playback` (plus any shared helpers used by `up` and `join`) out of the feature-gated archive module into core modules (`ring.rs` / `playback.rs`) so robot-side `up --ring` and `join` replay playback always compile and work under `--no-default-features`.
-   - Define Cargo features `archive` (gating `dump`, `record`, `replay`, `export`, `moq-archive`, `moq-ros-mcap`, and `object_store/{aws,azure,gcp}`), `foxglove` (gating `foxglove` and `tokio-tungstenite`), and `mcp` (gating `mcp`, `axum`, `image`, and `jsonschema`), all enabled in `default` so `cargo build`, Nix packages, and releases ship the single full `moq-ros` binary.
+   - Define Cargo features `archive` (gating `dump`, `record`, `replay`, `export`, `moq-archive`, `mcap`, and `object_store/{aws,azure,gcp}`), `foxglove` (gating `foxglove` and `tokio-tungstenite`), and `mcp` (gating `mcp`, `axum`, `image`, and `jsonschema`), all enabled in `default` so `cargo build`, Nix packages, and releases ship the single full `moq-ros` binary.
    - Verify `cargo check -p moq-ros --no-default-features` compiles a lean `up` (including `--ring`)/`join`/CLI robot build without `object_store`, `moq-archive`, `mcap`, `axum`, `tokio-tungstenite`, `image`, or `jsonschema`, and returns a clear CLI error if a disabled subcommand is invoked.
 5. **Verification:**
    - Run `cargo check --workspace --all-targets`, `cargo check -p moq-ros --no-default-features`, and `nix develop --command just ci`.
 
 ## Related
 
-- [Replace redb/moq-ros-mcap with chunked merge-sort and harden bag cache/ring](/quest/m3/replace-redb-and-harden-bag.md) - removes `moq-ros-mcap` and `redb` from the `archive` feature
 - [Delete legacy .ros/cmd CommandKind::Publish and enforce .ros/pub + Foxglove write guards](/quest/m1/remove-legacy-cmd-publish.md) - simplifies the command/lease client extracted here

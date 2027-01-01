@@ -544,3 +544,31 @@ async fn live_edges_filling_the_ring_do_not_freeze_topics() {
         }
     }
 }
+
+#[tokio::test]
+async fn ring_follows_primary_tracks_without_demanding_scales() {
+    let broadcast = moq_net::broadcast::Info::new().produce();
+    let _catalog = broadcast
+        .create_track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME, None)
+        .unwrap();
+    let mut workers = tokio::task::JoinSet::new();
+    ring::watch(&mut workers, broadcast.consume())
+        .await
+        .unwrap();
+    for generation in ["", "-1"] {
+        let sd = broadcast
+            .create_track(format!("video/sd{generation}"), None)
+            .unwrap();
+        let hd = broadcast
+            .create_track(format!("video/hd{generation}"), None)
+            .unwrap();
+        let primary = broadcast
+            .create_track(format!("0{generation}.avc3"), None)
+            .unwrap();
+        let mut demand = primary.demand();
+        while !demand.wanted_changed().await.unwrap() {}
+        assert!(!sd.demand().wanted());
+        assert!(!hd.demand().wanted());
+        let _finished = primary.finish().unwrap();
+    }
+}

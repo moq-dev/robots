@@ -3,7 +3,12 @@
 //! moq-archive fetches the whole object for each group it serves. Its own cache
 //! divides its bytes into shards and admits no object above a shard's share, so
 //! every group of a point cloud object would download that object again.
-use futures_util::{StreamExt, stream, stream::BoxStream};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, Shared},
+    stream,
+    stream::BoxStream,
+};
 use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, path::Path,
@@ -11,7 +16,7 @@ use object_store::{
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 #[derive(Clone, Debug)]
@@ -50,6 +55,7 @@ struct Lru {
     clock: u64,
     entries: HashMap<Path, (u64, Entry)>,
     order: BTreeMap<u64, Path>,
+    downloads: HashMap<Path, Weak<Download>>,
 }
 
 impl Lru {
@@ -89,21 +95,64 @@ impl Lru {
     }
 }
 
+// Only callers own the shared future. Cancelling one reader keeps the
+// download alive for the others, cancelling the last releases even its key.
+#[derive(Debug)]
+struct Download {
+    path: Path,
+    lru: Arc<Mutex<Lru>>,
+    fetch: Shared<BoxFuture<'static, Result<Entry, Arc<object_store::Error>>>>,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another request may already have replaced this dead weak reference.
+        if lru
+            .downloads
+            .get(&self.path)
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
+        {
+            lru.downloads.remove(&self.path);
+        }
+    }
+}
+
+impl Download {
+    async fn fetch(
+        store: Arc<dyn ObjectStore>,
+        lru: Arc<Mutex<Lru>>,
+        path: Path,
+        options: GetOptions,
+    ) -> Result<Entry> {
+        let result = store.get_opts(&path, options).await?;
+        let entry = Entry {
+            meta: result.meta.clone(),
+            attributes: result.attributes.clone(),
+            bytes: result.bytes().await?,
+        };
+        lru.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(&path, entry.clone());
+        Ok(entry)
+    }
+}
+
 /// Serves repeated full GETs of immutable objects from memory.
 #[derive(Debug)]
 pub(super) struct Cached {
     inner: Arc<dyn ObjectStore>,
-    lru: Mutex<Lru>,
+    lru: Arc<Mutex<Lru>>,
 }
 
 impl Cached {
     pub(super) fn new(inner: Arc<dyn ObjectStore>, capacity: u64) -> Self {
         Self {
             inner,
-            lru: Mutex::new(Lru {
+            lru: Arc::new(Mutex::new(Lru {
                 capacity,
                 ..Default::default()
-            }),
+            })),
         }
     }
 
@@ -131,17 +180,48 @@ impl ObjectStore for Cached {
         if !full {
             return self.inner.get_opts(path, options).await;
         }
-        if let Some(entry) = self.lru().get(path) {
-            return Ok(entry.result());
-        }
-        let result = self.inner.get_opts(path, options).await?;
-        let entry = Entry {
-            meta: result.meta.clone(),
-            attributes: result.attributes.clone(),
-            bytes: result.bytes().await?,
+        let download = {
+            let mut lru = self.lru();
+            if let Some(entry) = lru.get(path) {
+                return Ok(entry.result());
+            }
+            let slot = lru.downloads.entry(path.clone()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let download = Arc::new(Download {
+                    path: path.clone(),
+                    lru: self.lru.clone(),
+                    fetch: Download::fetch(
+                        self.inner.clone(),
+                        self.lru.clone(),
+                        path.clone(),
+                        options,
+                    )
+                    .map(|result| result.map_err(Arc::new))
+                    .boxed()
+                    .shared(),
+                });
+                *slot = Arc::downgrade(&download);
+                download
+            })
         };
-        self.lru().insert(path, entry.clone());
-        Ok(entry.result())
+        let result = download.fetch.clone().await;
+        drop(download);
+        match result {
+            Ok(entry) => Ok(entry.result()),
+            // Preserve NotFound for archive recovery even when the failure is shared.
+            Err(error) => Err(
+                Arc::try_unwrap(error).unwrap_or_else(|source| match &*source {
+                    object_store::Error::NotFound { path, .. } => object_store::Error::NotFound {
+                        path: path.clone(),
+                        source: Box::new(source),
+                    },
+                    _ => object_store::Error::Generic {
+                        store: "replay",
+                        source: Box::new(source),
+                    },
+                }),
+            ),
+        }
     }
 
     // Replay only reads. Anything that could change an object is refused, so a

@@ -2,6 +2,7 @@
 mod archive;
 mod cache;
 mod export;
+mod mcap;
 pub(super) mod ring;
 
 use super::*;
@@ -17,6 +18,7 @@ pub enum Command {
         from: Duration,
         to: Duration,
         out: PathBuf,
+        scratch_dir: Option<PathBuf>,
         zstd: bool,
     },
     Record {
@@ -33,6 +35,7 @@ pub enum Command {
     Export {
         store: Url,
         out: PathBuf,
+        scratch_dir: Option<PathBuf>,
         zstd: bool,
     },
 }
@@ -67,6 +70,7 @@ pub(super) fn parse(
     }
     let first = args.next().ok_or(CliError::MissingValue("<url>"))?;
     let mut out = None;
+    let mut scratch_dir = None;
     let mut store = None;
     let mut url = None;
     let mut token = None;
@@ -84,6 +88,9 @@ pub(super) fn parse(
             ("dump", "--from") => from = Some(offset(&value("--from")?)?),
             ("dump", "--to") => to = offset(&value("--to")?)?,
             ("dump" | "export", "--out") => out = Some(PathBuf::from(value("--out")?)),
+            ("dump" | "export", "--scratch-dir") => {
+                scratch_dir = Some(PathBuf::from(value("--scratch-dir")?))
+            }
             ("dump" | "export", "--zstd") => zstd = true,
             _ => return Err(CliError::UnknownArgument(arg)),
         }
@@ -109,6 +116,7 @@ pub(super) fn parse(
         "export" => Command::Export {
             store: parse_store(&first)?,
             out: output()?,
+            scratch_dir,
             zstd,
         },
         "dump" => {
@@ -122,6 +130,7 @@ pub(super) fn parse(
                 from,
                 to,
                 out: output()?,
+                scratch_dir,
                 zstd,
             }
         }
@@ -137,10 +146,11 @@ pub(super) async fn run(cmd: Command) -> anyhow::Result<()> {
             from,
             to,
             out,
+            scratch_dir,
             zstd,
         } => {
             let (_connection, origin) = cli::connect(&url, token).await?;
-            export::write(origin, Some((from, to)), out, zstd).await
+            export::write(origin, Some((from, to)), out, scratch_dir, zstd).await
         }
         Command::Record {
             url,
@@ -169,10 +179,17 @@ pub(super) async fn run(cmd: Command) -> anyhow::Result<()> {
                 })
                 .await
         }
-        Command::Export { store, out, zstd } => {
+        Command::Export {
+            store,
+            out,
+            scratch_dir,
+            zstd,
+        } => {
             let session = archive::open(store).await?;
             let origin = session.origin.consume();
-            session.serve(export::write(origin, None, out, zstd)).await
+            session
+                .serve(export::write(origin, None, out, scratch_dir, zstd))
+                .await
         }
     }
 }

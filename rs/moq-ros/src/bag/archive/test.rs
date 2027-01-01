@@ -10,6 +10,7 @@ use object_store::{
 #[derive(Debug, Default)]
 struct Counting {
     inner: InMemory,
+    gate: Option<tokio::sync::Notify>,
     gets: std::sync::Mutex<BTreeMap<String, usize>>,
 }
 
@@ -31,6 +32,9 @@ impl ObjectStore for Counting {
                 .unwrap()
                 .entry(path.to_string())
                 .or_default() += 1;
+        }
+        if let Some(gate) = &self.gate {
+            gate.notified().await;
         }
         self.inner.get_opts(path, options).await
     }
@@ -156,4 +160,66 @@ async fn objects(store: &InMemory, track: &str) -> Vec<String> {
         .map(|meta| meta.location.to_string())
         .filter(|path| path.contains(track))
         .collect()
+}
+
+#[test]
+fn only_provider_environment_reaches_store_builders() {
+    for key in [
+        "AWS_REGION",
+        "GOOGLE_SERVICE_ACCOUNT",
+        "AZURE_STORAGE_ACCOUNT",
+        "OBJECT_STORE_USE_EMULATOR",
+    ] {
+        assert!(provider_key(key));
+    }
+    for key in [
+        "BUCKET",
+        "ENDPOINT",
+        "ALLOW_HTTP",
+        "MOQ_TOKEN",
+        "AWSOME",
+        "NOT_AWS_REGION",
+    ] {
+        assert!(!provider_key(key));
+    }
+}
+
+#[tokio::test]
+async fn concurrent_full_gets_share_even_uncacheable_objects() {
+    let store = Arc::new(Counting {
+        gate: Some(tokio::sync::Notify::new()),
+        ..Default::default()
+    });
+    let path = Path::from("ros/points/0");
+    let gate = store.gate.as_ref().unwrap();
+    let cache = cache::Cached::new(store.clone(), 0);
+    for exists in [false, true] {
+        if exists {
+            store.put(&path, b"object".as_slice().into()).await.unwrap();
+        }
+        let mut reads: Vec<_> = (0..16).map(|_| Box::pin(cache.get(&path))).collect();
+        for read in &mut reads {
+            assert!(futures_util::poll!(read).is_pending());
+        }
+        // Losing the first caller must not cancel everyone else's download.
+        drop(reads.remove(0));
+        assert_eq!(store.gets.lock().unwrap()[path.as_ref()], 1);
+        gate.notify_waiters();
+        for read in reads {
+            let result = read.await;
+            if exists {
+                assert_eq!(result.unwrap().bytes().await.unwrap(), b"object".as_slice());
+            } else {
+                assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+            }
+        }
+        assert_eq!(store.gets.lock().unwrap().remove(path.as_ref()), Some(1));
+    }
+    // Cancelling the only waiter must release the old request.
+    let mut cancelled = Box::pin(cache.get(&path));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    gate.notify_one();
+    cache.get(&path).await.unwrap();
+    assert_eq!(store.gets.lock().unwrap()[path.as_ref()], 2);
 }

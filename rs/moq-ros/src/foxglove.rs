@@ -5,13 +5,13 @@ mod write;
 
 use crate::bag::{self, Playback};
 use crate::{CliError, RelayUrl, cli, rpc, session_error};
+use crate::{VIDEO_MSG, VIDEO_REFS, VIDEO_TYPE};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use catalog::{Graph, Source};
 use cli::MAX_CDR;
 use futures_util::{SinkExt, StreamExt, stream::BoxStream};
 use moq_net::{broadcast, origin};
 use moq_ros_dds::{CatalogClock, MAX_CATALOG_BYTES};
-use moq_ros_mcap::{VIDEO_MSG, VIDEO_TYPE};
 use moq_ros_rattle::CompiledSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,7 +40,6 @@ type Snapshots = moq_json::snapshot::Consumer<Value>;
 
 // Service call opcode, two IDs and length-prefixed "cdr".
 const MAX_INPUT: usize = rpc::MAX_RPC_FRAME_BYTES + 16;
-const VIDEO_REFS: &str = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {

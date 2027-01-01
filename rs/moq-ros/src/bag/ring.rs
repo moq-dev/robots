@@ -80,19 +80,13 @@ impl Budget {
         (moq_tokio::origin::spawn_config(config), Some(budget))
     }
 
-    // A batch of transient-local samples lives outside the pool until the
-    // snapshot is published. Reserve room before retaining any of its bytes.
+    // The DDS drain bounds its own in-flight batch. Admission must not shrink
+    // the shared pool under camera writers: MoQ charges the batch on publish
+    // and wakes the monitor to reclaim history, including from idle tracks.
+    // A replacement may temporarily coexist with the edge it supersedes.
     pub(crate) fn prepare(&self, bytes: u64) -> Result<(), CliError> {
-        let capacity = self
-            .bytes
-            .checked_sub(bytes)
-            .ok_or_else(|| CliError::Session("sample exceeds --ring-bytes".into()))?;
-        // Live edges can leave too little room, including the one this sample
-        // replaces. Publish it regardless: dropping it would freeze the topic,
-        // and `enforce` ends history if the edges still don't fit afterwards.
-        if self.pool.used() > capacity {
-            self.pool.resize(capacity);
-            self.pool.resize(self.bytes);
+        if bytes > self.bytes {
+            return Err(CliError::Session("sample exceeds --ring-bytes".into()));
         }
         Ok(())
     }
@@ -133,8 +127,9 @@ impl Budget {
     }
 }
 
-// Hold demand on every local rendition, including replacement tracks after a
-// resolution change. No second copy of a GOP or remote subscription is needed.
+// The primary track is "video" for passthrough or a publisher-selected
+// name for capture (including replacement generations). Like select_rendition,
+// leave video/<name> scales on demand so the ring never starts extra encoders.
 pub(crate) async fn watch(
     workers: &mut tokio::task::JoinSet<Result<(), CliError>>,
     broadcast: moq_net::broadcast::Consumer,
@@ -159,7 +154,7 @@ pub(crate) async fn watch(
                     name,
                     info: Listed::Track(_),
                     ..
-                } if name.as_ref() != catalog => {
+                } if name.as_ref() != catalog && !name.starts_with("video/") => {
                     let sub = match broadcast.track(&name) {
                         Ok(track) => track.unmetered().subscribe(None).await,
                         Err(error) => Err(error),

@@ -82,9 +82,13 @@ fn verify(
     let mut videos = 0;
     let mut topics = BTreeMap::new();
     let mut ticks = vec![];
-    let log = ferroscope_mcap::read(&bytes).unwrap();
-    for message in &log.messages {
-        let channel = log.channel(message.channel_id).unwrap();
+    let mut sequences = BTreeMap::new();
+    for message in mcap::MessageStream::new(&bytes).unwrap() {
+        let message = message.unwrap();
+        let channel = &message.channel;
+        let seq = sequences.entry(channel.id).or_insert(0u32);
+        *seq += 1;
+        assert_eq!(message.sequence, *seq);
         let name = &channel.topic;
         assert_eq!(message.log_time, message.publish_time);
         messages.push((message.log_time, name.clone(), message.data.to_vec()));
@@ -96,7 +100,7 @@ fn verify(
             ));
             continue;
         }
-        let schema = log.schema(channel.schema_id).unwrap();
+        let schema = channel.schema.as_ref().unwrap();
         assert_eq!(schema.encoding, "ros2msg");
         assert_eq!(channel.message_encoding, "cdr");
         match name.as_str() {
@@ -108,7 +112,7 @@ fn verify(
                 };
                 assert_eq!(schema.name, expected);
                 if name == "/ticks" {
-                    ticks.push(message.data.clone());
+                    ticks.push(message.data.to_vec());
                 } else {
                     topics.insert(name.clone(), message.data.to_vec());
                 }
@@ -442,12 +446,16 @@ async fn round_trip() {
     assert!(marker.exists());
     fs::remove_file(marker).unwrap();
     let export = dir.join("export.mcap");
+    let scratch = dir.join("scratch");
+    fs::create_dir(&scratch).unwrap();
     let mut exporting = start(&[
         "export",
         "mcap",
         store.as_str(),
         "--out",
         export.to_str().unwrap(),
+        "--scratch-dir",
+        scratch.to_str().unwrap(),
         "--zstd",
     ]);
     while exporting.0.try_wait().unwrap().is_none() {
@@ -455,6 +463,7 @@ async fn round_trip() {
     }
     assert!(exporting.0.wait().unwrap().success());
     assert_eq!(verify(&export, &samples, &expected), dumped);
+    assert_eq!(scratch.read_dir().unwrap().count(), 0);
     let replay_url = format!("{relay_url}/replay");
     let _replay = start(&["replay", store.as_str(), "--url", &replay_url]);
     let (_replay_conn, recorded) = connect(&replay_url, moq_tokio::origin::spawn()).await;

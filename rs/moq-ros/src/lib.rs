@@ -38,6 +38,11 @@ struct RosCatalogExt {
     ros: Option<RosMediaMetadata>,
 }
 
+const VIDEO_TYPE: &str = "foxglove_msgs/msg/CompressedVideo";
+const VIDEO_MSG: &str =
+    "builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format\n";
+const VIDEO_REFS: &str = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n";
+
 type MediaCatalog = moq_mux::catalog::Producer<RosCatalogExt>;
 type MediaCatalogs = moq_mux::catalog::Consumer<RosCatalogExt>;
 
@@ -59,10 +64,10 @@ pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
 Usage: moq-ros [command]
 
 Usage:
-  moq-ros dump <url> --from -60s [--to now] --out <file.mcap> [--zstd]
+  moq-ros dump <url> --from -60s [--to now] --out <file.mcap> [--scratch-dir <dir>] [--zstd]
   moq-ros record <url> --store <store-url> [--retention <duration>]
   moq-ros replay <store-url> [--url <url>]
-  moq-ros export mcap <store-url> --out <file.mcap> [--zstd]
+  moq-ros export mcap <store-url> --out <file.mcap> [--scratch-dir <dir>] [--zstd]
   moq-ros up <url> [--rmw auto|dds|zenoh] [--ring <duration> [--ring-bytes 256MiB]] [--token <jwt>] [--camera <name>:<device>]... [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros join <url> [--rmw auto|dds|zenoh] [--prefix <path>] [--decode-image] [--rendition <name>] [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros topic list [<url>] [--types] [--qos] [--json]
@@ -100,6 +105,9 @@ Options:
   --decode-image  Decode camera tracks and republish raw sensor_msgs/Image.
   --rendition Smaller camera rendition to join, such as sd or hd (default: full
               resolution). Cameras that publish a single size ignore it.
+  --scratch-dir  Temporary dump/export runs (default: beside --out). Allow up to
+              twice the uncompressed run size for multi-pass merges.
+  --ring      Keep primary camera tracks active. Live dumps skip scaled tracks.
   --camera    Direct camera in the form <name>:<device>. May be repeated.
   --config    Optional topic/QoS overrides. No config file is required.
   --msg-path  Additional ROS schema directory. May be repeated.
@@ -861,7 +869,7 @@ fn ensure_join_media_schemas(schemas: &mut SchemaCatalog) -> Result<(), CliError
         ),
     ];
     const MEDIA: [(&str, &str); 3] = [
-        (moq_ros_mcap::VIDEO_TYPE, moq_ros_mcap::VIDEO_MSG),
+        (VIDEO_TYPE, VIDEO_MSG),
         (
             "foxglove_msgs/msg/CompressedAudio",
             "builtin_interfaces/Time timestamp\nuint8[] data\nstring format",

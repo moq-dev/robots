@@ -11,12 +11,23 @@ struct Session {
     root: Path,
 }
 
+fn provider_key(key: &str) -> bool {
+    ["AWS_", "GOOGLE_", "AZURE_", "OBJECT_STORE_"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
 impl Session {
     fn new(url: Url) -> Result<Self> {
         let (store, root) = object_store::parse_url_opts(
             &url,
-            std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+            std::env::vars_os().filter_map(|(k, v)| {
+                let key = k.into_string().ok()?;
+                if !provider_key(&key) {
+                    return None;
+                }
+                Some((key, v.into_string().ok()?))
+            }),
         )?;
         Ok(Self {
             store: store.into(),

@@ -1344,15 +1344,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferroscope-mcap"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96751256ce18f50cfbe64878fc6307973f6eb08d1a4ac976667710509432e1c1"
-dependencies = [
- "ruzstd",
-]
-
-[[package]]
 name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2775,7 +2766,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b8c72594ac26bfd34f2d99dfced2edfaddfe8a476e3ff2ca0eb293d925c4f83"
 dependencies = [
- "twox-hash 1.6.3",
+ "twox-hash",
 ]
 
 [[package]]
@@ -3094,7 +3085,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
- "ferroscope-mcap",
  "futures-util",
  "getrandom 0.4.4",
  "hang",
@@ -3102,13 +3092,13 @@ dependencies = [
  "jpeg-decoder",
  "jsonschema",
  "kio",
+ "mcap",
  "moq-archive",
  "moq-audio",
  "moq-json",
  "moq-mux",
  "moq-net",
  "moq-ros-dds",
- "moq-ros-mcap",
  "moq-ros-rattle",
  "moq-ros-zenoh",
  "moq-tokio",
@@ -3139,18 +3129,6 @@ dependencies = [
  "rustdds",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "moq-ros-mcap"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "mcap",
- "moq-ros-rattle",
- "redb",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -4668,15 +4646,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redb"
-version = "4.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "096b1dd5ec053c9c2a5a26a93aafeadf73ebcb710ea54dc3151f17a8e20535ef"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5103,15 +5072,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "ruzstd"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
-dependencies = [
- "twox-hash 2.1.5",
-]
 
 [[package]]
 name = "ryu"
@@ -6404,12 +6364,6 @@ dependencies = [
  "cfg-if",
  "static_assertions",
 ]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typeid"

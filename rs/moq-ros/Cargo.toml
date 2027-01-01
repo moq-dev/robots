@@ -21,7 +21,7 @@ image = { version = "0.25", default-features = false, features = [
 jsonschema = { version = "0.68.0", default-features = false }
 async-stream = "0.3"
 async-trait = "0.1"
-moq-ros-mcap = { path = "../moq-ros-mcap" }
+mcap = { version = "0.26", default-features = false, features = ["zstd"] }
 moq-archive = "0.0.32"
 object_store = { version = "0.14", features = ["aws", "azure", "gcp"] }
 bytes = "1"
@@ -64,13 +64,13 @@ tokio = { version = "1", features = [
   "sync",
   "time",
 ] }
+tempfile = "3"
 toml = "1.2.3"
 url = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
-tempfile = "3"
-ferroscope-mcap = { version = "0.1.9", features = ["zstd"] }
+tokio = { version = "1", features = ["test-util"] }
 kio = { version = "0.7.4", features = ["sim"] }
 moq-net = { version = "0.22.6", features = ["test-support"] }
 zenoh = { version = "1.10.2", default-features = false, features = [

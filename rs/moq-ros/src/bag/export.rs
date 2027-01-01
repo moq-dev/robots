@@ -1,5 +1,6 @@
+use super::mcap::Export;
 use super::*;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use hang::catalog::VideoCodec;
 use moq_mux::{
@@ -7,7 +8,6 @@ use moq_mux::{
     container::Container,
 };
 use moq_net::{Timestamp, broadcast, track};
-use moq_ros_mcap::Export;
 use std::sync::Mutex;
 
 fn writer(export: &Mutex<Export>) -> Result<std::sync::MutexGuard<'_, Export>> {
@@ -29,16 +29,25 @@ pub(super) fn lost_history(error: &moq_net::Error) -> bool {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    Complete,
+    Silent,
+    // No frame or edge yet, but the link is busy and other topics are queued.
+    Deferred,
+}
+
 // Relative to one instant, sampled once for the whole dump. Retain nanoseconds
 // through the final filter even when a subscription rounds to whole ticks.
 #[derive(Clone, Copy)]
 struct Window<'a> {
     // Subscribe concurrently while assembling only one full payload at a time.
-    // Counts the payloads assembled.
+    // Increment before reading, including reads that end in a lost group.
     payload: &'a tokio::sync::Mutex<u64>,
     origin: u64,
     range: Option<(u64, u64)>,
     edge_wait: Duration,
+    backlog: Option<&'a AtomicBool>,
 }
 
 impl<'a> Window<'a> {
@@ -62,10 +71,17 @@ impl<'a> Window<'a> {
         };
         Ok(Self {
             edge_wait: cli::BASELINE_WAIT,
+            backlog: None,
             payload,
             origin,
             range,
         })
+    }
+
+    async fn assembling(&self) -> tokio::sync::MutexGuard<'_, u64> {
+        let mut epoch = self.payload.lock().await;
+        *epoch += 1;
+        epoch
     }
 
     fn stamp(&self, ts: Timestamp) -> Result<u64> {
@@ -85,22 +101,38 @@ impl<'a> Window<'a> {
         self.range.is_none_or(|(_, to)| ns <= to)
     }
 
-    /// Returns false when no live edge was reported in time, as for an empty track.
     async fn read(
         &self,
         b: &broadcast::Consumer,
         name: &str,
         limit: usize,
         receive: impl FnMut(bool, moq_net::frame::Frame) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> Result<Read> {
         match self.drain(b, name, limit, receive).await {
             Err(error)
                 if self.range.is_some() && error.downcast_ref().is_some_and(lost_history) =>
             {
                 eprintln!("moq-ros: {name} ended early, keeping available history: {error}");
-                Ok(true)
+                Ok(Read::Complete)
             }
             result => result,
+        }
+    }
+
+    async fn quiet(&self) -> Read {
+        loop {
+            let before = *self.payload.lock().await;
+            tokio::time::sleep(self.edge_wait).await;
+            let after = *self.payload.lock().await;
+            if before == after {
+                return Read::Silent;
+            }
+            if self
+                .backlog
+                .is_some_and(|queued| queued.load(Ordering::Relaxed))
+            {
+                return Read::Deferred;
+            }
         }
     }
 
@@ -112,12 +144,12 @@ impl<'a> Window<'a> {
         b: &broadcast::Consumer,
         name: &str,
         limit: usize,
-        mut receive: impl FnMut(bool, moq_net::frame::Frame) -> Result<()>,
-    ) -> Result<bool> {
+        receive: impl FnMut(bool, moq_net::frame::Frame) -> Result<()>,
+    ) -> Result<Read> {
         let track = b.track(name)?;
         let range = if let Some((from, to)) = self.range {
             if to < self.origin {
-                return Ok(true);
+                return Ok(Read::Complete);
             }
             let scale = track
                 .info()
@@ -137,89 +169,123 @@ impl<'a> Window<'a> {
         // from the newest group alone, which that join leaves in the cache.
         let sub =
             track::Subscription::default().with_ranges([range.with_order(track::Order::Ascending)]);
-        let mut reader = track.subscribe(sub).await?.ordered();
-        // Learn the edge through a latest-only join. An ascending history
-        // subscription's first arrival can be the oldest stored group.
-        let edge = if self.range.is_some() {
+        let reader = track.subscribe(sub).await?.ordered();
+        // Only the latest-only join identifies the edge. The ascending
+        // subscription can deliver an old group first.
+        if self.range.is_some() {
             let mut latest = track.subscribe(None).await?;
-            // The public API gives no edge answer for an empty live track.
-            // An empty topic never answers, and neither does one whose answer is
-            // stuck behind bulk transfers. Silence means empty only while
-            // nothing else arrives.
-            loop {
-                let before = self.payload.try_lock().map(|count| *count);
-                match tokio::time::timeout(self.edge_wait, latest.largest()).await {
-                    Ok(edge) => break edge,
-                    Err(_) => {
-                        let after = self.payload.try_lock().map(|count| *count);
-                        if matches!((before, after), (Ok(before), Ok(after)) if before == after) {
-                            return Ok(false);
-                        }
-                    }
-                }
-            }
+            self.collect(
+                reader,
+                async move { latest.largest().await },
+                limit,
+                receive,
+            )
+            .await
         } else {
-            None
-        };
-        while let Some(item) = reader.next_item().await? {
-            let mut group = match item {
-                track::Item::Group(group) => group,
-                // Archive v2 reports unassigned keys between timestamped
-                // groups as NotFound (moq-archive layout, before v3 skips).
-                track::Item::Gap {
-                    error: moq_net::Error::Stream(moq_net::StreamError::NotFound),
-                    ..
-                } if self.range.is_none() => continue,
-                track::Item::Gap { error, range, .. }
-                    if self.range.is_some() && lost_history(&error) =>
-                {
-                    eprintln!("moq-ros: incomplete {name} history at {range:?}: {error}");
-                    continue;
-                }
-                track::Item::Gap { error, range, .. } => bail!("{name} gap {range:?}: {error:?}"),
-                _ => bail!("unexpected history item"),
-            };
-            loop {
-                let mut frame = match group.next_frame().await {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => break,
-                    Err(error) if self.range.is_some() && lost_history(&error) => {
-                        eprintln!("moq-ros: lost {name} group {}: {error}", group.start);
-                        break;
+            self.collect(reader, std::future::ready(None), limit, receive)
+                .await
+        }
+    }
+
+    async fn collect(
+        &self,
+        reader: track::Ordered,
+        edge: impl Future<Output = Option<track::Position>>,
+        limit: usize,
+        receive: impl FnMut(bool, moq_net::frame::Frame) -> Result<()>,
+    ) -> Result<Read> {
+        let progress = self.frames(reader, limit, receive);
+        tokio::pin!(progress, edge);
+        let mut waiting = self.range.is_some();
+        let mut end = None;
+        let mut last = None;
+        // Never hold up history for a delayed edge. Once a frame arrives,
+        // the track is known active and only its end or edge can stop it.
+        loop {
+            tokio::select! {
+                biased;
+                position = &mut edge, if waiting => {
+                    waiting = false;
+                    end = position.map(|p| (p.group, p.frame));
+                },
+                item = progress.try_next() => match item? {
+                    Some(position) => last = Some(position),
+                    None => return Ok(Read::Complete),
+                },
+                state = self.quiet(), if waiting && last.is_none() => return Ok(state),
+            }
+            if let (Some(end), Some(last)) = (end, last)
+                && last >= end
+            {
+                return Ok(Read::Complete);
+            }
+        }
+    }
+
+    fn frames(
+        &self,
+        mut reader: track::Ordered,
+        limit: usize,
+        mut receive: impl FnMut(bool, moq_net::frame::Frame) -> Result<()>,
+    ) -> impl futures_util::Stream<Item = Result<(u64, u64)>> {
+        async_stream::try_stream! {
+            let name = reader.name().to_owned();
+            while let Some(item) = reader.next_item().await? {
+                let mut group = match item {
+                    track::Item::Group(group) => group,
+                    // Archive v2 reports unassigned keys between timestamped
+                    // groups as NotFound (moq-archive layout, before v3 skips).
+                    track::Item::Gap {
+                        error: moq_net::Error::Stream(moq_net::StreamError::NotFound),
+                        ..
+                    } if self.range.is_none() => continue,
+                    track::Item::Gap { error, range, .. }
+                        if self.range.is_some() && lost_history(&error) =>
+                    {
+                        eprintln!("moq-ros: incomplete {name} history at {range:?}: {error}");
+                        continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    track::Item::Gap { error, range, .. } => Err(anyhow::anyhow!("{name} gap {range:?}: {error:?}"))?,
+                    _ => Err(anyhow::anyhow!("unexpected history item"))?,
                 };
-                ensure!(
-                    frame.size <= limit as u64,
-                    "{name} frame exceeds {limit} bytes"
-                );
-                let index = group
-                    .index()
-                    .checked_sub(1)
-                    .context("invalid frame index")?;
-                let mut assembled = self.payload.lock().await;
-                let payload = match frame.read_all().await {
-                    Ok(payload) => payload,
-                    Err(error) if self.range.is_some() && lost_history(&error) => {
-                        eprintln!(
-                            "moq-ros: lost {name} frame {}:{index}: {error}",
-                            group.start
-                        );
-                        break;
+                loop {
+                    let mut frame = match group.next_frame().await {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => break,
+                        Err(error) if self.range.is_some() && lost_history(&error) => {
+                            eprintln!("moq-ros: lost {name} group {}: {error}", group.start);
+                            break;
+                        }
+                        Err(error) => Err(error)?,
+                    };
+                    if frame.size > limit as u64 {
+                        Err(anyhow::anyhow!("{name} frame exceeds {limit} bytes"))?;
                     }
-                    Err(error) => return Err(error.into()),
-                };
-                *assembled += 1;
-                receive(
-                    index == 0,
-                    moq_net::frame::Frame::new(frame.timestamp, payload),
-                )?;
-                if edge.is_some_and(|p| (group.start, index) >= (p.group, p.frame)) {
-                    return Ok(true);
+                    let index = group
+                        .index()
+                        .checked_sub(1)
+                        .context("invalid frame index")?;
+                    let assembly = self.assembling().await;
+                    let payload = match frame.read_all().await {
+                        Ok(payload) => payload,
+                        Err(error) if self.range.is_some() && lost_history(&error) => {
+                            eprintln!(
+                                "moq-ros: lost {name} frame {}:{index}: {error}",
+                                group.start
+                            );
+                            break;
+                        }
+                        Err(error) => Err(error)?,
+                    };
+                    receive(
+                        index == 0,
+                        moq_net::frame::Frame::new(frame.timestamp, payload),
+                    )?;
+                    drop(assembly);
+                    yield (group.start, index);
                 }
             }
         }
-        Ok(true)
     }
 }
 
@@ -228,6 +294,7 @@ async fn camera(
     descriptor: &moq_ros_dds::CatalogCamera,
     window: Window<'_>,
     export: &Mutex<Export>,
+    mut warn: impl FnMut(String),
 ) -> Result<()> {
     let broadcast = origin.request(descriptor.track.clone(), None).await?;
     let mut config = moq_json::snapshot::consumer::Config::default();
@@ -237,9 +304,8 @@ async fn camera(
     let mut tracks = BTreeMap::new();
     let mut ids = BTreeMap::new();
     let mut remaining = MAX_CATALOG_BYTES;
-    // A camera always has a catalog, and a catalogued rendition has already
-    // been produced. Give both the receiver's cache window to answer alongside
-    // bulk transfers.
+    // Give the catalog and primary track the receiver's cache window to
+    // answer alongside bulk transfers.
     let mut window = window;
     window.edge_wait = moq_net::cache::DEFAULT_EXPIRY;
     let found = window
@@ -266,7 +332,11 @@ async fn camera(
                     ids.insert(window.stamp(frame.timestamp)?, id);
                 }
                 for (name, config) in catalog.video.renditions {
-                    ensure!(config.broadcast.is_none(), "external video track");
+                    // A live join would start an idle scaled encoder after
+                    // the incident. Finished archives have no such side effect.
+                    if window.range.is_some() && name.starts_with("video/") {
+                        continue;
+                    }
                     if let std::collections::btree_map::Entry::Vacant(slot) = tracks.entry(name) {
                         remaining = remaining
                             .checked_sub(
@@ -282,7 +352,7 @@ async fn camera(
             },
         )
         .await?;
-    if !found {
+    if found == Read::Silent {
         eprintln!(
             "moq-ros: skipping camera {}, no catalog reported",
             descriptor.name
@@ -316,8 +386,15 @@ async fn camera(
                 )
             }
             (VideoCodec::AV1(_), _) => ("av1", None),
-            _ => bail!("unsupported camera codec {}", cfg.codec),
+            _ => {
+                warn(format!(
+                    "skipping {}/{name}, unsupported camera codec {}",
+                    descriptor.track, cfg.codec
+                ));
+                continue;
+            }
         };
+        ensure!(cfg.broadcast.is_none(), "external video track");
         let wire = moq_mux::catalog::hang::Wire::try_from(&cfg)?;
         let channel = writer(export)?.camera(&format!("/{}/{}", descriptor.track, name))?;
         let mut media = window;
@@ -362,17 +439,77 @@ async fn camera(
             )
             .await
             .with_context(|| format!("reading video {name}"))?;
-        if !found {
+        if found == Read::Silent {
             eprintln!("moq-ros: skipping video {name}, no live edge reported");
         }
     }
     Ok(())
 }
 
+struct Topic {
+    name: String,
+    channel: u16,
+    latched: bool,
+}
+
+// Give every topic a turn before letting an unanswered subscription wait
+// through unrelated traffic. Only a topic with zero received frames can yield,
+// so resuming it cannot duplicate a sample. Never reschedule errors or gaps.
+async fn read_topics(
+    ros: &broadcast::Consumer,
+    topics: Vec<Topic>,
+    window: Window<'_>,
+    export: &Mutex<Export>,
+    parallel: usize,
+) -> Result<()> {
+    let backlog = AtomicBool::new(topics.len() > parallel);
+    let window = Window {
+        backlog: Some(&backlog),
+        ..window
+    };
+    let mut fresh = topics.into_iter();
+    let mut deferred = std::collections::VecDeque::new();
+    let mut active = stream::FuturesUnordered::new();
+    loop {
+        while active.len() < parallel {
+            let Some(topic) = fresh.next().or_else(|| deferred.pop_front()) else {
+                break;
+            };
+            backlog.store(fresh.len() > 0, Ordering::Relaxed);
+            active.push(async move {
+                let state = window
+                    .read(ros, &topic.name, media::MAX_MEDIA_BYTES, |_, frame| {
+                        let ns = window.stamp(frame.timestamp)?;
+                        if window.includes(ns) || (topic.latched && window.state(ns)) {
+                            ensure!(frame.payload.len() >= 4, "missing CDR encapsulation");
+                            writer(export)?.message(topic.channel, ns, &frame.payload)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .with_context(|| format!("reading {}", topic.name))?;
+                anyhow::Ok((topic, state))
+            });
+        }
+        let Some((topic, state)) = active.try_next().await? else {
+            return Ok(());
+        };
+        match state {
+            Read::Complete => {}
+            Read::Deferred => deferred.push_back(topic),
+            Read::Silent => eprintln!(
+                "moq-ros: skipping {}, empty or no live edge reported",
+                topic.name
+            ),
+        }
+    }
+}
+
 pub(super) async fn write(
     origin: moq_net::origin::Consumer,
     offsets: Option<(Duration, Duration)>,
     out: PathBuf,
+    scratch_dir: Option<PathBuf>,
     zstd: bool,
 ) -> Result<()> {
     // The ring keeps expiring, so refuse before transferring the window.
@@ -386,7 +523,7 @@ pub(super) async fn write(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut export = Export::new(directory, zstd)?;
+    let mut export = Export::new(directory, scratch_dir.as_deref().unwrap_or(directory), zstd)?;
     let lease = export.lease()?;
     ensure!(
         doc.topics.len() <= MAX_LOCAL_TOPICS,
@@ -414,7 +551,11 @@ pub(super) async fn write(
         let name = topic_track_name(&topic.name);
         ensure!(!name.is_empty(), "invalid ROS track name");
         let latched = parse_qos_profile(&topic.qos_profile).0 == Some("transient_local");
-        topics.push((name, channel, latched));
+        topics.push(Topic {
+            name,
+            channel,
+            latched,
+        });
     }
     let export = Mutex::new(export);
     // The lease always has a snapshot, so a late answer means a busy link.
@@ -429,44 +570,25 @@ pub(super) async fn write(
         }
         Ok(())
     });
-    // Live history is expiring. Issue its subscriptions together, including
-    // camera discovery. Stored data can be drained one track at a time.
-    let cdr = stream::iter(topics).map(Ok).try_for_each_concurrent(
-        offsets.is_none().then_some(1),
-        |(name, channel, latched)| {
-            let (ros, export) = (&ros, &export);
-            async move {
-                let found = window
-                    .read(ros, &name, media::MAX_MEDIA_BYTES, |_, frame| {
-                        let ns = window.stamp(frame.timestamp)?;
-                        if window.includes(ns) || (latched && window.state(ns)) {
-                            ensure!(frame.payload.len() >= 4, "missing CDR encapsulation");
-                            writer(export)?.message(channel, ns, &frame.payload)?;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .with_context(|| format!("reading {name}"))?;
-                if !found {
-                    eprintln!("moq-ros: skipping {name}, empty or no live edge reported");
-                }
-                anyhow::Ok(())
-            }
-        },
-    );
+    // Give expiring topics the same bounded fan-out as camera discovery.
+    // Stored data can be drained one track at a time.
     // Bound simultaneous metadata histories to the size of one bulk frame.
     let parallel = if offsets.is_some() {
         media::MAX_MEDIA_BYTES / MAX_CATALOG_BYTES
     } else {
         1
     };
-    let cameras = stream::iter(&doc.cameras)
-        .map(Ok)
-        .try_for_each_concurrent(parallel, |descriptor| {
-            camera(&origin, descriptor, window, &export)
-        });
+    let cdr = read_topics(&ros, topics, window, &export, parallel);
+    let cameras =
+        stream::iter(&doc.cameras)
+            .map(Ok)
+            .try_for_each_concurrent(parallel, |descriptor| {
+                camera(&origin, descriptor, window, &export, |warning| {
+                    eprintln!("moq-ros: {warning}")
+                })
+            });
     let (leased, (), ()) = tokio::try_join!(leases, cdr, cameras)?;
-    ensure!(leased, "no lease history reported");
+    ensure!(leased == Read::Complete, "no lease history reported");
     export
         .into_inner()
         .map_err(|_| anyhow::anyhow!("MCAP writer stopped"))?
