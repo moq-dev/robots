@@ -28,18 +28,32 @@ const MAX_TOPIC_BYTES: usize = 4096;
 const MAX_TYPE_BYTES: usize = 4096;
 const MAX_RAW_CDR_BYTES: usize = 64 * 1024 * 1024;
 
+/// Carries whole CDR frames, encapsulation header included, between DDS and
+/// MoQ. RustDDS handles the four header bytes apart from the body, so they are
+/// restored on read and split off on write: without them a remote decoder
+/// cannot tell the encoding, and a written frame would carry two headers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RawCdrAdapter;
+
+const ENCAPSULATION_BYTES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RawCdrDecoder;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RawCdrError;
+pub enum RawCdrError {
+    TooLarge,
+    /// RustDDS labels every sample a writer sends as little-endian XCDR1, so a
+    /// frame in any other encoding would be misread by its subscribers.
+    UnsupportedEncoding,
+}
 
 impl fmt::Display for RawCdrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("raw CDR payload exceeds the configured bound")
+        f.write_str(match self {
+            Self::TooLarge => "raw CDR payload exceeds the configured bound",
+            Self::UnsupportedEncoding => "CDR frame is not little-endian XCDR1",
+        })
     }
 }
 
@@ -80,12 +94,16 @@ impl<'de> Decode<'de, Vec<u8>> for RawCdrDecoder {
     fn decode_bytes(
         self,
         input_bytes: &'de [u8],
-        _encoding: RepresentationIdentifier,
+        encoding: RepresentationIdentifier,
     ) -> Result<Vec<u8>, Self::Error> {
-        if input_bytes.len() > MAX_RAW_CDR_BYTES {
-            return Err(RawCdrError);
+        if input_bytes.len() > MAX_RAW_CDR_BYTES - ENCAPSULATION_BYTES {
+            return Err(RawCdrError::TooLarge);
         }
-        Ok(input_bytes.to_vec())
+        let mut frame = Vec::with_capacity(ENCAPSULATION_BYTES + input_bytes.len());
+        frame.extend_from_slice(&encoding.to_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(input_bytes);
+        Ok(frame)
     }
 }
 
@@ -98,9 +116,14 @@ impl SerializerAdapter<Vec<u8>> for RawCdrAdapter {
 
     fn to_bytes(value: &Vec<u8>) -> Result<Bytes, Self::Error> {
         if value.len() > MAX_RAW_CDR_BYTES {
-            return Err(RawCdrError);
+            return Err(RawCdrError::TooLarge);
         }
-        Ok(Bytes::copy_from_slice(value))
+        match value.split_at_checked(ENCAPSULATION_BYTES) {
+            Some((header, body)) if header[..2] == Self::output_encoding().to_bytes() => {
+                Ok(Bytes::copy_from_slice(body))
+            }
+            _ => Err(RawCdrError::UnsupportedEncoding),
+        }
     }
 }
 
@@ -614,6 +637,23 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn raw_cdr_adapter_keeps_exactly_one_encapsulation_header() {
+        let frame = vec![0, 1, 0, 0, 42, 0, 0, 0];
+        // RustDDS adds the header itself, so the writer hands over the body.
+        let body = RawCdrAdapter::to_bytes(&frame).unwrap();
+        assert_eq!(body[..], frame[4..]);
+        let read = |encoding| RawCdrDecoder.decode_bytes(&body, encoding).unwrap();
+        assert_eq!(read(RepresentationIdentifier::CDR_LE), frame);
+        // A big-endian publisher stays distinguishable, but cannot be relabeled.
+        let big_endian = read(RepresentationIdentifier::CDR_BE);
+        assert_eq!(big_endian[..4], [0, 0, 0, 0]);
+        for bad in [big_endian, vec![0, 1], Vec::new()] {
+            let error = RawCdrAdapter::to_bytes(&bad).unwrap_err();
+            assert_eq!(error, RawCdrError::UnsupportedEncoding);
+        }
     }
 
     #[test]

@@ -1,4 +1,19 @@
-# ROS 2 Services and Actions
+# moq-ros
+
+## Remote topics
+
+The `topic` and `graph` commands inspect and drive a robot running `moq-ros up` and need no ROS installation. Schemas come from the robot's catalog.
+
+```sh
+export MOQ_URL=https://relay.example.com/fleet/bot-42
+moq-ros topic list --types
+moq-ros topic echo /odom --once
+moq-ros topic pub /cmd_vel geometry_msgs/msg/Twist '{"linear":{"x":0.2,"y":0,"z":0},"angular":{"x":0,"y":0,"z":0}}' --rate 10 --lease --command-path .ros/cmd/alice
+```
+
+Publishing to `/cmd_vel` requires `--lease`. The flag claims motion control, renews it while publishing and releases it on exit, and it may preempt a lower-ranked operator. Without it the command exits with status 2 before connecting. Other topics publish without a lease unless `--lease` is passed.
+
+## Services and Actions
 
 Run `moq-ros up <url>` with the robot's ROS environment sourced or pass a schema directory with `--msg-path`. Discovery pairs DDS request readers with reply writers. An Action also needs its feedback and status publishers. No Service or Action allowlist is required.
 
@@ -19,7 +34,7 @@ Lists are JSON arrays. A call prints the response as JSON. A goal prints one JSO
 
 To call the same endpoints from a ROS graph in another domain, run `moq-ros join "$url" --prefix /remote`. The proxy advertises the discovered servers locally and opens a remote call on demand. For example, run `ros2 service call /remote/reset std_srvs/srv/Empty '{}'` or `ros2 action send_goal /remote/turtle1/rotate_absolute turtlesim/action/RotateAbsolute '{theta: 1.0}' --feedback`.
 
-## Authorization and safety
+### Authorization and safety
 
 Restrict the robot's `ros` and `.server/robot` publish grants to the robot. For each authorized endpoint grant the caller subscribe access to the robot and publish access to that endpoint's `.client/<operator-id>` callback. Set `MOQ_OPERATOR_ID` to the same identity used by its command broadcast. Without that variable the CLI generates a fresh identity. Hidden paths alone provide no access control. An anonymous relay allows anyone to claim an operator identity.
 
@@ -33,7 +48,7 @@ publish_topics = ["/indicator"]
 
 Only permitted entries advertise `publishable: true`. The bridge excludes `cmd_vel`, Twist and TwistStamped even if listed. Keep all other actuator topics out of this list. Acknowledged writes offer reliable delivery and require a matching reader outside the bridge participant. An OK confirms the DDS write and any reliable acknowledgements. It cannot guarantee application processing by a subscriber.
 
-## Transport
+### Transport
 
 Each escaped ROS name has a [moq-socket](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-socket.md) service prefix under `.ros/srv`, `.ros/act` or `.ros/pub`. The server announces `.server/robot/<incarnation>`. Each direction uses the same unlisted `ros-rpc/<dialer>/robot/<incarnation>/<timestamp>-<nonce>` track. The nonce pins the callback broadcast identity in MoQ Lite 07, so multiple processes can use one operator grant. A session is admitted once and only after a callback can the request reach DDS. Clocks must be within 60 seconds.
 

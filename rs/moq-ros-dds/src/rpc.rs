@@ -35,9 +35,11 @@ impl<'de> Decode<'de, Vec<u8>> for RpcCdr {
         body: &'de [u8],
         encoding: RepresentationIdentifier,
     ) -> Result<Vec<u8>, Self::Error> {
-        if encoding != RepresentationIdentifier::CDR_LE || body.len() > MAX_RPC_BYTES - HEADER.len()
-        {
-            return Err(RawCdrError);
+        if encoding != RepresentationIdentifier::CDR_LE {
+            return Err(RawCdrError::UnsupportedEncoding);
+        }
+        if body.len() > MAX_RPC_BYTES - HEADER.len() {
+            return Err(RawCdrError::TooLarge);
         }
         Ok([HEADER, body].concat())
     }
@@ -49,9 +51,11 @@ impl SerializerAdapter<Vec<u8>> for RpcCdr {
     }
     fn to_bytes(value: &Vec<u8>) -> Result<Bytes, Self::Error> {
         if value.len() > MAX_RPC_BYTES {
-            return Err(RawCdrError);
+            return Err(RawCdrError::TooLarge);
         }
-        let body = value.strip_prefix(HEADER).ok_or(RawCdrError)?;
+        let body = value
+            .strip_prefix(HEADER)
+            .ok_or(RawCdrError::UnsupportedEncoding)?;
         // rosidl generates a dummy uint8 member for a fieldless message.
         Ok(if body.is_empty() {
             Bytes::from_static(&[0])
@@ -106,8 +110,11 @@ impl RequestId {
 
     pub fn encapsulate(&self, mut data: Vec<u8>) -> Result<Vec<u8>, RawCdrError> {
         if let Some(header) = self.header {
-            if !data.starts_with(HEADER) || data.len() > MAX_RPC_BYTES - header.len() {
-                return Err(RawCdrError);
+            if !data.starts_with(HEADER) {
+                return Err(RawCdrError::UnsupportedEncoding);
+            }
+            if data.len() > MAX_RPC_BYTES - header.len() {
+                return Err(RawCdrError::TooLarge);
             }
             if data.len() == HEADER.len() {
                 data.push(0);
