@@ -128,6 +128,11 @@ pub struct DiscoveryMonitor {
 }
 
 impl DiscoveryMonitor {
+    /// Whether the warning was already emitted, so there is nothing left to observe.
+    pub fn warned(&self) -> bool {
+        self.warned
+    }
+
     pub fn observe(&mut self, observation: &DiscoveryObservation) -> Option<FastDdsDiagnostic> {
         if self.warned {
             return None;
@@ -197,7 +202,9 @@ mod tests {
             .is_none()
         );
         let mut monitor = DiscoveryMonitor::default();
+        assert!(!monitor.warned());
         assert!(monitor.observe(&observation).is_some());
+        assert!(monitor.warned());
         assert!(monitor.observe(&observation).is_none());
     }
 

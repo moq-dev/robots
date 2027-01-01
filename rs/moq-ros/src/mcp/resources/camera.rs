@@ -9,6 +9,26 @@ pub(super) struct Camera {
     retained: bool,
 }
 
+/// Subscribe to the live track of a camera `selection`. A relay can first list
+/// one that `up` already retired, which the catalog then replaces.
+pub(in crate::mcp) async fn subscribe_camera(
+    broadcast: &broadcast::Consumer,
+    source: &moq_ros_dds::CatalogCamera,
+    mut selection: Option<(crate::CameraTrack, crate::MediaCatalogs)>,
+) -> Result<(crate::CameraTrack, crate::MediaCatalogs, track::Subscriber)> {
+    loop {
+        let (selected, catalogs) = selection.context("camera ended")?;
+        let subscribed = async { broadcast.track(&selected.name)?.subscribe(None).await };
+        match subscribed.await {
+            Err(error) if crate::clean_media_route_error(&error) => {
+                let last = Some(selected.name.as_str());
+                selection = crate::next_camera_catalog(catalogs, source, None, last).await?;
+            }
+            subscriber => return Ok((selected, catalogs, subscriber?)),
+        }
+    }
+}
+
 impl Robot {
     pub(super) async fn camera(&self, name: &str, live: bool) -> Result<Camera> {
         let catalog = cli::read_catalog(&self.ros).await?;
@@ -63,7 +83,7 @@ impl Robot {
             source,
             retained,
         } = self.camera(text(args, "camera")?, live).await?;
-        let (tracks, _catalogs) = if window.from.is_some() {
+        let (tracks, _live) = if window.from.is_some() {
             (
                 if live {
                     let edge = broadcast
@@ -80,10 +100,10 @@ impl Robot {
                 None,
             )
         } else {
-            let (selected, catalogs) = crate::open_camera_catalog(&broadcast, &source, None)
-                .await?
-                .context("camera ended")?;
-            (vec![(0, selected)], Some(catalogs))
+            let selection = crate::open_camera_catalog(&broadcast, &source, None).await?;
+            let (selected, catalogs, subscriber) =
+                subscribe_camera(&broadcast, &source, selection).await?;
+            (vec![(0, selected)], Some((catalogs, subscriber)))
         };
         let max = if window.from.is_none() {
             1

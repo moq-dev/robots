@@ -3,6 +3,7 @@
 mod camera;
 mod sample;
 use super::*;
+pub(super) use camera::subscribe_camera;
 use tools::{Output, number, text};
 
 fn escape(value: &str) -> String {
@@ -83,27 +84,24 @@ impl Session {
             return Ok(json!({"contents":contents}));
         }
         let permit = self.bridge.subscriptions.clone().try_acquire_owned()?;
-        let (track, mut generation) = match tool {
+        let (subscriber, mut generation) = match tool {
             "topic_sample" => {
                 let catalog = cli::read_catalog(&robot.ros).await?;
                 let topic = tools::topic(&catalog, text(&args, "topic")?)?;
-                (
-                    robot.ros.track(&crate::topic_track_name(&topic.name))?,
-                    None,
-                )
+                let track = robot.ros.track(&crate::topic_track_name(&topic.name))?;
+                (track.subscribe(None).await?, None)
             }
             "camera_snapshot" => {
                 let camera = robot.camera(text(&args, "camera")?, false).await?;
-                let (selected, catalog) =
-                    crate::open_camera_catalog(&camera.broadcast, &camera.source, None)
-                        .await?
-                        .context("camera ended")?;
-                let track = camera.broadcast.track(&selected.name)?;
-                (track, Some((camera, catalog, selected.name)))
+                let selection =
+                    crate::open_camera_catalog(&camera.broadcast, &camera.source, None).await?;
+                let (selected, catalogs, subscriber) =
+                    subscribe_camera(&camera.broadcast, &camera.source, selection).await?;
+                (subscriber, Some((camera, catalogs, selected.name)))
             }
-            _ => (robot.ros.track(resource)?, None),
+            _ => (robot.ros.track(resource)?.subscribe(None).await?, None),
         };
-        let mut reader = track.subscribe(None).await?.ordered();
+        let mut reader = subscriber.ordered();
         let event = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}});
         let events = self.events.clone();
         let mut resources = self.resources.lock().unwrap();
@@ -125,18 +123,15 @@ impl Session {
                     let Some((camera, catalogs, last)) = generation.take() else {
                         break;
                     };
-                    let Some((next, catalogs)) =
+                    let selection =
                         crate::next_camera_catalog(catalogs, &camera.source, None, Some(&last))
-                            .await?
-                    else {
+                            .await?;
+                    if selection.is_none() {
                         break;
-                    };
-                    reader = camera
-                        .broadcast
-                        .track(&next.name)?
-                        .subscribe(None)
-                        .await?
-                        .ordered();
+                    }
+                    let (next, catalogs, subscriber) =
+                        subscribe_camera(&camera.broadcast, &camera.source, selection).await?;
+                    reader = subscriber.ordered();
                     generation = Some((camera, catalogs, next.name));
                 }
                 Ok::<_, anyhow::Error>(())

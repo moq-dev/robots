@@ -123,3 +123,42 @@ async fn observation_in_transition_millisecond_needs_proven_order() {
         .unwrap();
     assert_eq!(current["fence"], fence::token(&lease));
 }
+
+/// A relay can list a camera track that `up` retired when its last viewer left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_viewer_moves_past_a_retired_track() {
+    let mut broadcast = moq_net::broadcast::Info::new().produce();
+    let consumer = broadcast.consume();
+    let mut catalog = moq_mux::catalog::Producer::<crate::RosCatalogExt>::new(
+        &mut broadcast,
+        moq_mux::catalog::Config::default()
+            .with_catalog(hang::catalog::Catalog::<crate::RosCatalogExt>::default()),
+    )
+    .unwrap();
+    let mut list = |name: &str| {
+        let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+        let mut guard = catalog.modify(None).unwrap();
+        guard.video.renditions = [(name.to_owned(), config)].into();
+        guard.commit().unwrap();
+    };
+    let source = moq_ros_dds::CatalogCamera {
+        name: "/front".into(),
+        track: "cam".into(),
+        source_kind: Some("topic".into()),
+        source: Some("/front".into()),
+    };
+    list("video");
+    let selection = crate::open_camera_catalog(&consumer, &source, None)
+        .await
+        .unwrap();
+    assert_eq!(selection.as_ref().unwrap().0.name, "video");
+    let _track = broadcast.create_track("video.g2", None).unwrap();
+    list("video.g2");
+    let subscribed = resources::subscribe_camera(&consumer, &source, selection);
+    let limit = std::time::Duration::from_secs(10);
+    let (selected, ..) = tokio::time::timeout(limit, subscribed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.name, "video.g2");
+}

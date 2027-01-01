@@ -17,6 +17,7 @@ use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
 use serde::{Deserialize, Serialize};
+use speedy::Writable as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -818,10 +819,15 @@ fn session_error(error: impl fmt::Display) -> CliError {
     CliError::Session(error.to_string())
 }
 
+/// Whether a media broadcast or track is simply gone. `up` retires a track once
+/// nobody watches, while a relay may still list it to the next viewer.
 fn clean_media_route_error(error: &moq_net::Error) -> bool {
     matches!(
         error,
-        moq_net::Error::Dropped | moq_net::Error::Stream(moq_net::StreamError::Unroutable)
+        moq_net::Error::Dropped
+            | moq_net::Error::Stream(
+                moq_net::StreamError::Unroutable | moq_net::StreamError::NotFound
+            )
     )
 }
 
@@ -1402,8 +1408,12 @@ struct LiveMedia {
     raw_video: Option<media::RawVideoProducer>,
     audio: Option<media::OpusAudioProducer>,
     passthrough_track: Option<moq_net::track::Producer>,
-    passthrough: Option<(media::VideoCodec, media::EncodedVideoPublisher)>,
-    passthrough_generation: u64,
+    splitter: Option<media::EncodedVideoSplitter>,
+    passthrough: Option<media::EncodedVideoPublisher>,
+    /// Encoded video before the next keyframe is undecodable, so it is dropped.
+    awaiting_keyframe: bool,
+    /// The number of the next track this topic publishes.
+    generation: u64,
     compressed_audio_track: Option<moq_net::track::Producer>,
     compressed_audio: Option<moq_mux::codec::opus::Import>,
     compressed_audio_group_start: Option<u64>,
@@ -1411,40 +1421,39 @@ struct LiveMedia {
 }
 
 impl LiveMedia {
-    /// Media has demand independent of the raw ROS track. This gate prevents
-    /// image conversion, audio resampling, and codec setup while unwatched.
-    fn wanted(&self) -> bool {
-        self.broadcast.demand().wanted()
+    /// A name for a track replacing an ended one. Reusing the old name would
+    /// restart it at group 0, under groups a relay may still have cached.
+    fn next_track(&mut self, base: &str) -> String {
+        let generation = self.generation;
+        self.generation += 1;
+        match generation {
+            1 => base.to_owned(),
+            _ => format!("{base}.g{generation}"),
+        }
     }
 
     fn spawn(self) -> MediaIngress {
         let demand = self.broadcast.demand();
         let clock = self.clock.clone();
-        let input = match self.kind {
-            MediaKind::RawImage | MediaKind::JpegImage => {
-                let (sender, receiver) = tokio::sync::watch::channel::<Option<MediaSample>>(None);
-                (
-                    MediaInput::Latest { sender },
-                    MediaReceiver::Latest(receiver),
-                )
-            }
+        // Only the newest image matters, while every encoded or audio sample does.
+        let queue = Arc::new(MediaFifo::new(match self.kind {
+            MediaKind::RawImage | MediaKind::JpegImage => 1,
             MediaKind::CompressedVideo
             | MediaKind::FfmpegPacket
             | MediaKind::RawAudio
-            | MediaKind::CompressedAudio => {
-                let queue = Arc::new(MediaFifo::new());
-                (MediaInput::Fifo(queue.clone()), MediaReceiver::Fifo(queue))
-            }
-        };
-        let (input, mut receiver) = input;
+            | MediaKind::CompressedAudio => MediaFifo::CAPACITY,
+        }));
+        let receiver = queue.clone();
         let discontinuity = Arc::new(AtomicBool::new(false));
         let worker_discontinuity = discontinuity.clone();
         let unsupported = Arc::new(AtomicBool::new(false));
         let worker_unsupported = unsupported.clone();
+        let released = Arc::new(AtomicBool::new(false));
+        let worker_released = released.clone();
         tokio::spawn(async move {
             let mut media = self;
             let mut viewers = media.broadcast.demand();
-            let mut drop_until_keyframe = false;
+            let mut wanted = false;
             let mut last_error = None;
             // The newest image no viewer has been sent. A latched source may
             // never send another, and its rendition is only discoverable once
@@ -1455,21 +1464,30 @@ impl LiveMedia {
                     (Some(_), Some(video)) => Some(video.demand()),
                     _ => None,
                 };
+                // Demand comes first. A sample is then only taken once every
+                // earlier change was seen, so a viewer who leaves during its
+                // conversion always shows up as a change afterwards.
                 let sample = tokio::select! {
-                    sample = receiver.recv() => match sample {
-                        Some(sample) => sample,
-                        None => return,
-                    },
-                    wanted = viewers.wanted_changed() => match wanted {
-                        Ok(true) => continue,
+                    biased;
+                    changed = viewers.wanted_changed() => match changed {
+                        Ok(true) => {
+                            wanted = true;
+                            continue;
+                        }
                         Ok(false) => {
-                            drop_until_keyframe = true;
+                            wanted = false;
+                            unshown = None;
                             if let Err(error) = media.idle().await {
                                 eprintln!("moq-ros: releasing idle media failed: {error}");
                             }
+                            worker_released.store(true, Ordering::Release);
                             continue;
                         }
                         Err(_) => return,
+                    },
+                    sample = receiver.recv() => match sample {
+                        Some(sample) => sample,
+                        None => return,
                     },
                     true = async {
                         let Some(track) = track.as_mut() else {
@@ -1489,25 +1507,14 @@ impl LiveMedia {
                         sample
                     }
                 };
-                drop_until_keyframe |= sample.overflowed;
-                if worker_discontinuity.swap(false, Ordering::AcqRel) {
-                    drop_until_keyframe = true;
-                }
-                if !media.wanted() {
-                    drop_until_keyframe = true;
+                // Media has demand independent of the raw ROS track. This gate
+                // prevents conversion, resampling, and codec setup while unwatched.
+                if !wanted {
                     continue;
                 }
-                let result = async {
-                    if drop_until_keyframe
-                        && media.kind.is_encoded_video()
-                        && !media.is_keyframe(&sample.payload)?
-                    {
-                        return Ok(true);
-                    }
-                    drop_until_keyframe = false;
-                    media.ingest(&sample.payload, sample.timestamp_micros).await
-                }
-                .await;
+                media.awaiting_keyframe |=
+                    sample.overflowed | worker_discontinuity.swap(false, Ordering::AcqRel);
+                let result = media.ingest(&sample.payload, sample.timestamp_micros).await;
                 match result {
                     Ok(shown) => {
                         unshown = (!shown).then_some(sample);
@@ -1532,35 +1539,29 @@ impl LiveMedia {
         });
         MediaIngress {
             demand,
-            input,
+            queue,
             clock,
             discontinuity,
             unsupported,
+            released,
         }
     }
 
-    fn is_keyframe(&self, payload: &Bytes) -> Result<bool, CliError> {
-        let value = media::decode_message(&self.schema, payload)?;
-        let format = value
-            .get("format")
-            .or_else(|| value.get("codec"))
-            .or_else(|| value.get("encoding"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("h264");
-        let codec = format.parse::<media::VideoCodec>()?;
-        Ok(media::decode_encoded_video(&value, payload, codec)?.keyframe)
-    }
-
-    /// Close codecs and groups after the last viewer leaves.
+    /// Release encoders and close groups after the last viewer leaves. The next
+    /// viewer gets a new encoder on a new track.
     async fn idle(&mut self) -> Result<(), CliError> {
-        if let Some(video) = self.raw_video.as_mut() {
-            video.idle().await?;
+        self.awaiting_keyframe = true;
+        if let Some(video) = self.raw_video.take() {
+            video.finish().await?;
         }
-        if let Some((_, video)) = self.passthrough.as_mut() {
+        if let Some(splitter) = self.splitter.as_mut() {
+            splitter.reset();
+        }
+        if let Some(video) = self.passthrough.as_mut() {
             video.discontinuity()?;
         }
-        if let Some(audio) = self.audio.as_mut() {
-            audio.idle()?;
+        if let Some(audio) = self.audio.take() {
+            media::offload(move || audio.finish()).await??;
         }
         if let Some(audio) = self.compressed_audio.as_mut() {
             audio.discontinuity().map_err(session_error)?;
@@ -1594,29 +1595,45 @@ impl LiveMedia {
         self.set_frame_id(media::frame_id(&value))?;
         match self.kind {
             MediaKind::RawImage | MediaKind::JpegImage => {
-                let mut image = if self.kind == MediaKind::RawImage {
-                    media::decode_raw_image(&value, payload)?
-                } else {
-                    media::decode_jpeg_image(&value, payload)?
-                };
-                image.timestamp_micros = timestamp_micros;
-                if self.raw_video.is_none() {
-                    let mut producer = media::RawVideoProducer::new(
-                        &self.broadcast,
-                        self.catalog.clone(),
-                        "video",
-                        image.size(),
-                        moq_video::FrameRate::new(30, 1).expect("valid frame rate"),
-                        moq_video::encode::Codec::H264,
-                        self.allocator.clone(),
-                    )
-                    .await?;
-                    let shown = producer.write(&image).await?;
-                    self.raw_video = Some(producer);
-                    return Ok(shown);
-                } else if let Some(producer) = self.raw_video.as_mut() {
-                    return Ok(producer.write(&image).await?);
+                // Once discoverable, an image is not worth decoding until the
+                // viewer who found it subscribes.
+                if let Some(video) = &self.raw_video
+                    && !video.demand().wanted()
+                {
+                    return Ok(false);
                 }
+                let (kind, payload) = (self.kind, payload.clone());
+                let mut image = media::offload(move || match kind {
+                    MediaKind::RawImage => media::decode_raw_image(&value, &payload),
+                    _ => media::decode_jpeg_image(&value, &payload),
+                })
+                .await??;
+                image.timestamp_micros = timestamp_micros;
+                let video = match self.raw_video.take() {
+                    Some(video) if video.size() == image.size() => video,
+                    // A resized source gets a new track, which has no viewer
+                    // until it is found in the catalog.
+                    replaced => {
+                        let track = self.next_track("video");
+                        let video = media::RawVideoProducer::new(
+                            &self.broadcast,
+                            self.catalog.clone(),
+                            track,
+                            image.size(),
+                            moq_video::FrameRate::new(30, 1).expect("valid frame rate"),
+                            moq_video::encode::Codec::H264,
+                            self.allocator.clone(),
+                        )
+                        .await?;
+                        if let Some(replaced) = replaced
+                            && let Err(error) = replaced.finish().await
+                        {
+                            eprintln!("moq-ros: finishing resized video failed: {error}");
+                        }
+                        video
+                    }
+                };
+                return Ok(self.raw_video.insert(video).write(image).await?);
             }
             // The passthrough publisher is intentionally kept separate from
             // raw conversion. Its input parser and byte-preserving access-unit
@@ -1632,65 +1649,89 @@ impl LiveMedia {
                 let codec = format.parse::<media::VideoCodec>()?;
                 let mut encoded = media::decode_encoded_video(&value, payload, codec)?;
                 encoded.timestamp_micros = timestamp_micros;
-                if self
-                    .passthrough
-                    .as_ref()
-                    .is_none_or(|(current, _)| *current != codec)
-                {
-                    if self.passthrough.take().is_some() {
-                        self.passthrough_generation += 1;
+                // ROS sends a field nobody set as empty.
+                let codec_data = value
+                    .get("codec_data")
+                    .or_else(|| value.get("codecData"))
+                    .map(|value| media::value_bytes(value, payload))
+                    .transpose()?
+                    .filter(|data| !data.is_empty());
+                let splitter = match &mut self.splitter {
+                    Some(splitter) if splitter.codec() == codec => splitter,
+                    splitter => {
+                        let next = media::EncodedVideoSplitter::new(codec, codec_data.as_deref())?;
+                        // The source switched codecs, so its old track is complete.
+                        if let Some(replaced) = self.passthrough.take()
+                            && let Err(error) = replaced.finish()
+                        {
+                            eprintln!("moq-ros: finishing replaced video failed: {error}");
+                        }
+                        self.awaiting_keyframe = true;
+                        splitter.insert(next)
                     }
+                };
+                let mut frames = splitter.split(&encoded)?;
+                if self.awaiting_keyframe {
+                    let Some(keyframe) = frames.iter().position(|frame| frame.keyframe) else {
+                        if encoded.declared_keyframe && !frames.is_empty() {
+                            return Err(media::MediaError::InvalidPayload(
+                                "a declared keyframe has none in its bitstream",
+                            )
+                            .into());
+                        }
+                        return Ok(true);
+                    };
+                    frames.drain(..keyframe);
+                }
+                if self.passthrough.is_none() {
+                    // The first track already exists under the first name.
+                    let name = self.next_track("video");
                     let track = match self.passthrough_track.take() {
                         Some(track) => track,
                         None => self
                             .broadcast
-                            .create_track(
-                                format!("video.g{}", self.passthrough_generation),
-                                self.catalog.track_info(60),
-                            )
+                            .create_track(name, self.catalog.track_info(60))
                             .ok_or_else(|| {
                                 CliError::Session("media passthrough track is unavailable".into())
                             })?,
                     };
-                    let codec_data = value
-                        .get("codec_data")
-                        .or_else(|| value.get("codecData"))
-                        .map(|value| media::value_bytes(value, payload))
-                        .transpose()?;
-                    self.passthrough = Some((
+                    self.passthrough = Some(media::EncodedVideoPublisher::new(
+                        &self.catalog,
+                        track,
                         codec,
-                        media::EncodedVideoPublisher::new(
-                            &self.catalog,
-                            track,
-                            codec,
-                            codec_data.as_deref(),
-                        )?,
-                    ));
+                        codec_data.as_deref(),
+                    )?);
                 }
-                if let Some((_, publisher)) = self.passthrough.as_mut() {
-                    publisher.publish(
-                        encoded.timestamp_micros,
-                        encoded.payload.as_ref(),
-                        encoded.keyframe,
-                    )?;
+                if let Some(publisher) = self.passthrough.as_mut() {
+                    publisher.publish(frames)?;
+                    self.awaiting_keyframe = false;
                 }
             }
             MediaKind::RawAudio => {
-                let mut pcm = media::decode_audio_pcm(&value, payload)?;
+                let payload = payload.clone();
+                let mut pcm =
+                    media::offload(move || media::decode_audio_pcm(&value, &payload)).await??;
                 pcm.timestamp_micros = timestamp_micros;
-                if self.audio.is_none() {
-                    let config = media::AudioTrackConfig::new(pcm.sample_rate, pcm.channels)?;
-                    self.audio = Some(media::OpusAudioProducer::new(
-                        &self.broadcast,
-                        self.catalog.clone(),
-                        "audio",
-                        &config,
-                        self.allocator.clone(),
-                    )?);
-                }
-                if let Some(audio) = self.audio.as_mut() {
-                    let _ = audio.write(&pcm)?;
-                }
+                let mut audio = match self.audio.take() {
+                    Some(audio) => audio,
+                    None => {
+                        let track = self.next_track("audio");
+                        media::OpusAudioProducer::new(
+                            &self.broadcast,
+                            self.catalog.clone(),
+                            track,
+                            media::AudioTrackConfig::new(pcm.sample_rate, pcm.channels)?,
+                            self.allocator.clone(),
+                        )?
+                    }
+                };
+                let (audio, written) = media::offload(move || {
+                    let written = audio.write(pcm);
+                    (audio, written)
+                })
+                .await?;
+                self.audio = Some(audio);
+                written?;
             }
             MediaKind::CompressedAudio => {
                 let data = value
@@ -1773,41 +1814,16 @@ impl LiveMedia {
 
 struct MediaIngress {
     demand: moq_net::broadcast::Demand,
-    input: MediaInput,
+    queue: Arc<MediaFifo>,
     clock: moq_mux::Clock,
     discontinuity: Arc<AtomicBool>,
     unsupported: Arc<AtomicBool>,
-}
-
-#[derive(Clone)]
-enum MediaInput {
-    Latest {
-        sender: tokio::sync::watch::Sender<Option<MediaSample>>,
-    },
-    Fifo(Arc<MediaFifo>),
-}
-
-enum MediaReceiver {
-    Latest(tokio::sync::watch::Receiver<Option<MediaSample>>),
-    Fifo(Arc<MediaFifo>),
-}
-
-impl MediaReceiver {
-    /// The next sample, or `None` once the topic is gone. Cancel safe.
-    async fn recv(&mut self) -> Option<MediaSample> {
-        match self {
-            Self::Latest(receiver) => loop {
-                receiver.changed().await.ok()?;
-                if let Some(sample) = receiver.borrow_and_update().clone() {
-                    return Some(sample);
-                }
-            },
-            Self::Fifo(queue) => queue.recv().await,
-        }
-    }
+    /// Set once the worker dropped its encoders and unseen samples.
+    released: Arc<AtomicBool>,
 }
 
 struct MediaFifo {
+    capacity: usize,
     queue: std::sync::Mutex<MediaFifoState>,
     wake: tokio::sync::Notify,
 }
@@ -1822,10 +1838,12 @@ impl MediaFifo {
     const CAPACITY: usize = 64;
     const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-    fn new() -> Self {
+    /// A queue that overflows once more than `capacity` samples wait.
+    fn new(capacity: usize) -> Self {
         Self {
+            capacity,
             queue: std::sync::Mutex::new(MediaFifoState {
-                queue: VecDeque::with_capacity(Self::CAPACITY),
+                queue: VecDeque::with_capacity(capacity),
                 bytes: 0,
                 closed: false,
             }),
@@ -1838,7 +1856,7 @@ impl MediaFifo {
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if queue.queue.len() == Self::CAPACITY
+        if queue.queue.len() == self.capacity
             || queue.bytes.saturating_add(sample.payload.len()) > Self::MAX_BYTES
         {
             queue.queue.clear();
@@ -1868,6 +1886,7 @@ impl MediaFifo {
         self.wake.notify_one();
     }
 
+    /// The next sample, or `None` once the topic is gone. Cancel safe.
     async fn recv(&self) -> Option<MediaSample> {
         loop {
             let notified = self.wake.notified();
@@ -1896,11 +1915,9 @@ impl MediaFifo {
     }
 }
 
-impl Drop for MediaInput {
+impl Drop for MediaIngress {
     fn drop(&mut self) {
-        if let Self::Fifo(queue) = self {
-            queue.close();
-        }
+        self.queue.close();
     }
 }
 
@@ -1917,24 +1934,24 @@ impl MediaIngress {
     }
 
     fn send(&self, payload: &[u8]) {
-        let sample = MediaSample {
+        self.queue.push(MediaSample {
             payload: Bytes::copy_from_slice(payload),
             timestamp_micros: self.clock.now().value(),
             overflowed: false,
-        };
-        match &self.input {
-            MediaInput::Latest { sender } => {
-                sender.send_replace(Some(sample));
-            }
-            MediaInput::Fifo(queue) => queue.push(sample),
-        }
+        });
     }
 
     fn mark_discontinuity(&self) {
         self.discontinuity.store(true, Ordering::Release);
-        if let MediaInput::Fifo(queue) = &self.input {
-            queue.clear();
-        }
+        self.queue.clear();
+    }
+
+    /// Whether viewers arrived since the last tick, when media was `active` or
+    /// not. They may have left and returned between two ticks, which only the
+    /// worker saw.
+    fn started(&self, active: bool) -> bool {
+        let released = self.released.swap(false, Ordering::AcqRel);
+        self.wanted() && (!active || released)
     }
 }
 
@@ -2163,47 +2180,67 @@ fn rpc_lease_snapshot(lease: moq_ros_dds::LeaseSnapshot, robot: &str) -> rpc::Le
     }
 }
 
+/// Warn once about a local FastDDS writer that only offers shared memory.
 fn observe_fastdds_transport(
     participant: &rustdds::DomainParticipant,
     monitor: &mut DiscoveryMonitor,
 ) {
-    let implementation = std::env::var("RMW_IMPLEMENTATION").unwrap_or_default();
-    let transports = std::env::var("FASTDDS_BUILTIN_TRANSPORTS").unwrap_or_default();
-    let fastdds_environment = implementation.to_ascii_lowercase().contains("fastrtps")
-        || implementation.to_ascii_lowercase().contains("fastdds")
-        || !transports.is_empty();
+    // This runs on every tick, so look no further once the operator was told.
+    if monitor.warned() {
+        return;
+    }
     for writer in participant.discovered_writers() {
-        let mut locators = Vec::new();
-        let mut has_shared_memory = false;
-        let mut has_udp = false;
-        for locator in writer
-            .writer_proxy
-            .unicast_locator_list
-            .iter()
-            .chain(writer.writer_proxy.multicast_locator_list.iter())
+        if let Some(observation) = shared_memory_only(&writer.writer_proxy)
+            && let Some(diagnostic) = monitor.observe(&observation)
         {
-            let (kind, local) = if locator.is_udp() {
-                has_udp = true;
-                (LocatorKind::Udpv4, locator.is_loopback())
-            } else {
-                has_shared_memory = true;
-                (LocatorKind::SharedMemory, true)
-            };
-            locators.push(EndpointLocator { kind, local });
-        }
-        if !has_shared_memory || has_udp {
-            continue;
-        }
-        let observation = DiscoveryObservation {
-            participant_name: format!("{:?}", writer.publication_topic_data.participant_key),
-            locators,
-            udp_samples: 0,
-            local_fastdds: fastdds_environment || has_shared_memory,
-        };
-        if let Some(diagnostic) = monitor.observe(&observation) {
             eprintln!("moq-ros: {diagnostic}");
-            break;
+            return;
         }
+    }
+}
+
+/// What to report about a FastDDS writer with shared memory and no UDP locator.
+fn shared_memory_only(writer: &rustdds::discovery::WriterProxy) -> Option<DiscoveryObservation> {
+    // RTPS 2.5 section 8.2.4.1: a GUID prefix starts with the vendor, and eProsima is 01.0F.
+    let fastdds = writer.remote_writer_guid.to_bytes().starts_with(&[1, 15]);
+    let locators = || {
+        (writer.unicast_locator_list.iter())
+            .chain(&writer.multicast_locator_list)
+            .map(|locator| {
+                // RustDDS does not name its locator type, but it does encode it
+                // as RTPS does: the kind, then the port and address.
+                let kind = locator
+                    .write_to_vec_with_ctx(speedy::Endianness::LittleEndian)
+                    .ok()
+                    .and_then(|wire| wire.first_chunk().copied().map(i32::from_le_bytes));
+                locator_kind(fastdds, kind.unwrap_or(-1))
+            })
+    };
+    if !fastdds
+        || !locators().any(|kind| kind == LocatorKind::SharedMemory)
+        || locators().any(|kind| matches!(kind, LocatorKind::Udpv4 | LocatorKind::Udpv6))
+    {
+        return None;
+    }
+    Some(DiscoveryObservation {
+        participant_name: format!("{:?}", writer.remote_writer_guid.prefix),
+        locators: locators()
+            .map(|kind| EndpointLocator { kind, local: true })
+            .collect(),
+        udp_samples: 0,
+        local_fastdds: true,
+    })
+}
+
+/// Classify an RTPS locator kind. Vendors assign those past TCP themselves:
+/// FastDDS 2 has shared memory at 16, and FastDDS 3 on at 16 plus its major
+/// version, while 16 is also CycloneDDS's iceoryx.
+fn locator_kind(fastdds: bool, kind: i32) -> LocatorKind {
+    match kind {
+        1 => LocatorKind::Udpv4,
+        2 => LocatorKind::Udpv6,
+        16..32 if fastdds => LocatorKind::SharedMemory,
+        _ => LocatorKind::Unknown,
     }
 }
 
@@ -3622,18 +3659,17 @@ async fn run_up(
                         bag::ring::watch(&mut workers, media_broadcast.consume()).await?;
                     }
                     let compiled = schemas.compiled(&type_name)?;
-                    let passthrough =
-                        if kind == MediaKind::CompressedVideo || kind == MediaKind::FfmpegPacket {
-                            Some(
-                                media_broadcast
-                                    .create_track("video", media_catalog.track_info(60))
-                                    .ok_or_else(|| {
-                                        CliError::Session("media video track already exists".into())
-                                    })?,
-                            )
-                        } else {
-                            None
-                        };
+                    let passthrough = if kind.is_encoded_video() {
+                        Some(
+                            media_broadcast
+                                .create_track("video", media_catalog.track_info(60))
+                                .ok_or_else(|| {
+                                    CliError::Session("media video track already exists".into())
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
                     let compressed_audio_track = if kind == MediaKind::CompressedAudio {
                         Some(
                             media_broadcast
@@ -3673,8 +3709,10 @@ async fn run_up(
                             raw_video: None,
                             audio: None,
                             passthrough_track: passthrough,
+                            splitter: None,
                             passthrough: None,
-                            passthrough_generation: 1,
+                            awaiting_keyframe: true,
+                            generation: 1,
                             compressed_audio_track,
                             compressed_audio: None,
                             compressed_audio_group_start: None,
@@ -3778,8 +3816,10 @@ async fn run_up(
                 let transient_local = live.topic.qos.durability()
                     == Some(rustdds::dds::qos::policy::Durability::TransientLocal);
                 let raw_wanted = (live.ringed && budget.is_some()) || live.track.demand().wanted();
-                let media_wanted = live.media.as_ref().is_some_and(MediaIngress::wanted);
-                let media_started = media_wanted && !live.media_active;
+                let media_started =
+                    (live.media.as_ref()).is_some_and(|media| media.started(live.media_active));
+                let media_wanted =
+                    media_started || live.media.as_ref().is_some_and(MediaIngress::wanted);
                 live.media_active = media_wanted;
                 if media_started && let Some(media) = live.media.as_ref() {
                     media.mark_discontinuity();
@@ -4641,8 +4681,10 @@ mod tests {
                 raw_video: None,
                 audio: None,
                 passthrough_track,
+                splitter: None,
                 passthrough: None,
-                passthrough_generation: 1,
+                awaiting_keyframe: true,
+                generation: 1,
                 compressed_audio_track,
                 compressed_audio: None,
                 compressed_audio_group_start: None,
@@ -5006,6 +5048,173 @@ mod tests {
         while catalogs.next().await.unwrap().is_some() {}
     }
 
+    /// Every video and audio rendition the next catalog lists.
+    async fn renditions(catalogs: &mut MediaCatalogs) -> BTreeSet<String> {
+        let catalog = catalogs.next().await.unwrap().unwrap().value;
+        let video = catalog.video.renditions.into_keys();
+        video.chain(catalog.audio.renditions.into_keys()).collect()
+    }
+
+    fn catalogs(broadcast: &moq_net::broadcast::Consumer) -> MediaCatalogs {
+        let name = moq_mux::catalog::hang::Catalog::DEFAULT_NAME;
+        MediaCatalogs::hang(broadcast.track(name).unwrap())
+    }
+
+    /// An image nobody subscribed to, and the encoder opened to announce it, are
+    /// gone once the last catalog reader leaves. The next viewer gets another
+    /// track, since a relay may still hold the first one's groups.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_media_keeps_no_image_or_encoder() {
+        struct Tracked(Vec<u8>, #[allow(dead_code)] Arc<()>);
+        impl AsRef<[u8]> for Tracked {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        tokio::time::timeout(MEDIA_TEST_LIMIT, async {
+            let schema = join_schema("sensor_msgs/msg/Image");
+            let rig = MediaRig::new(MediaKind::RawImage, &schema);
+            let broadcast = rig.broadcast().await;
+            for expected in ["video", "video.g2"] {
+                let mut viewer = catalogs(&broadcast);
+                until(|| rig.ingress.wanted()).await;
+                rig.ingress.released.store(false, Ordering::Release);
+
+                let alive = Arc::new(());
+                let image = Tracked(image_cdr(&schema, 320, 240), alive.clone());
+                rig.ingress.queue.push(MediaSample {
+                    payload: Bytes::from_owner(image),
+                    timestamp_micros: rig.ingress.clock.now().value(),
+                    overflowed: false,
+                });
+                // Nobody subscribes to the track, yet it stays discoverable.
+                while renditions(&mut viewer).await != BTreeSet::from([expected.to_owned()]) {}
+                assert_eq!(Arc::strong_count(&alive), 2, "the image waits for a viewer");
+                assert!(!rig.ingress.started(true));
+
+                drop(viewer);
+                until(|| Arc::strong_count(&alive) == 1).await;
+                until(|| rig.ingress.released.load(Ordering::Acquire)).await;
+                let gone = broadcast.track(expected).unwrap().subscribe(None).await;
+                if let Ok(mut track) = gone {
+                    assert!(
+                        matches!(track.recv_group().await, Ok(None)),
+                        "{expected} ended"
+                    );
+                }
+            }
+        })
+        .await
+        .expect("media was released in time");
+    }
+
+    /// A viewer who left and returned between two ticks of `up` still counts as
+    /// new, since the worker already dropped what a latched source had sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quick_return_still_replays_latched_media() {
+        tokio::time::timeout(MEDIA_TEST_LIMIT, async {
+            let schema = join_schema("sensor_msgs/msg/Image");
+            let rig = MediaRig::new(MediaKind::RawImage, &schema);
+            let broadcast = rig.broadcast().await;
+            let viewer = catalogs(&broadcast);
+            until(|| rig.ingress.started(false)).await;
+            assert!(!rig.ingress.started(true));
+            drop(viewer);
+            until(|| rig.ingress.released.load(Ordering::Acquire)).await;
+            let _viewer = catalogs(&broadcast);
+            until(|| rig.ingress.wanted()).await;
+            assert!(rig.ingress.started(true));
+            assert!(!rig.ingress.started(true));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_codec_switch_finishes_the_old_track() {
+        tokio::time::timeout(MEDIA_TEST_LIMIT, async {
+            let image = join_schema("sensor_msgs/msg/Image");
+            let source = MediaRig::new(MediaKind::RawImage, &image);
+            let broadcast = source.broadcast().await;
+            let viewer = tokio::spawn(async move { open_rendition(&broadcast, None).await });
+            until(|| source.ingress.wanted()).await;
+            source.ingress.send(&image_cdr(&image, 320, 240));
+            let h264 = next_container_frame(&mut viewer.await.unwrap())
+                .await
+                .unwrap();
+
+            let schema = join_schema("foxglove_msgs/msg/CompressedVideo");
+            let rig = MediaRig::new(MediaKind::CompressedVideo, &schema);
+            let sample = |format: &str, data: &[u8]| {
+                let value = serde_json::json!({
+                    "timestamp": {"sec": 1, "nanosec": 2},
+                    "frame_id": "front",
+                    "data": {"offset": 0, "length": data.len()},
+                    "format": format,
+                });
+                media_cdr(&schema, &value, data)
+            };
+            let broadcast = rig.broadcast().await;
+            let viewer = tokio::spawn(async move { open_rendition(&broadcast, None).await });
+            until(|| rig.ingress.wanted()).await;
+            // A source is joined mid-stream, so its first picture is no keyframe.
+            rig.ingress.send(&sample("h264", b"\0\0\0\x01\x41\x9a"));
+            rig.ingress.send(&sample("h264", &h264));
+            let mut viewer = viewer.await.unwrap();
+            let first = next_container_frame(&mut viewer).await;
+            assert_eq!(first.as_ref(), Some(&h264));
+            rig.ingress.send(&sample("h265", b"\0\0\0\x01\x02\x01\x80"));
+            loop {
+                // A clean end, where a dropped track is an error.
+                if viewer.read().await.expect("the track finished").is_none() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the switch ended the old track in time");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_audio_formats_finish_the_media_catalog() {
+        tokio::time::timeout(MEDIA_TEST_LIMIT, async {
+            let schema = raw_audio_schema();
+            let rig = MediaRig::new(MediaKind::RawAudio, &schema);
+            let broadcast = rig.broadcast().await;
+            let mut viewer = catalogs(&broadcast);
+            until(|| rig.ingress.wanted()).await;
+            // Four-byte samples are aligned for the `f32` this used to assume.
+            let data = [1u8; 320 * 4];
+            let value = serde_json::json!({
+                "timestamp": {"sec": 1, "nanosec": 0},
+                "data": {"offset": 0, "length": data.len()},
+                "format": "pcm-s32",
+                "sample_rate": 16_000,
+                "number_of_channels": 1,
+            });
+            rig.ingress.send(&media_cdr(&schema, &value, &data));
+            until(|| rig.ingress.unsupported.load(Ordering::Acquire)).await;
+            while let Some(catalog) = viewer.next().await.unwrap() {
+                assert!(catalog.value.audio.renditions.is_empty());
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn raw_audio_schema() -> moq_ros_rattle::CompiledSchema {
+        let mut schemas = SchemaCatalog::new();
+        ensure_join_media_schemas(&mut schemas).unwrap();
+        schemas
+            .insert_msg(
+                "foxglove_msgs/msg/RawAudio",
+                "builtin_interfaces/Time timestamp\nuint8[] data\nstring format\nuint32 sample_rate\nuint32 number_of_channels",
+            )
+            .unwrap();
+        schemas.compiled("foxglove_msgs/msg/RawAudio").unwrap()
+    }
+
     /// Feed `sample` at its 20 ms cadence until `count` Opus packets arrive.
     async fn listen(
         rig: &MediaRig,
@@ -5067,13 +5276,7 @@ mod tests {
         tokio::time::timeout(MEDIA_TEST_LIMIT, async {
             let mut schemas = SchemaCatalog::new();
             ensure_join_media_schemas(&mut schemas).unwrap();
-            schemas
-                .insert_msg(
-                    "foxglove_msgs/msg/RawAudio",
-                    "builtin_interfaces/Time timestamp\nuint8[] data\nstring format\nuint32 sample_rate\nuint32 number_of_channels",
-                )
-                .unwrap();
-            let pcm_schema = schemas.compiled("foxglove_msgs/msg/RawAudio").unwrap();
+            let pcm_schema = raw_audio_schema();
             let samples = [7u8; 320 * 2 * 2];
             let pcm = media_cdr(
                 &pcm_schema,

@@ -342,3 +342,112 @@ async fn a_failed_stop_is_logged_and_still_exits_cleanly() {
     assert_eq!(code, Some(0), "{log}");
     assert!(log.contains("could not stop /cmd_vel"), "{log}");
 }
+
+/// Every viewer of a latched camera gets its one image, including one who comes back after `up` released the encoder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returning_viewer_gets_the_latched_image() {
+    use rustdds::dds::qos::policy::{Durability, History};
+    const DOMAIN: u32 = 109;
+    let relay = Relay::new().await;
+    let _up = up(&relay, DOMAIN).await;
+
+    let node = open_rtps_participant(&DdsConfig {
+        domain_id: DOMAIN,
+        localhost_only: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let qos = rustdds::QosPolicyBuilder::new()
+        .reliable(Duration::from_millis(100).into())
+        .durability(Durability::TransientLocal)
+        .history(History::KeepLast { depth: 1 })
+        .build();
+    let ty = moq_ros_dds::dds_type_name("sensor_msgs/msg/Image").unwrap();
+    let kind = rustdds::TopicKind::NoKey;
+    let topic = (node.create_topic("rt/front".into(), ty, &qos, kind)).unwrap();
+    let writer = (node.create_publisher(&qos).unwrap())
+        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
+        .unwrap();
+    writer.write(image(320, 240), None).unwrap();
+
+    let origin = moq_tokio::origin::spawn();
+    let _connection = moq_tokio::connect::Config::default()
+        .init(Default::default())
+        .unwrap()
+        .with_subscriber(origin.clone())
+        .connect(relay.url.parse::<url::Url>().unwrap())
+        .await
+        .unwrap();
+    let path = moq_ros_dds::ros_bridge::camera_path(b"", b"/front");
+    let camera = async {
+        origin
+            .consume()
+            .follow(path, None)
+            .unwrap()
+            .available()
+            .await
+    };
+    let camera = timeout(DEADLINE, camera).await.unwrap().unwrap().unwrap();
+    for released in ["video", "video.g2"] {
+        let returns = async {
+            // A relay can bridge a short absence, and then `up` has nothing to release. Whether it did or not, a viewer
+            // who returns gets the image.
+            while watch(&camera).await == released {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(DEADLINE, returns)
+            .await
+            .unwrap_or_else(|_| panic!("no image after {released}"));
+    }
+}
+
+/// Visit the camera until a keyframe arrives, and return the name of its track.
+async fn watch(camera: &moq_net::broadcast::Consumer) -> String {
+    use moq_mux::{catalog::Stream as _, container::Read};
+    let catalog = moq_mux::catalog::hang::Catalog::DEFAULT_NAME;
+    let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(camera.track(catalog).unwrap());
+    loop {
+        let video = catalogs.next().await.unwrap().unwrap().value.video;
+        let Some((name, config)) = video.renditions.into_iter().next() else {
+            continue;
+        };
+        let size = (config.coded_width, config.coded_height);
+        assert_eq!(size, (Some(320), Some(240)));
+        let wire = moq_mux::catalog::hang::Wire::try_from(&config).unwrap();
+        let Ok(track) = camera.track(&name).unwrap().subscribe(None).await else {
+            continue;
+        };
+        // A track that ended while this viewer arrived is replaced in the next catalog.
+        let mut reader = moq_mux::container::Consumer::new(track, wire);
+        while let Ok(Some(read)) = reader.read().await {
+            if matches!(read, Read::Frame { frame, .. } if frame.keyframe && !frame.payload.is_empty())
+            {
+                return name;
+            }
+        }
+    }
+}
+
+/// A little-endian `sensor_msgs/msg/Image`.
+fn image(width: u32, height: u32) -> Vec<u8> {
+    let words = [
+        // The stamp, then the frame id "cam", whose size counts its NUL.
+        1,
+        2,
+        4,
+        u32::from_le_bytes(*b"cam\0"),
+        height,
+        width,
+        // The encoding "rgb8" and its NUL, is_bigendian, and padding.
+        5,
+        u32::from_le_bytes(*b"rgb8"),
+        0,
+        width * 3,
+        width * 3 * height,
+    ];
+    let mut cdr = vec![0, 1, 0, 0];
+    cdr.extend(words.into_iter().flat_map(u32::to_le_bytes));
+    cdr.resize(cdr.len() + (width * 3 * height) as usize, 90);
+    cdr
+}

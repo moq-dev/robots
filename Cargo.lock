@@ -3107,6 +3107,7 @@ dependencies = [
  "rustdds",
  "serde",
  "serde_json",
+ "speedy",
  "tempfile",
  "tokio",
  "tokio-stream",

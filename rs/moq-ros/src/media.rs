@@ -115,41 +115,155 @@ pub struct EncodedVideoFrame {
     pub timestamp_micros: u64,
     pub codec: VideoCodec,
     pub payload: Bytes,
-    pub keyframe: bool,
+    /// Whether the message says it is a keyframe, whatever its bitstream holds.
+    pub declared_keyframe: bool,
+}
+
+/// Cuts ROS encoded video into container frames. `moq-mux` reads the packet
+/// boundaries and keyframes, so the bridge parses no bitstream of its own.
+pub(crate) struct EncodedVideoSplitter {
+    split: Split,
+    /// The length prefix of each unit, once the source has sent an out-of-band
+    /// codec record. Its samples are then published exactly as they arrive.
+    length_size: Option<usize>,
+    /// Bytes split since the last completed frame.
+    held: usize,
+}
+
+enum Split {
+    H264(moq_mux::codec::h264::Split),
+    H265(moq_mux::codec::h265::Split),
+    Av1(moq_mux::codec::av1::Split),
+}
+
+impl EncodedVideoSplitter {
+    pub fn new(codec: VideoCodec, codec_data: Option<&[u8]>) -> Result<Self, MediaError> {
+        let record = codec_data.filter(|data| !is_annex_b(data));
+        let (split, length_size) = match codec {
+            VideoCodec::H264 => (
+                Split::H264(moq_mux::codec::h264::Split::new()),
+                record
+                    .map(moq_mux::codec::h264::Avcc::parse)
+                    .transpose()
+                    .map_err(encode_error)?
+                    .map(|record| record.length_size),
+            ),
+            VideoCodec::H265 => (
+                Split::H265(moq_mux::codec::h265::Split::new()),
+                record
+                    .map(moq_mux::codec::h265::Hvcc::parse)
+                    .transpose()
+                    .map_err(encode_error)?
+                    .map(|record| record.length_size),
+            ),
+            VideoCodec::Av1 => (Split::Av1(moq_mux::codec::av1::Split::new()), None),
+        };
+        Ok(Self {
+            split,
+            length_size,
+            held: 0,
+        })
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        match self.split {
+            Split::H264(_) => VideoCodec::H264,
+            Split::H265(_) => VideoCodec::H265,
+            Split::Av1(_) => VideoCodec::Av1,
+        }
+    }
+
+    /// The container frames one sample completes, each flagged if it is a keyframe.
+    pub fn split(
+        &mut self,
+        sample: &EncodedVideoFrame,
+    ) -> Result<Vec<moq_mux::container::Frame>, MediaError> {
+        let timestamp = moq_net::Timestamp::from_micros(sample.timestamp_micros)
+            .map_err(|error| MediaError::InvalidTimestamp(error.to_string()))?;
+        let Some(length_size) = self.length_size else {
+            return match self.split {
+                Split::Av1(_) => self.decode(&sample.payload, timestamp),
+                _ => self.decode(&annex_b(&sample.payload), timestamp),
+            };
+        };
+        let units =
+            moq_mux::codec::annexb::from_length_prefixed(&sample.payload, length_size, None)
+                .map_err(encode_error)?;
+        let keyframe = self
+            .decode(&units, timestamp)?
+            .iter()
+            .any(|frame| frame.keyframe);
+        Ok(vec![
+            moq_mux::container::Frame::new(timestamp, sample.payload.clone())
+                .with_keyframe(keyframe || sample.declared_keyframe),
+        ])
+    }
+
+    fn decode(
+        &mut self,
+        payload: &[u8],
+        timestamp: moq_net::Timestamp,
+    ) -> Result<Vec<moq_mux::container::Frame>, MediaError> {
+        macro_rules! split {
+            ($split:expr) => {
+                $split.decode(payload, timestamp).and_then(|mut frames| {
+                    frames.extend($split.flush(timestamp)?);
+                    Ok(frames)
+                })
+            };
+        }
+        let frames = match &mut self.split {
+            Split::H264(split) => split!(split),
+            Split::H265(split) => split!(split),
+            Split::Av1(split) => split!(split),
+        };
+        // A splitter keeps what it could not finish. Drop a rejected sample
+        // instead of prefixing every later one with it, and do not let samples
+        // that never complete a picture pile up.
+        self.held = match &frames {
+            Ok(frames) if frames.is_empty() => self.held.saturating_add(payload.len()),
+            _ => 0,
+        };
+        if frames.is_err() {
+            self.reset();
+        } else if self.held > MAX_MEDIA_BYTES {
+            self.reset();
+            return Err(MediaError::InvalidPayload(
+                "encoded video never completes a picture",
+            ));
+        }
+        frames.map_err(encode_error)
+    }
+
+    /// Forget any unfinished picture.
+    pub fn reset(&mut self) {
+        self.held = 0;
+        match &mut self.split {
+            Split::H264(split) => split.reset(),
+            Split::H265(split) => split.reset(),
+            Split::Av1(split) => split.reset(),
+        }
+    }
 }
 
 /// A byte-preserving codec importer for ROS encoded video. The importer reads
-/// codec metadata and packet boundaries, while leaving the encoded access unit
-/// untouched and avoiding a local encoder probe.
-pub enum EncodedVideoPublisher {
-    H264 {
-        split: moq_mux::codec::h264::Split,
-        import: moq_mux::codec::h264::Import,
-        length_prefixed: bool,
-    },
-    H265 {
-        split: moq_mux::codec::h265::Split,
-        import: moq_mux::codec::h265::Import,
-        length_prefixed: bool,
-    },
-    Av1 {
-        split: moq_mux::codec::av1::Split,
-        import: moq_mux::codec::av1::Import,
-    },
+/// codec metadata, while leaving the encoded access unit untouched and avoiding
+/// a local encoder probe.
+pub(crate) enum EncodedVideoPublisher {
+    H264(moq_mux::codec::h264::Import),
+    H265(moq_mux::codec::h265::Import),
+    Av1(moq_mux::codec::av1::Import),
 }
 
-impl fmt::Debug for EncodedVideoPublisher {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let codec = match self {
-            Self::H264 { .. } => "h264",
-            Self::H265 { .. } => "h265",
-            Self::Av1 { .. } => "av1",
-        };
-        formatter
-            .debug_struct("EncodedVideoPublisher")
-            .field("codec", &codec)
-            .finish()
-    }
+/// Call the same method on whichever importer is open.
+macro_rules! each_import {
+    ($publisher:expr, $import:ident => $call:expr) => {
+        match $publisher {
+            EncodedVideoPublisher::H264($import) => $call,
+            EncodedVideoPublisher::H265($import) => $call,
+            EncodedVideoPublisher::Av1($import) => $call,
+        }
+    };
 }
 
 impl EncodedVideoPublisher {
@@ -163,118 +277,55 @@ impl EncodedVideoPublisher {
         match codec {
             VideoCodec::H264 => {
                 let mut import = moq_mux::codec::h264::Import::new(track, catalog.reserve(), hint)
-                    .map_err(|error| MediaError::Encode(error.to_string()))?;
+                    .map_err(encode_error)?;
                 if let Some(codec_data) = codec_data {
-                    import
-                        .initialize(codec_data)
-                        .map_err(|error| MediaError::Encode(error.to_string()))?;
+                    import.initialize(codec_data).map_err(encode_error)?;
                 }
-                Ok(Self::H264 {
-                    split: moq_mux::codec::h264::Split::new(),
-                    import,
-                    length_prefixed: codec_data.is_some(),
-                })
+                Ok(Self::H264(import))
             }
             VideoCodec::H265 => {
                 let mut import = moq_mux::codec::h265::Import::new(track, catalog.reserve(), hint)
-                    .map_err(|error| MediaError::Encode(error.to_string()))?;
+                    .map_err(encode_error)?;
                 if let Some(codec_data) = codec_data {
-                    import
-                        .initialize(codec_data)
-                        .map_err(|error| MediaError::Encode(error.to_string()))?;
+                    import.initialize(codec_data).map_err(encode_error)?;
                 }
-                Ok(Self::H265 {
-                    split: moq_mux::codec::h265::Split::new(),
-                    import,
-                    length_prefixed: codec_data.is_some(),
-                })
+                Ok(Self::H265(import))
             }
-            VideoCodec::Av1 => {
-                let import = moq_mux::codec::av1::Import::new(track, catalog.reserve(), hint)
-                    .map_err(|error| MediaError::Encode(error.to_string()))?;
-                Ok(Self::Av1 {
-                    split: moq_mux::codec::av1::Split::new(),
-                    import,
-                })
-            }
+            VideoCodec::Av1 => moq_mux::codec::av1::Import::new(track, catalog.reserve(), hint)
+                .map(Self::Av1)
+                .map_err(encode_error),
         }
     }
 
-    pub fn publish(
-        &mut self,
-        timestamp_micros: u64,
-        payload: &[u8],
-        keyframe: bool,
-    ) -> Result<(), MediaError> {
-        let timestamp = moq_net::Timestamp::from_micros(timestamp_micros)
-            .map_err(|error| MediaError::InvalidTimestamp(error.to_string()))?;
-        let payload = Bytes::copy_from_slice(payload);
-        // The splitter buffers input before parsing it. Reset it on failure so
-        // a rejected sample is dropped instead of prefixing every later one.
-        macro_rules! split {
-            ($split:expr, $import:expr, $payload:expr) => {{
-                let frames = $split.decode($payload, timestamp).and_then(|mut frames| {
-                    frames.extend($split.flush(timestamp)?);
-                    Ok(frames)
-                });
-                if frames.is_err() {
-                    $split.reset();
-                }
-                frames.and_then(|frames| $import.decode(frames))
-            }};
-        }
-        let frame = || moq_mux::container::Frame::new(timestamp, payload.clone());
-        match self {
-            Self::H264 {
-                import,
-                length_prefixed: true,
-                ..
-            } => import.decode([frame().with_keyframe(keyframe)]),
-            Self::H265 {
-                import,
-                length_prefixed: true,
-                ..
-            } => import.decode([frame().with_keyframe(keyframe)]),
-            Self::H264 { split, import, .. } => split!(split, import, &annex_b(&payload)),
-            Self::H265 { split, import, .. } => split!(split, import, &annex_b(&payload)),
-            Self::Av1 { split, import } => split!(split, import, &payload),
-        }
-        .map_err(|error| MediaError::Encode(error.to_string()))
+    /// Publish the frames an [`EncodedVideoSplitter`] cut.
+    pub fn publish(&mut self, frames: Vec<moq_mux::container::Frame>) -> Result<(), MediaError> {
+        each_import!(self, import => import.decode(frames)).map_err(encode_error)
     }
 
     /// Mark a break after the last viewer left, so the next one starts on a
     /// keyframe instead of joining the stale open group.
     pub fn discontinuity(&mut self) -> Result<(), MediaError> {
-        match self {
-            Self::H264 { split, import, .. } => {
-                split.reset();
-                import.discontinuity()
-            }
-            Self::H265 { split, import, .. } => {
-                split.reset();
-                import.discontinuity()
-            }
-            Self::Av1 { split, import } => {
-                split.reset();
-                import.discontinuity()
-            }
-        }
-        .map_err(|error| MediaError::Encode(error.to_string()))
+        each_import!(self, import => import.discontinuity()).map_err(encode_error)
     }
+
+    /// End the track cleanly and retire its rendition.
+    pub fn finish(self) -> Result<(), MediaError> {
+        each_import!(self, import => import.finish().map(drop)).map_err(encode_error)
+    }
+}
+
+fn is_annex_b(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
 }
 
 /// Annex-B framing of an access unit. Without out-of-band `codec_data`, which
 /// the ROS messages do not carry, length-prefixed units have to be reframed.
+///
+/// Lengths are tried first: a 256-511 byte unit's prefix reads as a start code,
+/// while Annex-B practically never tiles exactly as lengths.
 fn annex_b(payload: &Bytes) -> Bytes {
-    let Ok(units) = length_prefixed_units(payload) else {
-        return payload.clone();
-    };
-    let mut output = Vec::with_capacity(payload.len());
-    for unit in units {
-        output.extend_from_slice(&[0, 0, 0, 1]);
-        output.extend_from_slice(&unit);
-    }
-    output.into()
+    moq_mux::codec::annexb::from_length_prefixed(payload, 4, None)
+        .unwrap_or_else(|_| payload.clone())
 }
 
 /// Decode one ROS CDR payload through the proven schema codec. Media adapters
@@ -418,152 +469,7 @@ pub fn decode_encoded_video(
         .get("keyframe")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let keyframe = declared_keyframe || video_payload_has_keyframe(codec, &data);
-    EncodedVideoFrame::new(timestamp, codec, data, keyframe)
-}
-
-fn video_payload_has_keyframe(codec: VideoCodec, payload: &Bytes) -> bool {
-    if codec == VideoCodec::Av1 {
-        return av1_payload_has_keyframe(payload);
-    }
-    let Ok(units) = split_video_units(payload) else {
-        return false;
-    };
-    units.iter().any(|unit| {
-        let offset = find_start_code(unit, 0)
-            .map(|start| start + start_code_len(&unit[start..]))
-            .unwrap_or(0);
-        let Some(&header) = unit.get(offset) else {
-            return false;
-        };
-        match codec {
-            VideoCodec::H264 => {
-                header & 0x1f == 5
-                    || (header & 0x1f == 6
-                        && h264_sei_has_recovery_point(&unit[offset.saturating_add(1)..]))
-            }
-            VideoCodec::H265 => matches!((header >> 1) & 0x3f, 16..=21),
-            VideoCodec::Av1 => false,
-        }
-    })
-}
-
-fn h264_sei_has_recovery_point(payload: &[u8]) -> bool {
-    let mut rbsp = Vec::with_capacity(payload.len());
-    let mut zeros: usize = 0;
-    for &byte in payload {
-        if zeros >= 2 && byte == 3 {
-            zeros = 0;
-            continue;
-        }
-        rbsp.push(byte);
-        if byte == 0 {
-            zeros = zeros.saturating_add(1);
-        } else {
-            zeros = 0;
-        }
-    }
-    let mut offset = 0;
-    while offset + 2 <= rbsp.len() {
-        let mut kind = 0usize;
-        while rbsp.get(offset) == Some(&0xff) {
-            kind = kind.saturating_add(255);
-            offset += 1;
-        }
-        let Some(&byte) = rbsp.get(offset) else {
-            return false;
-        };
-        kind = kind.saturating_add(byte.into());
-        offset += 1;
-        let mut size = 0usize;
-        while rbsp.get(offset) == Some(&0xff) {
-            size = size.saturating_add(255);
-            offset += 1;
-        }
-        let Some(&byte) = rbsp.get(offset) else {
-            return false;
-        };
-        size = size.saturating_add(byte.into());
-        offset += 1;
-        let end = offset.saturating_add(size);
-        if end > rbsp.len() {
-            return false;
-        }
-        if kind == 6 && recovery_point_payload(&rbsp[offset..end]) {
-            return true;
-        }
-        offset = end;
-    }
-    false
-}
-
-fn recovery_point_payload(payload: &[u8]) -> bool {
-    let Some(first) = payload.first() else {
-        return false;
-    };
-    let leading = first.leading_zeros() as usize;
-    let bits = leading.saturating_mul(2).saturating_add(1);
-    bits + 4 <= payload.len().saturating_mul(8)
-}
-
-fn av1_payload_has_keyframe(payload: &Bytes) -> bool {
-    let mut offset = 0;
-    while offset < payload.len() {
-        let Some(&header) = payload.get(offset) else {
-            return false;
-        };
-        if header & 0x80 != 0 {
-            return false;
-        }
-        let obu_type = (header >> 3) & 0x0f;
-        let has_extension = header & 0x04 != 0;
-        let has_size = header & 0x02 != 0;
-        offset += 1;
-        if has_extension {
-            offset = offset.saturating_add(1);
-        }
-        if offset > payload.len() {
-            return false;
-        }
-        let size = if has_size {
-            let mut value = 0usize;
-            let mut shift = 0;
-            loop {
-                let Some(&byte) = payload.get(offset) else {
-                    return false;
-                };
-                offset += 1;
-                value |= usize::from(byte & 0x7f) << shift;
-                if byte & 0x80 == 0 {
-                    break;
-                }
-                shift += 7;
-                if shift >= usize::BITS {
-                    return false;
-                }
-            }
-            value
-        } else {
-            payload.len().saturating_sub(offset)
-        };
-        let end = offset.saturating_add(size);
-        if end > payload.len() {
-            return false;
-        }
-        match obu_type {
-            1 => return true,
-            3 | 6
-                if payload.get(offset).is_some_and(|first_byte| {
-                    (first_byte & 0x80) == 0 && (first_byte >> 5) & 0x03 == 0
-                }) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        offset = end;
-    }
-    false
+    EncodedVideoFrame::new(timestamp, codec, data, declared_keyframe)
 }
 
 impl EncodedVideoFrame {
@@ -571,7 +477,7 @@ impl EncodedVideoFrame {
         timestamp_micros: u64,
         codec: VideoCodec,
         payload: Bytes,
-        keyframe: bool,
+        declared_keyframe: bool,
     ) -> Result<Self, MediaError> {
         if payload.is_empty() || payload.len() > MAX_MEDIA_BYTES {
             return Err(MediaError::InvalidPayload(
@@ -582,101 +488,8 @@ impl EncodedVideoFrame {
             timestamp_micros,
             codec,
             payload,
-            keyframe,
+            declared_keyframe,
         })
-    }
-
-    /// Split Annex-B or AVCC/HVCC framing into access units while preserving
-    /// each unit's bytes. AV1 is already packetized by the ROS transport.
-    pub fn access_units(&self) -> Result<Vec<Bytes>, MediaError> {
-        match self.codec {
-            VideoCodec::Av1 => Ok(vec![self.payload.clone()]),
-            VideoCodec::H264 | VideoCodec::H265 => split_video_units(&self.payload),
-        }
-    }
-}
-
-fn split_video_units(payload: &Bytes) -> Result<Vec<Bytes>, MediaError> {
-    if payload.len() < 4 {
-        return Err(MediaError::InvalidPayload(
-            "encoded video payload is too short",
-        ));
-    }
-    // Try lengths first: a 256-511 byte unit's prefix reads as a start code,
-    // while Annex-B practically never tiles exactly as lengths.
-    let length_prefixed = length_prefixed_units(payload);
-    if length_prefixed.is_err() && find_start_code(payload, 0) == Some(0) {
-        let mut starts = Vec::new();
-        let mut at = 0;
-        while let Some(start) = find_start_code(payload, at) {
-            starts.push(start);
-            at = start.saturating_add(start_code_len(&payload[start..]));
-            if at >= payload.len() {
-                break;
-            }
-        }
-        let mut units = Vec::with_capacity(starts.len());
-        for (index, start) in starts.iter().enumerate() {
-            let prefix = *start + start_code_len(&payload[*start..]);
-            let end = starts.get(index + 1).copied().unwrap_or(payload.len());
-            if prefix >= end {
-                continue;
-            }
-            // Keep the original Annex-B delimiter with each unit. This makes
-            // the access unit safe to hand to a passthrough publisher without
-            // rebuilding or copying the NAL bytes.
-            units.push(payload.slice(*start..end));
-        }
-        if units.is_empty() {
-            return Err(MediaError::InvalidPayload(
-                "Annex-B payload has no NAL units",
-            ));
-        }
-        return Ok(units);
-    }
-    length_prefixed
-}
-
-fn length_prefixed_units(payload: &Bytes) -> Result<Vec<Bytes>, MediaError> {
-    let mut units = Vec::new();
-    let mut at = 0;
-    while at < payload.len() {
-        let end = at
-            .checked_add(4)
-            .ok_or(MediaError::InvalidPayload("AVCC length overflow"))?;
-        if end > payload.len() {
-            return Err(MediaError::InvalidPayload("truncated AVCC length"));
-        }
-        let len = u32::from_be_bytes(payload[at..end].try_into().expect("checked length")) as usize;
-        at = end;
-        let end = at
-            .checked_add(len)
-            .ok_or(MediaError::InvalidPayload("AVCC unit overflow"))?;
-        if len == 0 || end > payload.len() {
-            return Err(MediaError::InvalidPayload("truncated AVCC unit"));
-        }
-        units.push(payload.slice(at..end));
-        at = end;
-    }
-    if units.is_empty() {
-        return Err(MediaError::InvalidPayload("AVCC payload has no units"));
-    }
-    Ok(units)
-}
-
-fn find_start_code(payload: &[u8], from: usize) -> Option<usize> {
-    let bytes = payload.get(from..)?;
-    (0..bytes.len()).find_map(|offset| {
-        let rest = &bytes[offset..];
-        (rest.starts_with(&[0, 0, 0, 1]) || rest.starts_with(&[0, 0, 1])).then_some(from + offset)
-    })
-}
-
-fn start_code_len(payload: &[u8]) -> usize {
-    if payload.starts_with(&[0, 0, 0, 1]) {
-        4
-    } else {
-        3
     }
 }
 
@@ -948,62 +761,6 @@ fn nv12_to_i420(data: &[u8], step: usize, size: Size) -> Result<I420, MediaError
     I420::new(size, output).map_err(video_error)
 }
 
-/// A small on-demand gate shared by ROS image and compressed-video publishers.
-/// It is intentionally independent of a transport so it can be exercised in CI
-/// without a camera or a relay.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct OnDemandGate {
-    subscribers: usize,
-    encoded_frames: u64,
-}
-
-impl OnDemandGate {
-    pub fn set_subscribers(&mut self, subscribers: usize) {
-        self.subscribers = subscribers;
-    }
-    pub fn subscribers(&self) -> usize {
-        self.subscribers
-    }
-    pub fn encoded_frames(&self) -> u64 {
-        self.encoded_frames
-    }
-    pub fn should_encode(&self) -> bool {
-        self.subscribers > 0
-    }
-    pub fn record_encoded(&mut self) -> bool {
-        if !self.should_encode() {
-            return false;
-        }
-        self.encoded_frames = self.encoded_frames.saturating_add(1);
-        true
-    }
-}
-
-/// Tracks resolution generations so an encoder can be reopened cleanly when a
-/// ROS camera changes geometry mid-stream.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ResolutionTracker {
-    current: Option<Size>,
-    generation: u64,
-}
-
-impl ResolutionTracker {
-    pub fn observe(&mut self, size: Size) -> bool {
-        if self.current == Some(size) {
-            return false;
-        }
-        self.current = Some(size);
-        self.generation = self.generation.saturating_add(1);
-        true
-    }
-    pub fn current(&self) -> Option<Size> {
-        self.current
-    }
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-}
-
 /// Audio track metadata used to configure `moq-audio`'s Opus producer.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AudioTrackConfig {
@@ -1039,41 +796,46 @@ pub fn decode_audio_pcm(
         .get("format")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("pcm-f32");
+    let s16 = match format.to_ascii_lowercase().as_str() {
+        "pcm-s16" | "s16" | "pcm16" => true,
+        "pcm-f32" | "f32" => false,
+        _ => {
+            return Err(MediaError::Unsupported(format!(
+                "unsupported audio format {format:?}"
+            )));
+        }
+    };
     let samples = match value.get("data") {
         Some(serde_json::Value::Array(values)) => values
             .iter()
             .map(|value| {
-                value
-                    .as_f64()
-                    .map(|value| value as f32)
-                    .ok_or(MediaError::InvalidAudio("PCM sample is not numeric"))
+                if s16 {
+                    let sample = value.as_i64().and_then(|value| i16::try_from(value).ok());
+                    sample.map(s16_sample)
+                } else {
+                    value.as_f64().map(|value| value as f32)
+                }
+                .ok_or(MediaError::InvalidAudio("PCM sample is not in its format"))
             })
             .collect::<Result<Vec<_>, _>>()?,
         Some(value) => {
             let bytes = value_bytes(value, payload)?;
-            match format.to_ascii_lowercase().as_str() {
-                "pcm-s16" | "s16" | "pcm16" => {
-                    if bytes.len() % 2 != 0 {
-                        return Err(MediaError::InvalidAudio("PCM s16 data is not aligned"));
-                    }
-                    let (chunks, remainder) = bytes.as_chunks::<2>();
-                    debug_assert!(remainder.is_empty());
-                    chunks
-                        .iter()
-                        .map(|bytes| f32::from(i16::from_le_bytes(*bytes)) / 32_768.0)
-                        .collect()
-                }
-                _ => {
-                    if bytes.len() % 4 != 0 {
-                        return Err(MediaError::InvalidAudio("PCM f32 data is not aligned"));
-                    }
-                    let (chunks, remainder) = bytes.as_chunks::<4>();
-                    debug_assert!(remainder.is_empty());
-                    chunks
-                        .iter()
-                        .map(|bytes| f32::from_le_bytes(*bytes))
-                        .collect()
-                }
+            if s16 {
+                let (samples, []) = bytes.as_chunks::<2>() else {
+                    return Err(MediaError::InvalidAudio("PCM s16 data is not aligned"));
+                };
+                samples
+                    .iter()
+                    .map(|sample| s16_sample(i16::from_le_bytes(*sample)))
+                    .collect()
+            } else {
+                let (samples, []) = bytes.as_chunks::<4>() else {
+                    return Err(MediaError::InvalidAudio("PCM f32 data is not aligned"));
+                };
+                samples
+                    .iter()
+                    .map(|sample| f32::from_le_bytes(*sample))
+                    .collect()
             }
         }
         None => return Err(MediaError::InvalidAudio("missing PCM data")),
@@ -1086,249 +848,202 @@ pub fn decode_audio_pcm(
     )
 }
 
-/// Adapter for raw ROS image topics. Conversion is demand-gated before any
-/// pixel allocation, and a geometry change gets a fresh encoder generation.
-pub struct RawVideoProducer {
-    inner: moq_video::encode::Producer,
-    broadcast: moq_net::broadcast::Producer,
-    catalog: moq_mux::catalog::Producer<crate::RosCatalogExt>,
-    allocator: moq_net::bandwidth::Allocator,
-    track: String,
-    codec: moq_video::encode::Codec,
-    framerate: FrameRate,
-    resolution: ResolutionTracker,
-    gate: OnDemandGate,
+fn s16_sample(sample: i16) -> f32 {
+    f32::from(sample) / 32_768.0
 }
 
-impl fmt::Debug for RawVideoProducer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RawVideoProducer")
-            .field("track", &self.track)
-            .field("codec", &self.codec)
-            .field("resolution", &self.resolution)
-            .field("gate", &self.gate)
-            .finish()
-    }
+/// Run CPU-heavy media work off the async executor, so decoding an image cannot
+/// stall control tracks or lease ticks. Each media topic awaits its one job
+/// before it takes another sample, which bounds the work in flight.
+pub(crate) async fn offload<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, MediaError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| MediaError::Encode(format!("media worker failed: {error}")))
+}
+
+/// Adapter for raw ROS image topics, encoding one image size on one track.
+/// Conversion is demand-gated before any pixel allocation.
+pub(crate) struct RawVideoProducer {
+    inner: moq_video::encode::Producer,
+    size: Size,
 }
 
 impl RawVideoProducer {
     pub(crate) async fn new(
         broadcast: &moq_net::broadcast::Producer,
         catalog: moq_mux::catalog::Producer<crate::RosCatalogExt>,
-        track: impl Into<String>,
+        track: String,
         size: Size,
         framerate: FrameRate,
         codec: moq_video::encode::Codec,
         allocator: moq_net::bandwidth::Allocator,
     ) -> Result<Self, MediaError> {
-        let track = track.into();
         let mut config = moq_video::encode::Config::new(size.width, size.height, framerate);
         config.codec = codec;
         let mut options = moq_video::encode::Options::new(config);
-        options.track = Some(track.clone());
-        options.bandwidth = allocator.clone();
-        let inner = moq_video::encode::Producer::new(broadcast, catalog.clone(), options)
+        options.track = Some(track);
+        options.bandwidth = allocator;
+        let inner = moq_video::encode::Producer::new(broadcast, catalog, options)
             .await
-            .map_err(|error| MediaError::Encode(error.to_string()))?;
-        let mut resolution = ResolutionTracker::default();
-        let _ = resolution.observe(size);
-        Ok(Self {
-            inner,
-            broadcast: broadcast.clone(),
-            catalog,
-            allocator,
-            track,
-            codec,
-            framerate,
-            resolution,
-            gate: OnDemandGate::default(),
-        })
+            .map_err(encode_error)?;
+        Ok(Self { inner, size })
     }
 
     pub fn demand(&self) -> moq_net::track::Demand {
         self.inner.demand()
     }
 
-    pub fn encoded_frames(&self) -> u64 {
-        self.gate.encoded_frames()
+    pub fn size(&self) -> Size {
+        self.size
     }
 
-    pub fn generation(&self) -> u64 {
-        self.resolution.generation()
-    }
-
-    pub async fn write(&mut self, image: &RawImageFrame) -> Result<bool, MediaError> {
-        let wanted = self.inner.demand().wanted();
-        self.gate.set_subscribers(usize::from(wanted));
-        if !wanted {
+    /// Encode one image of [`size`](Self::size), returning `false` without
+    /// converting it while nobody watches.
+    pub async fn write(&mut self, image: RawImageFrame) -> Result<bool, MediaError> {
+        if !self.inner.demand().wanted() {
             return Ok(false);
         }
-        if self.resolution.current() != Some(image.size()) {
-            self.reopen(image.size()).await?;
-            // The new track has no viewer until it is found in the catalog.
-            if !self.inner.demand().wanted() {
-                self.gate.set_subscribers(0);
-                return Ok(false);
-            }
-        }
-        let frame = image.to_video_frame()?;
-        self.inner
-            .write(frame)
-            .await
-            .map_err(|error| MediaError::Encode(error.to_string()))?;
-        let _ = self.gate.record_encoded();
+        let frame = offload(move || image.to_video_frame()).await??;
+        self.inner.write(frame).await.map_err(encode_error)?;
         Ok(true)
     }
 
-    /// Release the encoder after the last viewer left. The next one gets a
-    /// fresh encoder and a keyframe.
-    pub async fn idle(&mut self) -> Result<(), MediaError> {
-        self.inner
-            .discontinuity()
-            .await
-            .map_err(|error| MediaError::Encode(error.to_string()))
+    /// Release the encoder, end the track cleanly and retire its rendition.
+    pub async fn finish(self) -> Result<(), MediaError> {
+        self.inner.finish().await.map(drop).map_err(encode_error)
     }
-
-    async fn reopen(&mut self, size: Size) -> Result<(), MediaError> {
-        let generation = self.resolution.generation().saturating_add(1);
-        let options = VideoGenerationOptions {
-            broadcast: &self.broadcast,
-            catalog: &self.catalog,
-            track: &self.track,
-            size,
-            framerate: self.framerate,
-            codec: self.codec,
-            allocator: self.allocator.clone(),
-            generation,
-        };
-        let _finished = std::mem::replace(&mut self.inner, open_video_generation(options).await?)
-            .finish()
-            .await
-            .map_err(|error| MediaError::Encode(error.to_string()))?;
-        let _ = self.resolution.observe(size);
-        Ok(())
-    }
-}
-
-struct VideoGenerationOptions<'a> {
-    broadcast: &'a moq_net::broadcast::Producer,
-    catalog: &'a moq_mux::catalog::Producer<crate::RosCatalogExt>,
-    track: &'a str,
-    size: Size,
-    framerate: FrameRate,
-    codec: moq_video::encode::Codec,
-    allocator: moq_net::bandwidth::Allocator,
-    generation: u64,
-}
-
-async fn open_video_generation(
-    options: VideoGenerationOptions<'_>,
-) -> Result<moq_video::encode::Producer, MediaError> {
-    let VideoGenerationOptions {
-        broadcast,
-        catalog,
-        track,
-        size,
-        framerate,
-        codec,
-        allocator,
-        generation,
-    } = options;
-    let mut config = moq_video::encode::Config::new(size.width, size.height, framerate);
-    config.codec = codec;
-    let mut options = moq_video::encode::Options::new(config);
-    options.track = Some(format!("{track}.g{generation}"));
-    options.bandwidth = allocator;
-    moq_video::encode::Producer::new(broadcast, catalog.clone(), options)
-        .await
-        .map_err(|error| MediaError::Encode(error.to_string()))
 }
 
 /// Adapter for `foxglove_msgs/msg/RawAudio` PCM samples. The underlying
 /// producer handles Opus packetization, resampling, and group discontinuities.
-pub struct OpusAudioProducer {
+pub(crate) struct OpusAudioProducer {
     inner: moq_audio::encode::Producer,
-    gate: OnDemandGate,
-    input_rate: u32,
-    channels: u8,
+    track: AudioTrackConfig,
+    /// Brings a source that changed its format back to the track's.
+    converter: Option<PcmConverter>,
     was_watched: bool,
-}
-
-impl fmt::Debug for OpusAudioProducer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OpusAudioProducer")
-            .field("gate", &self.gate)
-            .finish()
-    }
 }
 
 impl OpusAudioProducer {
     pub(crate) fn new(
         broadcast: &moq_net::broadcast::Producer,
         catalog: moq_mux::catalog::Producer<crate::RosCatalogExt>,
-        track: impl Into<String>,
-        config: &AudioTrackConfig,
+        track: String,
+        config: AudioTrackConfig,
         allocator: moq_net::bandwidth::Allocator,
     ) -> Result<Self, MediaError> {
         let input = config.input()?;
         let mut options = moq_audio::encode::Options::default();
-        options.track = Some(track.into());
+        options.track = Some(track);
         options.config = config.opus_config()?;
         options.bandwidth = allocator;
         // Samples are stamped on the bridge clock, so follow it across gaps.
         options.clock = Some(moq_audio::encode::Clock::Host);
         let inner = moq_audio::encode::Producer::new(broadcast, catalog, input, &options)
-            .map_err(|error| MediaError::Encode(error.to_string()))?;
+            .map_err(encode_error)?;
         Ok(Self {
             inner,
-            gate: OnDemandGate::default(),
-            input_rate: config.sample_rate,
-            channels: config.channels,
+            track: config,
+            converter: None,
             was_watched: false,
         })
     }
 
-    pub fn demand(&self) -> moq_net::track::Demand {
-        self.inner.demand()
-    }
-
-    pub fn encoded_frames(&self) -> u64 {
-        self.gate.encoded_frames()
-    }
-
-    pub fn write(&mut self, frame: &AudioPcmFrame) -> Result<bool, MediaError> {
-        let wanted = self.inner.demand().wanted();
-        self.gate.set_subscribers(usize::from(wanted));
-        if !wanted {
-            self.idle()?;
+    /// Resample and encode one PCM frame. This is CPU work, so call it off the
+    /// async executor.
+    pub fn write(&mut self, frame: AudioPcmFrame) -> Result<bool, MediaError> {
+        if !self.inner.demand().wanted() {
+            if std::mem::take(&mut self.was_watched) {
+                self.converter = None;
+                self.inner.discontinuity().map_err(encode_error)?;
+            }
             return Ok(false);
         }
-        // The track's layout is fixed, so remix a source that changed its own.
-        let frame = &frame.remix(self.channels);
-        let frame = if frame.sample_rate == self.input_rate {
-            frame.clone()
-        } else {
-            frame.resample(self.input_rate)?
-        };
         if !self.was_watched {
             self.inner.reanchor();
         }
-        self.inner
-            .write(&frame.to_moq_frame()?)
-            .map_err(|error| MediaError::Encode(error.to_string()))?;
-        let _ = self.gate.record_encoded();
+        let source = AudioTrackConfig::new(frame.sample_rate, frame.channels)?;
+        let frame = if source == self.track {
+            self.converter = None;
+            frame
+        } else {
+            let converter = match self.converter.take() {
+                Some(converter) if converter.source == source => converter,
+                _ => PcmConverter::new(source, self.track.clone())?,
+            };
+            self.converter.insert(converter).convert(frame)?
+        };
+        // A short frame can sit in the resampler until the next one.
+        if !frame.samples.is_empty() {
+            self.inner
+                .write(&frame.to_moq_frame()?)
+                .map_err(encode_error)?;
+        }
         self.was_watched = true;
         Ok(true)
     }
 
-    /// Mark a break after the last viewer left.
-    pub fn idle(&mut self) -> Result<(), MediaError> {
-        if std::mem::take(&mut self.was_watched) {
-            self.inner
-                .discontinuity()
-                .map_err(|error| MediaError::Encode(error.to_string()))?;
+    /// Release the encoder, end the track cleanly and retire its rendition.
+    pub fn finish(self) -> Result<(), MediaError> {
+        self.inner.finish().map(drop).map_err(encode_error)
+    }
+}
+
+/// Converts contiguous PCM to a track's rate and layout.
+struct PcmConverter {
+    inner: moq_audio::Converter,
+    source: AudioTrackConfig,
+    track: AudioTrackConfig,
+    /// Sample frames taken and returned, whose difference is still held.
+    taken: u64,
+    returned: u64,
+}
+
+impl PcmConverter {
+    fn new(source: AudioTrackConfig, track: AudioTrackConfig) -> Result<Self, MediaError> {
+        let inner = moq_audio::Converter::new(
+            source.sample_rate,
+            source.layout()?,
+            track.sample_rate,
+            track.layout()?,
+        )
+        .map_err(encode_error)?;
+        Ok(Self {
+            inner,
+            source,
+            track,
+            taken: 0,
+            returned: 0,
+        })
+    }
+
+    fn convert(&mut self, frame: AudioPcmFrame) -> Result<AudioPcmFrame, MediaError> {
+        let frames = frame.samples.len() / usize::from(self.source.channels);
+        let output = frames as u128 * u128::from(self.track.sample_rate)
+            / u128::from(self.source.sample_rate)
+            * u128::from(self.track.channels);
+        if output > (MAX_MEDIA_BYTES / size_of::<f32>()) as u128 {
+            return Err(MediaError::InvalidAudio("resampled audio is too large"));
         }
-        Ok(())
+        // What is returned starts with the samples held from earlier frames.
+        let micros = |frames: u64, rate: u32| frames as f64 * 1e6 / f64::from(rate);
+        let held = micros(self.taken, self.source.sample_rate)
+            - micros(self.returned, self.track.sample_rate);
+        let samples = self
+            .inner
+            .process(&frame.samples)
+            .map_err(encode_error)?
+            .into_owned();
+        self.taken += frames as u64;
+        self.returned += (samples.len() / usize::from(self.track.channels)) as u64;
+        Ok(AudioPcmFrame {
+            timestamp_micros: frame.timestamp_micros.saturating_sub(held.max(0.0) as u64),
+            sample_rate: self.track.sample_rate,
+            channels: self.track.channels,
+            samples,
+        })
     }
 }
 
@@ -1358,58 +1073,6 @@ impl AudioPcmFrame {
             channels: config.channels,
             samples,
         })
-    }
-
-    /// Duplicate mono or average stereo to reach `channels`.
-    fn remix(&self, channels: u8) -> Self {
-        let samples = match (self.channels, channels) {
-            (1, 2) => self.samples.iter().flat_map(|s| [*s, *s]).collect(),
-            (2, 1) => {
-                let (pairs, _) = self.samples.as_chunks::<2>();
-                pairs.iter().map(|[l, r]| (l + r) / 2.0).collect()
-            }
-            _ => self.samples.clone(),
-        };
-        Self {
-            channels,
-            samples,
-            ..*self
-        }
-    }
-
-    /// Resample interleaved PCM with a bounded linear interpolator. The Opus
-    /// producer applies its own high-quality resampler too, but doing this at
-    /// the ROS boundary gives compressed and raw audio the same contract.
-    pub fn resample(&self, output_rate: u32) -> Result<Self, MediaError> {
-        AudioTrackConfig::new(output_rate, self.channels)?;
-        if output_rate == self.sample_rate {
-            return Ok(self.clone());
-        }
-        let channels = usize::from(self.channels);
-        let input_frames = self.samples.len() / channels;
-        let output_frames: usize = ((input_frames as u128 * u128::from(output_rate))
-            .div_ceil(u128::from(self.sample_rate)))
-        .try_into()
-        .map_err(|_| MediaError::InvalidAudio("resampled frame count overflows"))?;
-        let output_samples = output_frames
-            .checked_mul(channels)
-            .ok_or(MediaError::InvalidAudio("resampled sample count overflows"))?;
-        if output_samples > MAX_MEDIA_BYTES / std::mem::size_of::<f32>() {
-            return Err(MediaError::InvalidAudio("resampled audio is too large"));
-        }
-        let mut samples = Vec::with_capacity(output_samples);
-        for output in 0..output_frames {
-            let position = (output as f64) * f64::from(self.sample_rate) / f64::from(output_rate);
-            let left = position.floor() as usize;
-            let right = (left + 1).min(input_frames.saturating_sub(1));
-            let fraction = (position - left as f64) as f32;
-            for channel in 0..channels {
-                let a = self.samples[left.min(input_frames.saturating_sub(1)) * channels + channel];
-                let b = self.samples[right * channels + channel];
-                samples.push(a + (b - a) * fraction);
-            }
-        }
-        Self::new(self.timestamp_micros, output_rate, self.channels, samples)
     }
 
     pub fn to_moq_frame(&self) -> Result<moq_audio::Frame, MediaError> {
@@ -1443,12 +1106,20 @@ impl AudioTrackConfig {
     }
 
     pub fn input(&self) -> Result<moq_audio::encode::Input, MediaError> {
-        let layout = match self.channels {
-            1 => AudioLayout::Mono,
-            2 => AudioLayout::Stereo,
-            _ => unreachable!("validated above"),
-        };
-        Ok(moq_audio::encode::Input::new(self.sample_rate, layout))
+        Ok(moq_audio::encode::Input::new(
+            self.sample_rate,
+            self.layout()?,
+        ))
+    }
+
+    fn layout(&self) -> Result<AudioLayout, MediaError> {
+        match self.channels {
+            1 => Ok(AudioLayout::Mono),
+            2 => Ok(AudioLayout::Stereo),
+            _ => Err(MediaError::Unsupported(
+                "Opus bridge supports mono or stereo audio".into(),
+            )),
+        }
     }
 
     /// Opus's nearest supported output configuration. The input remains at
@@ -1472,6 +1143,10 @@ pub enum MediaError {
     Unsupported(String),
     InvalidAudio(&'static str),
     Encode(String),
+}
+
+fn encode_error(error: impl fmt::Display) -> MediaError {
+    MediaError::Encode(error.to_string())
 }
 
 fn video_error(error: moq_video::Error) -> MediaError {
@@ -1526,72 +1201,127 @@ mod tests {
         assert!("front-left:/dev/video0".parse::<CameraSpec>().is_err());
     }
 
+    /// Split each payload as one sample, as the live bridge does.
+    fn split(
+        codec: VideoCodec,
+        codec_data: Option<&[u8]>,
+        payloads: &[&[u8]],
+    ) -> Vec<Result<Vec<moq_mux::container::Frame>, MediaError>> {
+        let mut splitter = EncodedVideoSplitter::new(codec, codec_data).unwrap();
+        (payloads.iter())
+            .map(|payload| {
+                let payload = Bytes::copy_from_slice(payload);
+                splitter.split(&EncodedVideoFrame::new(7, codec, payload, false).unwrap())
+            })
+            .collect()
+    }
+
+    /// Whether the single picture in `payload` is a keyframe.
+    fn is_keyframe(codec: VideoCodec, payload: &[u8]) -> bool {
+        let frames = split(codec, None, &[payload]).remove(0).unwrap();
+        assert_eq!(frames.len(), 1, "{payload:02x?}");
+        assert_eq!(frames[0].payload, payload);
+        frames[0].keyframe
+    }
+
     #[test]
-    fn passthrough_preserves_annex_b_units() {
-        let frame = EncodedVideoFrame::new(
-            7,
+    fn keyframes_are_found_in_every_codec() {
+        use VideoCodec::{Av1, H264, H265};
+        assert!(is_keyframe(H264, b"\0\0\0\x01\x65\x88"));
+        assert!(!is_keyframe(H264, b"\0\0\0\x01\x41\x9a"));
+        assert!(is_keyframe(H265, b"\0\0\0\x01\x26\x01\x80"));
+        assert!(!is_keyframe(H265, b"\0\0\0\x01\x02\x01\x80"));
+        assert!(is_keyframe(Av1, b"\x12\0\x32\x01\x10"));
+        assert!(!is_keyframe(Av1, b"\x12\0\x32\x01\x30"));
+    }
+
+    /// An intra-refresh encoder has no IDR, only a recovery point, and may pack
+    /// other messages before it in the same SEI.
+    #[test]
+    fn a_recovery_point_counts_after_other_sei_messages() {
+        let sei = |messages: &[u8]| {
+            let nal = [b"\0\0\0\x01\x06", messages, b"\x80"].concat();
+            [&nal[..], b"\0\0\0\x01\x41\x9a"].concat()
+        };
+        let timing: &[u8] = &[1, 2, 0xaa, 0xbb];
+        // Five bytes of user data, whose start code is escaped on the wire.
+        let user: &[u8] = &[5, 5, 0, 0, 3, 1, 0xcc, 0xdd];
+        // 300 bytes, whose size takes the 0xff continuation.
+        let long = [&[4, 0xff, 45][..], &[0x55; 300]].concat();
+        let recovery: &[u8] = &[6, 1, 0x84];
+        for before in [
+            &[][..],
+            timing,
+            user,
+            &long,
+            &[timing, user, &long].concat(),
+        ] {
+            let with = sei(&[before, recovery].concat());
+            assert!(is_keyframe(VideoCodec::H264, &with), "{before:02x?}");
+            if !before.is_empty() {
+                assert!(
+                    !is_keyframe(VideoCodec::H264, &sei(before)),
+                    "{before:02x?}"
+                );
+            }
+        }
+        let truncated = sei(&[6, 9, 0x84]);
+        assert!(!is_keyframe(VideoCodec::H264, &truncated));
+    }
+
+    #[test]
+    fn a_rejected_sample_does_not_prefix_the_next() {
+        let good = b"\0\0\0\x01\x65\x88";
+        let frames = split(VideoCodec::H264, None, &[b"not video", good]);
+        assert!(frames[0].is_err());
+        assert_eq!(frames[1].as_ref().unwrap()[0].payload, good[..]);
+    }
+
+    #[test]
+    fn samples_without_a_picture_do_not_pile_up() {
+        let mut filler = vec![0xff; MAX_MEDIA_BYTES / 2];
+        filler[..5].copy_from_slice(b"\0\0\0\x01\x0c");
+        let frames = split(
             VideoCodec::H264,
-            Bytes::from_static(b"\x00\x00\x00\x01abc\x00\x00\x01def"),
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            frame.access_units().unwrap(),
-            vec![
-                Bytes::from_static(b"\x00\x00\x00\x01abc"),
-                Bytes::from_static(b"\x00\x00\x01def")
-            ]
+            None,
+            &[&filler, &filler, &filler, b"\0\0\x01\x65\x88"],
         );
+        let held = frames
+            .iter()
+            .map(|frames| frames.as_ref().map(Vec::len).ok());
+        assert_eq!(held.collect::<Vec<_>>(), [Some(0), Some(0), None, Some(1)]);
     }
 
+    /// With a codec record, samples are published as they came.
     #[test]
-    fn annex_b_finds_mixed_start_codes_in_order() {
-        let frame = EncodedVideoFrame::new(
-            0,
+    fn a_codec_record_keeps_length_prefixes() {
+        let sps: &[u8] = &[
+            0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xe8, 0x06, 0xd0, 0xa1, 0x35,
+        ];
+        let pps: &[u8] = &[0x68, 0xce, 0x06, 0xe2];
+        let record = [
+            &[1, 0x42, 0xc0, 0x1f, 0xfd, 0xe1, 0, sps.len() as u8][..],
+            sps,
+            &[1, 0, pps.len() as u8],
+            pps,
+        ]
+        .concat();
+        // Two-byte lengths, as the record declares.
+        let (key, delta) = (b"\0\x02\x65\x88", b"\0\x02\x41\x9a");
+        let frames = split(
             VideoCodec::H264,
-            Bytes::from_static(b"\x00\x00\x01sps\x00\x00\x00\x01idr"),
-            true,
-        )
-        .unwrap();
-        assert_eq!(frame.access_units().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn avcc_rejects_truncation() {
-        let frame = EncodedVideoFrame::new(
-            0,
-            VideoCodec::H264,
-            Bytes::from_static(b"\x00\x00\x00\x04abc"),
-            false,
-        )
-        .unwrap();
-        assert!(frame.access_units().is_err());
-    }
-
-    #[test]
-    fn avcc_keyframe_detection_reads_length_prefixed_nals() {
-        let frame = EncodedVideoFrame::new(
-            0,
-            VideoCodec::H264,
-            Bytes::from_static(b"\0\0\0\x02\x65\x80"),
-            false,
-        )
-        .unwrap();
-        assert!(frame.keyframe || video_payload_has_keyframe(frame.codec, &frame.payload));
-    }
-
-    #[test]
-    fn raw_resolution_change_is_tracked_and_idle_does_no_work() {
-        let mut gate = OnDemandGate::default();
-        assert!(!gate.record_encoded());
-        gate.set_subscribers(1);
-        assert!(gate.record_encoded());
-        assert_eq!(gate.encoded_frames(), 1);
-        let mut sizes = ResolutionTracker::default();
-        assert!(sizes.observe(Size::new(320, 240)));
-        assert!(!sizes.observe(Size::new(320, 240)));
-        assert!(sizes.observe(Size::new(640, 480)));
-        assert_eq!(sizes.generation(), 2);
+            Some(&record),
+            &[key, delta, b"\0\x09\x65"],
+        );
+        for (frames, (payload, keyframe)) in frames.iter().zip([(key, true), (delta, false)]) {
+            let frame = &frames.as_ref().unwrap()[0];
+            assert_eq!(
+                (&frame.payload[..], frame.keyframe),
+                (&payload[..], keyframe)
+            );
+        }
+        assert!(frames[2].is_err());
+        assert!(EncodedVideoSplitter::new(VideoCodec::H264, Some(&[1, 2])).is_err());
     }
 
     #[test]
@@ -1672,10 +1402,6 @@ mod tests {
         let mut avcc = vec![0, 0, 1, 0x65];
         avcc.extend_from_slice(&unit);
         let avcc = Bytes::from(avcc);
-        assert_eq!(
-            split_video_units(&avcc).unwrap(),
-            vec![Bytes::from(unit.clone())]
-        );
         let mut expected = vec![0, 0, 0, 1];
         expected.extend_from_slice(&unit);
         assert_eq!(annex_b(&avcc), expected);
@@ -1699,30 +1425,124 @@ mod tests {
         }
     }
 
+    fn raw_audio(format: serde_json::Value, data: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"format": format, "data": data, "number_of_channels": 1})
+    }
+
     #[test]
-    fn audio_remixes_to_the_track_layout() {
-        let stereo = AudioPcmFrame::new(0, 48_000, 2, vec![0.0, 1.0, 0.5, 0.5]).unwrap();
-        let mono = stereo.remix(1);
-        assert_eq!(
-            (mono.channels, mono.samples.as_slice()),
-            (1, &[0.5, 0.5][..])
-        );
-        assert_eq!(mono.remix(2).samples, [0.5; 4]);
+    fn only_known_audio_formats_are_decoded() {
+        let payload = Bytes::from_static(&[0, 0x40, 0, 0xc0]);
+        let bytes = serde_json::json!({"offset": 0, "length": 4});
+        let decode = |format: &str, data: &serde_json::Value| {
+            decode_audio_pcm(&raw_audio(format.into(), data.clone()), &payload)
+        };
+        for format in ["pcm-s16", "S16", "pcm16"] {
+            assert_eq!(decode(format, &bytes).unwrap().samples, [0.5, -0.5]);
+            let numbers = serde_json::json!([16_384, -16_384]);
+            assert_eq!(decode(format, &numbers).unwrap().samples, [0.5, -0.5]);
+            assert!(decode(format, &serde_json::json!([40_000])).is_err());
+        }
+        for format in ["pcm-f32", "F32"] {
+            let expected = f32::from_le_bytes([0, 0x40, 0, 0xc0]);
+            assert_eq!(decode(format, &bytes).unwrap().samples, [expected]);
+        }
+        for format in [
+            "", "pcm-s24", "pcm-u8", "pcm-s32", "pcm-f64", "flac", "opus",
+        ] {
+            for data in [&bytes, &serde_json::json!([0.5])] {
+                let result = decode(format, data);
+                assert!(
+                    matches!(result, Err(MediaError::Unsupported(_))),
+                    "{format}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// 200 frames of 10 ms of a sine at `hertz`, converted one by one.
+    fn convert_tone(source: (u32, u8), track: (u32, u8), hertz: f32) -> Vec<AudioPcmFrame> {
+        let config = |(rate, channels)| AudioTrackConfig::new(rate, channels).unwrap();
+        let mut converter = PcmConverter::new(config(source), config(track)).unwrap();
+        let (rate, frames) = (source.0 as f32, source.0 / 100);
+        (0..200)
+            .map(|index| {
+                let samples = (index * frames..(index + 1) * frames)
+                    .map(|at| (at as f32 / rate * hertz * std::f32::consts::TAU).sin())
+                    .flat_map(|sample| std::iter::repeat_n(sample, source.1.into()))
+                    .collect();
+                let at = 1_000_000 + u64::from(index) * 10_000;
+                let frame = AudioPcmFrame::new(at, source.0, source.1, samples).unwrap();
+                converter.convert(frame).unwrap()
+            })
+            .collect()
+    }
+
+    /// The converter holds samples between frames, which its timestamps follow.
+    #[test]
+    fn converted_audio_stays_on_the_clock_it_was_captured_on() {
+        for (source, track) in [
+            ((44_100, 2), (48_000, 1)),
+            ((48_000, 1), (16_000, 2)),
+            ((8_000, 1), (192_000, 2)),
+            ((48_000, 2), (48_000, 1)),
+        ] {
+            let mut returned = 0;
+            for frame in convert_tone(source, track, 440.0) {
+                assert_eq!((frame.sample_rate, frame.channels), track);
+                let expected = 1_000_000 + returned * 1_000_000 / u64::from(track.0);
+                let drift = frame.timestamp_micros.abs_diff(expected);
+                assert!(drift <= 2, "{source:?} {track:?} drifted {drift} us");
+                returned += frame.samples.len() as u64 / u64::from(track.1);
+            }
+            // All two seconds arrive, but for what the filter still holds.
+            let missing = u64::from(track.0) * 2 - returned;
+            assert!(
+                missing <= u64::from(track.0) / 20,
+                "{source:?} {track:?}: {missing}"
+            );
+        }
+    }
+
+    /// 10 kHz cannot exist at 16 kHz. Interpolating aliased it to 6 kHz.
+    #[test]
+    fn converted_audio_is_filtered_before_it_is_decimated() {
+        let power = |hertz| {
+            let frames = convert_tone((48_000, 1), (16_000, 1), hertz);
+            let samples = frames.iter().skip(20).flat_map(|frame| &frame.samples);
+            let (sum, count) = samples.fold((0.0, 0), |(sum, n), s| (sum + s * s, n + 1));
+            sum / count as f32
+        };
+        assert!(power(1_000.0) > 0.4);
+        assert!(power(10_000.0) < 0.001);
     }
 
     #[test]
     fn rejects_resampling_beyond_the_media_budget() {
         let samples = vec![0.0; MAX_MEDIA_BYTES / std::mem::size_of::<f32>() / 2];
         let pcm = AudioPcmFrame::new(0, 8_000, 1, samples).unwrap();
-        assert!(pcm.resample(192_000).is_err());
+        let config = |rate| AudioTrackConfig::new(rate, 1).unwrap();
+        let mut converter = PcmConverter::new(config(8_000), config(192_000)).unwrap();
+        assert!(converter.convert(pcm).is_err());
     }
 
     #[test]
     fn audio_priority_is_reserved() {
         assert_eq!(AudioTrackConfig::new(48_000, 2).unwrap().priority, 100);
-        let pcm = AudioPcmFrame::new(0, 44_100, 1, vec![0.0; 441]).unwrap();
-        assert_eq!(pcm.resample(48_000).unwrap().sample_rate, 48_000);
         assert!(AudioTrackConfig::new(0, 2).is_err());
+    }
+
+    /// The only async thread stays free, or the work would never be released.
+    #[tokio::test(flavor = "current_thread")]
+    async fn offloaded_work_leaves_the_executor_free() {
+        let (release, released) = std::sync::mpsc::channel();
+        let limit = std::time::Duration::from_secs(10);
+        let (result, ()) =
+            tokio::join!(offload(move || released.recv_timeout(limit)), async move {
+                release.send(()).unwrap()
+            });
+        assert_eq!(result.unwrap(), Ok(()));
+        let panicked: Result<(), _> = offload(|| panic!("expected")).await;
+        assert!(panicked.is_err());
     }
 
     #[test]
