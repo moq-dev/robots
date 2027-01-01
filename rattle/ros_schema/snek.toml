@@ -1,6 +1,9 @@
 deps = ["sha256"]
 [rs]
 exports = [
+  "ros_schema::descriptor::encode_text",
+  "ros_schema::descriptor::decodes",
+  "ros_schema::descriptor::validate_bytes",
   "ros_schema::rihs01::canonical_json_msg",
   "ros_schema::rihs01::hash_canonical_text",
   "ros_schema::rihs01::hash_msg_with_references_text",
