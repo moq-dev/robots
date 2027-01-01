@@ -11,19 +11,21 @@ Non-goals: handing a running goal to another join, or electing among native ROS 
 Decided 2026-12-31 while importing the issue:
 
 - **Stand by instead of routing each request.** `RequestRoute::Goal { owned: false }` in `rs/moq-ros/src/rpc/proxy.rs` yields to any other reply writer, which is silence when that one yields too. With one server there is nobody to yield to, so an unknown goal is answered at once (rejected: electing a responder per request from the peers' status history, as a proxy that hasn't received the owner's status yet would answer "unknown" for a live goal).
-- **The incumbent keeps serving.** A later join never takes over, whatever its GUID, so active goals stay with their owner. A native server still wins over every proxy.
+- **The incumbent keeps serving once a later join has discovered it.** A join that starts serving before then is a simultaneous start, which may move new work but never a goal: each stays with its owner until it ends (rejected: ordering by start time, which needs synchronized clocks).
+- **A native server wins over every proxy**, whenever it appears.
 
 Implementation guidance:
 
 1. **Role:** before creating endpoints, a proxy looks for a reply writer of the same name in another participant. If there is one it stands by with no endpoints, and serves once discovery reports the last one lost. Drive this from discovery changes rather than a timer. Put the role in one helper that Actions and Services share, as a pure reducer over discovery and goal events.
-2. **Simultaneous start:** two proxies can create endpoints before they discover each other. The lower GUID then stays. The other takes no new work, finishes the goals and calls that it owns, and retires its endpoints.
-3. **Requests during that overlap:** the survivor holds a control request for a goal that it doesn't own, at most `MAX_RPC_CONCURRENCY` of them, and answers it when the other has retired. If the other owned the goal it has replied already, and ROS clients ignore the second reply to a sequence number. Once the bound is reached, answer "unknown" rather than drop the request. The retiring proxy leaves requests for goals that it doesn't own to the survivor.
+2. **Retiring:** a proxy that serves retires when a native server's reply writer appears, or that of another proxy with a lower GUID, as when both started before they discovered each other. It takes no new work from then on, finishes the goals and calls that it owns, and removes its endpoints. A native server also answers "unknown" for the proxy's goals, as it does today, since the bridge can't silence it.
+3. **Requests while another proxy retires:** the survivor holds a control request that matches no goal of its own, at most `MAX_RPC_CONCURRENCY` of them. It answers once the other has retired, or after `MAX_DDS_RPC_WAIT` if the other's latest status history lacks the goal (for cancel-all, any active goal). If the history has it, the owner answers and the survivor drops the request. At the bound, answer "unknown" rather than drop the request. The retiring proxy leaves requests for goals that it doesn't own to the survivor.
 4. **Delete** `RequestRoute` and the peer election in `skip_request`. Keep its filter for requests that come from another bridge participant.
-5. **Verification:**
-   - Explore the reducer exhaustively for two and three proxies over start, discovery in any order, accept, expiry, retirement and crash. Each request gets an answer unless its owner crashed, a live owned goal is never reported unknown outside of the bound above, and the overlap ends.
-   - Test two joined participants and a client over RustDDS: an expired result, an unknown UUID, idle cancel-all, a second join mid-goal with a cancellation after it, an owner that restarts, and a standby that takes over.
-   - Extend `tests/ros_rpc_interop.sh` with a second `join` on the same prefix and a native `rclpy` client.
-   - Replace `joining_mid_goal_only_changes_election_for_new_requests`, which asserts today's silence.
+5. **Clean exit:** `moq-ros join` handles no signals, so after Ctrl-C a standby would wait for the 50 s participant lease of RustDDS. Catch SIGINT and SIGTERM, as `shutdown_signal` in `rs/moq-ros/src/cli/mod.rs` does, and drop the proxies and the participant so that DDS announces their end. Only a crash waits for the lease.
+6. **Verification:**
+   - Explore the reducer exhaustively for two and three proxies over start, discovery in any order, accept, expiry, a native server that arrives, retirement and crash. Each request gets an answer unless its owner crashed, a live owned goal is never reported unknown by a proxy outside of the bounds above, and the overlap ends.
+   - Test two joined participants and a client over RustDDS: an expired result, an unknown UUID, idle cancel-all, a second join mid-goal with a cancellation after it, an owner that restarts, and a native server that arrives while a proxy serves, which then gets every new request alone.
+   - Extend `tests/ros_rpc_interop.sh` with a second `join` on the same prefix and a native `rclpy` client. Stop the serving `join` with SIGTERM and check that the standby answers well before the lease expires.
+   - Replace `joining_mid_goal_only_changes_election_for_new_requests`, which asserts today's silence, and keep its native-server case.
 
 ## Hosts
 
