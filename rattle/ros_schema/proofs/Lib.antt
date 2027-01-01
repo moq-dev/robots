@@ -66,9 +66,9 @@ pub rihs01-check_topo_ranks-loop-v-preserved {𝓁} : rihs01-check_topo_ranks-lo
 unfolding Edge
 rihs01-check_topo_ranks-loop-v-preserved known =
   let source_elem : get_elem? known.args.ranks.now known.loop-u.u ≡ some known.in-Some-get.field-0.now =
-    grind (known.get.ensures.value, known.in-Some-get.is, known.deref.ensures.value) in
+    grind (known.get.ensures.value, known.in-Some-get.is) in
   let target_elem : get_elem? known.args.ranks.now known.loop-v.v ≡ some known.in-Some-get-2.field-0.now =
-    grind (known.get-2.ensures.value, known.in-Some-get-2.is, known.deref-2.ensures.value) in
+    grind (known.get-2.ensures.value, known.in-Some-get-2.is) in
   let source_rank : known.in-Some-get.field-0.now ≡ get_or known.args.ranks.now known.loop-u.u 0 =
     get_is 0 known.args.ranks.now known.loop-u.u source_elem in
   let target_rank : known.in-Some-get-2.field-0.now ≡ get_or known.args.ranks.now known.loop-v.v 0 =

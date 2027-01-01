@@ -127,11 +127,11 @@ fn node_has_edge(index: usize, target: usize, root: &Message, references: &[Mess
 
 /// Build a certifying rank assignment by bounded relaxation. A cycle keeps
 /// increasing some rank on every pass, so the bounded pass limit rejects it.
-fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<Vec<usize>> {
+fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<[usize; 513]> {
     if references.len() > MAX_REFERENCES { return None; }
     let node_count = references.len().checked_add(1)?;
-    let mut ranks: Vec<usize> = Vec::new();
-    for _ in 0..node_count { ranks.try_push(0).ok()?; }
+    // One slot for the root plus MAX_REFERENCES.
+    let mut ranks = [0usize; 513];
     for _ in 0..node_count {
         let mut changed = false;
         for u in 0..node_count {
@@ -152,13 +152,13 @@ fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<Vec<usiz
 
 /// Verify a rank assignment without allocating. Every graph edge must point
 /// to a strictly larger rank, which is a certificate of acyclicity.
-fn check_topo_ranks(root: &Message, references: &[Message], ranks: &Vec<usize>) -> bool
-        ensures {
+fn check_topo_ranks(root: &Message, references: &[Message], ranks: &[usize]) -> bool
+    ensures {
         result ≡ true → (u v : ℕ) → specs.Edge root.now references.now u v → get_or ranks.now u 0 < get_or ranks.now v 0
     }
 {
     let node_count = match references.len().checked_add(1) { Some(value) => value, None => return false };
-    if ranks.len() != node_count { return false; }
+    if ranks.len() < node_count { return false; }
     for u in 0..node_count {
         for v in 0..node_count {
             let source_rank = match ranks.get(u) { Some(rank) => *rank, None => return false };
@@ -169,11 +169,7 @@ fn check_topo_ranks(root: &Message, references: &[Message], ranks: &Vec<usize>) 
     true
 }
 
-/// Return whether the root's bounded reference graph has no path back to the
-/// root. Keeping this guard separate makes the cycle check explicit in the
-/// resolver and gives the MIR a single bounded call site to discharge.
-/// The formal cycle-freedom relation. A graph is safe exactly when bounded
-/// reachability from the root cannot return to the root type name.
+/// A strictly increasing rank along every edge excludes cycles anywhere in the graph.
 pub fn no_cycle_relation(message: &Message, references: &[Message]) -> bool
     ensures { result ≡ true → specs.NoCycle message.now references.now }
 {

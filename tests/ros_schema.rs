@@ -1,3 +1,4 @@
+use ros_schema::DescriptorError::{Invalid, OutOfMemory, TooLarge};
 use ros_schema::{
     canonical_json_msg, canonical_json_with_references_text, decodes, encode_text,
     hash_action_text, hash_canonical_text, hash_idl_text, hash_msg_text,
@@ -13,7 +14,8 @@ struct FailAlloc;
 
 thread_local! {
     // usize::MAX disables failure. Otherwise exactly this allocation attempt
-    // fails, allowing the test to isolate work-list allocations.
+    // fails. Track live bytes independently for each test thread.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
     static FAIL_ALLOCATIONS: Cell<usize> = const { Cell::new(usize::MAX) };
     static ALLOCATION_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
 }
@@ -29,11 +31,16 @@ unsafe impl GlobalAlloc for FailAlloc {
         if attempt == fail_at {
             ptr::null_mut()
         } else {
-            unsafe { System.alloc(layout) }
+            let pointer = unsafe { System.alloc(layout) };
+            if !pointer.is_null() {
+                LIVE.set(LIVE.get() + layout.size() as isize);
+            }
+            pointer
         }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        LIVE.set(LIVE.get() - layout.size() as isize);
         unsafe {
             System.dealloc(pointer, layout);
         }
@@ -344,25 +351,32 @@ fn descriptor_accepts_any_reference_order() {
             references,
         )
     };
+    // The WASM test compares these exact bytes against its own encoding.
+    let path = std::env::current_exe().unwrap().with_file_name("range.rsc");
+    std::fs::write(path, encode(&format!("{HEADER}\n===\n{TIME}")).unwrap()).unwrap();
     for references in [
         format!("{HEADER}\n===\n{TIME}"),
         format!("{TIME}\n===\n{HEADER}"),
         format!("{HEADER}\n===\n{TIME}\n===\nexample/msg/Unused\nuint8 a"),
     ] {
-        let bytes = encode(&references);
-        assert!(!bytes.is_empty(), "rejected {references:?}");
-        assert!(decodes(&bytes) && validate_bytes(&bytes));
+        let bytes = encode(&references).unwrap();
+        assert_eq!(decodes(&bytes), Ok(()));
+        assert_eq!(validate_bytes(&bytes), Ok(()));
     }
     for references in [
         HEADER.to_owned(),
         format!("{HEADER}\n===\n{TIME}\n===\n{TIME}"),
         format!("{HEADER}\n===\nbuiltin_interfaces/msg/Time\nstd_msgs/msg/Header h"),
     ] {
-        assert!(encode(&references).is_empty(), "accepted {references:?}");
+        assert_eq!(encode(&references), Err(Invalid), "accepted {references:?}");
     }
     // Every accepted text length still encodes, even once `/msg/` is implied.
     let name = "x".repeat(4096 - "p/msg/".len());
-    assert!(!encode_text(&format!("p/{name}"), "uint8 a\n", "").is_empty());
+    encode_text(&format!("p/{name}"), "uint8 a\n", "").unwrap();
+    assert_eq!(
+        encode_text(&format!("p/{name}x"), "uint8 a\n", ""),
+        Err(TooLarge)
+    );
     assert!(!parse_msg_text(&format!("p/{name}x"), "uint8 a\n"));
 }
 
@@ -445,11 +459,11 @@ fn descriptor_decode_rejects_contradictory_fields() {
     // The hand-written layout is the encoder's own.
     assert_eq!(
         raw_descriptor(&[("example/msg/A", &[ARRAY])]),
-        encode_text("example/msg/A", "uint8[4] a\n", "")
+        encode_text("example/msg/A", "uint8[4] a\n", "").unwrap()
     );
     assert_eq!(
         raw_descriptor(&[("example/msg/A", &[TEXT])]),
-        encode_text("example/msg/A", "string<=8 a\n", "")
+        encode_text("example/msg/A", "string<=8 a\n", "").unwrap()
     );
     for field in [
         SCALAR,
@@ -487,7 +501,13 @@ fn descriptor_decode_rejects_contradictory_fields() {
             ..ARRAY
         },
     ] {
-        assert!(decode(field.clone()), "rejected {} {}", field.ty, field.id);
+        assert_eq!(
+            decode(field.clone()),
+            Ok(()),
+            "rejected {} {}",
+            field.ty,
+            field.id
+        );
     }
     for (reason, field) in [
         ("empty name", RawField { name: "", ..SCALAR }),
@@ -676,7 +696,7 @@ fn descriptor_decode_rejects_contradictory_fields() {
             },
         ),
     ] {
-        assert!(!decode(field), "accepted {reason}");
+        assert_eq!(decode(field), Err(Invalid), "accepted {reason}");
     }
     for name in [
         "",
@@ -686,14 +706,18 @@ fn descriptor_decode_rejects_contradictory_fields() {
         "example/msg/",
         "a b/msg/A",
     ] {
-        assert!(
-            !decodes(&raw_descriptor(&[(name, &[SCALAR])])),
+        assert_eq!(
+            decodes(&raw_descriptor(&[(name, &[SCALAR])])),
+            Err(Invalid),
             "accepted {name:?}"
         );
-        assert!(!decodes(&raw_descriptor(&[
-            ("example/msg/A", &[SCALAR]),
-            (name, &[SCALAR])
-        ])));
+        assert_eq!(
+            decodes(&raw_descriptor(&[
+                ("example/msg/A", &[SCALAR]),
+                (name, &[SCALAR])
+            ])),
+            Err(Invalid)
+        );
     }
 }
 
@@ -702,10 +726,10 @@ fn descriptor_graph_is_checked_at_setup_not_per_frame() {
     let to = |nested| RawField { nested, ..NESTED };
     let a = "example/msg/A";
     let b = "example/msg/B";
-    assert!(validate_bytes(&raw_descriptor(&[
-        (a, &[to(b)]),
-        (b, &[SCALAR])
-    ])));
+    assert_eq!(
+        validate_bytes(&raw_descriptor(&[(a, &[to(b)]), (b, &[SCALAR])])),
+        Ok(())
+    );
     for (reason, bytes) in [
         ("self cycle", raw_descriptor(&[(a, &[to(a)])])),
         ("cycle", raw_descriptor(&[(a, &[to(b)]), (b, &[to(a)])])),
@@ -723,8 +747,8 @@ fn descriptor_graph_is_checked_at_setup_not_per_frame() {
             raw_descriptor(&[(a, &[to(b)]), (b, &[SCALAR, SCALAR])]),
         ),
     ] {
-        assert!(decodes(&bytes), "{reason} is not a local invariant");
-        assert!(!validate_bytes(&bytes), "accepted {reason}");
+        assert_eq!(decodes(&bytes), Ok(()), "{reason} is not a local invariant");
+        assert_eq!(validate_bytes(&bytes), Err(Invalid), "accepted {reason}");
     }
 }
 
@@ -734,14 +758,19 @@ fn descriptor_truncation_and_mutation_never_panic() {
         "example/msg/Root",
         "std_msgs/Header header\nstring<=8[<=4] names\nuint8[3] raw 1\n",
         &format!("{HEADER}\n===\n{TIME}"),
-    );
-    assert!(validate_bytes(&bytes));
+    )
+    .unwrap();
+    assert_eq!(validate_bytes(&bytes), Ok(()));
     for end in 0..bytes.len() {
-        assert!(!decodes(&bytes[..end]), "accepted a {end} byte prefix");
+        assert_eq!(
+            decodes(&bytes[..end]),
+            Err(Invalid),
+            "accepted a {end} byte prefix"
+        );
     }
     let mut longer = bytes.clone();
     longer.push(0);
-    assert!(!decodes(&longer));
+    assert_eq!(decodes(&longer), Err(Invalid));
     for index in 0..bytes.len() {
         for flip in [0x01, 0x20, 0x80, 0xff] {
             let mut mutated = bytes.clone();
@@ -752,27 +781,119 @@ fn descriptor_truncation_and_mutation_never_panic() {
 }
 
 #[test]
+fn root_name_is_checked_before_allocating() {
+    let implicit = format!("p/{}", "x".repeat(4091));
+    for (name, error) in [
+        ("pkg/msg/9Bad", Invalid),
+        ("pkg/Type/extra", Invalid),
+        ("pkg/msg/Type/extra", Invalid),
+        (implicit.as_str(), TooLarge),
+    ] {
+        ALLOCATION_ATTEMPTS.set(0);
+        let result = encode_text(name, "", "");
+        assert_eq!(ALLOCATION_ATTEMPTS.get(), 0);
+        assert_eq!(result, Err(error));
+    }
+}
+
+#[test]
+fn descriptor_limits_and_invalid_data_are_distinct() {
+    let name = "example/msg/A";
+    assert_eq!(encode_text(name, "bool", ""), Err(Invalid));
+    assert_eq!(encode_text(name, "A a", ""), Err(Invalid));
+    let fields: String = (0..513).map(|i| format!("bool f{i}\n")).collect();
+    for input in [
+        fields,
+        " ".repeat(1024 * 1024 + 1),
+        format!("bool {}", "a".repeat(4097)),
+    ] {
+        assert_eq!(encode_text(name, &input, ""), Err(TooLarge));
+    }
+    let refs = (0..513)
+        .map(|i| format!("example/msg/B{i}\nbool b"))
+        .collect::<Vec<_>>();
+    assert_eq!(encode_text(name, "", &refs.join("\n===\n")), Err(TooLarge));
+
+    // Two sets of 512 relative names expand to 4 MiB of type names alone.
+    let package = "p".repeat(4090);
+    let body: String = (0..512).map(|i| format!("C f{i}\n")).collect();
+    let refs = format!("{package}/B\n{body}\n===\n{package}/C\nbool a");
+    assert_eq!(
+        encode_text(&format!("{package}/A"), &body, &refs),
+        Err(TooLarge)
+    );
+
+    let bytes = encode_text(name, "bool a", "").unwrap();
+    let changed = |offset: usize, value: u32| {
+        let mut v = bytes.clone();
+        v[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        v
+    };
+    let mut invalid_utf8 = bytes.clone();
+    invalid_utf8[12] = 0xff;
+    for (bad, error) in [
+        (changed(0, 0), Invalid),
+        (changed(4, 0), Invalid),
+        (invalid_utf8, Invalid),
+        (changed(4, 514), TooLarge),
+        (changed(8, 4097), TooLarge),
+        (changed(12 + name.len(), 513), TooLarge),
+        (vec![0; 4 * 1024 * 1024 + 1], TooLarge),
+    ] {
+        assert_eq!(decodes(&bad), Err(error));
+        assert_eq!(validate_bytes(&bad), Err(error));
+    }
+}
+
+/// Force exactly one allocation failure per run, including the first allocation.
+fn sweep<T: PartialEq + std::fmt::Debug>(call: impl Fn() -> T, rejected: T) -> T {
+    ALLOCATION_ATTEMPTS.set(0);
+    let success = call();
+    let attempts = ALLOCATION_ATTEMPTS.get();
+    assert!(attempts > 0);
+    let live = LIVE.get();
+    for failure in 0..attempts {
+        ALLOCATION_ATTEMPTS.set(0);
+        FAIL_ALLOCATIONS.set(failure);
+        let result = call();
+        FAIL_ALLOCATIONS.set(usize::MAX);
+        assert_eq!(result, rejected, "allocation {failure}");
+        assert_eq!(LIVE.get(), live, "leaked at allocation {failure}");
+    }
+    success
+}
+
+#[test]
 fn descriptor_fails_closed_on_every_allocation_failure() {
     let references = format!("{HEADER}\n===\n{TIME}");
     let source = "std_msgs/Header header\nstring<=8 name\n";
-    let run = || encode_text("example/msg/Root", source, &references);
-    ALLOCATION_ATTEMPTS.with(|value| value.set(0));
-    let bytes = run();
-    let attempts = ALLOCATION_ATTEMPTS.with(Cell::get);
-    assert!(!bytes.is_empty() && attempts > 8);
-    ALLOCATION_ATTEMPTS.with(|value| value.set(0));
-    assert!(validate_bytes(&bytes));
-    let validate_attempts = ALLOCATION_ATTEMPTS.with(Cell::get);
-    for failure in 0..attempts.max(validate_attempts) {
-        FAIL_ALLOCATIONS.with(|value| value.set(failure));
-        ALLOCATION_ATTEMPTS.with(|value| value.set(0));
-        let encoded = run();
-        ALLOCATION_ATTEMPTS.with(|value| value.set(0));
-        let valid = validate_bytes(&bytes);
-        FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
-        assert!(encoded.is_empty() || failure >= attempts);
-        assert!(!valid || failure >= validate_attempts);
-    }
+    let bytes = sweep(
+        || encode_text("example/Root", source, &references),
+        Err(OutOfMemory),
+    )
+    .unwrap();
+    assert_eq!(sweep(|| decodes(&bytes), Err(OutOfMemory)), Ok(()));
+    assert_eq!(sweep(|| validate_bytes(&bytes), Err(OutOfMemory)), Ok(()));
+}
+
+#[test]
+fn idl_allocation_failure_cannot_skip_a_struct_or_alias() {
+    let name = "example/msg/Root";
+    let idl = r#"typedef unsigned long Values[3];
+        struct Root {
+            @verbatim(text="(key)") @key Values values;
+            uint8__4 bytes;
+            sequence<example::msg::Child, 2> children;
+        };"#;
+    let refs = "example/msg/Child\nbool flag";
+    let msg = "uint32[3] values\nuint8[4] bytes\nChild[<=2] children";
+    let expected = hash_msg_with_references_text(name, msg, refs);
+    assert!(expected.starts_with("RIHS01_"));
+    assert!(sweep(|| parse_idl_text(name, idl), false));
+    assert_eq!(
+        sweep(|| hash_idl_text(name, idl, refs), String::new()),
+        expected
+    );
 }
 
 #[test]
@@ -877,28 +998,11 @@ fn comments_inside_quoted_defaults_and_constants_are_preserved() {
 }
 
 #[test]
-fn cyclic_references_reject_when_cycle_detection_allocation_fails() {
-    // A self-cycle makes the old fail-open `reachable` return false for the
-    // first work-list allocation while the later root check still succeeds.
+fn cyclic_references_reject_even_when_parsing_runs_out_of_memory() {
     let references = "example/msg/A\nexample/msg/A a\n";
-    // Establish the allocation count for the cyclic input before sweeping
-    // failures through the later reachability worklist.
-    FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
-    ALLOCATION_ATTEMPTS.with(|value| value.set(0));
-    assert!(
-        hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", references)
-            .is_empty()
-    );
-    let baseline = ALLOCATION_ATTEMPTS.with(Cell::get);
-    assert!(baseline > 8);
-    for failure in 0..baseline {
-        FAIL_ALLOCATIONS.with(|value| value.set(failure));
-        ALLOCATION_ATTEMPTS.with(|value| value.set(0));
-        let result =
-            hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", references);
-        assert!(result.is_empty());
-    }
-    FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
+    let hash =
+        || hash_msg_with_references_text("example/msg/Root", "example/msg/A a\n", references);
+    assert_eq!(sweep(hash, String::new()), "");
 }
 
 #[test]

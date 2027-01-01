@@ -4,46 +4,57 @@
 //! It contains the already parsed field model, so consumers can compile a
 //! schema once and pass the resulting bytes to a codec for every frame.
 
-use crate::ast::{Field, FieldType, Message, Shape, valid_identifier};
+use core::slice::copy_chunk_at;
+use crate::ast::{Field, FieldType, Message, ParseError, Shape, valid_identifier};
 
 pub const MAX_DESCRIPTOR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DESCRIPTOR_MESSAGES: usize = 513;
 
 const MAGIC: [u8; 4] = [b'R', b'S', b'C', 1];
 
-fn append_bytes(out: &mut Vec<u8>, value: &[u8]) -> bool {
-    out.try_extend_from_copies(value).is_ok()
+/// Why a schema or its binary descriptor was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorError { Invalid, TooLarge, OutOfMemory }
+
+pub fn parse_error(error: ParseError) -> DescriptorError {
+    match error {
+        ParseError::OutOfMemory => DescriptorError::OutOfMemory,
+        ParseError::InputTooLarge | ParseError::TooManyFields | ParseError::TextTooLong => DescriptorError::TooLarge,
+        _ => DescriptorError::Invalid,
+    }
 }
 
-fn push_u16(out: &mut Vec<u8>, value: u16) -> bool {
+fn check_space(out: &[u8], added: usize) -> Result<(), DescriptorError> {
+    if out.len().checked_add(added).map_or(false, |size| size <= MAX_DESCRIPTOR_BYTES) {
+        Ok(())
+    } else {
+        Err(DescriptorError::TooLarge)
+    }
+}
+
+fn append_bytes(out: &mut Vec<u8>, value: &[u8]) -> Result<(), DescriptorError> {
+    check_space(out, value.len())?;
+    out.try_extend_from_copies(value).map_err(|_| DescriptorError::OutOfMemory)
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) -> Result<(), DescriptorError> {
     append_bytes(out, &value.to_le_bytes())
 }
 
-fn push_u32(out: &mut Vec<u8>, value: u32) -> bool {
+fn push_u32(out: &mut Vec<u8>, value: u32) -> Result<(), DescriptorError> {
     append_bytes(out, &value.to_le_bytes())
 }
 
-fn push_u64(out: &mut Vec<u8>, value: u64) -> bool {
+fn push_u64(out: &mut Vec<u8>, value: u64) -> Result<(), DescriptorError> {
     append_bytes(out, &value.to_le_bytes())
 }
 
-fn push_string(out: &mut Vec<u8>, value: &str) -> bool {
-    if value.len() > crate::ast::MAX_TEXT_BYTES || value.len() > u32::MAX as usize {
-        return false;
-    }
-    if !push_u32(out, value.len() as u32) || !append_bytes(out, value.as_bytes()) {
-        return false;
-    }
-    out.len() <= MAX_DESCRIPTOR_BYTES
-}
-
-fn shape_tag(shape: &Shape) -> Option<(u8, usize)> {
-    match shape {
-        Shape::Scalar => Some((0, 0)),
-        Shape::Array(size) => Some((1, *size)),
-        Shape::BoundedSequence(size) => Some((2, *size)),
-        Shape::Sequence => Some((3, 0)),
-    }
+fn push_string(out: &mut Vec<u8>, value: &str) -> Result<(), DescriptorError> {
+    if value.len() > crate::ast::MAX_TEXT_BYTES { return Err(DescriptorError::TooLarge); }
+    // Check the entire record before writing even the length prefix.
+    check_space(out, 4 + value.len())?;
+    push_u32(out, value.len() as u32)?;
+    append_bytes(out, value.as_bytes())
 }
 
 fn canonical_decimal(text: &str, value: usize) -> bool {
@@ -127,166 +138,149 @@ pub fn validate(root: &Message, references: &[Message]) -> bool {
 }
 
 /// Decode descriptor bytes from an untrusted source and run [`validate`].
-pub fn validate_bytes(bytes: &[u8]) -> bool {
-    match decode(bytes) { Some((root, references)) => validate(&root, &references), None => false }
+pub fn validate_bytes(bytes: &[u8]) -> Result<(), DescriptorError> {
+    let (root, references) = decode(bytes)?;
+    if validate(&root, &references) { Ok(()) } else { Err(DescriptorError::Invalid) }
 }
 
-/// Return whether the per-frame [`decode`] accepts these bytes.
-pub fn decodes(bytes: &[u8]) -> bool { decode(bytes).is_some() }
+/// Check local invariants only, as in the per-frame [`decode`].
+pub fn decodes(bytes: &[u8]) -> Result<(), DescriptorError> {
+    decode(bytes)?;
+    Ok(())
+}
 
 /// Parse and encode a root and its `\n===\n`-separated reference records.
-pub fn encode_text(type_name: &str, input: &str, references_text: &str) -> Vec<u8> {
-    let root = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return Vec::new() };
-    let references = match crate::ast::parse_reference_text(references_text) { Ok(value) => value, Err(_) => return Vec::new() };
+pub fn encode_text(type_name: &str, input: &str, references_text: &str) -> Result<Vec<u8>, DescriptorError> {
+    let root = crate::ast::parse_msg(type_name, input).map_err(|error| parse_error(error))?;
+    let references = crate::ast::parse_reference_text(references_text).map_err(|error| parse_error(error))?;
     encode(&root, &references)
 }
 
-fn push_field_type(out: &mut Vec<u8>, ty: &FieldType) -> bool {
-    let (tag, capacity) = match shape_tag(&ty.shape) {
-        Some(value) => value,
-        None => return false,
+fn push_field_type(out: &mut Vec<u8>, ty: &FieldType) -> Result<(), DescriptorError> {
+    let tag = match &ty.shape {
+        Shape::Scalar => 0, Shape::Array(_) => 1, Shape::BoundedSequence(_) => 2, Shape::Sequence => 3,
     };
-    if !push_string(out, &ty.name)
-        || !push_u16(out, ty.type_id)
-        || !push_u64(out, capacity as u64)
-        || !push_u64(out, ty.string_capacity as u64)
-        || !push_string(out, &ty.capacity_text)
-        || !push_string(out, &ty.string_capacity_text)
-        || !push_string(out, &ty.nested_type_name)
-        || !append_bytes(out, &[tag])
-    {
-        return false;
-    }
-    out.len() <= MAX_DESCRIPTOR_BYTES
+    push_string(out, &ty.name)?;
+    push_u16(out, ty.type_id)?;
+    push_u64(out, ty.capacity as u64)?;
+    push_u64(out, ty.string_capacity as u64)?;
+    push_string(out, &ty.capacity_text)?;
+    push_string(out, &ty.string_capacity_text)?;
+    push_string(out, &ty.nested_type_name)?;
+    append_bytes(out, &[tag])
 }
 
-fn push_message(out: &mut Vec<u8>, message: &Message) -> bool {
-    if message.fields.len() > crate::ast::MAX_FIELDS
-        || !push_string(out, &message.type_name)
-        || !push_u32(out, message.fields.len() as u32)
-    {
-        return false;
-    }
+fn push_message(out: &mut Vec<u8>, message: &Message) -> Result<(), DescriptorError> {
+    if message.fields.len() > crate::ast::MAX_FIELDS { return Err(DescriptorError::TooLarge); }
+    push_string(out, &message.type_name)?;
+    push_u32(out, message.fields.len() as u32)?;
     for field in message.fields.iter() {
-        if !push_string(out, &field.name)
-            || !push_field_type(out, &field.ty)
-            || !push_string(out, &field.default_value)
-        {
-            return false;
-        }
+        push_string(out, &field.name)?;
+        push_field_type(out, &field.ty)?;
+        push_string(out, &field.default_value)?;
     }
-    out.len() <= MAX_DESCRIPTOR_BYTES
+    Ok(())
 }
 
 /// Encode a parsed root message and its parsed references into a bounded ABI.
-/// An empty result means that the schema is invalid or exceeds the resource cap.
-pub fn encode(root: &Message, references: &[Message]) -> Vec<u8> {
-    // `validate` rechecks this count; stated here it bounds the header below.
-    if references.len() >= MAX_DESCRIPTOR_MESSAGES || !validate(root, references) {
-        return Vec::new();
-    }
+pub fn encode(root: &Message, references: &[Message]) -> Result<Vec<u8>, DescriptorError> {
+    if references.len() >= MAX_DESCRIPTOR_MESSAGES { return Err(DescriptorError::TooLarge); }
+    if !validate(root, references) { return Err(DescriptorError::Invalid); }
     let mut out = Vec::new();
-    if !append_bytes(&mut out, &MAGIC)
-        || !push_u32(&mut out, references.len() as u32 + 1)
-        || !push_message(&mut out, root)
-    {
-        return Vec::new();
-    }
-    for reference in references.iter() {
-        if !push_message(&mut out, reference) {
-            return Vec::new();
-        }
-    }
-    if out.len() > MAX_DESCRIPTOR_BYTES { Vec::new() } else { out }
+    append_bytes(&mut out, &MAGIC)?;
+    push_u32(&mut out, references.len() as u32 + 1)?;
+    push_message(&mut out, root)?;
+    for reference in references.iter() { push_message(&mut out, reference)?; }
+    Ok(out)
 }
 
-fn take<'a>(bytes: &'a [u8], offset: &mut usize, count: usize) -> Option<&'a [u8]> {
-    let end = offset.checked_add(count)?;
-    if end > bytes.len() { return None; }
-    let value = bytes.get(*offset..end)?;
+fn take<'a>(bytes: &'a [u8], offset: &mut usize, count: usize) -> Result<&'a [u8], DescriptorError>
+    ensures taken { (it : _) → result ≡ Ok it → length it.now ≡ count }
+{
+    let start = *offset;
+    let end = start.checked_add(count).ok_or(DescriptorError::Invalid)?;
+    if end > bytes.len() { return Err(DescriptorError::Invalid); }
     *offset = end;
-    Some(value)
+    Ok(&bytes[start..end])
 }
 
-fn read_u16(bytes: &[u8], offset: &mut usize) -> Option<u16> {
-    let chunk = take(bytes, offset, 2)?;
-    Some(u16::from_le_bytes([*chunk.get(0)?, *chunk.get(1)?]))
+fn read_u16(bytes: &[u8], offset: &mut usize) -> Result<u16, DescriptorError> {
+    let value: [u8; 2] = copy_chunk_at(take(bytes, offset, 2)?, 0);
+    Ok(u16::from_le_bytes(value))
 }
 
-fn read_u32(bytes: &[u8], offset: &mut usize) -> Option<u32> {
-    let chunk = take(bytes, offset, 4)?;
-    Some(u32::from_le_bytes([*chunk.get(0)?, *chunk.get(1)?, *chunk.get(2)?, *chunk.get(3)?]))
+fn read_u32(bytes: &[u8], offset: &mut usize) -> Result<u32, DescriptorError> {
+    let value: [u8; 4] = copy_chunk_at(take(bytes, offset, 4)?, 0);
+    Ok(u32::from_le_bytes(value))
 }
 
-fn read_u64(bytes: &[u8], offset: &mut usize) -> Option<u64> {
-    let chunk = take(bytes, offset, 8)?;
-    Some(u64::from_le_bytes([
-        *chunk.get(0)?, *chunk.get(1)?, *chunk.get(2)?, *chunk.get(3)?,
-        *chunk.get(4)?, *chunk.get(5)?, *chunk.get(6)?, *chunk.get(7)?,
-    ]))
+fn read_u64(bytes: &[u8], offset: &mut usize) -> Result<u64, DescriptorError> {
+    let value: [u8; 8] = copy_chunk_at(take(bytes, offset, 8)?, 0);
+    Ok(u64::from_le_bytes(value))
 }
 
-fn read_string(bytes: &[u8], offset: &mut usize) -> Option<String> {
-    let length = usize::try_from(read_u32(bytes, offset)?).ok()?;
-    if length > crate::ast::MAX_TEXT_BYTES { return None; }
+fn read_string(bytes: &[u8], offset: &mut usize) -> Result<String, DescriptorError> {
+    let length = usize::try_from(read_u32(bytes, offset)?).map_err(|_| DescriptorError::Invalid)?;
+    if length > crate::ast::MAX_TEXT_BYTES { return Err(DescriptorError::TooLarge); }
     let value = take(bytes, offset, length)?;
     let mut copy = Vec::new();
-    copy.try_extend_from_copies(value).ok()?;
-    String::from_utf8(copy).ok()
+    copy.try_extend_from_copies(value).map_err(|_| DescriptorError::OutOfMemory)?;
+    String::from_utf8(copy).map_err(|_| DescriptorError::Invalid)
 }
 
-fn read_shape(bytes: &[u8], offset: &mut usize, capacity: usize) -> Option<Shape> {
-    let tag = *take(bytes, offset, 1)?.first()?;
-    Some(match tag {
+fn read_shape(bytes: &[u8], offset: &mut usize, capacity: usize) -> Result<Shape, DescriptorError> {
+    let tag = take(bytes, offset, 1)?[0];
+    Ok(match tag {
         0 if capacity == 0 => Shape::Scalar,
         1 => Shape::Array(capacity),
         2 => Shape::BoundedSequence(capacity),
         3 if capacity == 0 => Shape::Sequence,
-        _ => return None,
+        _ => return Err(DescriptorError::Invalid),
     })
 }
 
-fn read_field_type(bytes: &[u8], offset: &mut usize) -> Option<FieldType> {
+fn read_field_type(bytes: &[u8], offset: &mut usize) -> Result<FieldType, DescriptorError> {
     let name = read_string(bytes, offset)?;
     let type_id = read_u16(bytes, offset)?;
-    let capacity = usize::try_from(read_u64(bytes, offset)?).ok()?;
-    let string_capacity = usize::try_from(read_u64(bytes, offset)?).ok()?;
+    let capacity = usize::try_from(read_u64(bytes, offset)?).map_err(|_| DescriptorError::Invalid)?;
+    let string_capacity = usize::try_from(read_u64(bytes, offset)?).map_err(|_| DescriptorError::Invalid)?;
     let capacity_text = read_string(bytes, offset)?;
     let string_capacity_text = read_string(bytes, offset)?;
     let nested_type_name = read_string(bytes, offset)?;
     let shape = read_shape(bytes, offset, capacity)?;
-    Some(FieldType { name, type_id, nested_type_name, capacity, string_capacity, capacity_text, string_capacity_text, shape })
+    Ok(FieldType { name, type_id, nested_type_name, capacity, string_capacity, capacity_text, string_capacity_text, shape })
 }
 
-fn read_message(bytes: &[u8], offset: &mut usize) -> Option<Message> {
+fn read_message(bytes: &[u8], offset: &mut usize) -> Result<Message, DescriptorError> {
     let type_name = read_string(bytes, offset)?;
-    let field_count = usize::try_from(read_u32(bytes, offset)?).ok()?;
-    if field_count > crate::ast::MAX_FIELDS { return None; }
+    let field_count = usize::try_from(read_u32(bytes, offset)?).map_err(|_| DescriptorError::Invalid)?;
+    if field_count > crate::ast::MAX_FIELDS { return Err(DescriptorError::TooLarge); }
     let mut fields = Vec::new();
     for _ in 0..field_count {
         let name = read_string(bytes, offset)?;
         let ty = read_field_type(bytes, offset)?;
         let default_value = read_string(bytes, offset)?;
-        fields.try_push(Field { name, ty, default_value }).ok()?;
+        fields.try_push(Field { name, ty, default_value }).map_err(|_| DescriptorError::OutOfMemory)?;
     }
-    Some(Message { type_name, fields })
+    Ok(Message { type_name, fields })
 }
 
 /// Decode a descriptor produced by [`encode`], checking local invariants only.
 /// This runs per frame, so it stays O(bytes); call [`validate`] at setup time to
 /// also check the reference graph.
-pub fn decode(bytes: &[u8]) -> Option<(Message, Vec<Message>)> {
-    if bytes.len() > MAX_DESCRIPTOR_BYTES || bytes.len() < MAGIC.len() + 4 { return None; }
-    if bytes.get(..MAGIC.len())? != MAGIC { return None; }
+pub fn decode(bytes: &[u8]) -> Result<(Message, Vec<Message>), DescriptorError> {
+    if bytes.len() > MAX_DESCRIPTOR_BYTES { return Err(DescriptorError::TooLarge); }
+    if bytes.get(..MAGIC.len()).ok_or(DescriptorError::Invalid)? != MAGIC { return Err(DescriptorError::Invalid); }
     let mut offset = MAGIC.len();
-    let count = usize::try_from(read_u32(bytes, &mut offset)?).ok()?;
-    if count == 0 || count > MAX_DESCRIPTOR_MESSAGES { return None; }
+    let count = usize::try_from(read_u32(bytes, &mut offset)?).map_err(|_| DescriptorError::Invalid)?;
+    if count == 0 { return Err(DescriptorError::Invalid); }
+    if count > MAX_DESCRIPTOR_MESSAGES { return Err(DescriptorError::TooLarge); }
     let root = read_message(bytes, &mut offset)?;
     let mut references = Vec::new();
     for _ in 1..count {
-        references.try_push(read_message(bytes, &mut offset)?).ok()?;
+        references.try_push(read_message(bytes, &mut offset)?).map_err(|_| DescriptorError::OutOfMemory)?;
     }
-    if offset != bytes.len() || !local_message_valid(&root) { return None; }
-    for reference in references.iter() { if !local_message_valid(reference) { return None; } }
-    Some((root, references))
+    if offset != bytes.len() || !local_message_valid(&root) { return Err(DescriptorError::Invalid); }
+    for reference in references.iter() { if !local_message_valid(reference) { return Err(DescriptorError::Invalid); } }
+    Ok((root, references))
 }

@@ -34,10 +34,6 @@ Implementation guidance:
      - Hash regressions verifying `hash_msg_text("std_msgs/msg/Empty", "")` stays `RIHS01_20b625256f32d5dbc0d04fee44f43c41e51c70d3502f84b4a08e7a9c26a96312` and that empty `.idl` structs (`struct Empty {};`), empty `.srv` (`---`), and empty `.action` (`---\n---`) preserve their REP-2011 RIHS01 hashes unchanged.
    - Regenerate and publish MIR for both `ros_schema` and `ros_cdr` on Linux (`nix develop --command snek prove --write --affected ros_schema ros_cdr`, `nix develop --command just upload`, and `nix develop --command just ci`).
 
-## Required
-
-- [Separate exhausted memory from invalid schemas in ros_schema and ros_cdr](/quest/m0/ros-schema-typed-errors.md) - edits `rihs01.rt`, `ast.rt`, `Allows.antt`, and regenerates `ros_schema`/`ros_cdr` MIR in flight (PR #37); sequencing avoids double MIR regeneration and merge conflicts
-
 ## Hosts
 
 - linux - required for `snek prove --write --affected ros_schema ros_cdr` and `just upload`

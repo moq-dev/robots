@@ -10,7 +10,7 @@
 | `cdr_to_json_base64`, `json_to_cdr_base64` | A base64 string |
 | `cdr_to_json_metadata` | `{"offset":..,"length":..}` of the bytes in the frame |
 
-Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSchema`, `UnsupportedEncoding`, `InvalidFrame`, `InvalidJson`, `UnknownField`, `DuplicateField`, `MissingField`, `PayloadTooLarge` or `OutOfMemory`. `ros_schema`'s descriptors don't say why they fail, so exhausted memory inside of them is an `InvalidSchema`.
+Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSchema`, `UnsupportedEncoding`, `InvalidFrame`, `InvalidJson`, `UnknownField`, `DuplicateField`, `MissingField`, `PayloadTooLarge` or `OutOfMemory`. Schema parsing and descriptor processing report `PayloadTooLarge` for size limits, `OutOfMemory` for allocation failures, and `InvalidSchema` for malformed schemas.
 
 ## Frames
 
@@ -35,7 +35,8 @@ Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSche
 | Every export returns for all inputs, without a panic or undefined behavior. | **Proven** by the committed MIR of `ros_cdr`, on 32-bit and 64-bit targets. |
 | A float's text fits in 24 bytes, and takes bounded loops and no allocation. | **Proven** by the `ensures` of `float.rt` and the crate's `no_more` default. |
 | The digits of a float are the shortest that read back as it. | **Proven** in Rattle's `core::str::print_float`, which finds them. The layout that `float.rt` gives them is **tested** at every exponent of `f32` and `f64`, for every power of two among subnormals, and in arrays of 307,200 and more random bit patterns, against the formatters and parsers of Rust and JavaScript. |
-| Only the functions that `specs/Allows.antt` names may allocate, and each reports an allocator without room. | **Proven** by the allowances: `no_more` for all others, and nothing unrestricted. **Tested** by failing every single allocation of each export. |
+| Only the functions that `specs/Allows.antt` names may allocate. | **Proven** by the `no_more` default with no unrestricted allowances. |
+| Every export propagates `OutOfMemory` without leaks and distinguishes schema size limits from malformed input. | **Tested** by failing each allocation in Rust and checking the exact error and live bytes, plus oversized and malformed schemas in Rust and WASM. |
 | Generated Rust and WASM agree with the source. | **Tested**: `tests/ros_cdr.mjs` replays the calls of `tests/ros_cdr.rs`, including mutated frames and JSON, and compares outputs and errors. |
 | CDR1 frames of ROS 2 decode to their exact values and encode to the same bytes, but for garbage in padding. | **Tested** with every official Jazzy capture. |
 | XCDR2 frames decode to their exact values. | **Tested** with frames that CycloneDDS and Fast DDS readers received, plain and delimited, with nested structs and with arrays and sequences of structs and strings. |

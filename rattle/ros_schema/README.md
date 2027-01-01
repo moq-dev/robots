@@ -4,16 +4,18 @@ Bounded parsing of ROS 2 `.msg`, `.srv`, `.action`, and `.idl` definitions, cano
 
 The parser refuses oversized input, malformed identifiers and types, duplicate service separators, and field counts above the static cap. Comments and default assignments do not enter the hashable representation.
 
+The descriptor exports return a `Result` in Rust and WASM. `encode_text` returns the same `RSC\x01` bytes on success. `decodes` checks the local field model and `validate_bytes` also checks the graph. Both return unit on success. Their shared `DescriptorError` distinguishes invalid syntax or structure (`Invalid`), exceeded input or descriptor limits (`TooLarge`), and allocator exhaustion (`OutOfMemory`). The binary descriptor limit is 4 MiB, including the root and up to 512 references.
+
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
 | Every pure `ros_schema` function is total and panic-free. | **Proven** by the Rattle MIR; generated Rust and WASM are exercised by the differential tests below. |
-| Allocation and loop effects in this crate are bounded and fail closed. | **Proven** by the Rattle MIR and explicit `try_*` paths; parser and serializer failures return errors or empty bindings. |
-| Reference graph checks use a certifying topological-rank relation and fail closed on allocation failure. | **Proven** by the bounded rank verifier and `Path` induction in `proofs/Lib.antt`; allocation failure returns rejection and is covered by Rust tests. |
+| Graph validation uses no heap and accepts only acyclic graphs. | **Proven** by the `no_more` default in `specs/Allows.antt` for `descriptor::validate` and the graph helpers, and by the rank verifier and `Path` induction in `proofs/Lib.antt`. The ranks occupy 513 stack slots. |
+| Descriptor exports distinguish invalid data, size limits and exhaustion. IDL parsing and hashing reject allocation failures. | **Tested** with invalid and over-budget inputs in Rust and WASM and by failing each allocation in Rust and checking the result and live bytes. |
 | Inputs are bounded before allocation. | **Tested** by `MAX_INPUT_BYTES`, `MAX_FIELDS`, `MAX_REFERENCES`, and fallible parser errors. |
 | Comments and defaults do not affect the canonical message hash. | **Tested** by parser normalization, default-value fixtures, and canonical JSON construction. |
 | RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
-| Nested references are resolved and emitted in canonical type-name order, with cycle rejection. | **Tested** by the Pose reference corpus, long-chain and allocation-failure cycle tests. |
+| Nested references are resolved and emitted in canonical type-name order, with cycle rejection. | **Tested** by the Pose reference corpus, long chains, and cyclic inputs. |
 | Draft 2020-12 object schemas are generated from the AST. | **Tested** by the generated schema binding and bounded field mapping. |
 | Bounds are canonical, positive decimal values and message fields are unique and text-bounded. | **Tested** by zero, leading-zero, duplicate-field, and oversized-text cases in Rust and WASM. |
 | IDL lowering preserves ROS distinctions: `char` (id 13, against 3 in `.msg`), wide strings, empty structs, sequence bounds, and stacked annotations. | **Tested** by comparing IDL hashes with their `.msg` equivalents in Rust and WASM. |

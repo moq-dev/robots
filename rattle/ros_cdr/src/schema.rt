@@ -2,7 +2,8 @@
 
 use crate::error::CdrError;
 use crate::wire::MAX_JSON_BYTES;
-use ros_schema::ast::{FieldType, Message, ParseError, parse_msg};
+use ros_schema::ast::{FieldType, Message, parse_msg};
+use ros_schema::descriptor::{self, DescriptorError};
 
 pub const MAX_REFERENCES: usize = 512;
 
@@ -59,12 +60,16 @@ pub(crate) fn is_empty(message: &Message) -> bool {
     message.fields.len() == 1 && message.fields[0].name.as_str() == PLACEHOLDER
 }
 
-fn parse(type_name: &str, definition: &str) -> Result<Message, CdrError> {
-    match parse_msg(type_name, definition) {
-        Ok(message) => Ok(message),
-        Err(ParseError::OutOfMemory) => Err(CdrError::OutOfMemory),
-        Err(_) => Err(CdrError::InvalidSchema),
+fn schema_error(error: DescriptorError) -> CdrError {
+    match error {
+        DescriptorError::Invalid => CdrError::InvalidSchema,
+        DescriptorError::TooLarge => CdrError::PayloadTooLarge,
+        DescriptorError::OutOfMemory => CdrError::OutOfMemory,
     }
+}
+
+fn parse(type_name: &str, definition: &str) -> Result<Message, CdrError> {
+    parse_msg(type_name, definition).map_err(|error| schema_error(descriptor::parse_error(error)))
 }
 
 /// Parse `name\ndefinition` records between `\n===\n` lines, in any order, and keep them sorted by name.
@@ -102,11 +107,10 @@ pub fn compile_schema_text(type_name: &str, definition: &str, references_text: &
         check_fields(reference, types)?;
     }
     // This refuses a cycle, and a reference with the name of the root.
-    let descriptor = ros_schema::descriptor::encode(&root, &references);
-    if descriptor.is_empty() { Err(CdrError::InvalidSchema) } else { Ok(descriptor) }
+    descriptor::encode(&root, &references).map_err(|error| schema_error(error))
 }
 
 /// Read a descriptor of `compile_schema_text`.
 pub(crate) fn load(descriptor: &[u8]) -> Result<(Message, Vec<Message>), CdrError> {
-    match ros_schema::descriptor::decode(descriptor) { Some(messages) => Ok(messages), None => Err(CdrError::InvalidSchema) }
+    descriptor::decode(descriptor).map_err(|error| schema_error(error))
 }

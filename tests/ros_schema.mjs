@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { load } from "../.tmp/crates/ros_schema/wasm32/index.mjs";
 
 const api = await load();
@@ -99,11 +100,22 @@ api.arena(() => {
 	const unused = "example/msg/Unused\nuint8 a";
 	const root = [encode("example/msg/Root"), encode("std_msgs/Header header\n")];
 	const jsonSchema = (...refs) => text(ros.json_schema_with_references_text(...root, encode(refs.join("\n===\n"))));
-	const descriptor = (...refs) => api.copyBytes(ros.encode_text(...root, encode(refs.join("\n===\n"))));
-	const region = (bytes) => {
-		const value = api.reserve(bytes.byteLength);
-		value.write(bytes);
-		return value;
+	const encodeDescriptor = (name, body, refs) => {
+		const result = ros.encode_text(encode(name), encode(body), encode(refs));
+		const { tag, fields } = api.types.Result_Vec_u8_ros_schema_descriptor_DescriptorError.split(result);
+		return tag === "Ok" ? Buffer.from(api.copyBytes(fields._0)) : ros.DescriptorError.split(fields._0).tag;
+	};
+	const descriptor = (...refs) =>
+		encodeDescriptor("sensor_msgs/msg/Range", "std_msgs/Header header\nfloat32 range\n", refs.join("\n===\n"));
+	const check = (operation, bytes) => {
+		const region = api.reserve(bytes.byteLength);
+		region.write(bytes);
+		const { tag, fields } = api.types.Result_unit_ros_schema_descriptor_DescriptorError.split(operation(region));
+		return tag === "Ok" ? tag : ros.DescriptorError.split(fields._0).tag;
+	};
+	const checkBoth = (bytes, expected) => {
+		assert.equal(check(ros.decodes, bytes), expected);
+		assert.equal(check(ros.validate_bytes, bytes), expected);
 	};
 	for (const refs of [
 		[header, time],
@@ -111,33 +123,47 @@ api.arena(() => {
 		[header, time, unused],
 	]) {
 		assert.ok(JSON.parse(jsonSchema(...refs)).$defs["std_msgs/msg/Header"]);
-		const bytes = descriptor(...refs);
-		assert.ok(ros.decodes(region(bytes)));
-		assert.ok(ros.validate_bytes(region(bytes)));
+		checkBoth(descriptor(...refs), "Ok");
 	}
 	for (const refs of [[header], [header, time, time], [header, cyclicTime]]) {
 		assert.equal(jsonSchema(...refs), "");
-		assert.equal(descriptor(...refs).byteLength, 0);
+		assert.equal(descriptor(...refs), "Invalid");
 	}
-	// Tampering: a retargeted reference is a graph fault that only setup-time
-	// validation sees, while a wrong type id is a local fault.
-	const chain = api.copyBytes(
-		ros.encode_text(
-			encode("example/msg/A"),
-			encode("B b\n"),
-			encode("example/msg/B\nC c\n===\nexample/msg/C\nuint8 a"),
-		),
-	);
-	assert.ok(ros.validate_bytes(region(chain)));
-	const cyclic = Buffer.from(chain);
+	const encoded = descriptor(header, time);
+	assert.deepEqual(encoded, readFileSync(new URL("../.tmp/crates/ros_schema/range.rsc", import.meta.url)));
+	// A retargeted reference is a graph fault that only setup-time validation sees.
+	const cyclic = encodeDescriptor("example/msg/A", "B b\n", "example/msg/B\nC c\n===\nexample/msg/C\nuint8 a");
+	checkBoth(cyclic, "Ok");
 	cyclic.write("example/msg/B", cyclic.indexOf("example/msg/C"));
-	assert.equal(ros.decodes(region(cyclic)), true);
-	assert.equal(ros.validate_bytes(region(cyclic)), false);
-	const encoded = Buffer.from(descriptor(header, time));
+	assert.equal(check(ros.decodes, cyclic), "Ok");
+	assert.equal(check(ros.validate_bytes, cyclic), "Invalid");
 	const wrongId = Buffer.from(encoded);
 	wrongId[wrongId.indexOf("nested_type") + "nested_type".length] = 3;
-	assert.equal(ros.decodes(region(wrongId)), false);
-	assert.equal(ros.decodes(region(encoded.subarray(0, -1))), false);
+	checkBoth(wrongId, "Invalid");
+	checkBoth(encoded.subarray(0, -1), "Invalid");
+	for (const [offset, value, expected] of [
+		[0, 0, "Invalid"],
+		[4, 0, "Invalid"],
+		[4, 514, "TooLarge"],
+		[8, 4097, "TooLarge"],
+		[12 + encoded.readUInt32LE(8), 513, "TooLarge"],
+	]) {
+		const changed = Buffer.from(encoded);
+		changed.writeUInt32LE(value, offset);
+		checkBoth(changed, expected);
+	}
+	checkBoth(new Uint8Array(4 * 1024 * 1024 + 1), "TooLarge");
+	assert.equal(encodeDescriptor(name, "bool", ""), "Invalid");
+	assert.equal(encodeDescriptor(`p/${"x".repeat(4091)}`, "", ""), "TooLarge");
+	const fields = Array.from({ length: 513 }, (_, i) => `bool f${i}\n`).join("");
+	for (const body of [fields, " ".repeat(1024 * 1024 + 1), `bool ${"a".repeat(4097)}`]) {
+		assert.equal(encodeDescriptor(name, body, ""), "TooLarge");
+	}
+	const references = Array.from({ length: 513 }, (_, i) => `example/msg/B${i}\nbool b`).join("\n===\n");
+	assert.equal(encodeDescriptor(name, "", references), "TooLarge");
+	const pkg = "p".repeat(4090);
+	const body = Array.from({ length: 512 }, (_, i) => `C f${i}\n`).join("");
+	assert.equal(encodeDescriptor(`${pkg}/A`, body, `${pkg}/B\n${body}\n===\n${pkg}/C\nbool a`), "TooLarge");
 
 	const bounded = JSON.parse(
 		text(ros.json_schema_text(encode(name), encode("wchar value\nstring<=8 text\nwstring<=4 wide\n"))),

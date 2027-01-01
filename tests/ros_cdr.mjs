@@ -66,6 +66,23 @@ for (const name of [
 	assert(seen.has(name), `the Rust tests have no case of ${name}`);
 }
 
+// Inputs beyond the Rust replay file's size limit.
+const oversized = new Uint8Array(4 * 1024 * 1024 + 1);
+assert.equal(call("json_to_cdr", oversized, "{}"), "PayloadTooLarge");
+assert.equal(call("cdr_to_json", oversized, Uint8Array.of(0, 1, 0, 0)), "PayloadTooLarge");
+const long = " ".repeat(1024 * 1024 + 1);
+assert.equal(call("compile_schema_text", "example/msg/Root", long, ""), "PayloadTooLarge");
+assert.equal(
+	call("compile_schema_text", "example/msg/Root", "Child c", `example/msg/Child\n${long}`),
+	"PayloadTooLarge",
+);
+const pkg = "p".repeat(4090);
+const body = Array.from({ length: 512 }, (_, i) => `C f${i}\n`).join("");
+assert.equal(
+	call("compile_schema_text", `${pkg}/A`, body, `${pkg}/B\n${body}\n===\n${pkg}/C\nbool a`),
+	"PayloadTooLarge",
+);
+
 // JavaScript's own parser agrees with the JSON of large arrays of random floats.
 let seed = 1;
 const random = () => {

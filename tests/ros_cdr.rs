@@ -907,6 +907,42 @@ fn schemas_are_checked_once() {
     }
 }
 
+#[test]
+fn schema_size_limits_are_payload_errors() {
+    let name = "example/msg/Root";
+    let fields: String = (0..513).map(|i| format!("bool f{i}\n")).collect();
+    for definition in [
+        " ".repeat(1024 * 1024 + 1),
+        fields,
+        format!("bool {}", "x".repeat(4097)),
+    ] {
+        assert_eq!(
+            Schema::new(name, &definition, "").unwrap_err(),
+            PayloadTooLarge
+        );
+        let reference = format!("example/msg/Child\n{definition}");
+        assert_eq!(
+            Schema::new(name, "Child c", &reference).unwrap_err(),
+            PayloadTooLarge
+        );
+    }
+    let implicit = format!("p/{}", "x".repeat(4091));
+    assert_eq!(Schema::new(&implicit, "", "").unwrap_err(), PayloadTooLarge);
+
+    // Each relative name expands to 4096 bytes. Two messages of 512
+    // fields fill the descriptor cap before any field metadata.
+    let package = "p".repeat(4090);
+    let body: String = (0..512).map(|i| format!("C f{i}\n")).collect();
+    let refs = format!("{package}/B\n{body}\n===\n{package}/C\nbool a");
+    assert_eq!(
+        Schema::new(&format!("{package}/A"), &body, &refs).unwrap_err(),
+        PayloadTooLarge
+    );
+    let oversized = Schema(vec![0; 4 * 1024 * 1024 + 1]);
+    assert_eq!(oversized.encode("{}"), Err(PayloadTooLarge));
+    assert_eq!(oversized.decode(&[0, 1, 0, 0]), Err(PayloadTooLarge));
+}
+
 /// The digits and the exponent of the shortest decimal that std's independent formatter finds.
 fn shortest(scientific: String) -> (String, i32) {
     let (digits, exponent) = scientific.split_once('e').unwrap();
@@ -1292,20 +1328,15 @@ fn sweep<T: PartialEq + std::fmt::Debug>(name: &str, call: impl Fn() -> Result<T
     let expected = call();
     let attempts = ATTEMPTS.get();
     assert!(expected.is_ok() && attempts > 0, "{name}");
-    let mut typed = 0;
+    let live = LIVE.get();
     for fail_at in 0..attempts {
         ATTEMPTS.set(0);
         FAIL_AT.set(fail_at);
         let result = call();
         FAIL_AT.set(usize::MAX);
-        // ros_schema's descriptors don't tell exhausted memory from a malformed schema.
-        assert!(
-            matches!(result, Err(OutOfMemory | InvalidSchema)),
-            "{name} {fail_at}: {result:?}"
-        );
-        typed += (result == Err(OutOfMemory)) as usize;
+        assert_eq!(result, Err(OutOfMemory), "{name} allocation {fail_at}");
+        assert_eq!(LIVE.get(), live, "{name} leaked at allocation {fail_at}");
     }
-    assert!(typed > 0, "{name}");
 }
 
 #[test]
