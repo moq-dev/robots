@@ -95,6 +95,9 @@
 				},
 				"qos_profile": {
 					"$ref": "#/$defs/name"
+				},
+				"publishable": {
+					"type": "boolean"
 				}
 			}
 		},

@@ -28,18 +28,32 @@ const MAX_TOPIC_BYTES: usize = 4096;
 const MAX_TYPE_BYTES: usize = 4096;
 const MAX_RAW_CDR_BYTES: usize = 64 * 1024 * 1024;
 
+/// Carries whole CDR frames, encapsulation header included, between DDS and
+/// MoQ. RustDDS handles the four header bytes apart from the body, so they are
+/// restored on read and split off on write: without them a remote decoder
+/// cannot tell the encoding, and a written frame would carry two headers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RawCdrAdapter;
+
+const ENCAPSULATION_BYTES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RawCdrDecoder;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RawCdrError;
+pub enum RawCdrError {
+    TooLarge,
+    /// RustDDS labels every sample a writer sends as little-endian XCDR1, so a
+    /// frame in any other encoding would be misread by its subscribers.
+    UnsupportedEncoding,
+}
 
 impl fmt::Display for RawCdrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("raw CDR payload exceeds the configured bound")
+        f.write_str(match self {
+            Self::TooLarge => "raw CDR payload exceeds the configured bound",
+            Self::UnsupportedEncoding => "CDR frame is not little-endian XCDR1",
+        })
     }
 }
 
@@ -80,12 +94,16 @@ impl<'de> Decode<'de, Vec<u8>> for RawCdrDecoder {
     fn decode_bytes(
         self,
         input_bytes: &'de [u8],
-        _encoding: RepresentationIdentifier,
+        encoding: RepresentationIdentifier,
     ) -> Result<Vec<u8>, Self::Error> {
-        if input_bytes.len() > MAX_RAW_CDR_BYTES {
-            return Err(RawCdrError);
+        if input_bytes.len() > MAX_RAW_CDR_BYTES - ENCAPSULATION_BYTES {
+            return Err(RawCdrError::TooLarge);
         }
-        Ok(input_bytes.to_vec())
+        let mut frame = Vec::with_capacity(ENCAPSULATION_BYTES + input_bytes.len());
+        frame.extend_from_slice(&encoding.to_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(input_bytes);
+        Ok(frame)
     }
 }
 
@@ -98,9 +116,14 @@ impl SerializerAdapter<Vec<u8>> for RawCdrAdapter {
 
     fn to_bytes(value: &Vec<u8>) -> Result<Bytes, Self::Error> {
         if value.len() > MAX_RAW_CDR_BYTES {
-            return Err(RawCdrError);
+            return Err(RawCdrError::TooLarge);
         }
-        Ok(Bytes::copy_from_slice(value))
+        match value.split_at_checked(ENCAPSULATION_BYTES) {
+            Some((header, body)) if header[..2] == Self::output_encoding().to_bytes() => {
+                Ok(Bytes::copy_from_slice(body))
+            }
+            _ => Err(RawCdrError::UnsupportedEncoding),
+        }
     }
 }
 
@@ -255,6 +278,42 @@ pub fn ros_type_name(dds_name: &str) -> Option<String> {
         return None;
     }
     Some(format!("{package}/msg/{type_name}"))
+}
+
+/// Convert generated ROS 2 service/action endpoint type spellings to their
+/// canonical interface names.  Request/response wrapper suffixes are removed
+/// so discovery can join the two DDS endpoints without an identity allowlist.
+pub fn ros_service_type_name(dds_name: &str) -> Option<String> {
+    let (package, type_name) = dds_name.split_once("::srv::dds_::")?;
+    let type_name = type_name.strip_suffix('_')?;
+    let type_name = type_name
+        .strip_suffix("_Request")
+        .or_else(|| type_name.strip_suffix("_Response"))
+        .unwrap_or(type_name);
+    if package.is_empty() || type_name.is_empty() || type_name.contains('/') {
+        return None;
+    }
+    Some(format!("{package}/srv/{type_name}"))
+}
+
+pub fn ros_action_type_name(dds_name: &str) -> Option<String> {
+    let (package, type_name) = dds_name.split_once("::action::dds_::")?;
+    let type_name = type_name.strip_suffix('_')?;
+    let type_name = type_name
+        .strip_suffix("_SendGoal_Request")
+        .or_else(|| type_name.strip_suffix("_SendGoal_Response"))
+        .or_else(|| type_name.strip_suffix("_GetResult_Request"))
+        .or_else(|| type_name.strip_suffix("_GetResult_Response"))
+        .or_else(|| type_name.strip_suffix("_CancelGoal_Request"))
+        .or_else(|| type_name.strip_suffix("_FeedbackMessage"))
+        .or_else(|| type_name.strip_suffix("_Goal"))
+        .or_else(|| type_name.strip_suffix("_Result"))
+        .or_else(|| type_name.strip_suffix("_Feedback"))
+        .unwrap_or(type_name);
+    if package.is_empty() || type_name.is_empty() || type_name.contains('/') {
+        return None;
+    }
+    Some(format!("{package}/action/{type_name}"))
 }
 
 /// Convert a canonical ROS message type to the generated DDS type spelling.
@@ -578,6 +637,23 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn raw_cdr_adapter_keeps_exactly_one_encapsulation_header() {
+        let frame = vec![0, 1, 0, 0, 42, 0, 0, 0];
+        // RustDDS adds the header itself, so the writer hands over the body.
+        let body = RawCdrAdapter::to_bytes(&frame).unwrap();
+        assert_eq!(body[..], frame[4..]);
+        let read = |encoding| RawCdrDecoder.decode_bytes(&body, encoding).unwrap();
+        assert_eq!(read(RepresentationIdentifier::CDR_LE), frame);
+        // A big-endian publisher stays distinguishable, but cannot be relabeled.
+        let big_endian = read(RepresentationIdentifier::CDR_BE);
+        assert_eq!(big_endian[..4], [0, 0, 0, 0]);
+        for bad in [big_endian, vec![0, 1], Vec::new()] {
+            let error = RawCdrAdapter::to_bytes(&bad).unwrap_err();
+            assert_eq!(error, RawCdrError::UnsupportedEncoding);
+        }
     }
 
     #[test]

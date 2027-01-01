@@ -19,5 +19,4 @@ Non-goals: replacing `zenohd` for intra-robot LAN Zenoh routing, or adding C/C++
 
 ## Related
 
-- [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - reuses the same Service/Action framing over `rmw_zenoh` liveliness/queryables
 - [Head-to-head bufferbloat and fan-out benchmark vs LiveKit and Zenoh](/quest/m3/livekit-benchmark.md) - compares WAN video/telemetry performance against standalone Zenoh

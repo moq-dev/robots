@@ -1,6 +1,6 @@
 //! Bounded schema discovery at the `$AMENT_PREFIX_PATH` boundary.
 
-use crate::catalog::{CatalogDefinition, CatalogType};
+use crate::catalog::{CatalogAction, CatalogDefinition, CatalogService, CatalogType};
 use crate::ros_schema;
 use std::collections::BTreeMap;
 use std::env;
@@ -100,21 +100,27 @@ impl SchemaCatalog {
         for prefix in prefixes {
             collect_files(prefix.as_ref(), 0, &mut count, &mut files)?;
         }
+        Self::from_definitions(files)
+    }
+
+    /// Hash every definition against the complete set, so a type may reference
+    /// a package that came from a different root.
+    fn from_definitions(files: BTreeMap<String, (PathBuf, String)>) -> Result<Self, SchemaError> {
         let mut catalog = Self::new();
         let definitions = files.clone();
         for (type_name, (source, definition)) in files {
             let references = references_for(&type_name, &definition, &definitions);
             let hash = hash_definition(&type_name, &source, &definition, &references);
-            if !valid_type_hash(&hash) {
-                let valid_service_or_action =
-                    match source.extension().and_then(|value| value.to_str()) {
-                        Some("srv") => ros_schema::parse_srv_text(&type_name, &definition),
-                        Some("action") => ros_schema::parse_action_text(&type_name, &definition),
-                        _ => false,
-                    };
-                if valid_service_or_action {
-                    continue;
-                }
+            let interface_without_whole_hash =
+                matches!(
+                    source.extension().and_then(|value| value.to_str()),
+                    Some("srv" | "action")
+                ) && match source.extension().and_then(|value| value.to_str()) {
+                    Some("srv") => ros_schema::parse_srv_text(&type_name, &definition),
+                    Some("action") => ros_schema::parse_action_text(&type_name, &definition),
+                    _ => false,
+                };
+            if !valid_type_hash(&hash) && !interface_without_whole_hash {
                 return Err(SchemaError::InvalidDefinition { path: source });
             }
             catalog.entries.insert(
@@ -130,11 +136,32 @@ impl SchemaCatalog {
         Ok(catalog)
     }
 
-    pub fn scan_prefix(&mut self, prefix: &Path) -> Result<(), SchemaError> {
-        let scanned = Self::from_prefixes([prefix])?;
-        for (name, entry) in scanned.entries {
-            self.entries.entry(name).or_insert(entry);
+    /// Layer explicit schema roots over the current entries, later roots
+    /// winning. Hashes are computed once, over the merged set: roots may depend
+    /// on each other in any order, and overriding a nested type re-hashes its
+    /// parents. The catalog is unchanged on error.
+    pub fn scan_prefixes<I, P>(&mut self, prefixes: I) -> Result<(), SchemaError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut count = 0usize;
+        for prefix in prefixes {
+            let mut files = BTreeMap::new();
+            collect_files(prefix.as_ref(), 0, &mut count, &mut files)?;
+            definitions.extend(files);
         }
+        *self = Self::from_definitions(definitions)?;
         Ok(())
     }
 
@@ -191,6 +218,196 @@ impl SchemaCatalog {
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Return service definitions and the RIHS01 hashes of their request and
+    /// response messages.  Service discovery uses these values to advertise
+    /// the wire contract without a YAML allowlist.
+    pub fn services(&self) -> Vec<CatalogService> {
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        self.entries
+            .values()
+            .filter(|entry| entry.type_name.contains("/srv/"))
+            .filter_map(|entry| {
+                let sections = split_interface_sections(&entry.definition, 2);
+                let [request, response] = sections.as_slice() else {
+                    return None;
+                };
+                let base = entry.type_name.as_str();
+                let service_name = base.replace("/srv/", "/");
+                let package = base.split('/').next()?;
+                let name = base.rsplit('/').next()?;
+                let request_name = format!("{package}/srv/{name}_Request");
+                let response_name = format!("{package}/srv/{name}_Response");
+                let request_refs = references_for(&request_name, request, &definitions);
+                let response_refs = references_for(&response_name, response, &definitions);
+                let request_hash = ros_schema::hash_msg_with_references_text(
+                    &request_name,
+                    request,
+                    &request_refs,
+                );
+                let response_hash = ros_schema::hash_msg_with_references_text(
+                    &response_name,
+                    response,
+                    &response_refs,
+                );
+                if request_hash.is_empty() || response_hash.is_empty() {
+                    return None;
+                }
+                Some(CatalogService {
+                    name: service_name,
+                    request_type: request_name,
+                    response_type: response_name,
+                    request_hash,
+                    response_hash,
+                })
+            })
+            .collect()
+    }
+
+    /// Return action goal, result, and feedback message contracts.
+    pub fn actions(&self) -> Vec<CatalogAction> {
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        self.entries
+            .values()
+            .filter(|entry| entry.type_name.contains("/action/"))
+            .filter_map(|entry| {
+                let sections = split_interface_sections(&entry.definition, 3);
+                let [goal, result, feedback] = sections.as_slice() else {
+                    return None;
+                };
+                let base = entry
+                    .type_name
+                    .strip_suffix("_Goal")
+                    .or_else(|| entry.type_name.strip_suffix("_Result"))
+                    .or_else(|| entry.type_name.strip_suffix("_Feedback"))
+                    .unwrap_or(&entry.type_name);
+                let base = base.strip_suffix("_Action").unwrap_or(base);
+                let package = base.split('/').next()?;
+                let name = base.rsplit('/').next()?;
+                let action_name = base.replace("/action/", "/");
+                let goal_name = format!("{package}/action/{name}_Goal");
+                let result_name = format!("{package}/action/{name}_Result");
+                let feedback_name = format!("{package}/action/{name}_Feedback");
+                let goal_refs = references_for(&goal_name, goal, &definitions);
+                let result_refs = references_for(&result_name, result, &definitions);
+                let feedback_refs = references_for(&feedback_name, feedback, &definitions);
+                let goal_hash =
+                    ros_schema::hash_msg_with_references_text(&goal_name, goal, &goal_refs);
+                let result_hash =
+                    ros_schema::hash_msg_with_references_text(&result_name, result, &result_refs);
+                let feedback_hash = ros_schema::hash_msg_with_references_text(
+                    &feedback_name,
+                    feedback,
+                    &feedback_refs,
+                );
+                if goal_hash.is_empty() || result_hash.is_empty() || feedback_hash.is_empty() {
+                    return None;
+                }
+                Some(CatalogAction {
+                    name: action_name,
+                    goal_type: goal_name,
+                    result_type: result_name,
+                    feedback_type: feedback_name,
+                    goal_hash,
+                    result_hash,
+                    feedback_hash,
+                })
+            })
+            .collect()
+    }
+
+    /// Materialize request/response and action wrapper message definitions for
+    /// catalog clients that do not have a ROS installation available.
+    pub fn catalog_rpc_types_for(&self, roots: &[String]) -> Result<Vec<CatalogType>, SchemaError> {
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (entry.source.clone(), entry.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut result = Vec::new();
+        for entry in self.entries.values() {
+            if !roots.iter().any(|root| {
+                root.strip_suffix("_Request")
+                    .or_else(|| root.strip_suffix("_Response"))
+                    .or_else(|| root.strip_suffix("_Goal"))
+                    .or_else(|| root.strip_suffix("_Result"))
+                    .or_else(|| root.strip_suffix("_Feedback"))
+                    == Some(entry.type_name.as_str())
+            }) {
+                continue;
+            }
+            let (suffixes, sections): (&[&str], Vec<String>) = if entry.type_name.contains("/srv/")
+            {
+                (
+                    &["_Request", "_Response"],
+                    split_interface_sections(&entry.definition, 2),
+                )
+            } else if entry.type_name.contains("/action/") {
+                (
+                    &["_Goal", "_Result", "_Feedback"],
+                    split_interface_sections(&entry.definition, 3),
+                )
+            } else {
+                continue;
+            };
+            let Some(name) = entry.type_name.rsplit('/').next() else {
+                continue;
+            };
+            for (suffix, section) in suffixes.iter().zip(sections) {
+                let type_name = format!(
+                    "{}/{}{}",
+                    entry
+                        .type_name
+                        .rsplit_once('/')
+                        .map(|(head, _)| head)
+                        .unwrap_or_default(),
+                    name,
+                    suffix
+                );
+                let refs = references_for(&type_name, &section, &definitions);
+                let text =
+                    ros_schema::canonical_json_with_references_text(&type_name, &section, &refs);
+                if text.is_empty() {
+                    continue;
+                }
+                let definition =
+                    serde_json::from_str(&text).map_err(|_| SchemaError::InvalidDefinition {
+                        path: entry.source.clone(),
+                    })?;
+                let type_hash =
+                    ros_schema::hash_msg_with_references_text(&type_name, &section, &refs);
+                result.push(CatalogType {
+                    type_name,
+                    type_hash,
+                    definition,
+                });
+            }
+        }
+        Ok(result)
     }
 
     /// Materialize the proven RIHS01 TypeDescription documents needed by the
@@ -260,6 +477,25 @@ impl SchemaCatalog {
             });
         }
         Ok(types)
+    }
+}
+
+fn split_interface_sections(definition: &str, expected: usize) -> Vec<String> {
+    let mut sections = Vec::with_capacity(expected);
+    let mut current = String::new();
+    for line in definition.lines() {
+        if line.trim() == "---" {
+            sections.push(std::mem::take(&mut current));
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    sections.push(current);
+    if sections.len() == expected {
+        sections
+    } else {
+        Vec::new()
     }
 }
 
@@ -336,7 +572,10 @@ fn collect_files(
             }
             std::collections::btree_map::Entry::Occupied(mut slot)
                 if slot.get().0.extension().and_then(|value| value.to_str()) == Some("idl")
-                    && entry_path.extension().and_then(|value| value.to_str()) == Some("msg") =>
+                    && matches!(
+                        entry_path.extension().and_then(|value| value.to_str()),
+                        Some("msg" | "srv" | "action")
+                    ) =>
             {
                 slot.insert((entry_path, definition));
             }
@@ -346,7 +585,12 @@ fn collect_files(
     Ok(())
 }
 
-fn references_for(
+/// Return only the transitive message definitions needed by a message root.
+///
+/// Schema discovery also sees service, action, and IDL files. Those are useful
+/// to the bridge catalog, but they must never become references for a `.msg`
+/// compiler simply because they happen to share a package name.
+pub fn references_for(
     root: &str,
     definition: &str,
     all: &BTreeMap<String, (PathBuf, String)>,
@@ -394,6 +638,9 @@ fn references_for(
                 format!("{package}/msg/{token}")
             };
             if candidate == root || wanted.contains(&candidate) {
+                continue;
+            }
+            if !candidate.contains("/msg/") {
                 continue;
             }
             if let Some((_, nested)) = all.get(&candidate) {
@@ -522,5 +769,95 @@ mod tests {
             "std_srvs/srv/SetBool",
             "bool data # e.g. for hardware enabling / disabling\n---\nbool success\nstring message\n",
         ));
+    }
+
+    #[test]
+    fn references_for_excludes_service_and_action_entries() {
+        let mut definitions = BTreeMap::new();
+        definitions.insert(
+            "example/msg/Root".into(),
+            (PathBuf::new(), "example/Child child".into()),
+        );
+        definitions.insert(
+            "example/msg/Child".into(),
+            (PathBuf::new(), "string value".into()),
+        );
+        definitions.insert(
+            "example/srv/Child".into(),
+            (PathBuf::new(), "string value\n---\nstring result".into()),
+        );
+        let refs = references_for("example/msg/Root", "example/Child child", &definitions);
+        assert!(refs.contains("example/msg/Child"));
+        assert!(!refs.contains("example/srv/Child"));
+    }
+
+    #[test]
+    fn schema_roots_resolve_each_other_in_any_order() {
+        let base = env::temp_dir().join(format!("moq-ros-schema-roots-{}", std::process::id()));
+        let status = base.join("a/my_msgs/msg");
+        let header = base.join("b/std_msgs/msg");
+        let overlay = base.join("c/std_msgs/msg");
+        for (dir, file, text) in [
+            (&status, "Status.msg", "std_msgs/Header header\n"),
+            (&header, "Header.msg", "string frame_id\n"),
+            (&overlay, "Header.msg", "string frame_id\nuint32 seq\n"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let scan = |roots: &[&str]| {
+            let mut catalog = SchemaCatalog::new();
+            let result = catalog.scan_prefixes(roots.iter().map(|root| base.join(root)));
+            (catalog, result)
+        };
+        let hash = |catalog: &SchemaCatalog| {
+            let entry = catalog.get("my_msgs/msg/Status").unwrap();
+            entry.type_hash.clone()
+        };
+
+        let (forward, result) = scan(&["a", "b"]);
+        result.unwrap();
+        let (backward, result) = scan(&["b", "a"]);
+        result.unwrap();
+        assert_eq!(hash(&forward), hash(&backward));
+
+        // Overriding only the nested type must re-hash its parent.
+        let mut overlaid = forward.clone();
+        overlaid.scan_prefixes([base.join("c")]).unwrap();
+        assert_ne!(hash(&forward), hash(&overlaid));
+
+        // A dependency missing from every root still fails, changing nothing.
+        let (missing, result) = scan(&["a"]);
+        assert!(matches!(result, Err(SchemaError::InvalidDefinition { .. })));
+        assert!(missing.is_empty());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn keeps_srv_and_action_interfaces_when_whole_hash_is_unavailable() {
+        let root = std::env::temp_dir().join(format!("moq-ros-schema-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("demo/srv")).unwrap();
+        fs::create_dir_all(root.join("demo/action")).unwrap();
+        fs::write(root.join("demo/srv/Reset.srv"), "---\n").unwrap();
+        fs::write(
+            root.join("demo/action/Spin.action"),
+            "float32 turns\n---\n---\n",
+        )
+        .unwrap();
+        let catalog = SchemaCatalog::from_prefixes([&root]).unwrap();
+        assert!(
+            catalog
+                .services()
+                .iter()
+                .any(|service| service.name == "demo/Reset")
+        );
+        assert!(
+            catalog
+                .actions()
+                .iter()
+                .any(|action| action.name == "demo/Spin")
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

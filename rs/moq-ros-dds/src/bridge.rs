@@ -217,12 +217,7 @@ impl LiveCommandBridge {
         if let Some(value) = self.operator_ids.get(operator) {
             return *value;
         }
-        let mut hash = 1469598103934665603u64;
-        for byte in operator.bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(1099511628211);
-        }
-        let value = hash.max(1);
+        let value = operator_key(operator);
         self.operator_ids.insert(operator.to_owned(), value);
         value
     }
@@ -640,12 +635,7 @@ impl CommandBridge {
         if let Some(value) = self.operator_ids.get(operator) {
             return *value;
         }
-        let mut hash = 1469598103934665603u64;
-        for byte in operator.bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(1099511628211);
-        }
-        let value = hash.max(1);
+        let value = operator_key(operator);
         self.operator_ids.insert(operator.to_owned(), value);
         value
     }
@@ -828,6 +818,16 @@ impl CommandBridge {
             None => Ok(results),
         }
     }
+}
+
+/// Numeric operator identity shared by command leases and verified socket callbacks.
+pub fn operator_key(operator: &str) -> u64 {
+    let mut hash = 1469598103934665603u64;
+    for byte in operator.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash.max(1)
 }
 
 #[cfg(test)]

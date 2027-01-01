@@ -45,5 +45,4 @@ Implementation guidance:
 ## Related
 
 - [Harden ros_schema parser, IDL subset, JSON Schema, and descriptor decode](/quest/m0/ros-schema-parser-hardening.md) - strengthens the upstream `ros_schema` descriptor and AST invariants consumed by `ros_cdr`
-- [Zero-ROS remote CLI (topic list, echo, pub, hz)](/quest/m1/remote-cli.md) - consumes `moq-ros-rattle::CompiledSchema` for live `topic echo` and `topic pub`
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - consumes the pruned `ros_cdr` WASM exports in browsers and Node/Bun

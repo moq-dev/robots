@@ -2,12 +2,16 @@
 
 use base64::Engine;
 use bytes::Bytes;
+
 use moq_ros_dds::{
     BridgeConfig, CatalogDocument, CatalogTopic, CatalogType, CmdVelFrame, CommandKind,
     CommandMessage, DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, PublishTarget, RawCdrAdapter,
-    SchemaCatalog, dds_topic_name, dds_type_name, ros_topic_name, ros_type_name,
+    SchemaCatalog, dds_topic_name, dds_type_name, ros_action_type_name, ros_service_type_name,
+    ros_topic_name, ros_type_name,
 };
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
+use moq_ros_dds::{action_endpoint, service_endpoint};
+
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
@@ -18,8 +22,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
+
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
+
+mod cli;
+pub mod rpc;
+use rpc::{cli::*, dispatch::Dispatch, proxy::Proxies};
 
 pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
 
@@ -28,17 +37,42 @@ Usage: moq-ros [command]
 Usage:
   moq-ros up <url> [--token <jwt>] [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros join <url> [--prefix <path>] [--config <moq-ros.toml>] [--msg-path <dir>]...
+  moq-ros topic list [<url>] [--types] [--qos] [--json]
+  moq-ros topic info [<url>] <topic> [--json]
+  moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt>]
+  moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
+  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] --command-path <path> [--msg-path <dir>]... [--token <jwt>]
+  moq-ros graph [<url>] [--json] [--token <jwt>]
+  moq-ros service list <url>
+  moq-ros service call <url> <srv> [json] [--lease-epoch <u64>]
+  moq-ros action list <url>
+  moq-ros action send_goal <url> <act> <json> [--lease-epoch <u64>]
   moq-ros [--help | --version]
 
 Commands:
   up          Publish the local ROS 2 graph to a MoQ relay on demand
   join        Lazily mount a remote ROS 2 graph into the local DDS domain
+  topic list  List topics from a remote ROS graph
+  topic info  Show topic type, QoS, track metadata, and JSON Schema
+  topic echo  Decode remote ROS samples as JSON or raw CDR
+  topic hz    Measure remote sample rate, frame size, and jitter
+  topic pub   Publish a remote ROS sample, holding the robot's lease with --lease
+  graph       Discover ROS broadcasts under a fleet prefix
+  service     List or call remote ROS 2 Services without a ROS installation
+  action      List or send a goal to remote ROS 2 Actions without a ROS installation
 
 Options:
   --token     Bearer JWT used for the relay session. It is never logged.
   --prefix    Local ROS namespace for a joined graph (default: /)
   --config    Optional topic/QoS overrides. No config file is required.
-  --msg-path  Additional ROS schema directory. May be repeated.";
+  --msg-path  Additional ROS schema directory. May be repeated.
+  --lease     Claim motion control while publishing, then release it. Required for
+              /cmd_vel, and may preempt a lower-ranked operator.
+
+Environment:
+  MOQ_URL          Relay URL for topic and graph commands when <url> is omitted.
+  MOQ_TOKEN        Relay JWT for topic and graph commands when --token is omitted.
+  MOQ_OPERATOR_ID  Callback identity covered by the relay grant (default random).";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelayUrl(String);
@@ -46,8 +80,10 @@ pub struct RelayUrl(String);
 impl RelayUrl {
     pub fn parse(value: &str) -> Result<Self, CliError> {
         let (scheme, rest) = value.split_once("://").ok_or(CliError::InvalidUrl)?;
-        if !matches!(scheme, "http" | "https" | "quic" | "moq" | "tcp" | "tls")
-            || rest.is_empty()
+        if !matches!(
+            scheme,
+            "http" | "https" | "quic" | "moq" | "moqt" | "tcp" | "tls"
+        ) || rest.is_empty()
             || rest.bytes().any(|byte| byte.is_ascii_whitespace())
         {
             return Err(CliError::InvalidUrl);
@@ -100,6 +136,10 @@ pub struct BridgeConfigFile {
     pub durability: Option<String>,
     #[serde(default, alias = "topics")]
     pub topic_overrides: BTreeMap<String, TopicOverride>,
+    /// Explicit allowlist for acknowledged fenced `.ros/pub` writes.
+    /// An empty set is deny-by-default.
+    #[serde(default, alias = "publish_allowlist")]
+    pub publish_topics: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -126,6 +166,15 @@ impl BridgeConfigFile {
             .iter()
             .any(|prefix| topic == prefix || topic.starts_with(&format!("{prefix}/")));
         included && !excluded
+    }
+
+    fn allows_publish(&self, topic: &str, type_name: &str) -> bool {
+        self.publish_topics.contains(topic)
+            && !matches!(
+                type_name,
+                "geometry_msgs/msg/Twist" | "geometry_msgs/msg/TwistStamped"
+            )
+            && topic.rsplit('/').next() != Some("cmd_vel")
     }
 }
 
@@ -154,6 +203,14 @@ impl BridgeConfigFile {
             .any(|prefix| prefix.len() > 4096 || !prefix.starts_with('/'))
         {
             return Err("topic prefixes must start with / and be at most 4096 bytes".into());
+        }
+        if result.publish_topics.len() > 4096
+            || result
+                .publish_topics
+                .iter()
+                .any(|topic| !topic.starts_with('/') || topic.len() > 4096 || topic.contains(".."))
+        {
+            return Err("publish topics must start with / and be at most 4096 bytes".into());
         }
         if result.force_reliable && result.force_datagram {
             return Err("force_reliable and force_datagram cannot both be enabled".into());
@@ -237,7 +294,7 @@ fn validate_qos_override(
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Up {
         url: RelayUrl,
@@ -250,6 +307,29 @@ pub enum Command {
         prefix: String,
         config: Option<PathBuf>,
         msg_paths: Vec<PathBuf>,
+    },
+    Remote(cli::Command),
+    ServiceList {
+        url: RelayUrl,
+        token: Option<String>,
+    },
+    ServiceCall {
+        url: RelayUrl,
+        service: String,
+        json: Option<String>,
+        lease_epoch: Option<u64>,
+        token: Option<String>,
+    },
+    ActionList {
+        url: RelayUrl,
+        token: Option<String>,
+    },
+    ActionSendGoal {
+        url: RelayUrl,
+        action: String,
+        json: String,
+        lease_epoch: Option<u64>,
+        token: Option<String>,
     },
     Help,
     Version,
@@ -280,6 +360,9 @@ impl fmt::Display for CliError {
                 f.write_str("URL must use http://, https://, quic://, moq://, tcp://, or tls://")
             }
             Self::MissingValue(option) => write!(f, "missing value for {option}"),
+            Self::UnknownArgument(value) if value.contains("--token=") => {
+                f.write_str("invalid --token syntax")
+            }
             Self::UnknownArgument(value) => write!(f, "unexpected argument {value}"),
             Self::Config { path, source } => write!(f, "{}: {source}", path.display()),
             Self::ConfigText { path, message } => write!(f, "{}: {message}", path.display()),
@@ -316,6 +399,13 @@ where
     let Some(command) = args.next() else {
         return Ok(Command::Help);
     };
+    if command == "topic" || command == "graph" {
+        let rest = args.collect::<Vec<_>>();
+        if rest.iter().any(|value| value == "--help") {
+            return Ok(Command::Help);
+        }
+        return cli::parse(std::iter::once(command).chain(rest)).map(Command::Remote);
+    }
     if command == "--help" {
         return Ok(Command::Help);
     }
@@ -385,13 +475,122 @@ where
                 msg_paths,
             })
         }
+        "service" | "action" => {
+            let kind = command;
+            let operation = args.next().ok_or(CliError::MissingValue("<operation>"))?;
+            let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
+            match (kind.as_str(), operation.as_str()) {
+                ("service", "list") => {
+                    let mut token = None;
+                    while let Some(value) = args.next() {
+                        if value.starts_with("--token=") {
+                            return Err(CliError::UnknownArgument(
+                                "invalid service call option".into(),
+                            ));
+                        }
+                        if value != "--token" {
+                            return Err(CliError::UnknownArgument(
+                                "unexpected service list option".into(),
+                            ));
+                        }
+                        token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                    }
+                    Ok(Command::ServiceList { url, token })
+                }
+                ("action", "list") => {
+                    let mut token = None;
+                    while let Some(value) = args.next() {
+                        if value != "--token" {
+                            return Err(CliError::UnknownArgument(
+                                "unexpected action list option".into(),
+                            ));
+                        }
+                        token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                    }
+                    Ok(Command::ActionList { url, token })
+                }
+                ("service", "call") => {
+                    let service = args.next().ok_or(CliError::MissingValue("<srv>"))?;
+                    rpc::service_track_path("", &service).map_err(session_error)?;
+                    let mut json = None;
+                    let mut lease_epoch = None;
+                    let mut token = None;
+                    while let Some(value) = args.next() {
+                        if value == "--lease-epoch" {
+                            lease_epoch = Some(
+                                args.next()
+                                    .ok_or(CliError::MissingValue("--lease-epoch"))?
+                                    .parse()
+                                    .map_err(|_| {
+                                        CliError::UnknownArgument("invalid --lease-epoch".into())
+                                    })?,
+                            );
+                        } else if value == "--token" {
+                            token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                        } else if json.is_none() && !value.starts_with("--") {
+                            json = Some(value);
+                        } else {
+                            return Err(CliError::UnknownArgument(value));
+                        }
+                    }
+                    Ok(Command::ServiceCall {
+                        url,
+                        service,
+                        json,
+                        lease_epoch,
+                        token,
+                    })
+                }
+                ("action", "send_goal") => {
+                    let action = args.next().ok_or(CliError::MissingValue("<act>"))?;
+                    rpc::action_track_path("", &action).map_err(session_error)?;
+                    let json = args.next().ok_or(CliError::MissingValue("<json>"))?;
+                    if json.starts_with("--") {
+                        return Err(CliError::UnknownArgument("missing action goal JSON".into()));
+                    }
+                    let mut lease_epoch = None;
+                    let mut token = None;
+                    while let Some(value) = args.next() {
+                        if value == "--token" {
+                            token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                            continue;
+                        }
+                        if value != "--lease-epoch" {
+                            return Err(CliError::UnknownArgument(value));
+                        }
+                        lease_epoch = Some(
+                            args.next()
+                                .ok_or(CliError::MissingValue("--lease-epoch"))?
+                                .parse()
+                                .map_err(|_| {
+                                    CliError::UnknownArgument("invalid --lease-epoch".into())
+                                })?,
+                        );
+                    }
+                    Ok(Command::ActionSendGoal {
+                        url,
+                        action,
+                        json,
+                        lease_epoch,
+                        token,
+                    })
+                }
+                _ => Err(CliError::UnknownArgument(format!(
+                    "unknown {kind} operation {operation}"
+                ))),
+            }
+        }
         _ => Err(CliError::UnknownArgument(command)),
     }
 }
 
+/// Validate local bridge settings without opening a session. Use [`run`] for live commands.
 pub fn execute(command: Command) -> Result<String, CliError> {
     match command {
         Command::Help => Ok(HELP.to_owned()),
+        Command::Remote(_) => Err(CliError::Session(
+            "remote command requires an async session".into(),
+        )),
         Command::Version => Ok(format!("moq-ros {}", env!("CARGO_PKG_VERSION"))),
         Command::Up {
             url,
@@ -401,16 +600,7 @@ pub fn execute(command: Command) -> Result<String, CliError> {
         } => {
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
-            // Schema discovery is optional when no ROS installation is present,
-            // while an explicitly set AMENT_PREFIX_PATH remains fail-closed.
-            let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-                SchemaCatalog::from_env()?
-            } else {
-                SchemaCatalog::new()
-            };
-            for path in &msg_paths {
-                schemas.scan_prefix(path)?;
-            }
+            let schemas = load_schemas(&msg_paths)?;
             Ok(format!(
                 "moq-ros up {} domain={} schemas={} config={}",
                 url.redacted(),
@@ -427,14 +617,7 @@ pub fn execute(command: Command) -> Result<String, CliError> {
         } => {
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
-            let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-                SchemaCatalog::from_env()?
-            } else {
-                SchemaCatalog::new()
-            };
-            for path in &msg_paths {
-                schemas.scan_prefix(path)?;
-            }
+            let schemas = load_schemas(&msg_paths)?;
             Ok(format!(
                 "moq-ros join {} prefix={} domain={} schemas={} config={}",
                 url.redacted(),
@@ -444,6 +627,12 @@ pub fn execute(command: Command) -> Result<String, CliError> {
                 config_file.is_some()
             ))
         }
+        Command::ServiceList { .. }
+        | Command::ServiceCall { .. }
+        | Command::ActionList { .. }
+        | Command::ActionSendGoal { .. } => Err(CliError::Session(
+            "RPC commands require a live session via moq_ros::run".into(),
+        )),
     }
 }
 
@@ -493,20 +682,27 @@ fn session_error(error: impl fmt::Display) -> CliError {
     CliError::Session(error.to_string())
 }
 
+/// Load the ambient ROS schemas with `msg_paths` layered on top.
+///
+/// Discovery is optional when no ROS installation is present, while an
+/// explicitly set `AMENT_PREFIX_PATH` remains fail-closed.
+fn load_schemas(msg_paths: &[PathBuf]) -> Result<SchemaCatalog, CliError> {
+    let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
+        SchemaCatalog::from_env()?
+    } else {
+        SchemaCatalog::new()
+    };
+    schemas.scan_prefixes(msg_paths.iter().filter(|path| !path.as_os_str().is_empty()))?;
+    Ok(schemas)
+}
+
 fn load_runtime(
     config: Option<PathBuf>,
     msg_paths: &[PathBuf],
 ) -> Result<(DdsConfig, SchemaCatalog, Option<BridgeConfigFile>), CliError> {
     let config_file = config.map(BridgeConfigFile::read).transpose()?;
     let dds = DdsConfig::from_env()?;
-    let mut schemas = if std::env::var_os("AMENT_PREFIX_PATH").is_some() {
-        SchemaCatalog::from_env()?
-    } else {
-        SchemaCatalog::new()
-    };
-    for path in msg_paths {
-        schemas.scan_prefix(path)?;
-    }
+    let schemas = load_schemas(msg_paths)?;
     Ok((dds, schemas, config_file))
 }
 
@@ -724,14 +920,16 @@ const MAX_LOCAL_TOPICS: usize = 4096;
 fn catalog_value(
     types: &[CatalogType],
     topics: &[CatalogTopic],
+    services: &[moq_ros_dds::CatalogService],
+    actions: &[moq_ros_dds::CatalogAction],
     qos_profiles: &BTreeSet<String>,
 ) -> Result<serde_json::Value, CliError> {
     let document = CatalogDocument {
         version: 1,
         types: types.to_vec(),
         topics: topics.to_vec(),
-        services: Vec::new(),
-        actions: Vec::new(),
+        services: services.to_vec(),
+        actions: actions.to_vec(),
         cameras: Vec::new(),
         qos_profiles: qos_profiles.iter().cloned().collect(),
     };
@@ -739,6 +937,139 @@ fn catalog_value(
         .to_json_bytes()
         .map_err(|error| CliError::Session(error.to_string()))?;
     serde_json::from_slice(&bytes).map_err(session_error)
+}
+
+// The wire document is capped at 1 MiB. Keep the discovered set separate
+// from the published subset so an oversized graph does not churn every tick.
+fn fit_rpc_catalog(
+    document: &mut CatalogDocument,
+    schemas: &SchemaCatalog,
+) -> Result<(), CliError> {
+    use moq_ros_dds::CatalogError;
+    let topic_types = document.types.len();
+    let mut omitted_parameters = false;
+    loop {
+        let roots = document
+            .services
+            .iter()
+            .flat_map(|s| [&s.request_type, &s.response_type])
+            .chain(
+                document
+                    .actions
+                    .iter()
+                    .flat_map(|a| [&a.goal_type, &a.result_type, &a.feedback_type]),
+            )
+            .cloned()
+            .collect::<Vec<_>>();
+        document.types.truncate(topic_types);
+        document
+            .types
+            .extend(schemas.catalog_rpc_types_for(&roots)?);
+        match document.to_json_bytes() {
+            Ok(_) => return Ok(()),
+            Err(CatalogError::TooLarge | CatalogError::TooManyEntries) if !roots.is_empty() => {
+                if !omitted_parameters {
+                    omitted_parameters = true;
+                    let before = document.services.len();
+                    document
+                        .services
+                        .retain(|s| !s.request_type.starts_with("rcl_interfaces/srv/"));
+                    if before != document.services.len() {
+                        eprintln!("moq-ros: catalog full, omitting parameter services");
+                        continue;
+                    }
+                }
+                eprintln!(
+                    "moq-ros: catalog full, withholding RPCs to preserve topics and commands"
+                );
+                document.services.clear();
+                document.actions.clear();
+            }
+            Err(error) => return Err(session_error(error)),
+        }
+    }
+}
+
+fn merge_discovered_rpc_catalog(
+    rtps: &rustdds::DomainParticipant,
+    ignored: &BTreeSet<rustdds::GUID>,
+    service_defs: &[moq_ros_dds::CatalogService],
+    action_defs: &[moq_ros_dds::CatalogAction],
+    services: &mut Vec<moq_ros_dds::CatalogService>,
+    actions: &mut Vec<moq_ros_dds::CatalogAction>,
+) {
+    let publications = rtps.discovered_writers();
+    // Exclude every bridge participant, even if SEDP arrived before its
+    // transient-local marker sample. A joined server is never a native RPC.
+    let bridges: BTreeSet<_> = publications
+        .iter()
+        .filter(|w| w.publication_topic_data.topic_name == BRIDGE_MARKER_DDS_TOPIC)
+        .map(|w| w.publication_topic_data.key.prefix)
+        .collect();
+    let native = |guid: rustdds::GUID| !bridges.contains(&guid.prefix) && !ignored.contains(&guid);
+    let readers = rtps
+        .discovered_readers()
+        .into_iter()
+        .filter(|r| native(r.subscription_topic_data.key()))
+        .map(|r| {
+            let d = r.subscription_topic_data;
+            (d.topic_name().clone(), d.type_name().clone())
+        })
+        .collect::<BTreeMap<_, _>>();
+    let writers = publications
+        .into_iter()
+        .filter(|w| native(w.publication_topic_data.key))
+        .map(|w| {
+            let d = w.publication_topic_data;
+            (d.topic_name, d.type_name)
+        })
+        .collect::<BTreeMap<_, _>>();
+    services.clear();
+    actions.clear();
+    for (topic, ty) in &readers {
+        if let Some(endpoint) = action_endpoint(topic, ty, "") {
+            let name = endpoint.name;
+            let base = format!("{name}/_action");
+            if endpoint.kind != moq_ros_dds::ActionEndpointKind::SendGoal
+                || !["send_goal", "get_result", "cancel_goal"].iter().all(|op| {
+                    readers.contains_key(&format!("rq{base}/{op}Request"))
+                        && writers.contains_key(&format!("rr{base}/{op}Reply"))
+                })
+                || !writers.contains_key(&format!("rt{base}/feedback"))
+                || !writers.contains_key(&format!("rt{base}/status"))
+            {
+                continue;
+            }
+            if let Some(action_type) = ros_action_type_name(ty)
+                && let Some(action) = action_defs
+                    .iter()
+                    .find(|a| a.goal_type.strip_suffix("_Goal") == Some(action_type.as_str()))
+            {
+                actions.push(moq_ros_dds::CatalogAction {
+                    name,
+                    ..action.clone()
+                });
+            }
+            continue;
+        }
+        if let Some(endpoint) = service_endpoint(topic, ty, "")
+            && endpoint.kind == moq_ros_dds::ServiceEndpointKind::Request
+            && let Some(service_type) = ros_service_type_name(ty)
+            && writers
+                .get(&format!("rr{}Reply", endpoint.name))
+                .and_then(|t| ros_service_type_name(t))
+                .as_ref()
+                == Some(&service_type)
+            && let Some(service) = service_defs
+                .iter()
+                .find(|s| s.request_type.strip_suffix("_Request") == Some(service_type.as_str()))
+        {
+            services.push(moq_ros_dds::CatalogService {
+                name: endpoint.name,
+                ..service.clone()
+            });
+        }
+    }
 }
 
 fn qos_profile(qos: &rustdds::QosPolicies) -> String {
@@ -804,6 +1135,9 @@ struct PublishWriter {
     writer: RawCdrWriter,
     matched_readers: i32,
 }
+
+const MAX_DDS_RPC_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_DDS_ACTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 impl PublishWriter {
     fn poll_status(&mut self) {
@@ -904,15 +1238,32 @@ fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, Cl
     Ok(command)
 }
 
+/// A marker sample is a CDR frame holding the 16 GUID bytes.
 fn writer_guid_bytes(guid: rustdds::GUID) -> Vec<u8> {
-    guid.to_bytes().to_vec()
+    let mut frame = vec![0, 1, 0, 0];
+    frame.extend_from_slice(&guid.to_bytes());
+    frame
 }
 
 fn is_bridge_marker(value: &[u8]) -> Option<rustdds::GUID> {
-    let bytes = value.get(..16)?;
+    let bytes = value.get(4..20)?;
     let mut guid = [0u8; 16];
     guid.copy_from_slice(bytes);
     Some(rustdds::GUID::from_bytes(guid))
+}
+
+/// Publish each value as its own group rather than as deltas.
+///
+/// A reader joins at the latest group and replays it from the start. With
+/// deltas that first yields superseded values, such as the empty startup catalog
+/// or a lease grant that was since released, and nothing marks where they end.
+fn snapshot_producer(
+    track: moq_net::track::Producer,
+) -> moq_json::snapshot::Producer<serde_json::Value> {
+    moq_json::snapshot::Producer::new(
+        track,
+        moq_json::snapshot::Config::default().with_deltas(false),
+    )
 }
 
 fn publish_lease_snapshot(
@@ -922,19 +1273,49 @@ fn publish_lease_snapshot(
 ) -> Result<(), CliError> {
     producer
         .update(
-            &serde_json::json!({
-                "lease_epoch": lease.lease_epoch,
-                "owner": lease.owner,
-                "rank": lease.rank,
-                "estop": lease.estop,
-                "estop_rank": lease.estop_rank,
-                "changed_at": lease.changed_at,
-                "ttl_ms": lease.ttl_ms,
-            }),
+            &serde_json::to_value(rpc_lease_snapshot(lease)).map_err(session_error)?,
             clock.next()?,
         )
         .map(|_| ())
         .map_err(session_error)
+}
+
+fn broadcast_identity() -> String {
+    static IDENTITY: OnceLock<String> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| format!("{}-{}", std::process::id(), now_millis()))
+        .clone()
+}
+
+fn rpc_transport(
+    origin: moq_net::origin::Producer,
+    consumer: moq_net::origin::Consumer,
+) -> Result<rpc::MoqSocketTransport, CliError> {
+    // Unconfigured clients have no shared identity. A fixed default would
+    // let unrelated CLI processes contend for the same callback namespace.
+    let operator = match std::env::var("MOQ_OPERATOR_ID") {
+        Ok(id) => id,
+        Err(std::env::VarError::NotPresent) => {
+            let mut id = [0; 16];
+            getrandom::fill(&mut id).map_err(session_error)?;
+            format!("cli-{:032x}", u128::from_be_bytes(id))
+        }
+        Err(error) => return Err(session_error(error)),
+    };
+    rpc::MoqSocketTransport::new(origin, consumer, &operator).map_err(session_error)
+}
+
+fn rpc_lease_snapshot(lease: moq_ros_dds::LeaseSnapshot) -> rpc::LeaseSnapshot {
+    rpc::LeaseSnapshot {
+        broadcast_identity: broadcast_identity(),
+        lease_epoch: lease.lease_epoch,
+        owner: lease.owner,
+        rank: lease.rank,
+        estop_rank: lease.estop_rank,
+        changed_at: lease.changed_at,
+        ttl_ms: lease.ttl_ms,
+        estop: lease.estop,
+    }
 }
 
 fn observe_fastdds_transport(
@@ -991,6 +1372,12 @@ fn decode_remote_catalog(value: serde_json::Value) -> Result<CatalogDocument, Cl
     CatalogDocument::from_json_bytes(&bytes).map_err(|error| CliError::Session(error.to_string()))
 }
 
+fn parse_rpc_lease(value: serde_json::Value) -> Result<rpc::LeaseSnapshot, CliError> {
+    let lease: rpc::LeaseSnapshot = serde_json::from_value(value).map_err(session_error)?;
+    rpc::CausalFence::new(&lease.broadcast_identity, lease.lease_epoch).map_err(session_error)?;
+    Ok(lease)
+}
+
 fn local_topic_name(prefix: &str, remote: &str) -> Option<String> {
     if !remote.starts_with('/') || remote.contains("..") || remote.len() > 4096 {
         return None;
@@ -1022,6 +1409,7 @@ async fn forward_remote_topic(
     track: moq_net::track::Consumer,
     marker: Arc<tokio::sync::Mutex<RawCdrWriter>>,
 ) -> Result<(), CliError> {
+    let mut reported = false;
     'outer: loop {
         while !has_local_reader(&participant, &dds_name) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1074,9 +1462,12 @@ async fn forward_remote_topic(
                         return Ok(());
                     };
                     while let Some(frame) = group.read_frame().await.map_err(session_error)? {
-                        writer
-                            .write(frame.payload.to_vec(), None)
-                            .map_err(session_error)?;
+                        // One publisher's unsupported encoding must not silence the rest.
+                        if let Err(error) = writer.write(frame.payload.to_vec(), None)
+                            && !std::mem::replace(&mut reported, true)
+                        {
+                            eprintln!("moq-ros: dropping samples on {dds_name}: {error}");
+                        }
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
@@ -1128,18 +1519,39 @@ async fn consume_cmd_vel_track(
     trusted_path: String,
 ) {
     let mut last_timestamp = None;
+    let mut next_datagram_lookup = Instant::now();
     loop {
         if broadcast.is_closed() {
             return;
         }
-        let Ok(mut datagrams) = broadcast.datagrams("cmd_vel") else {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            continue;
+        if Instant::now() < next_datagram_lookup {
+            tokio::time::sleep(next_datagram_lookup.saturating_duration_since(Instant::now()))
+                .await;
+        }
+        let mut datagrams = match broadcast.datagrams("cmd_vel") {
+            Ok(datagrams) => datagrams,
+            Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
+                next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
+                continue;
+            }
+            Err(_) => {
+                next_datagram_lookup = Instant::now() + std::time::Duration::from_millis(20);
+                continue;
+            }
         };
+        next_datagram_lookup = Instant::now();
         loop {
             let datagram = match datagrams.recv().await {
                 Ok(Some(datagram)) => datagram,
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
+                    next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
+                    break;
+                }
+                Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)) | Err(_) => {
+                    next_datagram_lookup = Instant::now() + std::time::Duration::from_millis(20);
+                    break;
+                }
             };
             // QUIC datagrams can arrive out of order. Keep the newest timestamp
             // across a source handover so a late packet cannot move the robot
@@ -1206,10 +1618,24 @@ async fn run_up(
     let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
     let mut discovery_monitor = DiscoveryMonitor::default();
     let origin = moq_tokio::origin::spawn();
+    let subscriber_origin = moq_tokio::origin::spawn();
+    let remote_consumer = subscriber_origin.consume();
+    let mut client = moq_tokio::connect::Config::default()
+        .init(Default::default())
+        .map_err(session_error)?;
+    if let Some(credentials) = token_credentials(token)? {
+        client = client.with_credentials(credentials);
+    }
+    let connection = client
+        .with_publisher(origin.consume().with_hidden(true))
+        .with_subscriber(subscriber_origin)
+        .connect(Url::parse(url.as_str()).map_err(session_error)?)
+        .await
+        .map_err(session_error)?;
     let route = origin
         .route(
             moq_ros_dds::ros_bridge::broadcast_path(b""),
-            moq_net::origin::RouteOptions::default(),
+            moq_net::origin::RouteOptions::hidden(),
         )
         .map_err(session_error)?;
     let track_info = || {
@@ -1230,9 +1656,13 @@ async fn run_up(
         .broadcast()
         .create_track("lease", track_info().with_priority(127))
         .ok_or_else(|| CliError::Session("lease track already exists".into()))?;
+    // A route is not visible to subscribers until its announcement has been
+    // published.  Keep this beside track creation so `ros/catalog` and
+    // `ros/lease` are reachable as soon as the up session connects.
+    route.announce().map_err(session_error)?;
     let mut catalog_clock = MonotonicTimestamp::default();
     let mut lease_clock = MonotonicTimestamp::default();
-    let mut catalog = moq_json::snapshot::Producer::new(catalog_track, Default::default());
+    let mut catalog = snapshot_producer(catalog_track);
     let subscriber = rtps
         .create_subscriber(&topic_qos())
         .map_err(session_error)?;
@@ -1259,9 +1689,15 @@ async fn run_up(
         .map_err(session_error)?;
     let mut live_topics = BTreeMap::<String, LiveTopic>::new();
     let mut catalog_topics = Vec::<CatalogTopic>::new();
+    let mut catalog_services = Vec::<moq_ros_dds::CatalogService>::new();
+    let mut catalog_actions = Vec::<moq_ros_dds::CatalogAction>::new();
+    let service_defs = schemas.services();
+    let action_defs = schemas.actions();
+    let marker_writer = Arc::new(std::sync::Mutex::new(marker_writer));
+    let dispatch = Dispatch::new(marker_writer.clone());
     let mut qos_profiles = BTreeSet::<String>::new();
     let mut command_bridge = LiveCommandBridge::new(BridgeConfig::default());
-    let mut lease_producer = moq_json::snapshot::Producer::new(lease_track, Default::default());
+    let mut lease_producer = snapshot_producer(lease_track);
     publish_lease_snapshot(
         &mut lease_producer,
         &mut lease_clock,
@@ -1269,31 +1705,27 @@ async fn run_up(
     )?;
     catalog
         .update(
-            &catalog_value(&[], &catalog_topics, &qos_profiles)?,
+            &catalog_value(
+                &[],
+                &catalog_topics,
+                &catalog_services,
+                &catalog_actions,
+                &qos_profiles,
+            )?,
             catalog_clock.next()?,
         )
         .map_err(session_error)?;
     let mut catalog_dirty = false;
 
-    let subscriber_origin = moq_tokio::origin::spawn();
-    let remote_consumer = subscriber_origin.consume();
-    let mut client = moq_tokio::connect::Config::default()
-        .init(Default::default())
-        .map_err(session_error)?;
-    if let Some(credentials) = token_credentials(token)? {
-        client = client.with_credentials(credentials);
-    }
-    let connection = client
-        .with_publisher(&origin)
-        .with_subscriber(subscriber_origin)
-        .connect(Url::parse(url.as_str()).map_err(session_error)?)
-        .await
-        .map_err(session_error)?;
-    publish_lease_snapshot(
-        &mut lease_producer,
-        &mut lease_clock,
-        command_bridge.lease(),
-    )?;
+    let rpc_gate = rpc::FenceGate::new(rpc_lease_snapshot(command_bridge.lease()));
+    let handler = dispatch.handler(rtps.clone(), rpc_gate.clone());
+    let mut rpc_server = rpc::RpcServer::new(
+        origin.clone(),
+        remote_consumer.clone(),
+        rpc_gate.clone(),
+        handler,
+    )
+    .map_err(session_error)?;
     println!(
         "moq-ros up connected {} domain={} schemas={}",
         url.redacted(),
@@ -1303,7 +1735,10 @@ async fn run_up(
 
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
     let (command_done_tx, mut command_done_rx) = tokio::sync::mpsc::channel(64);
-    let mut announcements = remote_consumer.clone().with_hidden(true).announced();
+    let mut announcements = remote_consumer
+        .scope(".ros/cmd", &moq_net::Prefixes::all())
+        .map_err(session_error)?
+        .announced();
     let mut command_paths = BTreeSet::<String>::new();
     let mut publish_writers = BTreeMap::<String, PublishWriter>::new();
     let mut pending_publishes = BTreeMap::<String, VecDeque<(u64, Vec<u8>)>>::new();
@@ -1341,7 +1776,9 @@ async fn run_up(
         while let Some(event) = announcements.try_next() {
             let prefix = match &event {
                 moq_net::announce::Event::Present(announce)
-                | moq_net::announce::Event::Absent(announce) => announce.prefix.as_str().to_owned(),
+                | moq_net::announce::Event::Absent(announce) => {
+                    format!(".ros/cmd/{}", announce.prefix)
+                }
                 _ => continue,
             };
             if command_route(&prefix)
@@ -1365,7 +1802,10 @@ async fn run_up(
                     continue;
                 }
             };
-            let result = match command_bridge.apply(&command, now_millis()) {
+            let result = match rpc_gate.transition(|| {
+                let result = command_bridge.apply(&command, now_millis());
+                (result, rpc_lease_snapshot(command_bridge.lease()))
+            }) {
                 Ok(result) => result,
                 Err(error) => {
                     eprintln!("moq-ros: dropping unauthorized command: {error}");
@@ -1376,9 +1816,10 @@ async fn run_up(
                 && command.kind == CommandKind::Twist
                 && let Some(writer) = cmd_writer.as_mut()
             {
-                writer
-                    .write(command.payload.clone(), None)
-                    .map_err(session_error)?;
+                // An operator picks the encoding, so a bad one must not end the bridge.
+                if let Err(error) = writer.write(command.payload.clone(), None) {
+                    eprintln!("moq-ros: dropping cmd_vel: {error}");
+                }
             }
             if result.accepted && command.kind == CommandKind::Publish {
                 let publish_result: Result<(), CliError> = (|| {
@@ -1433,6 +1874,8 @@ async fn run_up(
                             .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
                             .map_err(session_error)?;
                         marker_writer
+                            .lock()
+                            .map_err(session_error)?
                             .write(writer_guid_bytes(writer.guid()), None)
                             .map_err(session_error)?;
                         publish_writers.insert(
@@ -1502,7 +1945,10 @@ async fn run_up(
                 }
             }
         }
-        let timeout = command_bridge.tick(now_millis());
+        let timeout = rpc_gate.transition(|| {
+            let timeout = command_bridge.tick(now_millis());
+            (timeout, rpc_lease_snapshot(command_bridge.lease()))
+        });
         if timeout.accepted {
             if timeout.emitted_zero_twist
                 && let Some(writer) = cmd_writer.as_mut()
@@ -1511,11 +1957,14 @@ async fn run_up(
                     .write(moq_ros_dds::zero_twist_payload(), None)
                     .map_err(session_error)?;
             }
-            publish_lease_snapshot(&mut lease_producer, &mut lease_clock, timeout.state)?;
+            let timeout_state = timeout.state.clone();
+            publish_lease_snapshot(&mut lease_producer, &mut lease_clock, timeout_state)?;
         }
 
         for discovered in rtps.discovered_topics() {
-            if discovered.topic_name() == BRIDGE_MARKER_DDS_TOPIC {
+            if discovered.topic_name() == BRIDGE_MARKER_DDS_TOPIC
+                || action_endpoint(discovered.topic_name(), discovered.type_name(), "").is_some()
+            {
                 continue;
             }
             let Some(remote_name) = ros_topic_name(discovered.topic_name()) else {
@@ -1574,9 +2023,12 @@ async fn run_up(
             qos_profiles.insert(profile.clone());
             catalog_topics.push(CatalogTopic {
                 name: remote_name.clone(),
-                type_name,
                 type_hash: schema.type_hash.clone(),
                 qos_profile: profile,
+                publishable: config_file
+                    .as_ref()
+                    .is_some_and(|file| file.allows_publish(&remote_name, &type_name)),
+                type_name,
             });
             catalog_dirty = true;
             live_topics.insert(
@@ -1595,10 +2047,39 @@ async fn run_up(
                 },
             );
         }
+        let previous_services = catalog_services.clone();
+        let previous_actions = catalog_actions.clone();
+        merge_discovered_rpc_catalog(
+            &rtps,
+            &ignored_bridge_writers,
+            &service_defs,
+            &action_defs,
+            &mut catalog_services,
+            &mut catalog_actions,
+        );
+        catalog_dirty |=
+            previous_services != catalog_services || previous_actions != catalog_actions;
         if catalog_dirty {
-            let catalog_types = schemas
+            let topic_types = schemas
                 .catalog_types_for(catalog_topics.iter().map(|topic| topic.type_name.as_str()))?;
-            let catalog_document = catalog_value(&catalog_types, &catalog_topics, &qos_profiles)?;
+            let mut document = CatalogDocument {
+                version: 1,
+                types: topic_types,
+                topics: catalog_topics.clone(),
+                services: catalog_services.clone(),
+                actions: catalog_actions.clone(),
+                cameras: Vec::new(),
+                qos_profiles: qos_profiles.iter().cloned().collect(),
+            };
+            fit_rpc_catalog(&mut document, &schemas)?;
+            let paths = dispatch.replace(
+                &document.services,
+                &document.actions,
+                &document.topics,
+                &document.types,
+            )?;
+            rpc_server.update(paths).map_err(session_error)?;
+            let catalog_document = serde_json::to_value(document).map_err(session_error)?;
             catalog
                 .update(&catalog_document, catalog_clock.next()?)
                 .map_err(session_error)?;
@@ -1760,13 +2241,13 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
             let mut discovery_monitor = DiscoveryMonitor::default();
             let origin = moq_tokio::origin::spawn();
-            let subscriber_origin = origin.clone();
+            let subscriber_origin = moq_tokio::origin::spawn();
             let consumer = subscriber_origin.consume();
             let client = moq_tokio::connect::Config::default()
                 .init(Default::default())
                 .map_err(session_error)?;
             let connection = client
-                .with_publisher(&origin)
+                .with_publisher(origin.consume().with_hidden(true))
                 .with_subscriber(subscriber_origin)
                 .connect(Url::parse(url.as_str()).map_err(session_error)?)
                 .await
@@ -1786,6 +2267,15 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 catalog_track,
                 catalog_config,
             );
+            let mut lease_config = moq_json::snapshot::consumer::Config::default();
+            lease_config.max_size = Some(64 * 1024);
+            let mut lease_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
+                broadcast.track("lease").map_err(|error| {
+                    CliError::Session(format!("ros lease track is unavailable: {error}"))
+                })?,
+                lease_config,
+            );
+            let transport = rpc_transport(origin.clone(), consumer.clone())?;
             println!(
                 "moq-ros join connected {} prefix={} domain={} schemas={}",
                 url.redacted(),
@@ -1812,6 +2302,13 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             ));
             let mut tasks = Vec::new();
             let mut seen_tracks = BTreeSet::new();
+            let mut proxies = Proxies::new(rtps.clone(), transport, prefix.clone(), marker.clone());
+            let initial = lease_reader
+                .next()
+                .await
+                .map_err(session_error)?
+                .ok_or_else(|| session_error("ros/lease ended before a snapshot"))?;
+            proxies.lease(parse_rpc_lease(initial.value)?)?;
             loop {
                 observe_fastdds_transport(&rtps, &mut discovery_monitor);
                 tokio::select! {
@@ -1822,6 +2319,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             break;
                         };
                         let remote = decode_remote_catalog(snapshot.value)?;
+                        proxies.update(&remote)?;
                         for entry in remote.topics {
                             let track_name = topic_track_name(&entry.name);
                             if !seen_tracks.insert(track_name.clone()) {
@@ -1886,6 +2384,15 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             )));
                         }
                     }
+                    snapshot = lease_reader.next() => {
+                        let Some(snapshot) = snapshot.map_err(|error| {
+                            CliError::Session(format!("ros lease snapshot failed: {error}"))
+                        })? else {
+                            break;
+                        };
+                        let lease = parse_rpc_lease(snapshot.value)?;
+                        proxies.lease(lease)?;
+                    }
                     result = connection.closed() => {
                         result.map_err(|error| {
                             CliError::Session(format!("join connection closed: {error}"))
@@ -1900,6 +2407,23 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             }
             Ok(())
         }
+        Command::Remote(command) => cli::run(command).await,
+        Command::ServiceList { url, token } => run_service_list(url, token).await,
+        Command::ServiceCall {
+            url,
+            service,
+            json,
+            lease_epoch,
+            token,
+        } => run_service_call(url, service, json, lease_epoch, token).await,
+        Command::ActionList { url, token } => run_action_list(url, token).await,
+        Command::ActionSendGoal {
+            url,
+            action,
+            json,
+            lease_epoch,
+            token,
+        } => run_action_send_goal(url, action, json, lease_epoch, token).await,
     }
 }
 
@@ -1929,6 +2453,45 @@ mod tests {
         assert!(BridgeConfigFile::parse("force_reliable = true\nforce_datagram = true").is_err());
         assert!(BridgeConfigFile::parse("reliability = \"sometimes\"").is_err());
         assert!(BridgeConfigFile::parse("unknown = 1").is_err());
+        let publish = BridgeConfigFile::parse("publish_allowlist = [\"/status\"]").unwrap();
+        assert!(publish.allows_publish("/status", "std_msgs/msg/Bool"));
+        assert!(!publish.allows_publish("/status", "geometry_msgs/msg/Twist"));
+        assert!(!publish.allows_publish("/cmd_vel", "std_msgs/msg/Bool"));
+    }
+
+    #[test]
+    fn parses_service_and_action_commands_with_optional_epoch() {
+        assert!(matches!(
+            parse_args(["service", "list", "https://relay.example"]).unwrap(),
+            Command::ServiceList { .. }
+        ));
+        assert!(matches!(
+            parse_args([
+                "service",
+                "call",
+                "https://relay.example",
+                "/reset",
+                "{}",
+                "--lease-epoch",
+                "9"
+            ])
+            .unwrap(),
+            Command::ServiceCall {
+                lease_epoch: Some(9),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_args([
+                "action",
+                "send_goal",
+                "https://relay.example",
+                "/spin",
+                "{\"x\":1}"
+            ])
+            .unwrap(),
+            Command::ActionSendGoal { .. }
+        ));
     }
 
     #[test]
