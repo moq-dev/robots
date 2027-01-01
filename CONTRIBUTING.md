@@ -20,8 +20,8 @@ Rattle proofs run on `linux/x86_64` or `linux/aarch64`. macOS (`macos/aarch64`) 
 After changing a Rattle crate, regenerate its MIR hashes on Linux, commit every updated `rattle/*/mir/` directory and publish the missing packages. For example, in `nix develop` run
 
 ```sh
-snek prove --write --affected ros_smoke
-just test-crate ros_smoke
+snek prove --write --affected ros_cdr
+just test-crate ros_cdr
 just upload
 just prove
 ```

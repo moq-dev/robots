@@ -55,99 +55,15 @@ phase = "fast"
 tags = ["check"]
 paths = [
   "rattle/**",
-  "README.md",
-  "**/README.md",
   "Cargo.toml",
   "**/Cargo.toml",
   "Cargo.lock",
   "**/src/generated/**",
   "src/generated/**",
   ".gitmodules",
+  "scripts/policy-check.sh",
 ]
-run = '''
-fail=0
-err() { echo "policy: $*" >&2; fail=1; }
-
-if [ -e .gitmodules ]; then
-  err ".gitmodules is forbidden; depend on published moq-dev/moq packages"
-fi
-gen=$(git ls-files -- 'src/generated/**' '**/src/generated/**')
-if [ -n "$gen" ]; then
-  err "generated bindings must not be committed (use rs/moq-ros-rattle build.rs): $gen"
-fi
-
-forbidden='rclcpp|rclrs|r2r|webrtc|libwebrtc|webrtc-sys|gstreamer|gstreamer-[a-z0-9_-]+'
-while IFS= read -r manifest; do
-  [ -f "$manifest" ] || continue
-  bad=$(sed 's/#.*//' "$manifest" | grep -En "^[[:space:]]*($forbidden)[[:space:]]*=|package[[:space:]]*=[[:space:]]*\"($forbidden)\"|\[[^]]*\.($forbidden)\]" || true)
-  if [ -n "$bad" ]; then
-    err "$manifest references forbidden dependency: $bad"
-  fi
-done <<EOF
-$(git ls-files -co --exclude-standard -- 'Cargo.toml' '**/Cargo.toml')
-EOF
-
-if [ -f Cargo.lock ]; then
-  bad=$(grep -En "^name = \"($forbidden)\"\$" Cargo.lock || true)
-  if [ -n "$bad" ]; then
-    err "Cargo.lock contains forbidden dependency: $bad"
-  fi
-fi
-
-while IFS= read -r readme; do
-  [ -f "$readme" ] || continue
-  if grep -Fq '<!-- proven -->' "$readme" && ! grep -Fq '<!-- /proven -->' "$readme"; then
-    err "$readme opens <!-- proven --> without closing <!-- /proven -->"
-  fi
-done <<EOF
-$(git ls-files -co --exclude-standard -- 'README.md' '**/README.md')
-EOF
-
-for crate in rattle/*; do
-  [ -d "$crate" ] || continue
-  while IFS= read -r rel; do
-    [ -n "$rel" ] || continue
-    top="${rel#"$crate"/}"
-    top="${top%%/*}"
-    case "$top" in
-      README.md|snek.toml|src|specs|proofs|mir) ;;
-      *) err "$crate/$top is not allowed inside a rattle crate (put fixtures under tests/fixtures/)" ;;
-    esac
-  done <<EOF
-$(git ls-files -co --exclude-standard -- "$crate" | cut -d/ -f1-3 | sort -u)
-EOF
-
-  found_entry=0
-  for rt in "$crate/src/lib.rt" "$crate/src/main.rt"; do
-    [ -f "$rt" ] || continue
-    found_entry=1
-    code=$(sed 's|//.*||' "$rt")
-    printf '%s\n' "$code" | grep -Eq '^[[:space:]]*#!\[total\][[:space:]]*$' || err "$rt must declare #![total]"
-    printf '%s\n' "$code" | grep -Eq '^[[:space:]]*#!\[never_panics\][[:space:]]*$' || err "$rt must declare #![never_panics]"
-  done
-  [ "$found_entry" -eq 1 ] || err "$crate must have src/lib.rt or src/main.rt"
-
-  allows="$crate/specs/Allows.antt"
-  if [ ! -f "$allows" ]; then
-    err "$allows is required"
-  else
-    stripped=$(sed 's/--.*//' "$allows")
-    printf '%s\n' "$stripped" | grep -Eq '""[[:space:]]*,[[:space:]]*no_more' || err "$allows must set a fail-closed (\"\", no_more) default"
-    if printf '%s\n' "$stripped" | grep -Eq '(^|[^[:alnum:]_])unrestricted([^[:alnum:]_]|$)'; then
-      err "$allows must not use unrestricted"
-    fi
-  fi
-
-  readme="$crate/README.md"
-  if [ ! -f "$readme" ]; then
-    err "$readme is required"
-  else
-    grep -Fq '<!-- proven -->' "$readme" || err "$readme must include a <!-- proven --> table"
-  fi
-done
-
-exit "$fail"
-'''
+run = "scripts/policy-check.sh"
 
 [tests.installer]
 dev_shell = "check"
@@ -183,25 +99,6 @@ run = "just prove"
 inputs = ["package.json", "bun.lock", "js/*/package.json"]
 run = "bun install --frozen-lockfile"
 
-[tests.smoke]
-after = ["install"]
-tier = "gate"
-tags = ["test"]
-paths = [
-  "snek.toml",
-  "rattle/ros_smoke/**",
-  "tests/ros_smoke.*",
-  "package.json",
-  "bun.lock",
-  "tsconfig.json",
-  "js/smoke/**",
-]
-run = '''
-just test-crate ros_smoke
-tsc -p js/smoke
-bun test js/smoke
-'''
-
 # Holds the SDK to the Rust codecs, and drives a real relay, bridge, and ROS 2 node with it.
 [tests.js_ros]
 after = ["install"]
@@ -229,7 +126,7 @@ run = "just test-js-ros"
 [tests.ros_bridge]
 tier = "gate"
 tags = ["test"]
-paths = ["rattle/ros_bridge/**", "tests/ros_bridge.*", "snek.toml", "justfile"]
+paths = ["rattle/ros_bridge/**", "tests/ros_bridge.*", "snek.toml"]
 run = "just test-crate ros_bridge"
 
 [tests.rust]
@@ -296,8 +193,6 @@ paths = [
   "tests/fixtures/ros_cdr/**",
   "tests/fixtures/ros_schema/**",
   "snek.toml",
-  "quest.toml",
-  "justfile",
 ]
 run = "just test-crate ros_cdr"
 

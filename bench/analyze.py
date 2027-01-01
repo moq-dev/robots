@@ -122,7 +122,7 @@ def analyze(cell):
         "downlink_bytes_per_second": rounded(counter_rate(downlink, "bytes", start, end)),
         "uplink_queue_drops": in_window[-1]["drops"] - in_window[0]["drops"],
         "uplink_queue_max_bytes": max(sample["backlog"] for sample in in_window),
-        # No leg is given a GPU here. `bench/jetson.sh` measures that hardware.
+        # No leg is given a GPU.
         "gpu_percent": None,
         **{f"{role}_cpu_percent": value for role, value in times["cpu_percent"].items()},
     }

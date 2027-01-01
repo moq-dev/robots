@@ -8,11 +8,6 @@ default:
 bench-ros *args:
     python3 bench/run.py "$@"
 
-# Record Jetson Orin NX encoder, GPU, and power samples during the video leg.
-[positional-arguments]
-bench-jetson *args:
-    bash bench/jetson.sh "$@"
-
 check:
     quest check
     quest test --tier gate --all --tag check
@@ -129,13 +124,12 @@ test-js-cockpit:
     set -euo pipefail
     out=$(mktemp -d)
     trap 'rm -rf "$out"' EXIT
-    mkdir -p "$out/js/"{ros/test,cockpit,smoke}
+    mkdir -p "$out/js/"{ros/test,cockpit}
     cp package.json tsconfig.json bun.lock snek.toml "$out"
     # snek enumerates sources through git ls-files, including untracked files.
     git init -q "$out"
     git ls-files -coz --exclude-standard -- rattle | tar --null -T - -cf - | tar -C "$out" -xf -
     ln -s "$PWD"/{schemas,tests} "$out"
-    cp js/smoke/package.json "$out/js/smoke"
     cp -R js/ros/{src,scripts,*.json} "$out/js/ros"
     cp js/ros/test/rig.ts "$out/js/ros/test"
     cp -R js/cockpit/{src,test,*.json,index.html} "$out/js/cockpit"

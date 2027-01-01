@@ -38,9 +38,6 @@
         "fast-check": "^4.3.0",
       },
     },
-    "js/smoke": {
-      "name": "@moq/ros-smoke",
-    },
   },
   "packages": {
     "@kixelated/libavjs-webcodecs-polyfill": ["@kixelated/libavjs-webcodecs-polyfill@0.5.6", "", { "dependencies": { "@libav.js/types": "^6.7.7", "@ungap/global-this": "^0.4.4" } }, "sha512-A6FBsEAT/t0cDDaxo3h5XabiHX2RtycQbWV+MNKUghmctrXU1ygl05i3TTtnSF/eLmCLLO8xBMrXO+eGnpLWFw=="],
@@ -64,8 +61,6 @@
     "@moq/ros": ["@moq/ros@workspace:js/ros"],
 
     "@moq/ros-cockpit": ["@moq/ros-cockpit@workspace:js/cockpit"],
-
-    "@moq/ros-smoke": ["@moq/ros-smoke@workspace:js/smoke"],
 
     "@moq/signals": ["@moq/signals@0.22.1", "", { "dependencies": { "@moq/clock": "^0.22.1" } }, "sha512-GeTRa+szK8YzNl7JhkMFogT05yp7TPkt/zjaxj+pvTvYH3ZznW4f62jglSRc4vQi6CJv+2cUYIa10EPvrzcJ2w=="],
 

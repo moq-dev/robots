@@ -213,7 +213,7 @@ class Cell:
             "--web-ws=false", "--auth-public", "", net="cloud",
         )  # fmt: skip
         url = f"http://{CLOUD_IP}:4443"
-        options = [*self.bench.moq_mounts, *self.bench.device_args]
+        options = self.bench.moq_mounts
         bridge = ("bridge", self.bench.image, "/moq/moq-ros")
         self.container(*bridge, "up", url, net="robot", options=[*options, "--env", f"ROS_DOMAIN_ID={ROBOT_DOMAIN}"])  # fmt: skip
         return f"/moq/moq-ros join {url} --prefix /robot", self.bench.image, options
@@ -241,7 +241,7 @@ class Cell:
             "/opt/livekit/ros/jazzy/ros_portal/lib/ros_portal/ros_portal_node "
             "--ros-args -r __node:=ros_portal -p config_path:=/out/portal-"
         )
-        options = ["--env", f"LIVEKIT_URL=ws://{CLOUD_IP}:7880", *self.bench.device_args]
+        options = ["--env", f"LIVEKIT_URL=ws://{CLOUD_IP}:7880"]
         self.container(
             "bridge", IMAGES["ros-portal"], "bash", "-c", f"exec {portal}robot.yaml", net="robot",
             options=[*options, "--env", f"ROS_DOMAIN_ID={ROBOT_DOMAIN}",
@@ -429,7 +429,6 @@ class Bench:
             self.output = args.output.resolve()
         else:
             self.output = pathlib.Path(tempfile.mkdtemp(prefix="robots-bench-"))
-        self.device_args = json.loads(os.environ.get("BENCH_DEVICE_ARGS", "[]"))
 
     def podman(self, *command):
         return run("podman", *command)

@@ -6,7 +6,6 @@ Compares `moq-ros`, [LiveKit ROS Portal](https://github.com/livekit/ros-portal),
 nix develop --command just bench-ros --smoke    # about 100 s, validates the harness
 nix develop --command just bench-ros            # about 45 min, every scenario at full length
 nix develop --command just bench-ros --scenario teleop-bufferbloat --leg moq-ros --bdp 16
-nix develop --command just bench-jetson         # on a Jetson Orin
 ```
 
 It needs Linux, rootless Podman, and `tc`, and never asks for root. The first run builds a ROS image and pulls the other images by digest. Each run writes `report.md`, `results.json`, and a directory of raw event logs per cell to a temporary directory, or to `--output DIR`. It exits nonzero if any cell fails, and a failed cell reports its reason instead of numbers.
@@ -52,7 +51,4 @@ Only teleop is meant to congest. The others measure what each leg asks for, so t
 - On the `moq-ros` leg, [`bench_operator`](../rs/moq-ros/examples/bench_operator.rs) publishes `/cmd_vel` under a lease, because `moq-ros join` does not carry it and `moq-ros topic pub` can only repeat one value. The other legs cross one more local DDS hop.
 - Viewers are remote ROS graphs. Browser viewers are [not measured yet](/quest/m3/livekit-benchmark.md).
 - `/map` holds random occupancy values, which barely compress. Real maps would arrive sooner on legs that compress.
-
-## Jetson
-
-`just bench-jetson` runs the idle fleet, one viewer of a transcoded camera, and H.264 passthrough while sampling `tegrastats`, then adds GPU, NVENC, NVDEC, VIC, and watts to the report for each cell. Containers get the hardware through an NVIDIA CDI spec. The `tegrastats` parser is unit tested, but the recipe has not yet run on a Jetson, so there are no published hardware numbers. Elsewhere the GPU column reads `not exposed`.
+- No leg is given a hardware encoder, so the GPU column reads `not exposed`. Jetson numbers are [not measured yet](/quest/m3/livekit-benchmark.md).

@@ -1,3 +1,0 @@
-[rs]
-exports = ["ros_smoke::round_trip"]
-no-interp-reason = "The u64 identity is proved for every input. Rust and Node test the generated scalar bindings directly."

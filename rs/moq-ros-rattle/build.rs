@@ -24,34 +24,20 @@ fn main() {
     let out_dir = Path::new(&out_dir_value);
 
     for crate_name in CRATES {
-        let materialized = manifest_dir
-            .join("src")
-            .join("generated")
-            .join(crate_name)
-            .join("lib.rs");
         let output = out_dir.join(crate_name);
         fs::create_dir_all(&output).expect("create generated output directory");
-        if materialized.is_file() {
-            emit_watch_path(
-                materialized
-                    .parent()
-                    .expect("materialized source has a parent"),
-            );
-            copy_generated(&materialized, &output, crate_name);
-        } else {
-            run_snek(manifest_dir, &["fetch", crate_name]);
-            run_snek(
-                manifest_dir,
-                &[
-                    "rs",
-                    "emit",
-                    crate_name,
-                    "--out",
-                    output.to_str().expect("generated output is valid UTF-8"),
-                ],
-            );
-            rewrite_generated(&output, crate_name);
-        }
+        run_snek(manifest_dir, &["fetch", crate_name]);
+        run_snek(
+            manifest_dir,
+            &[
+                "rs",
+                "emit",
+                crate_name,
+                "--out",
+                output.to_str().expect("generated output is valid UTF-8"),
+            ],
+        );
+        rewrite_generated(&output, crate_name);
     }
 }
 
@@ -60,24 +46,6 @@ fn emit_watch_path(path: &Path) {
     if path.is_dir() {
         for entry in fs::read_dir(path).expect("read watched directory") {
             emit_watch_path(&entry.expect("read watched entry").path());
-        }
-    }
-}
-
-fn copy_generated(lib: &Path, output: &Path, crate_name: &str) {
-    copy_directory(lib.parent().expect("materialized lib has a parent"), output);
-    rewrite_generated(output, crate_name);
-}
-
-fn copy_directory(source: &Path, output: &Path) {
-    fs::create_dir_all(output).expect("create generated output directory");
-    for entry in fs::read_dir(source).expect("read materialized generated directory") {
-        let path = entry.expect("read materialized generated entry").path();
-        let destination = output.join(path.file_name().expect("materialized entry has a name"));
-        if path.is_dir() {
-            copy_directory(&path, &destination);
-        } else {
-            fs::copy(&path, destination).expect("copy materialized generated file");
         }
     }
 }

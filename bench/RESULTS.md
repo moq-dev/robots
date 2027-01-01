@@ -1,5 +1,8 @@
 # Results
 
+> [!WARNING]
+> **The `teleop-bufferbloat` numbers are stale.** They predate the topic expiry fix in https://github.com/moq-dev/robots/pull/56, when `moq-ros` stopped forwarding a topic after one expired sample and its video got the freed bandwidth. Each cell also ran once (`n = 1`) with three cells running at a time. A serialized re-run is tracked in [/quest/m3/livekit-benchmark.md](/quest/m3/livekit-benchmark.md).
+
 Measured 2027-01-01 (UTC) with the harness at `896ad43b30c7`, seed `424242`. [README.md](README.md) explains each measurement and its limits.
 
 - Each cell ran once, so treat small differences as noise.

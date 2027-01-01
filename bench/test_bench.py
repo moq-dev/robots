@@ -11,7 +11,6 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 import analyze
 import run
-import tegrastats
 
 MS = 1_000_000
 
@@ -118,31 +117,6 @@ class FailedCleanup(unittest.TestCase):
             spec = {"scenario": "fanout", "leg": "zenoh", "viewers": 1, "bdp": 4}
             record = run.Cell(bench, {**spec, **run.SCENARIOS["fanout"]}).execute()
         self.assertEqual((record["status"], record["reason"]), ("failed", "podman is broken"))
-
-
-class Tegrastats(unittest.TestCase):
-    LINE = (
-        "RAM 2457/15523MB (lfb 8x4MB) CPU [12%@729,off] EMC_FREQ 0%@2133 GR3D_FREQ 31%@[305] "
-        "NVENC {} NVDEC off VIC_FREQ 7%@729 APE 200 VDD_IN 7412mW/5117mW VDD_SOC 1370mW/1370mW"
-    )
-
-    def test_parses_each_engine_format(self):
-        self.assertEqual(
-            tegrastats.parse(self.LINE.format("22%@499")),
-            {"gpu_percent": 31, "nvenc_percent": 22, "nvdec_percent": 0, "vic_percent": 7, "watts": 7.412},
-        )
-        self.assertEqual(tegrastats.parse(self.LINE.format("off"))["nvenc_percent"], 0)
-        self.assertIsNone(tegrastats.parse(self.LINE.format("499"))["nvenc_percent"])
-
-    def test_a_clock_without_load_is_never_averaged_as_idle(self):
-        samples = [(0, tegrastats.parse(self.LINE.format("off")))]
-        samples += [(1, tegrastats.parse(self.LINE.format("499")))]
-        self.assertIsNone(tegrastats.summarize(samples, 0, 1)["nvenc_percent"])
-
-    def test_summary_stays_inside_the_window(self):
-        samples = [(at, {"watts": at}) for at in range(10)]
-        summary = tegrastats.summarize(samples, 2, 4)
-        self.assertEqual(summary, {"samples": 3, "watts": {"mean": 3.0, "max": 4}})
 
 
 if __name__ == "__main__":
