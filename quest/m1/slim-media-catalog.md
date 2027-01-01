@@ -39,10 +39,6 @@ Implementation guidance:
      - Removing a camera or audio entry from `ros/catalog` aborts its forwarder task and re-adding it later spawns exactly one fresh forwarder, while a local DDS reader leaving and returning with no `ros/catalog` change resumes video via `forward_with_retry`.
    - Run `nix develop .#check --command just check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, and `bun test js`.
 
-## Required
-
-- [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - introduces `MediaProbe`, media `ros/catalog` fields, and `.hang` camera/audio bridges
-
 ## Closes
 
 - [#27](https://github.com/moq-dev/robots/issues/27)

@@ -12,17 +12,44 @@ pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 4096;
 const MAX_CATALOG_TEXT: usize = 4096;
 const MAX_DEFINITION_FIELDS: usize = 512;
+/// The largest integer JSON preserves exactly (2^53 - 1).
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogDocument {
     pub version: u8,
+    /// Omitted while the robot's wall clock is unset, when its timestamps only
+    /// order and space events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<CatalogClock>,
     pub types: Vec<CatalogType>,
     pub topics: Vec<CatalogTopic>,
     pub services: Vec<CatalogService>,
     pub actions: Vec<CatalogAction>,
     pub cameras: Vec<CatalogCamera>,
+    /// Active Opus tracks.  This is optional on the wire so catalogs produced
+    /// by the original ROS bridge remain readable by newer clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<CatalogAudio>,
     pub qos_profiles: Vec<String>,
+}
+
+/// Maps the bridge clock to Unix time. Every `ros/*` frame timestamp and
+/// `lease.changed_at` reads that clock, as do the `cam/*.hang` broadcasts.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogClock {
+    /// Unix time in microseconds at which the bridge clock reads zero.
+    pub unix_origin_us: u64,
+}
+
+impl CatalogClock {
+    /// The Unix time in microseconds of a bridge clock reading in microseconds,
+    /// or `None` past the `u64` range. `lease.changed_at` is in milliseconds.
+    pub fn unix_micros(&self, bridge_micros: u64) -> Option<u64> {
+        self.unix_origin_us.checked_add(bridge_micros)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -74,8 +101,37 @@ pub struct CatalogCamera {
     pub name: String,
     pub track: String,
     pub codec: String,
-    pub width: u32,
-    pub height: u32,
+    /// Negotiated dimensions, omitted until a source has been probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// `topic` for a ROS image source or `device` for a direct camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Transform frame of a topic source, omitted until its first sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
+    /// Names of additional simulcast renditions, in ascending resolution order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renditions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogAudio {
+    pub name: String,
+    pub track: String,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub priority: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -162,11 +218,18 @@ impl CatalogDocument {
         if self.version != 1 {
             return Err(CatalogError::InvalidVersion);
         }
+        if self
+            .clock
+            .is_some_and(|clock| clock.unix_origin_us > MAX_SAFE_INTEGER)
+        {
+            return Err(CatalogError::InvalidValue("clock origin is out of range"));
+        }
         if self.types.len() > MAX_CATALOG_ENTRIES
             || self.topics.len() > MAX_CATALOG_ENTRIES
             || self.services.len() > MAX_CATALOG_ENTRIES
             || self.actions.len() > MAX_CATALOG_ENTRIES
             || self.cameras.len() > MAX_CATALOG_ENTRIES
+            || self.audio.len() > MAX_CATALOG_ENTRIES
             || self.qos_profiles.len() > MAX_CATALOG_ENTRIES
         {
             return Err(CatalogError::TooManyEntries);
@@ -202,10 +265,42 @@ impl CatalogDocument {
             validate_name(&value.name)?;
             validate_name(&value.track)?;
             validate_name(&value.codec)?;
-            if value.width == 0 || value.height == 0 {
+            if value.width.is_some_and(|width| width == 0)
+                || value.height.is_some_and(|height| height == 0)
+                || value.width.is_some() != value.height.is_some()
+            {
+                return Err(CatalogError::InvalidValue("camera dimensions are invalid"));
+            }
+            if value.renditions.len() > MAX_CATALOG_ENTRIES {
+                return Err(CatalogError::TooManyEntries);
+            }
+            for rendition in &value.renditions {
+                validate_name(rendition)?;
+            }
+            if let Some(source_kind) = &value.source_kind {
+                validate_name(source_kind)?;
+            }
+            if let Some(frame_id) = &value.frame_id {
+                validate_text(frame_id)?;
+            }
+            if let Some(source) = &value.source {
+                validate_text(source)?;
+            }
+        }
+        for value in &self.audio {
+            validate_name(&value.name)?;
+            validate_name(&value.track)?;
+            validate_name(&value.codec)?;
+            if value.sample_rate == 0 || !matches!(value.channels, 1 | 2) {
                 return Err(CatalogError::InvalidValue(
-                    "camera dimensions must be non-zero",
+                    "audio sample rate and channels are invalid",
                 ));
+            }
+            if let Some(source_kind) = &value.source_kind {
+                validate_name(source_kind)?;
+            }
+            if let Some(source) = &value.source {
+                validate_text(source)?;
             }
         }
         for value in &self.qos_profiles {
@@ -277,6 +372,41 @@ mod tests {
     fn validates_golden_catalog() {
         let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/valid.json");
         assert!(CatalogDocument::from_json_bytes(bytes).is_ok());
+    }
+
+    #[test]
+    fn camera_dimensions_come_in_pairs() {
+        let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/valid.json");
+        let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        document["cameras"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("height");
+        let bytes = serde_json::to_vec(&document).unwrap();
+        assert!(CatalogDocument::from_json_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn clock_origin_is_optional_and_bounded() {
+        let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/valid.json");
+        let document = CatalogDocument::from_json_bytes(bytes).unwrap();
+        let clock = document.clock.expect("golden clock");
+        assert_eq!(clock.unix_micros(10_000_000), Some(1_767_225_610_000_000));
+        assert_eq!(clock.unix_micros(u64::MAX), None);
+
+        let parse = |clock: Option<serde_json::Value>| {
+            let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let fields = document.as_object_mut().unwrap();
+            fields.remove("clock");
+            fields.extend(clock.map(|clock| ("clock".to_owned(), clock)));
+            CatalogDocument::from_json_bytes(&serde_json::to_vec(&document).unwrap())
+        };
+        assert_eq!(parse(None).unwrap().clock, None);
+        let origin = |value: serde_json::Value| serde_json::json!({ "unix_origin_us": value });
+        assert!(parse(Some(origin(MAX_SAFE_INTEGER.into()))).is_ok());
+        assert!(parse(Some(origin((MAX_SAFE_INTEGER + 1).into()))).is_err());
+        assert!(parse(Some(origin((-1).into()))).is_err());
+        assert!(parse(Some(serde_json::json!({}))).is_err());
     }
 
     #[test]

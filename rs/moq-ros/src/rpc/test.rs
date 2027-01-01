@@ -545,6 +545,7 @@ fn oversized_rpc_catalog_preserves_ordinary_topics() {
     use moq_ros_dds::{CatalogDocument, CatalogService, CatalogTopic, SchemaCatalog};
     let mut document = CatalogDocument {
         version: 1,
+        clock: None,
         types: vec![],
         topics: vec![CatalogTopic {
             name: "/lamp".into(),
@@ -565,6 +566,7 @@ fn oversized_rpc_catalog_preserves_ordinary_topics() {
         ],
         actions: vec![],
         cameras: vec![],
+        audio: vec![],
         qos_profiles: vec![],
     };
     assert!(document.to_json_bytes().is_err());

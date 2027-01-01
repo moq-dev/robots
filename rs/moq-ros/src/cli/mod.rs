@@ -1603,6 +1603,7 @@ mod tests {
             .unwrap();
         let document = CatalogDocument {
             version: 1,
+            clock: None,
             types: vec![CatalogType {
                 type_name: "geometry_msgs/msg/Twist".into(),
                 type_hash: hash.clone(),
@@ -1627,6 +1628,7 @@ mod tests {
             services: vec![],
             actions: vec![],
             cameras: vec![],
+            audio: vec![],
             qos_profiles: vec!["default".into()],
         };
         (document, hash, cdr)

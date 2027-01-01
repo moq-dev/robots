@@ -1,5 +1,6 @@
 {
 	"version": 1,
+	"clock": { "unix_origin_us": 1767225600000000 },
 	"types": [
 		{
 			"type_name": "std_msgs/msg/String",
@@ -57,7 +58,23 @@
 			"track": "/camera.hang",
 			"codec": "h264",
 			"width": 1920,
-			"height": 1080
+			"height": 1080,
+			"source_kind": "device",
+			"source": "/dev/video0",
+			"frame_id": "camera_optical_frame",
+			"renditions": ["sd", "hd"]
+		}
+	],
+	"audio": [
+		{
+			"name": "/mic",
+			"track": "cam/%2Fmic.hang",
+			"codec": "opus",
+			"sample_rate": 48000,
+			"channels": 2,
+			"priority": 100,
+			"source_kind": "topic",
+			"source": "/mic"
 		}
 	],
 	"qos_profiles": ["reliable"]

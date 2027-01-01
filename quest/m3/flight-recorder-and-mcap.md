@@ -24,10 +24,6 @@ Non-goals: cloud video transcoding/compositing (like LiveKit Egress), custom pro
 - **Verification:**
   - Round-trip test: publish synthetic ROS 2 topics + `/tf_static` + H.264 camera + lease/E-stop transitions → `moq-ros up --ring 30s` → trigger `moq-ros dump` & `moq-ros record` → `moq-ros replay` & `moq-ros export mcap` → validate resulting `.mcap` and replayed `lease` track with an independent MCAP reader asserting exact message counts, schema names, CDR byte equality, monotonic timestamps, timestamped lease/E-stop history fidelity, and valid `foxglove.CompressedVideo` keyframes.
 
-## Required
-
-- [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides sibling `.hang` video tracks archived alongside CDR
-
 ## Related
 
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - rewinds into `--ring` and `moq-archive` streams via the DVR scrubber

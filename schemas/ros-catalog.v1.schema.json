@@ -9,6 +9,9 @@
 		"version": {
 			"const": 1
 		},
+		"clock": {
+			"$ref": "#/$defs/clock"
+		},
 		"types": {
 			"type": "array",
 			"maxItems": 4096,
@@ -44,6 +47,13 @@
 				"$ref": "#/$defs/camera"
 			}
 		},
+		"audio": {
+			"type": "array",
+			"maxItems": 4096,
+			"items": {
+				"$ref": "#/$defs/audio"
+			}
+		},
 		"qos_profiles": {
 			"type": "array",
 			"maxItems": 4096,
@@ -62,6 +72,20 @@
 			"type": "string",
 			"minLength": 1,
 			"maxLength": 4096
+		},
+		"clock": {
+			"description": "Maps the bridge clock to Unix time. Every ros/* frame timestamp (microseconds) and lease.changed_at (milliseconds) reads that clock. Omitted while the robot's wall clock is unset.",
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["unix_origin_us"],
+			"properties": {
+				"unix_origin_us": {
+					"description": "Unix time in microseconds at which the bridge clock reads zero. Add a bridge timestamp in microseconds to get its Unix time.",
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 9007199254740991
+				}
+			}
 		},
 		"type": {
 			"type": "object",
@@ -154,7 +178,8 @@
 		"camera": {
 			"type": "object",
 			"additionalProperties": false,
-			"required": ["name", "track", "codec", "width", "height"],
+			"required": ["name", "track", "codec"],
+			"dependentRequired": { "width": ["height"], "height": ["width"] },
 			"properties": {
 				"name": {
 					"$ref": "#/$defs/name"
@@ -174,7 +199,40 @@
 					"type": "integer",
 					"minimum": 1,
 					"maximum": 4294967295
+				},
+				"source_kind": {
+					"$ref": "#/$defs/name"
+				},
+				"source": {
+					"type": "string",
+					"maxLength": 4096
+				},
+				"frame_id": {
+					"type": "string",
+					"maxLength": 4096
+				},
+				"renditions": {
+					"type": "array",
+					"maxItems": 4096,
+					"items": {
+						"$ref": "#/$defs/name"
+					}
 				}
+			}
+		},
+		"audio": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["name", "track", "codec", "sample_rate", "channels", "priority"],
+			"properties": {
+				"name": { "$ref": "#/$defs/name" },
+				"track": { "$ref": "#/$defs/name" },
+				"codec": { "$ref": "#/$defs/name" },
+				"sample_rate": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+				"channels": { "type": "integer", "enum": [1, 2] },
+				"priority": { "type": "integer", "minimum": 0, "maximum": 255 },
+				"source_kind": { "$ref": "#/$defs/name" },
+				"source": { "type": "string", "maxLength": 4096 }
 			}
 		},
 		"field_type": {

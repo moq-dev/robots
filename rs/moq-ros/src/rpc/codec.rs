@@ -1,5 +1,6 @@
 //! Compile received type descriptions with the same Rattle CDR codec as local schemas.
-use crate::{CatalogDocument, CatalogType, CliError, session_error};
+use crate::{CatalogDocument, CliError, session_error};
+use moq_ros_dds::CatalogType;
 use moq_ros_rattle::CompiledSchema;
 use std::collections::BTreeSet;
 

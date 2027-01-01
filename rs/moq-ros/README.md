@@ -13,6 +13,23 @@ moq-ros topic pub /cmd_vel geometry_msgs/msg/Twist '{"linear":{"x":0.2,"y":0,"z"
 
 Publishing to `/cmd_vel` requires `--lease`. The flag claims motion control, renews it while publishing and releases it on exit, and it may preempt a lower-ranked operator. Without it the command exits with status 2 before connecting. Other topics publish without a lease unless `--lease` is passed.
 
+## Cameras and audio
+
+`moq-ros up <url> --camera front:/dev/video0` publishes a V4L2 camera, and image, compressed video and audio topics are bridged automatically. Each source is a `cam/<name>.hang` broadcast listed in `ros/catalog`. Nothing is captured or encoded until someone watches.
+
+`moq-ros join` republishes cameras as `foxglove_msgs/msg/CompressedVideo`, or as `sensor_msgs/msg/Image` with `--decode-image`. Direct cameras arrive at full resolution. Pass `--rendition sd` or `--rendition hd` for a smaller one, which keeps flowing on a link too slow for the full size. Cameras bridged from a topic have a single size. Audio arrives as Opus in `foxglove_msgs/msg/CompressedAudio`. `RawAudio` must be published live, because samples are stamped on arrival and a burst that runs ahead of real time is dropped.
+
+Run `just test-video-hw` on a host with NVENC, VAAPI or Jetson hardware to check its encoder.
+
+## Timestamps
+
+Every `ros/*` frame timestamp, `lease.changed_at` and the camera and audio broadcasts read one monotonic clock that starts near ten seconds in each `up` process. `clock.unix_origin_us` in `ros/catalog` is the Unix time in microseconds at which it reads zero.
+
+- Frame timestamp to Unix microseconds: `unix_origin_us + timestamp_us`
+- `lease.changed_at` to Unix microseconds: `unix_origin_us + changed_at * 1000`
+
+The mapping is fixed for the life of the process. A robot that starts before its wall clock is set omits `clock`, and its timestamps only order and space events.
+
 ## Services and Actions
 
 Run `moq-ros up <url>` with the robot's ROS environment sourced or pass a schema directory with `--msg-path`. Discovery pairs DDS request readers with reply writers. An Action also needs its feedback and status publishers. No Service or Action allowlist is required.

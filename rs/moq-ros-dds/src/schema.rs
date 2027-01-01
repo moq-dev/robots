@@ -44,6 +44,11 @@ pub enum SchemaError {
     MissingTypeHash {
         path: PathBuf,
     },
+    UnknownType(String),
+    Compile {
+        type_name: String,
+        source: moq_ros_rattle::CdrError,
+    },
 }
 
 impl fmt::Display for SchemaError {
@@ -61,6 +66,10 @@ impl fmt::Display for SchemaError {
             }
             Self::MissingTypeHash { path } => {
                 write!(f, "ROS definition in {} has no RIHS01 hash", path.display())
+            }
+            Self::UnknownType(type_name) => write!(f, "{type_name} is not installed"),
+            Self::Compile { type_name, source } => {
+                write!(f, "cannot compile {type_name}: {source}")
             }
         }
     }
@@ -215,6 +224,33 @@ impl SchemaCatalog {
     }
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Compile one discovered message schema for repeated media boundary
+    /// conversion. The descriptor is bounded by the same parser used for
+    /// catalog generation. Service and action wrappers are unknown types.
+    pub fn compiled(&self, type_name: &str) -> Result<moq_ros_rattle::CompiledSchema, SchemaError> {
+        let entry = self
+            .entries
+            .get(type_name)
+            .ok_or_else(|| SchemaError::UnknownType(type_name.to_owned()))?;
+        let definitions = self
+            .entries
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.clone(),
+                    (value.source.clone(), value.definition.clone()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let references = references_for(type_name, &entry.definition, &definitions);
+        moq_ros_rattle::CompiledSchema::new(type_name, &entry.definition, &references).map_err(
+            |source| SchemaError::Compile {
+                type_name: type_name.to_owned(),
+                source,
+            },
+        )
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

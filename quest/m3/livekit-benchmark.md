@@ -19,10 +19,6 @@ Non-goals: hand-wavy synthetic microbenchmarks without real ROS 2 graphs, or run
   - Separate Jetson Orin NX hardware benchmark recipe (`just bench-jetson`) recording NVENC/VIC utilization, watts, and frame latency.
 - **Verification:** smoke mode (`just bench-ros --smoke`, short 10 s run) validates the harness end-to-end on Linux without requiring a GPU.
 
-## Required
-
-- [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides camera and image-topic paths under test
-
 ## Related
 
 - [Native rmw_zenoh local-graph adapter](/quest/m3/rmw-zenoh-adapter.md) - optional additional benchmark leg comparing `moq-ros --rmw zenoh`

@@ -28,10 +28,6 @@ Implementation guidance:
 - **Verification:**
   - Automated contract test speaking both `foxglove.sdk.v1` and `foxglove.websocket.v1` against `moq-ros foxglove` ↔ `moq-relay` ↔ `moq-ros up`, asserting: HTTP `403` rejection of unlisted browser `Origin` headers, refusal of `publish` / `callService` in default read-only mode, zero upstream MoQ subscriptions before a Foxglove `subscribe` frame, lazy unsubscribe on panel close, raw CDR byte fidelity, valid `foxglove.CompressedVideo` keyframe framing, `callService` round-trip under `--allow-write`, and managed lease claim + disconnect E-stop under `--allow-teleop`.
 
-## Required
-
-- [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides `.hang` camera tracks wrapped as `foxglove.CompressedVideo`
-
 ## Related
 
 - [On-robot flight recorder and lossless MCAP export (moq-archive)](/quest/m3/flight-recorder-and-mcap.md) - handles offline `.mcap` export and `moq-ros replay` timelines

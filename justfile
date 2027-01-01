@@ -32,6 +32,24 @@ upload *args:
 test:
     quest test --tier gate --all --tag test --no-cache
 
+# Optional smoke check for a Linux host with a V4L2 camera and a hardware
+# encoder. It lists supported device nodes and runs the ignored encoder probe.
+test-video-hw:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    has_backend=0
+    if ls /dev/dri/renderD* >/dev/null 2>&1; then has_backend=1; fi
+    if ls /dev/nvidia* >/dev/null 2>&1; then has_backend=1; fi
+    if ls /dev/nvhost-* >/dev/null 2>&1; then has_backend=1; fi
+    test "$has_backend" = 1 || { echo "no supported hardware encoder device" >&2; exit 1; }
+    if ls /dev/video* >/dev/null 2>&1; then
+        echo "V4L2 nodes:"
+        printf '  %s\n' /dev/video*
+    else
+        echo "no V4L2 camera nodes, running codec-only hardware smoke tests"
+    fi
+    cargo test -p moq-ros hardware_encoder_probe -- --ignored --nocapture
+
 [positional-arguments]
 test-crate crate:
     #!/usr/bin/env bash

@@ -64,7 +64,6 @@ Implementation guidance:
 
 ## Required
 
-- [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides `.hang` camera tracks and `moq-video` decoding
 - [On-robot flight recorder and lossless MCAP export (moq-archive)](/quest/m3/flight-recorder-and-mcap.md) - provides `moq-ros up --ring`, `moq-ros replay`, and recorded `lease` snapshot history required by `topic_history`, `lease_status(from=...)`, and `camera_snapshot` DVR strips
 
 ## Related

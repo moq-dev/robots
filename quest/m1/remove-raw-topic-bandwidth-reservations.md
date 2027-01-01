@@ -23,10 +23,6 @@ Implementation guidance:
    - Add a regression test in `rs/moq-ros` using `moq_net::bandwidth::Allocator::new(producer.consume())` proving that `producer.demand().wanted()` stays `false` when raw ROS topics are discovered with 0 subscribers and while only raw ROS topics are active (since `Allocator::target()` is `pub(crate)` in `moq-net` 0.22.6 and only a held `Reservation` creates demand on the estimate), and that a peer video-priority `Reservation` on the same allocator receives its full slice without spurious `poll_changed` wakes while raw ROS topics publish.
    - Run `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace`.
 
-## Required
-
-- [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - introduces the per-topic `Allocator` reservations in `rs/moq-ros/src/lib.rs`
-
 ## Closes
 
 - [#26](https://github.com/moq-dev/robots/issues/26)

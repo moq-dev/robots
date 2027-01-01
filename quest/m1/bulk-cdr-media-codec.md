@@ -36,10 +36,6 @@ Implementation guidance:
 
 - linux - required for `snek prove --write --affected ros_cdr` and `just upload`
 
-## Required
-
-- [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - implemented in PR #17 (`origin/quest/m1/hardware-video-bridge`), which introduces `rs/moq-ros/src/media.rs` and media encode/decode callers in `rs/moq-ros/src/lib.rs`
-
 ## Closes
 
 - [#28](https://github.com/moq-dev/robots/issues/28)

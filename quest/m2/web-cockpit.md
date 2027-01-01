@@ -23,7 +23,6 @@ Non-goals: replacing RViz/Foxglove's full 3D plugin ecosystem (handled by `/ques
 ## Required
 
 - [TypeScript and WASM SDK (@moq/ros)](/quest/m2/js-ros-sdk.md) - provides catalog, CDR decoding, teleop leases, and Service/Action APIs
-- [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides live `.hang` camera tracks played in the cockpit grid
 
 ## Related
 
