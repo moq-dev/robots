@@ -809,6 +809,29 @@ fn topic_track_name(topic: &str) -> String {
         .to_owned()
 }
 
+/// Create the raw track for one discovered topic.
+///
+/// Raw topics hold no bandwidth reservation: track priority orders them against
+/// media, and a reservation would raise the uplink probe target with no viewers.
+fn create_topic_track(
+    broadcast: &moq_net::broadcast::Producer,
+    topic: &str,
+    policy: &moq_ros_dds::ros_bridge::TrackPolicy,
+    info: moq_net::track::Info,
+) -> Result<moq_net::track::Producer, CliError> {
+    broadcast
+        .create_track(
+            topic_track_name(topic),
+            info.with_priority(policy.priority.min(i8::MAX as u8) as i8)
+                .with_max_age(if policy.max_age_ms == 0 {
+                    None
+                } else {
+                    Some(std::time::Duration::from_millis(policy.max_age_ms))
+                }),
+        )
+        .ok_or_else(|| CliError::Session("DDS topic track already exists".into()))
+}
+
 fn command_route(prefix: &str) -> bool {
     prefix == ".ros/cmd"
         || prefix.starts_with(".ros/cmd/")
@@ -1244,9 +1267,6 @@ struct LiveTopic {
     qos: rustdds::QosPolicies,
     topic: rustdds::Topic,
     track: moq_net::track::Producer,
-    reservation: moq_net::bandwidth::Reservation,
-    reservation_window_started_micros: Option<u64>,
-    reservation_window_bytes: u64,
     reader: Option<RawCdrReader>,
     timestamp: MonotonicTimestamp,
     retained: BTreeMap<rustdds::GUID, VecDeque<(i64, Bytes)>>,
@@ -1911,8 +1931,6 @@ impl PublishWriter {
 const MAX_RETAINED_PER_WRITER: usize = 256;
 const MAX_RETAINED_FRAMES: usize = 4096;
 const MAX_PENDING_PUBLISH_AGE_MS: u64 = 5_000;
-const ROS_TELEMETRY_INITIAL_BPS: u64 = 200_000;
-const ROS_TELEMETRY_CEILING_BPS: u64 = 2_000_000;
 const BRIDGE_MARKER_DDS_TOPIC: &str = "rt/__moq_ros_bridge_origin";
 const BRIDGE_MARKER_DDS_TYPE: &str = "moq::ros::BridgeOrigin";
 
@@ -3260,24 +3278,7 @@ async fn run_up(
                     rustdds::TopicKind::NoKey,
                 )
                 .map_err(session_error)?;
-            let track_name = topic_track_name(&remote_name);
-            let track = route
-                .broadcast()
-                .create_track(
-                    track_name.clone(),
-                    track_info()
-                        .with_priority(policy.priority.min(i8::MAX as u8) as i8)
-                        .with_max_age(if policy.max_age_ms == 0 {
-                            None
-                        } else {
-                            Some(std::time::Duration::from_millis(policy.max_age_ms))
-                        }),
-                )
-                .ok_or_else(|| CliError::Session("DDS topic track already exists".into()))?;
-            let reservation = shared_allocator.reserve(
-                &track.demand(),
-                moq_net::bandwidth::Rate::from_bps(ROS_TELEMETRY_INITIAL_BPS),
-            );
+            let track = create_topic_track(route.broadcast(), &remote_name, &policy, track_info())?;
             let profile = qos_profile(&qos);
             qos_profiles.insert(profile.clone());
             catalog_topics.push(CatalogTopic {
@@ -3382,9 +3383,6 @@ async fn run_up(
                     qos,
                     topic,
                     track,
-                    reservation,
-                    reservation_window_started_micros: None,
-                    reservation_window_bytes: 0,
                     reader: None,
                     timestamp: MonotonicTimestamp::with_clock(shared_media_clock.clone()),
                     retained: BTreeMap::new(),
@@ -3500,21 +3498,6 @@ async fn run_up(
                     || ignored_bridge_writers.contains(&writer_guid)
                 {
                     continue;
-                }
-                let now = shared_media_clock.now().value();
-                let window_start = live.reservation_window_started_micros.get_or_insert(now);
-                live.reservation_window_bytes = live
-                    .reservation_window_bytes
-                    .saturating_add(sample_payload.len() as u64);
-                if now.saturating_sub(*window_start) >= 1_000_000 {
-                    let observed_bps = live.reservation_window_bytes.saturating_mul(8);
-                    let ceiling_bps = observed_bps
-                        .saturating_mul(2)
-                        .clamp(ROS_TELEMETRY_INITIAL_BPS, ROS_TELEMETRY_CEILING_BPS);
-                    live.reservation
-                        .update(moq_net::bandwidth::Rate::from_bps(ceiling_bps));
-                    live.reservation_window_started_micros = Some(now);
-                    live.reservation_window_bytes = 0;
                 }
                 if media_wanted && let Some(media) = live.media.as_ref() {
                     media.send(&sample_payload);
@@ -3968,6 +3951,14 @@ mod tests {
     impl MediaRig {
         /// The worker `up` runs for one media topic, without DDS or a relay.
         fn new(kind: MediaKind, schema: &moq_ros_rattle::CompiledSchema) -> Self {
+            Self::with_allocator(kind, schema, Default::default())
+        }
+
+        fn with_allocator(
+            kind: MediaKind,
+            schema: &moq_ros_rattle::CompiledSchema,
+            allocator: moq_net::bandwidth::Allocator,
+        ) -> Self {
             let origin = moq_tokio::origin::spawn();
             let path = media_route_path("/camera/front").unwrap();
             let route = origin
@@ -3977,7 +3968,9 @@ mod tests {
             let clock = moq_mux::Clock::new();
             let catalog = moq_mux::catalog::Producer::new(
                 &mut broadcast,
-                moq_mux::catalog::Config::default().with_clock(clock.clone()),
+                moq_mux::catalog::Config::default()
+                    .with_clock(clock.clone())
+                    .with_bandwidth(allocator.clone()),
             )
             .unwrap();
             let passthrough_track = (kind.is_encoded_video()).then(|| {
@@ -3996,7 +3989,7 @@ mod tests {
                 catalog,
                 schema: schema.clone(),
                 kind,
-                allocator: Default::default(),
+                allocator,
                 raw_video: None,
                 audio: None,
                 passthrough_track,
@@ -4096,6 +4089,125 @@ mod tests {
     }
 
     const MEDIA_TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl WakeCount {
+        fn get(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Raw topics never request the uplink estimate, and never take from or
+    /// wake a media encoder sharing it, even when they outrank video.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raw_topics_leave_the_bandwidth_estimate_to_media() {
+        use std::task::Poll;
+
+        tokio::time::timeout(MEDIA_TEST_LIMIT, async {
+            let rate = moq_net::bandwidth::Rate::from_bps(5_000_000);
+            let estimate = moq_net::bandwidth::Producer::new();
+            estimate.set(Some(rate)).unwrap();
+            let allocator = moq_net::bandwidth::Allocator::new(estimate.consume());
+
+            let origin = moq_tokio::origin::spawn();
+            let route = origin
+                .route("robot", moq_net::origin::RouteOptions::default())
+                .unwrap();
+            let qos = rustdds::QosPolicyBuilder::new().build();
+            let names = ["/cmd_vel", "/tf", "/scan", "/points", "/camera/front"];
+            let mut raw = names.map(|name| {
+                let policy = track_policy(name, &qos, 1200, None);
+                let info =
+                    moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO);
+                (
+                    policy.priority,
+                    create_topic_track(route.broadcast(), name, &policy, info).unwrap(),
+                )
+            });
+            assert!(raw.iter().any(|(priority, _)| *priority > 60));
+            // An image topic also gets an on-demand encoder on the allocator.
+            let media = MediaRig::with_allocator(
+                MediaKind::RawImage,
+                &join_schema("sensor_msgs/msg/Image"),
+                allocator.clone(),
+            );
+            assert!(!media.ingress.wanted());
+            assert!(raw.iter().all(|(_, track)| !track.demand().wanted()));
+            assert!(!estimate.demand().wanted(), "idle topics request nothing");
+
+            let broadcast = origin.consume().request("robot", None).await.unwrap();
+            let mut viewers = Vec::new();
+            for name in names {
+                let track = broadcast.track(&topic_track_name(name)).unwrap();
+                viewers.push(track.subscribe(None).await.unwrap());
+            }
+            let clock = moq_mux::Clock::new();
+            let mut timestamp = MonotonicTimestamp::with_clock(clock);
+            let mut publish = || {
+                for (_, track) in &mut raw {
+                    assert!(track.demand().wanted());
+                    let payload = Bytes::from(vec![0u8; 64 * 1024]);
+                    track
+                        .write_frame(moq_net::frame::Frame::new(
+                            timestamp.next().unwrap(),
+                            payload,
+                        ))
+                        .unwrap();
+                }
+            };
+            publish();
+            assert!(!estimate.demand().wanted(), "raw topics request nothing");
+
+            let video = route
+                .broadcast()
+                .create_track("video", moq_net::track::Info::default().with_priority(60))
+                .unwrap();
+            let _video_viewer = broadcast
+                .track("video")
+                .unwrap()
+                .subscribe(None)
+                .await
+                .unwrap();
+            let reservation = allocator.reserve(&video.demand(), rate);
+            assert!(estimate.demand().wanted());
+            assert_eq!(reservation.rate(), Some(rate));
+
+            let wakes = Arc::new(WakeCount::default());
+            let waiter = kio::Waiter::new(wakes.clone().into());
+            let mut slice = reservation.consume();
+            assert!(matches!(
+                slice.poll_changed(&waiter),
+                Poll::Ready(Ok(Some(granted))) if granted == rate
+            ));
+            assert!(slice.poll_changed(&waiter).is_pending());
+            let armed = wakes.get();
+            for _ in 0..50 {
+                publish();
+            }
+            assert_eq!(wakes.get(), armed, "raw samples woke the encoder");
+            assert!(slice.poll_changed(&waiter).is_pending());
+            assert_eq!(reservation.rate(), Some(rate));
+
+            // The same waiter does fire when the estimate really moves.
+            let lower = moq_net::bandwidth::Rate::from_bps(3_000_000);
+            estimate.set(Some(lower)).unwrap();
+            assert!(wakes.get() > armed);
+            assert!(matches!(
+                slice.poll_changed(&waiter),
+                Poll::Ready(Ok(Some(granted))) if granted == lower
+            ));
+        })
+        .await
+        .unwrap();
+    }
 
     /// One latched image reaches a viewer that subscribes after it was sent, a
     /// resolution change is rediscoverable, and the encoded access units pass
