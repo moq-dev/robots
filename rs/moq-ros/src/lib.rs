@@ -43,6 +43,7 @@ type MediaCatalog = moq_mux::catalog::Producer<RosCatalogExt>;
 mod cli;
 mod media_writer;
 pub mod rpc;
+mod topic_forward;
 use media_writer::MediaWriter;
 use rpc::{cli::*, dispatch::Dispatch, proxy::Proxies};
 
@@ -2252,31 +2253,42 @@ async fn forward_remote_topic(
         if !announce_bridge_writer(&participant, &marker, &dds_name, writer.guid()).await? {
             continue;
         }
-        let subscription = track.subscribe(None).await.map_err(session_error)?;
-        let mut ordered = subscription.ordered();
-        loop {
-            tokio::select! {
-                group = ordered.next_group() => {
-                    let Some(mut group) = group.map_err(session_error)? else {
-                        return Ok(());
-                    };
-                    while let Some(frame) = group.read_frame().await.map_err(session_error)? {
-                        // One publisher's unsupported encoding must not silence the rest.
-                        if let Err(error) = writer.write(frame.payload.to_vec(), None)
-                            && !std::mem::replace(&mut reported, true)
-                        {
-                            eprintln!("moq-ros: dropping samples on {dds_name}: {error}");
-                        }
-                    }
+        let stopped = topic_forward::forward(
+            &dds_name,
+            &track,
+            topic_forward::Delivery::from_qos(&qos),
+            || has_local_reader(&participant, &dds_name),
+            |sample| {
+                // One publisher's unsupported encoding must not silence the rest.
+                if let Err(error) = writer.write(sample.to_vec(), None)
+                    && !std::mem::replace(&mut reported, true)
+                {
+                    eprintln!("moq-ros: dropping samples on {dds_name}: {error}");
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                    if !has_local_reader(&participant, &dds_name) {
-                        break;
-                    }
-                }
-            }
+            },
+        )
+        .await
+        .map_err(session_error)?;
+        match stopped {
+            topic_forward::Stopped::Ended => return Ok(()),
+            topic_forward::Stopped::Detached => {}
         }
     }
+}
+
+/// Abort the tasks whose track left the catalog, and forget the finished ones so their
+/// track can be forwarded again.
+fn retain_tasks(
+    tasks: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
+    active: &BTreeSet<String>,
+) {
+    tasks.retain(|track, task| {
+        let keep = active.contains(track);
+        if !keep {
+            task.abort();
+        }
+        keep && !task.is_finished()
+    });
 }
 
 /// ROS stamps are Unix time, while media timestamps count from the robot's own
@@ -3723,8 +3735,9 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                     )
                     .map_err(session_error)?,
             ));
-            let mut tasks = Vec::new();
-            let mut seen_tracks = BTreeSet::new();
+            let mut topic_tasks = BTreeMap::<String, tokio::task::JoinHandle<()>>::new();
+            // Topics already reported as skipped, so each catalog update stays quiet.
+            let mut skipped_topics = BTreeSet::<String>::new();
             let mut media_tasks = BTreeMap::<String, tokio::task::JoinHandle<()>>::new();
             let mut proxies = Proxies::new(rtps.clone(), transport, prefix.clone(), marker.clone());
             let initial = lease_reader
@@ -3750,17 +3763,17 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                         let active_media = remote
                             .cameras
                             .iter()
-                            .map(|camera| camera.track.as_str())
-                            .chain(remote.audio.iter().map(|audio| audio.track.as_str()))
+                            .map(|camera| camera.track.clone())
+                            .chain(remote.audio.iter().map(|audio| audio.track.clone()))
                             .collect::<BTreeSet<_>>();
-                        media_tasks.retain(|track, task| {
-                            if active_media.contains(track.as_str()) {
-                                true
-                            } else {
-                                task.abort();
-                                false
-                            }
-                        });
+                        retain_tasks(&mut media_tasks, &active_media);
+                        let active_topics = remote
+                            .topics
+                            .iter()
+                            .map(|entry| topic_track_name(&entry.name))
+                            .collect::<BTreeSet<_>>();
+                        retain_tasks(&mut topic_tasks, &active_topics);
+                        skipped_topics.retain(|track| active_topics.contains(track));
                         for camera in remote.cameras.iter().cloned() {
                             if media_tasks.contains_key(&camera.track) {
                                 continue;
@@ -3850,7 +3863,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                         }
                         for entry in remote.topics {
                             let track_name = topic_track_name(&entry.name);
-                            if !seen_tracks.insert(track_name.clone()) {
+                            if topic_tasks.contains_key(&track_name) {
                                 continue;
                             }
                             if config_file
@@ -3859,36 +3872,32 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             {
                                 continue;
                             }
+                            let mut skip = |reason: &str| {
+                                if skipped_topics.insert(track_name.clone()) {
+                                    eprintln!("moq-ros: skipping {:?}: {reason}", entry.name);
+                                }
+                            };
                             let Some(local_name) = local_topic_name(&prefix, &entry.name) else {
-                                eprintln!("moq-ros: skipping invalid remote topic {:?}", entry.name);
+                                skip("its name is invalid");
                                 continue;
                             };
                             let Some(schema) = schemas.get(&entry.type_name) else {
-                                eprintln!(
-                                    "moq-ros: skipping {} because {} is not installed locally",
-                                    entry.name, entry.type_name
-                                );
+                                skip(&format!(
+                                    "{} is not installed locally",
+                                    entry.type_name
+                                ));
                                 continue;
                             };
                             if schema.type_hash != entry.type_hash {
-                                eprintln!(
-                                    "moq-ros: skipping {} because its RIHS01 hash does not match",
-                                    entry.name
-                                );
+                                skip("its RIHS01 hash does not match");
                                 continue;
                             }
                             let Some(dds_name) = dds_topic_name(&local_name) else {
-                                eprintln!(
-                                    "moq-ros: skipping {} because its local DDS topic name is invalid",
-                                    entry.name
-                                );
+                                skip("its local DDS topic name is invalid");
                                 continue;
                             };
                             let Some(dds_type) = dds_type_name(&entry.type_name) else {
-                                eprintln!(
-                                    "moq-ros: skipping {} because its ROS message type is invalid",
-                                    entry.name
-                                );
+                                skip("its ROS message type is invalid");
                                 continue;
                             };
                             let (durability, reliability, history_depth) =
@@ -3904,7 +3913,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             let task_rtps = rtps.clone();
                             let task_publisher = publisher.clone();
                             let task_marker = marker.clone();
-                            tasks.push(tokio::spawn(async move {
+                            let task = tokio::spawn(async move {
                                 if let Err(error) = forward_remote_topic(
                                     task_rtps,
                                     task_publisher,
@@ -3916,9 +3925,13 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                                 )
                                 .await
                                 {
-                                    eprintln!("moq-ros: joined topic forwarding stopped: {error}");
+                                    eprintln!(
+                                        "moq-ros: joined topic {} stopped: {error}",
+                                        entry.name
+                                    );
                                 }
-                            }));
+                            });
+                            topic_tasks.insert(track_name, task);
                         }
                     }
                     snapshot = lease_reader.next() => {
@@ -3938,11 +3951,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                     }
                 }
             }
-            for task in tasks {
-                task.abort();
-                let _ = task.await;
-            }
-            for (_, task) in media_tasks {
+            for task in topic_tasks.into_values().chain(media_tasks.into_values()) {
                 task.abort();
                 let _ = task.await;
             }
@@ -3971,6 +3980,36 @@ pub async fn run(command: Command) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_updates_abort_removed_tasks_and_forget_finished_ones() {
+        struct Cancelled(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let (cancelled, aborted) = tokio::sync::oneshot::channel();
+        let guard = Cancelled(Some(cancelled));
+        let mut tasks = BTreeMap::new();
+        let removed = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        tasks.insert("removed".to_owned(), removed);
+        tasks.insert("finished".to_owned(), finished);
+        tasks.insert("kept".to_owned(), tokio::spawn(std::future::pending()));
+        let active = ["finished", "kept", "new"].map(str::to_owned).into();
+        retain_tasks(&mut tasks, &active);
+        // Only a topic without an entry is spawned, so a finished one starts again.
+        assert_eq!(tasks.keys().collect::<Vec<_>>(), ["kept"]);
+        aborted.await.unwrap();
+        tasks["kept"].abort();
+    }
 
     #[test]
     fn media_samples_keep_one_cdr_header_through_dds() {
