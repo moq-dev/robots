@@ -111,6 +111,7 @@ impl Proxies {
                 Ok(ActionResultSpec {
                     codec,
                     default_payload,
+                    retain: || tokio::time::sleep(MAX_DDS_RPC_WAIT),
                 })
             });
             let spec = match spec {
@@ -336,7 +337,7 @@ struct Goal {
     cancel: tokio::sync::mpsc::Sender<()>,
     status: u8,
     waiting: BTreeSet<RequestId>,
-    result: Option<(Vec<u8>, tokio::time::Instant)>,
+    result: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -638,12 +639,12 @@ struct Overlap {
 }
 
 impl Overlap {
-    fn new(participant: &DomainParticipant, writer: &RpcWriter) -> Result<Self, CliError> {
+    fn new(participant: &DomainParticipant, status: &rustdds::Topic) -> Result<Self, CliError> {
         let reader = participant
             .create_subscriber(&topic_qos())
             .map_err(session_error)?
             .create_datareader_no_key::<Vec<u8>, RpcCdr>(
-                writer.topic(),
+                status,
                 Some(remote_topic_qos(
                     Some("transient_local"),
                     Some("reliable"),
@@ -752,12 +753,12 @@ fn cancel_goals(
     true
 }
 
-async fn forward_local_action_proxy(
+async fn forward_local_action_proxy<F: Future<Output = ()>>(
     participant: rustdds::DomainParticipant,
     transport: impl RpcTransport,
     prefix: String,
     definition: moq_ros_dds::CatalogAction,
-    result_spec: ActionResultSpec,
+    result_spec: ActionResultSpec<impl Fn() -> F>,
     lease: Lease,
     marker: Marker,
 ) -> Result<(), CliError> {
@@ -780,12 +781,12 @@ async fn forward_local_action_proxy(
     }
 }
 
-async fn serve_action(
+async fn serve_action<F: Future<Output = ()>>(
     endpoint: &mut Endpoint<'_>,
     proxy: LocalActionProxy,
     transport: &impl RpcTransport,
     definition: &moq_ros_dds::CatalogAction,
-    result_spec: &ActionResultSpec,
+    result_spec: &ActionResultSpec<impl Fn() -> F>,
     lease: &Lease,
     marker: &Marker,
 ) -> Result<(), CliError> {
@@ -818,6 +819,8 @@ async fn serve_action(
     );
     let mut goals = BTreeMap::<Uuid, Goal>::new();
     let mut calls = FuturesUnordered::new();
+    // One entry per finished goal, so `goals` bounds it.
+    let mut retained = FuturesUnordered::new();
     let mut cancellations = BTreeMap::<RequestId, Cancellation>::new();
     // Encode the fallbacks before serving, so that no goal can end without an answer.
     let default_result =
@@ -834,7 +837,10 @@ async fn serve_action(
         let peers = &endpoint.owner.peers;
         let collision = endpoint.owner.phase == Phase::Active && !peers.is_empty();
         if collision && overlap.is_none() {
-            overlap = Some(Overlap::new(endpoint.participant, &proxy.status_writer)?);
+            overlap = Some(Overlap::new(
+                endpoint.participant,
+                proxy.status_writer.topic(),
+            )?);
         }
         if let Some(state) = &mut overlap {
             state.observe(endpoint.participant.guid(), peers);
@@ -858,10 +864,6 @@ async fn serve_action(
                 overlap = None;
             }
         }
-        let expiry = goals
-            .values()
-            .filter_map(|g| g.result.as_ref().map(|r| r.1))
-            .min();
         tokio::select! {
             request = endpoint.next(&mut send, true) => {
                 let Some((id, data)) = request else { continue };
@@ -913,7 +915,7 @@ async fn serve_action(
                         continue;
                     }
                 } else if let Some(goal) = goals.get_mut(&uuid) {
-                    if let Some((response, _)) = &goal.result {
+                    if let Some(response) = &goal.result {
                         reply(&proxy.get_result_writer, id, response.clone());
                     } else if goal.waiting.len() < rpc::MAX_RPC_CONCURRENCY {
                         goal.waiting.insert(id);
@@ -1007,23 +1009,20 @@ async fn serve_action(
                         for id in std::mem::take(&mut goal.waiting) {
                             reply(&proxy.get_result_writer, id, value.clone());
                         }
-                        goal.result = Some((value, tokio::time::Instant::now() + MAX_DDS_RPC_WAIT));
+                        goal.result = Some(value);
+                        let retention = (result_spec.retain)();
+                        retained.push(async move {
+                            retention.await;
+                            uuid
+                        });
                     }
                 } else {
                     calls.push(advance(uuid, call));
                 }
                 publish_status(&proxy.status_writer, &goals);
             }
-            _ = async {
-                if let Some(deadline) = expiry {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if expiry.is_some() => {
-                goals.retain(|_, g| {
-                    g.result
-                        .as_ref()
-                        .is_none_or(|r| r.1 > tokio::time::Instant::now())
-                });
+            Some(uuid) = retained.next(), if !retained.is_empty() => {
+                goals.remove(&uuid);
                 publish_status(&proxy.status_writer, &goals);
             }
         }

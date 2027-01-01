@@ -9,9 +9,11 @@ pub(super) struct ActionResultCodec {
     pub(super) result: CompiledSchema,
 }
 
-pub(super) struct ActionResultSpec {
+pub(super) struct ActionResultSpec<R> {
     pub(super) codec: ActionResultCodec,
     pub(super) default_payload: Vec<u8>,
+    /// Start one finished goal's retention, which ends when the future resolves.
+    pub(super) retain: R,
 }
 
 pub(super) fn action_result_codec(

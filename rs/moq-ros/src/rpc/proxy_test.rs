@@ -302,8 +302,9 @@ fn action() -> moq_ros_dds::CatalogAction {
     }
 }
 
-fn result_spec() -> ActionResultSpec {
+fn result_spec<R>(retain: R) -> ActionResultSpec<R> {
     ActionResultSpec {
+        retain,
         codec: ActionResultCodec {
             result: CompiledSchema::new("demo/action/Move_Result", "uint8 value\n", "").unwrap(),
             full: CompiledSchema::new(
@@ -318,12 +319,20 @@ fn result_spec() -> ActionResultSpec {
 }
 
 fn join(node: &DomainParticipant, robot: &Robot) -> tokio::task::JoinHandle<Result<(), CliError>> {
+    join_retaining(node, robot, || tokio::time::sleep(MAX_DDS_RPC_WAIT))
+}
+
+fn join_retaining<F: Future<Output = ()> + Send + 'static>(
+    node: &DomainParticipant,
+    robot: &Robot,
+    retain: impl Fn() -> F + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<Result<(), CliError>> {
     tokio::spawn(forward_local_action_proxy(
         node.clone(),
         robot.clone(),
         String::new(),
         action(),
-        result_spec(),
+        result_spec(retain),
         lease(),
         marker(node),
     ))
@@ -350,6 +359,15 @@ fn writers(node: &DomainParticipant, name: &str) -> Vec<GUID> {
         .map(|w| w.publication_topic_data)
         .filter(|t| t.topic_name == name)
         .map(|t| t.key.from_prefix(node.guid().entity_id))
+        .collect()
+}
+
+fn readers(node: &DomainParticipant, name: &str) -> Vec<GUID> {
+    node.discovered_readers()
+        .into_iter()
+        .map(|r| r.subscription_topic_data)
+        .filter(|t| t.topic_name() == name)
+        .map(|t| t.key().from_prefix(node.guid().entity_id))
         .collect()
 }
 
@@ -568,16 +586,21 @@ async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
     let mut client = ActionClient::new(&node);
     let action = action();
     let reply = format!("rr{}/_action/send_goalReply", action.name);
+    let status = format!("rt{}/_action/status", action.name);
     // Both pass the vacant-topic check before either binds. Stall the lower
     // participant between check and bind until the other accepts its goal.
     let mut endpoint = Endpoint::new(&low, reply.clone());
     let low_marker = marker(&low);
     timeout(MAX_DDS_RPC_WAIT, endpoint.promote()).await.unwrap();
-    let high_task = join(&high, &robot);
+    // The loser retains its finished goal until told otherwise.
+    let expire = Arc::new(tokio::sync::Notify::new());
+    let retention = expire.clone();
+    let high_task = join_retaining(&high, &robot, move || retention.clone().notified_owned());
     client.matched(1).await;
     client.start(high.guid(), [1; 16]).await;
     let proxy = create_action_proxy(&low, &action, &action.name).unwrap();
-    let spec = result_spec();
+    let status_topic = proxy.status_writer.topic().clone();
+    let spec = result_spec(|| tokio::time::sleep(MAX_DDS_RPC_WAIT));
     let fence = lease();
     let serve = serve_action(
         &mut endpoint,
@@ -593,16 +616,33 @@ async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
         until(|| writers(&high, &reply) == [low.guid()] && writers(&low, &reply) == [high.guid()])
             .await;
         client.start(low.guid(), [2; 16]).await;
-        client.finish(high.guid(), [1; 16], &robot).await;
-        // Any delayed UNKNOWN from the winner would be the next sample.
-        timeout(MAX_DDS_RPC_WAIT + MARKER_WINDOW + DISCOVERY_POLL, async {
-            let mut tick = tokio::time::interval(DISCOVERY_POLL);
-            while writers(&node, &reply) != [low.guid()] || !writers(&low, &reply).is_empty() {
-                tick.tick().await;
-            }
+        // The winner must learn which goals the loser owns before it withdraws,
+        // or it would answer for them. Matching alone does not deliver the
+        // status, so wait for it on a reader that joins after the winner's.
+        until(|| readers(&high, &status) == [low.guid()]).await;
+        let mut witness = Overlap::new(&low, &status_topic).unwrap();
+        let peers = BTreeSet::from([high.guid()]);
+        until(|| {
+            witness.observe(low.guid(), &peers);
+            witness
+                .statuses
+                .values()
+                .any(|s| s.owns(Control::Result([1; 16])))
         })
-        .await
-        .unwrap();
+        .await;
+        // Any request makes the winner read its pending statuses, so send a
+        // duplicate goal. It is rejected without reaching the robot.
+        let goal = action_payload_with_uuid(&[0, 1, 0, 0, 42], &[2; 16]).unwrap();
+        let id = client.goal.send(goal);
+        client
+            .goal
+            .expect(id, low.guid(), &action_rejected_response())
+            .await;
+        client.finish(high.guid(), [1; 16], &robot).await;
+        assert!(writers(&node, &reply).contains(&high.guid()));
+        expire.notify_one();
+        // Any delayed UNKNOWN from the winner would be the next sample.
+        until(|| writers(&node, &reply) == [low.guid()] && writers(&low, &reply).is_empty()).await;
         client.finish(low.guid(), [2; 16], &robot).await;
         client.unknown(low.guid(), [1; 16]).await;
         assert_eq!(robot.calls.load(Ordering::SeqCst), 2);
@@ -613,6 +653,69 @@ async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
         result = serve => panic!("winner withdrew: {result:?}"),
         _ = exercise => {}
     }
+}
+
+#[tokio::test]
+async fn draining_proxy_withdraws_once_retention_elapses() {
+    const RETENTION: Duration = Duration::from_millis(20);
+    let node = participant(95);
+    let mut pair = [participant(95), participant(95)];
+    pair.sort_by_key(|p| p.guid());
+    let [peer, bridge] = pair;
+    let action = action();
+    let reply = format!("rr{}/_action/send_goalReply", action.name);
+    let robot = Robot::default();
+    let mut client = ActionClient::new(&node);
+    let mut endpoint = Endpoint::new(&bridge, reply.clone());
+    let bridge_marker = marker(&bridge);
+    endpoint.promote().await;
+    let proxy = create_action_proxy(&bridge, &action, &action.name).unwrap();
+    // Start the timer once the client has its result, which a withdrawn writer
+    // could no longer repair.
+    let received = Arc::new(tokio::sync::Notify::new());
+    let spec = result_spec(|| async {
+        received.notified().await;
+        tokio::time::sleep(RETENTION).await;
+    });
+    let fence = lease();
+    let serve = async {
+        serve_action(
+            &mut endpoint,
+            proxy,
+            &robot,
+            &action,
+            &spec,
+            &fence,
+            &bridge_marker,
+        )
+        .await
+        .unwrap();
+        Instant::now()
+    };
+    let exercise = async {
+        client.matched(1).await;
+        client.start(bridge.guid(), [1; 16]).await;
+        let other = writer(
+            &peer,
+            reply.clone(),
+            "demo::action::dds_::Move_SendGoal_Response_",
+        );
+        until(|| writers(&bridge, &reply) == [peer.guid()]).await;
+        // Each request refreshes ownership, so this cancellation starts the drain.
+        let result = client.result.send(rpc::action_uuid_request(&[1; 16]));
+        client.cancel(bridge.guid(), [1; 16], 0).await;
+        robot.finish.notify_one();
+        client
+            .result
+            .expect(result, bridge.guid(), &[0, 1, 0, 0, 5, 42])
+            .await;
+        let started = Instant::now();
+        received.notify_one();
+        until(|| writers(&node, &reply) == [peer.guid()]).await;
+        (started, other)
+    };
+    let (withdrew, (started, _other)) = tokio::join!(serve, exercise);
+    assert!(withdrew - started >= RETENTION);
 }
 
 #[tokio::test]
