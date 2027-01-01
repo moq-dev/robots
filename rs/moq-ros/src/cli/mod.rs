@@ -1135,6 +1135,13 @@ async fn run_pub(
     paths: Vec<PathBuf>,
     json: bool,
 ) -> Result<(), CliError> {
+    // Claiming the lease can take a moving robot away from another operator,
+    // so it has to be asked for, and refused before anything is sent.
+    if topic == "/cmd_vel" && !lease {
+        return Err(CliError::Session(
+            "publishing to /cmd_vel requires --lease, which takes motion control of the robot and may preempt a lower-ranked operator".into(),
+        ));
+    }
     let (_catalog_connection, catalog_consumer, doc) = catalog(&url, token.clone()).await?;
     let (schema, target_hash) = if let Some(target) = doc.topics.iter().find(|x| x.name == topic) {
         if target.type_name != type_name {
@@ -1238,7 +1245,6 @@ async fn run_pub(
         .connect(Url::parse(url.as_str()).map_err(session_error)?)
         .await
         .map_err(session_error)?;
-    let needs_lease = lease || topic == "/cmd_vel";
     let mut lease_epoch = 0u64;
     let mut lease_ttl_ms = 2_000u64;
     let mut lease_estop = false;
@@ -1249,7 +1255,7 @@ async fn run_pub(
     let mut claim_sent = false;
     let signal = shutdown_signal();
     tokio::pin!(signal);
-    let mut lease_reader = if needs_lease {
+    let mut lease_reader = if lease {
         let ros = catalog_consumer
             .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
             .await
@@ -1373,7 +1379,7 @@ async fn run_pub(
         if interrupted {
             return Ok(());
         }
-        if needs_lease {
+        if lease {
             if lease_estop {
                 return Err(CliError::Session(
                     "robot is e-stopped and rejected the lease claim".into(),
@@ -1451,7 +1457,7 @@ async fn run_pub(
             loop {
                 tokio::select! {
                     _ = publish_tick.tick() => send("publish", lease_epoch)?,
-                    _ = heartbeat_tick.tick(), if needs_lease => send("heartbeat", lease_epoch)?,
+                    _ = heartbeat_tick.tick(), if lease => send("heartbeat", lease_epoch)?,
                     _ = &mut signal => { interrupted = true; break; }
                     snapshot = async {
                         if let Some(reader) = lease_reader.as_mut() {
@@ -1459,7 +1465,7 @@ async fn run_pub(
                         } else {
                             std::future::pending().await
                         }
-                    }, if needs_lease => {
+                    }, if lease => {
                         let snapshot = snapshot?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?.value;
                         if snapshot.get("estop").and_then(|v| v.as_bool()).unwrap_or(false) {
                             return Err(CliError::Session("lease was lost because the robot is e-stopped".into()));
@@ -1475,7 +1481,7 @@ async fn run_pub(
                     }
                 }
             }
-        } else if needs_lease {
+        } else if lease {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {},
                 _ = &mut signal => { interrupted = true; }
@@ -1484,7 +1490,7 @@ async fn run_pub(
         Ok(())
     }
     .await;
-    if needs_lease && (lease_owned || claim_sent || interrupted) {
+    if lease && (lease_owned || claim_sent || interrupted) {
         let _ = send("release", lease_epoch);
     }
     // The robot reads both tracks for as long as they are open, so either one
@@ -1504,7 +1510,7 @@ async fn run_pub(
     if json {
         println!(
             "{}",
-            serde_json::json!({"published":true,"topic":topic,"type":type_name,"lease":needs_lease,"interrupted":interrupted})
+            serde_json::json!({"published":true,"topic":topic,"type":type_name,"lease":lease,"interrupted":interrupted})
         );
     }
     Ok(())
@@ -1598,12 +1604,14 @@ mod tests {
                     type_name: "geometry_msgs/msg/Twist".into(),
                     type_hash: hash.clone(),
                     qos_profile: "default".into(),
+                    publishable: false,
                 },
                 CatalogTopic {
                     name: "/cmd_vel".into(),
                     type_name: "geometry_msgs/msg/Twist".into(),
                     type_hash: hash.clone(),
                     qos_profile: "default".into(),
+                    publishable: false,
                 },
             ],
             services: vec![],
@@ -1919,7 +1927,7 @@ mod tests {
                 .into(),
             rate: None,
             once: false,
-            lease: false,
+            lease: true,
             command_path: Some("robot/.ros/cmd/alice".into()),
             msg_paths: vec![],
             json: true,
@@ -1929,6 +1937,34 @@ mod tests {
         assert_eq!(command_reader.await.unwrap()["type_hash"], type_hash);
         accept.abort();
     }
+
+    #[tokio::test]
+    async fn cmd_vel_without_lease_fails_before_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("tcp://{}", listener.local_addr().unwrap());
+        let parsed = parse([
+            "topic",
+            "pub",
+            url.as_str(),
+            "/cmd_vel",
+            "geometry_msgs/msg/Twist",
+            "{}",
+            "--once",
+            "--command-path",
+            "robot/.ros/cmd/alice",
+        ])
+        .unwrap();
+        let error = run(parsed).await.unwrap_err().to_string();
+        assert!(
+            error.contains("/cmd_vel requires --lease"),
+            "unexpected error: {error}"
+        );
+        // No connection means neither a claim nor a command can have been sent.
+        let accepted = listener.accept().map(|(_, peer)| peer);
+        assert_eq!(accepted.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
     #[tokio::test]
     async fn a_late_reader_starts_at_the_current_snapshot() {
         let route = moq_tokio::origin::spawn()

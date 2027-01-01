@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod dds;
 pub mod discovery;
 pub mod relay;
+pub mod rpc;
 pub mod schema;
 pub mod wire;
 
@@ -22,11 +23,13 @@ pub use catalog::{
 pub use dds::{
     DdsConfig, DdsError, DdsParticipant, DdsQos, DdsReader, DdsSample, DdsTopic, DdsWriter,
     Durability, RawCdrAdapter, RawCdrDecoder, RawCdrError, Reliability, dds_topic_name,
-    dds_type_name, open_rtps_participant, ros_topic_name, ros_type_name,
+    dds_type_name, open_rtps_participant, ros_action_type_name, ros_service_type_name,
+    ros_topic_name, ros_type_name,
 };
 pub use discovery::{
-    DiscoveryMonitor, DiscoveryObservation, EndpointLocator, FASTDDS_UDP_HINT, FastDdsDiagnostic,
-    LocatorKind, detect_fastdds,
+    ActionEndpoint, ActionEndpointKind, DiscoveryMonitor, DiscoveryObservation, EndpointLocator,
+    FASTDDS_UDP_HINT, FastDdsDiagnostic, LocatorKind, ServiceEndpoint, ServiceEndpointKind,
+    action_endpoint, detect_fastdds, service_endpoint,
 };
 pub use relay::{
     CMD_VEL_FRAME_HEADER_BYTES, CatalogEntry, CmdVelFrame, CommandKind, CommandMessage,
@@ -36,3 +39,5 @@ pub use relay::{
 pub use schema::{SchemaCatalog, SchemaEntry, SchemaError};
 
 pub mod catalog;
+
+pub use bridge::operator_key;

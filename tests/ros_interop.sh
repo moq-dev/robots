@@ -92,6 +92,12 @@ AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" graph "$RELAY_URL" --json >/tmp/moq-ros-grap
 AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic pub "$RELAY_URL" /cmd_vel geometry_msgs/msg/Twist \
     '{"linear":{"x":0.01,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.01}}' --once --lease \
     --command-path .ros/cmd/interop --json >/tmp/moq-ros-topic-pub.json
+# Without --lease a motion publish must fail before it claims or sends anything.
+status=0
+AMENT_PREFIX_PATH="" "$MOQ_ROS_BIN" topic pub "$RELAY_URL" /cmd_vel geometry_msgs/msg/Twist '{}' --once \
+    --command-path .ros/cmd/interop --json >/tmp/moq-ros-topic-pub-unleased.out 2>&1 || status=$?
+[[ "$status" == 2 ]]
+grep -q 'requires --lease' /tmp/moq-ros-topic-pub-unleased.out
 grep -q '"/cmd_vel"' /tmp/moq-ros-topic-list.json
 grep -q 'geometry_msgs/msg/Twist' /tmp/moq-ros-topic-info.json
 grep -q '"linear"' /tmp/moq-ros-topic-echo.ndjson

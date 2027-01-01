@@ -65,7 +65,6 @@ Implementation guidance:
 ## Required
 
 - [Hardware video and audio bridge (moq-video and moq-audio)](/quest/m1/hardware-video-bridge.md) - provides `.hang` camera tracks and `moq-video` decoding
-- [ROS 2 Services and Actions over moq-socket](/quest/m1/services-and-actions.md) - provides `RpcTransport` with robot-side causal fence preconditions backing `service_call`, `action_start`, `action_status`, and `action_cancel`
 - [On-robot flight recorder and lossless MCAP export (moq-archive)](/quest/m3/flight-recorder-and-mcap.md) - provides `moq-ros up --ring`, `moq-ros replay`, and recorded `lease` snapshot history required by `topic_history`, `lease_status(from=...)`, and `camera_snapshot` DVR strips
 
 ## Related

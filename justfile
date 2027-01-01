@@ -11,6 +11,24 @@ prove:
     snek toolchain
     snek prove --check
 
+[positional-arguments]
+upload *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "${SNEK_R2_ENDPOINT:-}" ]; then
+        exec snek upload "$@"
+    fi
+    if command -v bws >/dev/null 2>&1; then
+        exec bws exec \
+            -e SNEK_R2_ENDPOINT=SNEK_R2_ENDPOINT \
+            -e SNEK_R2_BUCKET=SNEK_R2_BUCKET \
+            -e SNEK_R2_ACCESS_KEY_ID=SNEK_R2_ACCESS_KEY_ID \
+            -e SNEK_R2_SECRET_ACCESS_KEY=SNEK_R2_SECRET_ACCESS_KEY \
+            -- snek upload "$@"
+    fi
+    echo "just upload: export SNEK_R2_* credentials or install bws" >&2
+    exit 1
+
 test:
     quest test --tier gate --all --tag test --no-cache
 
