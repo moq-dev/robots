@@ -109,8 +109,7 @@ api.arena(() => {
 		max_age_ms: api.types.Option_u64.make("None", {}),
 		max_rate_hz: api.types.Option_u64.make("None", {}),
 		priority: api.types.Option_u8.make("Some", { _0: 1 }),
-		force_datagram: true,
-		force_reliable: false,
+		transport: r.TransportOverride.make("Datagram", {}),
 	});
 	const overridden = r.TrackPolicy.split(r.policy_with_override(qos, override)).fields;
 	assert.equal(overridden.priority, 127);
@@ -132,8 +131,7 @@ api.arena(() => {
 				max_age_ms: api.types.Option_u64.make("Some", { _0: 10n }),
 				max_rate_hz: api.types.Option_u64.make("Some", { _0: 20n }),
 				priority: api.types.Option_u8.make("Some", { _0: 200 }),
-				force_datagram: false,
-				force_reliable: false,
+				transport: r.TransportOverride.make("Inherit", {}),
 			}),
 		),
 	).fields;
@@ -154,8 +152,7 @@ api.arena(() => {
 				max_age_ms: api.types.Option_u64.make("Some", { _0: 10n }),
 				max_rate_hz: api.types.Option_u64.make("Some", { _0: 20n }),
 				priority: api.types.Option_u8.make("None", {}),
-				force_datagram: false,
-				force_reliable: false,
+				transport: r.TransportOverride.make("Inherit", {}),
 			}),
 		),
 	).fields;
@@ -233,7 +230,6 @@ api.arena(() => {
 		value = BigInt.asUintN(64, value + BigInt(info.owner_rank) * 256n);
 		value = BigInt.asUintN(64, value + BigInt(info.verified_owner_rank) * 65536n);
 		value = BigInt.asUintN(64, value + BigInt(info.estop_rank) * 16777216n);
-		value = BigInt.asUintN(64, value + BigInt(info.expired_owner_rank) * 4294967296n);
 		value = BigInt.asUintN(64, value + BigInt(info.estop ? 1 : 0) * 1099511627776n);
 		return BigInt.asUintN(64, value ^ (admitted ? 1n << 41n : 0n));
 	};
@@ -329,6 +325,131 @@ api.arena(() => {
 		if (sequenceFields.accepted || sequenceFields.state_changed) sequenceState = sequenceFields.state;
 		if (sequenceInfo.estop) assert.equal(admitted, false);
 	}
-	assert.equal(digest, 0xfa0b41a00221aa88n);
+	assert.equal(digest, 0x989bb723d4a16818n);
+});
+
+// Mirrors the hardening cases of ros_bridge.rs at the wasm32 boundary.
+api.arena(() => {
+	const r = api.ros_bridge;
+	const encoder = new TextEncoder();
+	const bytes = (value) => api.copy(typeof value === "string" ? encoder.encode(value) : Uint8Array.from(value));
+	const some = (value) => api.types.Option_u64.make("Some", { _0: value });
+	const none = () => api.types.Option_u64.make("None", {});
+	const pathCheck = (value) => {
+		const fields = r.PathCheck.split(r.check_path(bytes(value))).fields;
+		return { valid: fields.valid, error: r.PathError.split(fields.error).tag };
+	};
+
+	const builders = [
+		(prefix) => r.broadcast_path(prefix),
+		(prefix) => r.track_path(prefix, bytes("/scan")),
+		(prefix) => r.service_path(prefix, bytes("/srv")),
+		(prefix) => r.action_path(prefix, bytes("/do")),
+		(prefix) => r.publish_path(prefix, bytes("/out")),
+		(prefix) => r.camera_path(prefix, bytes("front")),
+		(prefix) => r.command_path(prefix, 7, bytes("operator")),
+		(prefix) => r.unranked_command_path(prefix, bytes("operator")),
+	];
+	const hostile = [
+		"fleet/%2e%2e/other",
+		"fleet/%2E%2E/other",
+		"fleet/%2e/bot",
+		"fleet/a%2fb",
+		"fleet/a%2Fb",
+		"fleet/a%5cb",
+		"fleet/a%5Cb",
+		"fleet/%00/bot",
+		"fleet/%1f/bot",
+		"fleet/%7f/bot",
+		"fleet/\u007f/bot",
+		"fleet/%ff/bot",
+		"fleet/%C0%AF/bot",
+		"fleet/%ED%A0%80/bot",
+		"fleet/%2",
+		"fleet/../bot",
+		[0x66, 0xff],
+		[0xc3, 0x25, 0x41, 0x39],
+	];
+	for (const build of builders) {
+		for (const prefix of hostile) assert.equal(api.copyText(build(bytes(prefix))), "", String(prefix));
+		for (const prefix of ["fleet/bot-42", "caf%C3%A9/bot", "café"]) {
+			assert.ok(api.copyText(build(bytes(prefix))).startsWith(prefix));
+		}
+	}
+	assert.equal(api.copyText(r.service_path(bytes(""), bytes("/a/b"))), ".ros/srv/%2Fa%2Fb");
+	assert.equal(api.copyText(r.action_path(bytes(""), bytes("/a/b"))), ".ros/act/%2Fa%2Fb");
+	assert.equal(api.copyText(r.publish_path(bytes(""), bytes("/a/b"))), ".ros/pub/%2Fa%2Fb");
+	assert.equal(pathCheck("a%2Fb").valid, true);
+	assert.equal(pathCheck("a".repeat(4096)).valid, true);
+	assert.equal(pathCheck("a".repeat(4097)).error, "TooLong");
+	assert.deepEqual(pathCheck("a%00b"), { valid: false, error: "ControlChar" });
+	assert.deepEqual(pathCheck("a\u007f"), { valid: false, error: "ControlChar" });
+	assert.deepEqual(pathCheck("a%FF"), { valid: false, error: "InvalidEscape" });
+	assert.equal(api.copyText(r.escape_topic(bytes("/a\u007f"))), "");
+	assert.equal(api.copyText(r.unescape_topic(bytes("a%7F"))), "");
+
+	assert.equal(r.prefix_matches(bytes("/cmd_vel"), bytes("")), false);
+	assert.equal(r.prefix_matches(bytes("/scan/raw"), bytes("/scan")), true);
+
+	const transported = (transport) => {
+		const base = r.policy(
+			r.Reliability.make("BestEffort", {}),
+			r.Durability.make("Volatile", {}),
+			r.TopicClass.make("Sensor", {}),
+			5000n,
+			1n,
+		);
+		const override = r.PolicyOverride.make({
+			allowed: true,
+			max_age_ms: none(),
+			max_rate_hz: none(),
+			priority: api.types.Option_u8.make("None", {}),
+			transport: r.TransportOverride.make(transport, {}),
+		});
+		const fields = r.TrackPolicy.split(r.policy_with_override(base, override)).fields;
+		return [r.TrackKind.split(fields.kind).tag, fields.reliable];
+	};
+	assert.deepEqual(transported("Inherit"), ["Descending", false]);
+	assert.deepEqual(transported("Datagram"), ["Datagram", false]);
+	assert.deepEqual(transported("Reliable"), ["Ascending", true]);
+
+	const replaced = (writers, oldFrames, oldBytes, maxWriters) => {
+		const snapshot = r.SnapshotBounds.make({ writers, frames: 5n, bytes: 50n });
+		return r.SnapshotResult.split(
+			r.snapshot_replace(snapshot, oldFrames, oldBytes, 1n, 10n, 0n, maxWriters, 100n, 1000n),
+		).fields.accepted;
+	};
+	assert.equal(replaced(2n, 5n, 50n, 2n), true);
+	assert.equal(replaced(0n, 0n, 0n, 2n), false);
+	assert.equal(replaced(2n, 6n, 50n, 2n), false);
+	assert.equal(replaced(2n, 5n, 51n, 2n), false);
+	assert.equal(replaced(2n, 5n, 50n, 1n), false);
+
+	const claimed = () => r.LeaseResult.split(r.claim(r.empty_lease(100n), 7n, 5, 5, none(), 1050n)).fields.state;
+	for (const result of [
+		r.heartbeat(claimed(), 7n, 1049n),
+		r.claim(claimed(), 8n, 9, 9, some(1n), 1049n),
+		r.timeout(claimed(), 0n),
+	]) {
+		const fields = r.LeaseResult.split(result).fields;
+		assert.equal(fields.accepted, false);
+		assert.equal(fields.state_changed, false);
+		assert.equal(r.Lease.split(fields.state).fields.last_heartbeat, 1050n);
+	}
+	assert.equal(r.admit_cmd_at(claimed(), 7n, 1n, 1049n), false);
+	assert.equal(r.admit_cmd_at(claimed(), 7n, 1n, 1050n), true);
+	for (const [result, estop] of [
+		[r.disconnect(claimed(), 7n, 0n), true],
+		[r.estop(claimed(), 9n, 9, 0n), true],
+		[r.release(claimed(), 7n, 0n), false],
+	]) {
+		const fields = r.LeaseResult.split(result).fields;
+		assert.equal(fields.accepted, true);
+		assert.equal(fields.emit_zero_twist, true);
+		const state = r.Lease.split(fields.state).fields;
+		assert.equal(state.owner, 0n);
+		assert.equal(state.estop, estop);
+		assert.equal(state.last_heartbeat, 1050n);
+	}
 });
 console.log("ros_bridge wasm32 parity passed");

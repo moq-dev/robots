@@ -1,13 +1,32 @@
 from RattleGenerated.Prelude use ThisTarget
 from RattleGenerated.Prelude use length
-from Prim.Native.Nat use ◌-◌
+from RattleGenerated.Prelude use ◌+◌, ◌≤◌
 mod invariants ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use true, ⊤, ◌≡◌
+from Rattle.ros_bridge.specs use ControlFree, DotSegment, LaterNavigationFree, NavigationFree, StructureFree, separators
 use Rattle.ros_bridge.crate.given as given
-abbrev pub paths-scan-size {𝓁} : given.paths-scan-size-type {𝓁}
-paths-scan-size bytes segments length segment_len dots other escaped fuel = fuel
-abbrev pub paths-canonical_topic-size {𝓁} : given.paths-canonical_topic-size-type {𝓁}
-paths-canonical_topic-size bytes length fuel = fuel
 abbrev pub paths-skip-size {𝓁} : given.paths-skip-size-type {𝓁}
 paths-skip-size bytes count = count
 abbrev pub paths-parse_rank-size {𝓁} : given.paths-parse_rank-size-type {𝓁}
 paths-parse_rank-size bytes rank digits leading_zero fuel = fuel
+abbrev pub paths-unescape_topic {𝓁} : given.paths-unescape_topic-given {𝓁, _}
+paths-unescape_topic = record {
+  loop-byte = λ now. length now.out + length now.byte-iterator ≤ length now.bytes.now;
+}
+-- What is left of the input decides the claim about all of it.
+abbrev pub paths-check_path {𝓁} : given.paths-check_path-given {𝓁, _}
+paths-check_path = record {
+  scan = λ now.
+    (ControlFree now.rest.now → ControlFree now.bytes.now) ×
+    (LaterNavigationFree now.rest.now → (now.start ≡ true → DotSegment now.rest.now → ⊥) → NavigationFree now.bytes.now) ×
+    (1 + separators now.bytes.now ≡ now.segments + separators now.rest.now) ×
+    (now.segments ≤ 32);
+  scan-measure = λ now. length now.rest;
+}
+abbrev pub paths-canonical_topic {𝓁} : given.paths-canonical_topic-given {𝓁, _}
+paths-canonical_topic = record { scan = λ now. ⊤; scan-measure = λ now. length now.rest }
+abbrev pub paths-prefix_escapes {𝓁} : given.paths-prefix_escapes-given {𝓁, _}
+paths-prefix_escapes = record {
+  scan = λ now. StructureFree now.rest.now → StructureFree now.bytes.now;
+  scan-measure = λ now. length now.rest;
+}

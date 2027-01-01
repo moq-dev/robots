@@ -823,7 +823,7 @@ fn track_policy(
     config: Option<&BridgeConfigFile>,
 ) -> moq_ros_dds::ros_bridge::TrackPolicy {
     use moq_ros_dds::ros_bridge::{
-        Durability, PolicyOverride, Reliability, policy, policy_with_override,
+        Durability, PolicyOverride, Reliability, TransportOverride, policy, policy_with_override,
     };
     let reliability = if matches!(
         qos.reliability(),
@@ -857,8 +857,13 @@ fn track_policy(
             max_age_ms: value.max_age_ms,
             max_rate_hz: value.max_rate_hz,
             priority: value.priority,
-            force_datagram: value.force_datagram,
-            force_reliable: value.force_reliable,
+            transport: if value.force_datagram {
+                TransportOverride::Datagram
+            } else if value.force_reliable {
+                TransportOverride::Reliable
+            } else {
+                TransportOverride::Inherit
+            },
         },
     )
 }
