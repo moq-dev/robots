@@ -4,9 +4,9 @@ use crate::base64::emit_base64;
 use crate::error::CdrError;
 use crate::float::{f32_text, f64_text};
 use crate::json::{emit, emit_i64, emit_string, emit_u64};
-use crate::schema::{Item, Primitive, Types, is_empty, load, resolve};
+use crate::schema::{Item, Primitive, Types, load, resolve};
 use crate::wire::{HEADER_BYTES, MAX_BULK_PAYLOAD_BYTES, MAX_NESTING, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, Wire, header, padding, read_end, read_u8, read_u16, read_u32, read_u64, take};
-use ros_schema::ast::{FieldType, Message, Shape};
+use ros_schema::ast::{FieldType, Message, Shape, is_empty};
 
 /// How a sequence or an array of bytes appears in JSON.
 #[derive(Clone, Copy, PartialEq, Eq)]

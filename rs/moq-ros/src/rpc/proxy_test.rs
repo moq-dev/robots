@@ -169,6 +169,18 @@ fn empty_action_results_have_a_default() {
             &[0, 1, 0, 0, 0],
             r#"{"status":6,"result":{"result":{}}}"#,
         ),
+        (
+            "byte structure_needs_at_least_one_member\n",
+            "",
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            r#"{"status":6,"result":{}}"#,
+        ),
+        (
+            "string structure_needs_at_least_one_member\n",
+            "",
+            &[0, 1, 0, 0, 1, 0, 0, 0, 0],
+            r#"{"status":6,"result":{"structure_needs_at_least_one_member":""}}"#,
+        ),
     ] {
         let name = "demo/action/Test_Result";
         let types = [moq_ros_dds::CatalogType {

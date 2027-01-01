@@ -16,10 +16,10 @@ The descriptor exports return a `Result` in Rust and WASM. `encode_text` returns
 | Comments and defaults do not affect the canonical message hash. | **Tested** by parser normalization, default-value fixtures, and canonical JSON construction. |
 | RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
 | Nested references are resolved and emitted in canonical type-name order, with cycle rejection. | **Tested** by the Pose reference corpus, long chains, and cyclic inputs. |
-| Draft 2020-12 object schemas are generated from the AST. | **Tested** by the generated schema binding and bounded field mapping. |
+| Draft 2020-12 object schemas are generated from the AST, without the placeholder field of empty messages. | **Tested** by the generated schema binding, bounded field mapping, and exact root and `$defs` schemas of empty messages in Rust and WASM. |
 | Bounds are canonical, positive decimal values and message fields are unique and text-bounded. | **Tested** by zero, leading-zero, duplicate-field, and oversized-text cases in Rust and WASM. |
 | IDL lowering preserves ROS distinctions: `char` (id 13, against 3 in `.msg`), wide strings, empty structs, sequence bounds, and stacked annotations. | **Tested** by comparing IDL hashes with their `.msg` equivalents in Rust and WASM. |
-| Canonical JSON and JSON Schema output never grows past `MAX_HASH_BYTES`. | **Tested** by over-budget messages in Rust and WASM; every append checks the cap first. `json_escape` is uncapped for `ros_cdr`, which owns a larger cap. |
+| Canonical JSON and JSON Schema output never grows past `MAX_HASH_BYTES`. | **Tested** by over-budget messages in Rust and WASM; every append checks the cap first. |
 | `descriptor::decode` checks every local field invariant in O(bytes), without the reference graph. | **Tested** by per-field tampering and by truncating and mutating every byte in Rust, and by tampering in WASM. |
 | `descriptor::validate` and `encode` accept references in any order, including unused ones, and reject unresolved, duplicate, or cyclic ones. | Acyclicity is **proven** by the bounded rank verifier. Resolution, uniqueness, and ordering are **tested** in Rust and WASM. |
 | Rust and browser bindings share one implementation. | **Tested** through `snek.toml` exports for both generated targets. |

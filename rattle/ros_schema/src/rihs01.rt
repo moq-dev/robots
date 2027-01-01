@@ -17,36 +17,26 @@ fn bounded_digest(text: &str) -> Option<[u8; 32]> {
     Some(sha256::sha256_borrowed(text.as_bytes()))
 }
 
+fn fits(out: &String, added: usize) -> bool {
+    out.len().checked_add(added).map_or(false, |size| size <= MAX_HASH_BYTES)
+}
+
 /// Append within the canonical-document cap, refusing before allocation.
-pub fn append_capped(out: &mut String, value: &str) -> bool { append_within(out, value, true) }
-
-fn fits(out: &String, added: usize, capped: bool) -> bool {
-    !capped || out.len().checked_add(added).map_or(false, |size| size <= MAX_HASH_BYTES)
-}
-
-fn append_within(out: &mut String, value: &str, capped: bool) -> bool {
-    fits(out, value.len(), capped) && append(out, value)
-}
-
-/// Append a JSON string and return false on OOM. The caller owns the output
-/// cap: `ros_cdr` documents may exceed `MAX_HASH_BYTES`.
-pub fn json_escape(value: &str, out: &mut String) -> bool { json_escape_within(value, out, false) }
+pub fn append_capped(out: &mut String, value: &str) -> bool { fits(out, value.len()) && append(out, value) }
 
 /// Append a JSON string within the canonical-document cap.
-pub fn json_escape_capped(value: &str, out: &mut String) -> bool { json_escape_within(value, out, true) }
-
-fn json_escape_within(value: &str, out: &mut String, capped: bool) -> bool {
-    if !append_within(out, "\"", capped) { return false; }
+pub fn json_escape_capped(value: &str, out: &mut String) -> bool {
+    if !append_capped(out, "\"") { return false; }
     for character in value.chars() {
         let ok = match character {
-            '"' => append_within(out, "\\\"", capped), '\\' => append_within(out, "\\\\", capped),
-            '\n' => append_within(out, "\\n", capped), '\r' => append_within(out, "\\r", capped), '\t' => append_within(out, "\\t", capped),
-            character if (character as u32) < 32 => append_within(out, control_escape(character), capped),
-            character => fits(out, character.len_utf8(), capped) && out.try_push(character).is_ok(),
+            '"' => append_capped(out, "\\\""), '\\' => append_capped(out, "\\\\"),
+            '\n' => append_capped(out, "\\n"), '\r' => append_capped(out, "\\r"), '\t' => append_capped(out, "\\t"),
+            character if (character as u32) < 32 => append_capped(out, control_escape(character)),
+            character => fits(out, character.len_utf8()) && out.try_push(character).is_ok(),
         };
         if !ok { return false; }
     }
-    append_within(out, "\"", capped)
+    append_capped(out, "\"")
 }
 
 fn control_escape(character: char) -> &'static str {

@@ -310,6 +310,119 @@ fn json_schema_references_and_string_bounds() {
     }
 }
 
+/// Every spelling of a message without fields, including those rebuilt from a
+/// catalog, where the placeholder is `uint8` from `.msg` and `byte` from IDL.
+const EMPTY_DEFINITIONS: [&str; 5] = [
+    "",
+    "# nothing here\n",
+    "uint8 LIMIT=3\n",
+    "uint8 structure_needs_at_least_one_member\n",
+    "byte structure_needs_at_least_one_member\n",
+];
+const EMPTY_OBJECT: &str = r#""type":"object","properties":{},"additionalProperties":false"#;
+
+fn expected_schema(type_name: &str, body: &str) -> String {
+    format!(
+        r#"{{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"{type_name}",{body}}}"#
+    )
+}
+
+#[test]
+fn json_schema_omits_the_empty_message_placeholder() {
+    for source in EMPTY_DEFINITIONS {
+        for name in [
+            "std_msgs/msg/Empty",
+            "std_srvs/srv/Empty_Request",
+            "std_srvs/srv/Empty_Response",
+            "example/action/Empty_Goal",
+            "example/action/Empty_Result",
+            "example/action/Empty_Feedback",
+        ] {
+            assert_eq!(
+                json_schema_text(name, source),
+                expected_schema(name, EMPTY_OBJECT),
+                "{name} {source:?}"
+            );
+        }
+        let references = format!("std_msgs/msg/Empty\n{source}");
+        let definitions = format!(r#""$defs":{{"std_msgs/msg/Empty":{{{EMPTY_OBJECT}}}}}"#);
+        for (root, object) in [
+            (
+                "std_msgs/Empty trigger\n",
+                r##""type":"object","properties":{"trigger":{"$ref":"#/$defs/std_msgs~1msg~1Empty"}},"additionalProperties":false"##,
+            ),
+            (source, EMPTY_OBJECT),
+        ] {
+            assert_eq!(
+                json_schema_with_references_text("example/msg/Root", root, &references),
+                expected_schema("example/msg/Root", &format!("{object},{definitions}")),
+                "{root:?} {source:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn json_schema_keeps_fields_that_only_look_like_the_placeholder() {
+    for (fields, properties) in [
+        (
+            "string structure_needs_at_least_one_member\n",
+            r#""structure_needs_at_least_one_member":{"type":"string"}"#,
+        ),
+        (
+            "int8 structure_needs_at_least_one_member\n",
+            r#""structure_needs_at_least_one_member":{"type":"integer"}"#,
+        ),
+        (
+            "uint8[2] structure_needs_at_least_one_member\n",
+            r#""structure_needs_at_least_one_member":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}"#,
+        ),
+        (
+            "uint8 structure_needs_at_least_one_member\nbool b\n",
+            r#""structure_needs_at_least_one_member":{"type":"integer"},"b":{"type":"boolean"}"#,
+        ),
+        ("uint8 other\n", r#""other":{"type":"integer"}"#),
+    ] {
+        let name = "example/msg/Named";
+        assert_eq!(
+            json_schema_text(name, fields),
+            expected_schema(
+                name,
+                &format!(
+                    r#""type":"object","properties":{{{properties}}},"additionalProperties":false"#
+                )
+            )
+        );
+    }
+}
+
+// The hashes other than that of `std_msgs/msg/Empty` come from a separate
+// REP-2011 encoder that also reproduces the official `SetBool` hash.
+#[test]
+fn empty_definitions_keep_their_placeholder_in_hashes() {
+    for source in &EMPTY_DEFINITIONS[..4] {
+        assert_eq!(
+            hash_msg_text("std_msgs/msg/Empty", source),
+            "RIHS01_20b625256f32d5dbc0d04fee44f43c41e51c70d3502f84b4a08e7a9c26a96312"
+        );
+    }
+    assert_eq!(
+        hash_idl_text("example/msg/Empty", "struct Empty {};", ""),
+        "RIHS01_e26c7a54dea779dcf4b26a9a7441d2cd92c18af320f08f77b378dda771553c01"
+    );
+    let info = "service_msgs/msg/ServiceEventInfo\nuint8 event_type\nbuiltin_interfaces/msg/Time stamp\nuint8[16] client_gid\nint64 sequence_number";
+    let references = format!("{TIME}\n===\n{info}");
+    assert_eq!(
+        hash_srv_text("std_srvs/srv/Empty", "---", &references),
+        "RIHS01_5888399dedec5ccc85ea6451949fd2c9f97bfdf963f9a588821639fcd31b5d19"
+    );
+    let references = format!("{references}\n===\nunique_identifier_msgs/msg/UUID\nuint8[16] uuid");
+    assert_eq!(
+        hash_action_text("example/action/Empty", "---\n---", &references),
+        "RIHS01_0257fc410798eb06f63964005e4dc6d8303582eeec6fc1f39585f900f3903c33"
+    );
+}
+
 #[test]
 fn canonical_output_is_capped_while_it_grows() {
     // These references stay far below the input cap, while their field objects

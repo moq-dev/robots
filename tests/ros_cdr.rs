@@ -384,6 +384,25 @@ fn empty_messages_are_one_byte() {
     nested
         .unwrap()
         .check(r#"{"trigger":{},"mode":5}"#, "000100000005");
+    // ROS IDL declares the placeholder as an octet.
+    Schema::new(
+        "std_msgs/msg/Empty",
+        "byte structure_needs_at_least_one_member\n",
+        "",
+    )
+    .unwrap()
+    .check("{}", "0001000000000000");
+    // Only the type that ROS gives the placeholder makes a message empty.
+    Schema::new(
+        "example/msg/Named",
+        "string structure_needs_at_least_one_member\n",
+        "",
+    )
+    .unwrap()
+    .check(
+        r#"{"structure_needs_at_least_one_member":"a"}"#,
+        "00010000020000006100",
+    );
 }
 
 #[test]

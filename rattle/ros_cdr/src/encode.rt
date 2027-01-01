@@ -6,9 +6,9 @@
 use crate::base64::parse_base64;
 use crate::error::CdrError;
 use crate::json::{expect, integer, literal, number_end, peek, skip_space, unescape, value_end};
-use crate::schema::{Item, Primitive, Types, is_empty, load, resolve};
+use crate::schema::{Item, Primitive, Types, load, resolve};
 use crate::wire::{HEADER_BYTES, MAX_BULK_PAYLOAD_BYTES, MAX_JSON_BYTES, MAX_NESTING, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, append, patch_u32, write};
-use ros_schema::ast::{FieldType, Message, Shape};
+use ros_schema::ast::{FieldType, Message, Shape, is_empty};
 
 /// Where the value of a field starts and ends. No value starts at 0, so that stands for none.
 #[derive(Clone, Copy)]

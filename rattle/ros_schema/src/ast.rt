@@ -3,6 +3,8 @@
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_FIELDS: usize = 512;
 pub const MAX_TEXT_BYTES: usize = 4096;
+/// The field that ROS puts in a message that has none, as a CDR struct can't be empty.
+pub const EMPTY_PLACEHOLDER: &str = "structure_needs_at_least_one_member";
 
 #[derive(PartialEq, Eq, Drop)]
 pub enum ParseError {
@@ -25,6 +27,16 @@ pub struct Field { pub name: String, pub ty: FieldType, pub default_value: Strin
 
 #[derive(PartialEq, Eq, Drop)]
 pub struct Message { pub type_name: String, pub fields: Vec<Field> }
+
+/// Whether a message has only the placeholder, which is hashed and is one byte
+/// in CDR but is not in JSON. ROS declares it `uint8` (3) or `octet` (16).
+pub fn is_empty(message: &Message) -> bool {
+    if message.fields.len() != 1 { return false; }
+    match message.fields.first() {
+        Some(field) => field.name.as_str() == EMPTY_PLACEHOLDER && field.ty.shape == Shape::Scalar && (field.ty.type_id == 3 || field.ty.type_id == 16),
+        None => false,
+    }
+}
 
 fn copy_string(value: &str) -> Option<String> {
     let mut bytes = Vec::new();
@@ -238,7 +250,7 @@ fn parse_fields(type_name: &str, input: &str, char_id: u16) -> Result<Message, P
     if fields.is_empty() {
         let ty = parse_type("uint8")?;
         fields.try_push(Field {
-            name: copy_string("structure_needs_at_least_one_member").ok_or(ParseError::OutOfMemory)?,
+            name: copy_string(EMPTY_PLACEHOLDER).ok_or(ParseError::OutOfMemory)?,
             ty,
             default_value: copy_string("").ok_or(ParseError::OutOfMemory)?,
         }).map_err(|_| ParseError::OutOfMemory)?;

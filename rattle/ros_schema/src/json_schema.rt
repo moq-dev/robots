@@ -46,6 +46,7 @@ fn append_schema_atom(ty: &crate::ast::FieldType, root_name: &str, references: &
 
 fn append_schema_object_inner(message: &Message, root_name: &str, references: &Vec<Message>, out: &mut String) -> bool {
     if !append(out, "\"type\":\"object\",\"properties\":{") { return false; }
+    if crate::ast::is_empty(message) { return append(out, "},\"additionalProperties\":false"); }
     for (index, field) in message.fields.iter().enumerate() {
         if index != 0 && !append(out, ",") { return false; }
         if !json_escape(&field.name, out) || !append(out, ":{") { return false; }

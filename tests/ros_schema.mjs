@@ -173,6 +173,91 @@ api.arena(() => {
 		text: { type: "string", maxLength: 8 },
 		wide: { type: "string", maxLength: 4 },
 	});
+	const emptyObject = '"type":"object","properties":{},"additionalProperties":false';
+	const expectedSchema = (type, body) =>
+		`{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"${type}",${body}}`;
+	const schemaOf = (type, body) => text(ros.json_schema_text(encode(type), encode(body)));
+	// The last two are what a catalog gives for an empty `.msg` and an empty IDL struct.
+	const emptyDefinitions = [
+		"",
+		"# nothing here\n",
+		"uint8 LIMIT=3\n",
+		"uint8 structure_needs_at_least_one_member\n",
+		"byte structure_needs_at_least_one_member\n",
+	];
+	for (const empty of emptyDefinitions) {
+		for (const type of [
+			"std_msgs/msg/Empty",
+			"std_srvs/srv/Empty_Request",
+			"std_srvs/srv/Empty_Response",
+			"example/action/Empty_Goal",
+			"example/action/Empty_Result",
+			"example/action/Empty_Feedback",
+		]) {
+			assert.equal(schemaOf(type, empty), expectedSchema(type, emptyObject));
+		}
+		for (const [body, object] of [
+			[
+				"std_msgs/Empty trigger\n",
+				'"type":"object","properties":{"trigger":{"$ref":"#/$defs/std_msgs~1msg~1Empty"}},"additionalProperties":false',
+			],
+			[empty, emptyObject],
+		]) {
+			assert.equal(
+				text(
+					ros.json_schema_with_references_text(
+						encode("example/msg/Root"),
+						encode(body),
+						encode(`std_msgs/msg/Empty\n${empty}`),
+					),
+				),
+				expectedSchema("example/msg/Root", `${object},"$defs":{"std_msgs/msg/Empty":{${emptyObject}}}`),
+			);
+		}
+	}
+	for (const [fields, properties] of [
+		["string structure_needs_at_least_one_member\n", '"structure_needs_at_least_one_member":{"type":"string"}'],
+		["int8 structure_needs_at_least_one_member\n", '"structure_needs_at_least_one_member":{"type":"integer"}'],
+		[
+			"uint8[2] structure_needs_at_least_one_member\n",
+			'"structure_needs_at_least_one_member":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}',
+		],
+		[
+			"uint8 structure_needs_at_least_one_member\nbool b\n",
+			'"structure_needs_at_least_one_member":{"type":"integer"},"b":{"type":"boolean"}',
+		],
+		["uint8 other\n", '"other":{"type":"integer"}'],
+	]) {
+		assert.equal(
+			schemaOf("example/msg/Named", fields),
+			expectedSchema("example/msg/Named", `"type":"object","properties":{${properties}},"additionalProperties":false`),
+		);
+	}
+	for (const empty of emptyDefinitions.slice(0, 4)) {
+		assert.equal(
+			text(ros.hash_msg_text(encode("std_msgs/msg/Empty"), encode(empty))),
+			"RIHS01_20b625256f32d5dbc0d04fee44f43c41e51c70d3502f84b4a08e7a9c26a96312",
+		);
+	}
+	assert.equal(
+		text(ros.hash_idl_text(encode("example/msg/Empty"), encode("struct Empty {};"), encode(""))),
+		"RIHS01_e26c7a54dea779dcf4b26a9a7441d2cd92c18af320f08f77b378dda771553c01",
+	);
+	const serviceReferences = `${time}\n===\nservice_msgs/msg/ServiceEventInfo\nuint8 event_type\nbuiltin_interfaces/msg/Time stamp\nuint8[16] client_gid\nint64 sequence_number`;
+	assert.equal(
+		text(ros.hash_srv_text(encode("std_srvs/srv/Empty"), encode("---"), encode(serviceReferences))),
+		"RIHS01_5888399dedec5ccc85ea6451949fd2c9f97bfdf963f9a588821639fcd31b5d19",
+	);
+	assert.equal(
+		text(
+			ros.hash_action_text(
+				encode("example/action/Empty"),
+				encode("---\n---"),
+				encode(`${serviceReferences}\n===\nunique_identifier_msgs/msg/UUID\nuint8[16] uuid`),
+			),
+		),
+		"RIHS01_0257fc410798eb06f63964005e4dc6d8303582eeec6fc1f39585f900f3903c33",
+	);
 	const schema = text(ros.json_schema_text(encode(name), encode(source)));
 	assert.ok(schema.includes('"additionalProperties":false'));
 });

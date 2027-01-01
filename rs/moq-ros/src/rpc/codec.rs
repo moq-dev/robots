@@ -122,7 +122,7 @@ fn default_catalog_value(
     })?;
     let mut object = serde_json::Map::new();
     let fields = match description.fields.as_slice() {
-        [field] if field.name == PLACEHOLDER => &[],
+        [field] if field.name == PLACEHOLDER && matches!(field.field_type.type_id, 3 | 16) => &[],
         fields => fields,
     };
     for field in fields {

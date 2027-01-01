@@ -7,9 +7,6 @@ use ros_schema::descriptor::{self, DescriptorError};
 
 pub const MAX_REFERENCES: usize = 512;
 
-/// The field that ROS puts in a message that has none, as a CDR struct can't be empty.
-const PLACEHOLDER: &str = "structure_needs_at_least_one_member";
-
 /// How a scalar without fields of its own is encoded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Primitive { Bool, Int8, Uint8, Int16, Uint16, Int32, Uint32, Int64, Uint64, Float32, Float64, Text }
@@ -53,11 +50,6 @@ pub(crate) fn resolve<'a>(ty: &FieldType, types: Types<'a>) -> Result<Item<'a>, 
         "wstring" => return Err(CdrError::UnsupportedEncoding),
         _ => return Err(CdrError::InvalidSchema),
     }))
-}
-
-/// Whether a message has only the placeholder, which is one byte in CDR and not in JSON.
-pub(crate) fn is_empty(message: &Message) -> bool {
-    message.fields.len() == 1 && message.fields[0].name.as_str() == PLACEHOLDER
 }
 
 fn schema_error(error: DescriptorError) -> CdrError {
