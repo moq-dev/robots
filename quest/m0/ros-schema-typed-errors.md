@@ -27,7 +27,6 @@ Implementation guidance:
 ## Required
 
 - [Rewrite ros_cdr float formatting, strict JSON reader, and XCDR2 decoding](/quest/m0/ros-cdr-rewrite.md) - adds `CdrError` and the allocation sweep that this tightens
-- [Harden ros_schema parser, IDL subset, JSON Schema, and descriptor decode](/quest/m0/ros-schema-parser-hardening.md) - rewrites the same descriptor functions and adds `validate`
 
 ## Closes
 
