@@ -125,10 +125,38 @@ impl SchemaCatalog {
                 Some("action") => format!(
                     "{definition}\nservice_msgs/msg/ServiceEventInfo info\nunique_identifier_msgs/msg/UUID goal_id"
                 ),
+                Some("idl") => match ros_schema::idl_dependencies_text(&type_name, &definition) {
+                    Ok(dependencies) => dependencies,
+                    Err(ros_schema::IdlError::NoMatchingStruct) => {
+                        // Generated service IDL can define only Foo_Request and Foo_Response.
+                        eprintln!(
+                            "warning: skipping {} with no struct for {type_name}",
+                            source.display()
+                        );
+                        continue;
+                    }
+                    Err(ros_schema::IdlError::InvalidDefinition) => {
+                        return Err(SchemaError::InvalidDefinition { path: source });
+                    }
+                },
                 _ => definition.clone(),
             };
             let references = references_for(&type_name, &reference_source, &definitions);
-            let hash = hash_definition(&type_name, &source, &definition, &references);
+            let hash = match source.extension().and_then(|value| value.to_str()) {
+                Some("srv") => ros_schema::hash_srv_text(&type_name, &definition, &references),
+                Some("action") => {
+                    ros_schema::hash_action_text(&type_name, &definition, &references)
+                }
+                Some("idl") => {
+                    match ros_schema::hash_idl_text(&type_name, &definition, &references) {
+                        Ok(hash) => hash,
+                        Err(_) => return Err(SchemaError::InvalidDefinition { path: source }),
+                    }
+                }
+                _ => {
+                    ros_schema::hash_msg_with_references_text(&type_name, &definition, &references)
+                }
+            };
             let interface_without_whole_hash =
                 matches!(
                     source.extension().and_then(|value| value.to_str()),
@@ -819,18 +847,92 @@ fn type_name_for_path(path: &Path) -> Option<String> {
     Some(type_name)
 }
 
-fn hash_definition(type_name: &str, source: &Path, definition: &str, references: &str) -> String {
-    match source.extension().and_then(|value| value.to_str()) {
-        Some("srv") => ros_schema::hash_srv_text(type_name, definition, references),
-        Some("action") => ros_schema::hash_action_text(type_name, definition, references),
-        Some("idl") => ros_schema::hash_idl_text(type_name, definition, references),
-        _ => ros_schema::hash_msg_with_references_text(type_name, definition, references),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_unmatched_service_idl_but_loads_other_definitions() {
+        let service = PathBuf::from("pkg/srv/Foo.idl");
+        let idl = "module pkg { module srv { struct Foo_Request { long a; }; struct Foo_Response { boolean ok; }; }; };";
+        let wrapper = type_name_for_path(&service).unwrap();
+        assert_eq!(wrapper, "pkg/srv/Foo");
+        for (name, msg) in [
+            ("pkg/srv/Foo_Request", "int32 a"),
+            ("pkg/srv/Foo_Response", "bool ok"),
+        ] {
+            assert_eq!(
+                ros_schema::hash_idl_text(name, idl, "").unwrap(),
+                ros_schema::hash_msg_with_references_text(name, msg, "")
+            );
+        }
+        let catalog = SchemaCatalog::from_definitions(BTreeMap::from([
+            (wrapper.clone(), (service, idl.into())),
+            (
+                "pkg/msg/Before".into(),
+                ("pkg/msg/Before.msg".into(), "bool ok".into()),
+            ),
+            (
+                "pkg/srv/Other".into(),
+                (
+                    "pkg/srv/Other.idl".into(),
+                    "struct Other { long a; };".into(),
+                ),
+            ),
+        ]))
+        .unwrap();
+        assert!(catalog.get(&wrapper).is_none());
+        for (name, msg) in [("pkg/msg/Before", "bool ok"), ("pkg/srv/Other", "int32 a")] {
+            assert_eq!(
+                catalog.get(name).unwrap().type_hash,
+                ros_schema::hash_msg_with_references_text(name, msg, "")
+            );
+        }
+    }
+
+    #[test]
+    fn idl_dependencies_come_from_the_selected_struct() {
+        let point = "float64 x";
+        let other = "struct Other {\ngeometry_msgs::msg::Point point;\n};\n";
+        for (foo, msg, references) in [
+            ("struct Foo { long value; };", "int32 value", ""),
+            (
+                "struct Foo { sequence<geometry_msgs::msg::Point> points; };",
+                "geometry_msgs/Point[] points",
+                "geometry_msgs/msg/Point\nfloat64 x",
+            ),
+        ] {
+            for idl in [format!("{other}{foo}"), format!("{foo}\n{other}")] {
+                let catalog = SchemaCatalog::from_definitions(BTreeMap::from([
+                    ("pkg/msg/Foo".into(), ("pkg/msg/Foo.idl".into(), idl)),
+                    (
+                        "geometry_msgs/msg/Point".into(),
+                        ("geometry_msgs/msg/Point.msg".into(), point.into()),
+                    ),
+                ]))
+                .unwrap();
+                let expected =
+                    ros_schema::hash_msg_with_references_text("pkg/msg/Foo", msg, references);
+                assert!(valid_type_hash(&expected));
+                assert_eq!(catalog.get("pkg/msg/Foo").unwrap().type_hash, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn matching_idl_errors_still_abort_discovery() {
+        for idl in [
+            "struct Foo {}; struct Foo {};",
+            "struct Foo { long; };",
+            "struct Foo { long a;",
+        ] {
+            let source = PathBuf::from("pkg/msg/Foo.idl");
+            let files = BTreeMap::from([("pkg/msg/Foo".into(), (source.clone(), idl.into()))]);
+            assert!(
+                matches!(SchemaCatalog::from_definitions(files), Err(SchemaError::InvalidDefinition { path }) if path == source)
+            );
+        }
+    }
 
     #[test]
     fn inserts_and_hashes_msg_definition() {

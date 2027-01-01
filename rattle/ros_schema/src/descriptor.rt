@@ -137,25 +137,6 @@ pub fn validate(root: &Message, references: &[Message]) -> bool {
     crate::rihs01::references_are_resolved(root, references)
 }
 
-/// Decode descriptor bytes from an untrusted source and run [`validate`].
-pub fn validate_bytes(bytes: &[u8]) -> Result<(), DescriptorError> {
-    let (root, references) = decode(bytes)?;
-    if validate(&root, &references) { Ok(()) } else { Err(DescriptorError::Invalid) }
-}
-
-/// Check local invariants only, as in the per-frame [`decode`].
-pub fn decodes(bytes: &[u8]) -> Result<(), DescriptorError> {
-    decode(bytes)?;
-    Ok(())
-}
-
-/// Parse and encode a root and its `\n===\n`-separated reference records.
-pub fn encode_text(type_name: &str, input: &str, references_text: &str) -> Result<Vec<u8>, DescriptorError> {
-    let root = crate::ast::parse_msg(type_name, input).map_err(|error| parse_error(error))?;
-    let references = crate::ast::parse_reference_text(references_text).map_err(|error| parse_error(error))?;
-    encode(&root, &references)
-}
-
 fn push_field_type(out: &mut Vec<u8>, ty: &FieldType) -> Result<(), DescriptorError> {
     let tag = match &ty.shape {
         Shape::Scalar => 0, Shape::Array(_) => 1, Shape::BoundedSequence(_) => 2, Shape::Sequence => 3,
@@ -183,6 +164,8 @@ fn push_message(out: &mut Vec<u8>, message: &Message) -> Result<(), DescriptorEr
 }
 
 /// Encode a parsed root message and its parsed references into a bounded ABI.
+/// The caller (ros_cdr::compile_schema_text) supplies references sorted by
+/// type_name for binary search. Per-frame decode does not recheck the order.
 pub fn encode(root: &Message, references: &[Message]) -> Result<Vec<u8>, DescriptorError> {
     if references.len() >= MAX_DESCRIPTOR_MESSAGES { return Err(DescriptorError::TooLarge); }
     if !validate(root, references) { return Err(DescriptorError::Invalid); }

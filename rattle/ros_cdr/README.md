@@ -2,9 +2,11 @@
 
 `ros_cdr` converts ROS 2 CDR frames to JSON and back, with no IO. It shares `ros_schema`'s message model, and `snek` emits the same implementation as Rust and browser WASM.
 
-`compile_schema_text` parses and checks a definition and its references once, in any order, and returns a descriptor. The other exports take that descriptor, so no frame parses `.msg` text:
+`compile_schema_text` parses and checks a definition and its references once, in any order, and returns a descriptor. The other exports take that descriptor, so no frame parses `.msg` text.
 
-| Export | JSON of a byte sequence |
+Every byte format below applies to both sequences (`uint8[]`, `int8[]`) and fixed arrays (`uint8[N]`, `int8[N]`). Base64 and blob inputs must match fixed lengths and stay within bounded sequence capacities before the codec writes their bytes.
+
+| Export | JSON of a byte sequence or fixed array |
 | --- | --- |
 | `cdr_to_json`, `json_to_cdr` | An array of numbers |
 | `cdr_to_json_base64`, `json_to_cdr_base64` | A base64 string |

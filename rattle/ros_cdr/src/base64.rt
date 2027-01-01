@@ -42,6 +42,30 @@ pub(crate) fn emit_base64(out: &mut Vec<u8>, value: &[u8]) -> Result<(), CdrErro
     emit(out, b"\"")
 }
 
+/// Count JSON-unescaped symbols without allocating. Each quartet yields
+/// three bytes minus its trailing padding. parse_base64 checks the pad bits.
+pub(crate) fn decoded_len(json: &[u8], start: usize) -> Result<usize, CdrError> {
+    let mut at = expect(json, start, b'"')?;
+    let mut symbols = 0usize;
+    let mut padding = 0usize;
+    'symbols: while at < json.len() {
+        let (symbol, end) = ascii(json, at)?;
+        match symbol {
+            None => {
+                if symbols % 4 != 0 { return Err(CdrError::InvalidJson); }
+                return (symbols / 4 * 3).checked_sub(padding).ok_or(CdrError::InvalidJson);
+            }
+            Some(b'=') if padding < 2 => padding += 1,
+            Some(byte) if padding == 0 && sextet(byte).is_some() => {}
+            _ => return Err(CdrError::InvalidJson),
+        }
+        symbols = symbols.checked_add(1).ok_or(CdrError::InvalidJson)?;
+        if end <= at { return Err(CdrError::InvalidJson); }
+        at = end;
+    }
+    Err(CdrError::InvalidJson)
+}
+
 /// Append the bytes of a quoted base64 string, and return where the string ends. Its padding has to be there,
 /// stand at the end and leave no bits over.
 pub(crate) fn parse_base64(out: &mut Vec<u8>, json: &[u8], start: usize) -> Result<usize, CdrError> {

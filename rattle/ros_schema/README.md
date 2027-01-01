@@ -4,23 +4,25 @@ Bounded parsing of ROS 2 `.msg`, `.srv`, `.action`, and `.idl` definitions, cano
 
 The parser refuses oversized input, malformed identifiers and types, duplicate service separators, and field counts above the static cap. Comments and default assignments do not enter the hashable representation.
 
-The descriptor exports return a `Result` in Rust and WASM. `encode_text` returns the same `RSC\x01` bytes on success. `decodes` checks the local field model and `validate_bytes` also checks the graph. Both return unit on success. Their shared `DescriptorError` distinguishes invalid syntax or structure (`Invalid`), exceeded input or descriptor limits (`TooLarge`), and allocator exhaustion (`OutOfMemory`). The binary descriptor limit is 4 MiB, including the root and up to 512 references.
+Use the `*_with_references_text` bindings with an empty reference string for standalone messages. Reference records are sorted by normalized type name. The IDL binding `hash_idl_text` returns a result so catalog discovery can skip files with no matching struct while rejecting duplicate or malformed definitions. `idl_dependencies_text` lists the nested types of that same struct, which are the references it needs.
+
+The internal `RSC\x01` descriptor is bounded to 4 MiB including the root and up to 512 references. Use `ros_cdr::compile_schema_text` to validate and compile a schema once for repeated frame conversions.
 
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
 | Every pure `ros_schema` function is total and panic-free. | **Proven** by the Rattle MIR; generated Rust and WASM are exercised by the differential tests below. |
 | Graph validation uses no heap and accepts only acyclic graphs. | **Proven** by the `no_more` default in `specs/Allows.antt` for `descriptor::validate` and the graph helpers, and by the rank verifier and `Path` induction in `proofs/Lib.antt`. The ranks occupy 513 stack slots. |
-| Descriptor exports distinguish invalid data, size limits and exhaustion. IDL parsing and hashing reject allocation failures. | **Tested** with invalid and over-budget inputs in Rust and WASM and by failing each allocation in Rust and checking the result and live bytes. |
+| CDR schema compilation distinguishes invalid data, size limits and exhaustion. IDL parsing and hashing reject allocation failures. | **Tested** with invalid and over-budget inputs in Rust and WASM and by failing each allocation in Rust and checking the result and live bytes. |
 | Inputs are bounded before allocation. | **Tested** by `MAX_INPUT_BYTES`, `MAX_FIELDS`, `MAX_REFERENCES`, and fallible parser errors. |
 | Comments and defaults do not affect the canonical message hash. | **Tested** by parser normalization, default-value fixtures, and canonical JSON construction. |
 | RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
 | Nested references are resolved and emitted in canonical type-name order, with cycle rejection. | **Tested** by the Pose reference corpus, long chains, and cyclic inputs. |
-| Draft 2020-12 object schemas are generated from the AST, without the placeholder field of empty messages. | **Tested** by the generated schema binding, bounded field mapping, and exact root and `$defs` schemas of empty messages in Rust and WASM. |
+| Draft 2020-12 object schemas are generated from the AST, with every field required except the omitted placeholder of empty messages. | **Tested** by the generated schema binding, bounded field mapping, and exact root and `$defs` schemas of empty messages in Rust and WASM. |
 | Bounds are canonical, positive decimal values and message fields are unique and text-bounded. | **Tested** by zero, leading-zero, duplicate-field, and oversized-text cases in Rust and WASM. |
 | IDL lowering preserves ROS distinctions: `char` (id 13, against 3 in `.msg`), wide strings, empty structs, sequence bounds, and stacked annotations. | **Tested** by comparing IDL hashes with their `.msg` equivalents in Rust and WASM. |
 | Canonical JSON and JSON Schema output never grows past `MAX_HASH_BYTES`. | **Tested** by over-budget messages in Rust and WASM; every append checks the cap first. |
-| `descriptor::decode` checks every local field invariant in O(bytes), without the reference graph. | **Tested** by per-field tampering and by truncating and mutating every byte in Rust, and by tampering in WASM. |
-| `descriptor::validate` and `encode` accept references in any order, including unused ones, and reject unresolved, duplicate, or cyclic ones. | Acyclicity is **proven** by the bounded rank verifier. Resolution, uniqueness, and ordering are **tested** in Rust and WASM. |
+| `descriptor::decode` checks every local field invariant in O(bytes), without the reference graph. | **Tested** by per-field tampering and by truncating and mutating every byte in Rust. |
+| `ros_cdr::compile_schema_text` sorts references, including unused ones, and rejects unresolved, duplicate, or cyclic ones. | Acyclicity is **proven** by the bounded rank verifier. Resolution, uniqueness, and ordering are **tested** in Rust and WASM. |
 | Rust and browser bindings share one implementation. | **Tested** through `snek.toml` exports for both generated targets. |
 <!-- /proven -->

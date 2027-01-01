@@ -76,6 +76,11 @@ base64-emit_base64 = record {
   groups = λ now. now.at ≤ length now.value.now;
   groups-measure = λ now. length now.value - now.at;
 }
+abbrev pub base64-decoded_len {𝓁} : given.base64-decoded_len-given {𝓁, _}
+base64-decoded_len = record {
+  symbols = λ now. now.padding ≤ 2;
+  symbols-measure = λ now. length now.json - now.at;
+}
 abbrev pub base64-parse_base64 {𝓁} : given.base64-parse_base64-given {𝓁, _}
 base64-parse_base64 = record {
   symbols = λ now. (now.bits < 2 ^ 24) × (now.held ≤ 3) × (now.padding ≤ 2);

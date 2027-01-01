@@ -5,8 +5,6 @@ use crate::wire::MAX_JSON_BYTES;
 use ros_schema::ast::{FieldType, Message, parse_msg};
 use ros_schema::descriptor::{self, DescriptorError};
 
-pub const MAX_REFERENCES: usize = 512;
-
 /// How a scalar without fields of its own is encoded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Primitive { Bool, Int8, Uint8, Int16, Uint16, Int32, Uint32, Int64, Uint64, Float32, Float64, Text }
@@ -64,23 +62,6 @@ fn parse(type_name: &str, definition: &str) -> Result<Message, CdrError> {
     parse_msg(type_name, definition).map_err(|error| schema_error(descriptor::parse_error(error)))
 }
 
-/// Parse `name\ndefinition` records between `\n===\n` lines, in any order, and keep them sorted by name.
-fn parse_references(text: &str) -> Result<Vec<Message>, CdrError> {
-    let mut sorted: Vec<Message> = Vec::new();
-    if text.len() > MAX_JSON_BYTES { return Err(CdrError::PayloadTooLarge); }
-    if text.is_empty() { return Ok(sorted); }
-    for record in text.split("\n===\n") {
-        if sorted.len() >= MAX_REFERENCES { return Err(CdrError::PayloadTooLarge); }
-        let (name, definition) = match record.split_once('\n') { Some(parts) => parts, None => return Err(CdrError::InvalidSchema) };
-        let message = parse(name, definition)?;
-        match sorted.binary_search_by(|other| other.type_name.as_str().cmp(message.type_name.as_str())) {
-            Ok(_) => return Err(CdrError::InvalidSchema),
-            Err(index) => if sorted.try_insert(index, message).is_err() { return Err(CdrError::OutOfMemory); },
-        }
-    }
-    Ok(sorted)
-}
-
 fn check_fields(message: &Message, types: Types<'_>) -> Result<(), CdrError> {
     for field in message.fields.iter() { resolve(&field.ty, types)?; }
     Ok(())
@@ -92,7 +73,8 @@ fn check_fields(message: &Message, types: Types<'_>) -> Result<(), CdrError> {
 /// message or a supported primitive, with no cycle.
 pub fn compile_schema_text(type_name: &str, definition: &str, references_text: &str) -> Result<Vec<u8>, CdrError> {
     let root = parse(type_name, definition)?;
-    let references = parse_references(references_text)?;
+    let references = ros_schema::ast::parse_reference_text(references_text, MAX_JSON_BYTES)
+        .map_err(|error| schema_error(descriptor::parse_error(error)))?;
     let types = Types { root: &root, references: &references };
     check_fields(&root, types)?;
     for reference in references.iter() {

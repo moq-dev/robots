@@ -3,7 +3,7 @@
 //! An object is read once to find where the value of each field is, and then its fields are encoded in the
 //! order of the schema. Arrays go straight to the output, whose length is filled in behind them.
 
-use crate::base64::parse_base64;
+use crate::base64::{decoded_len, parse_base64};
 use crate::error::CdrError;
 use crate::json::{expect, integer, literal, number_end, peek, skip_space, unescape, value_end};
 use crate::schema::{Item, Primitive, Types, load, resolve};
@@ -145,6 +145,10 @@ fn encode_field(source: Source<'_>, ty: &FieldType, start: usize, out: &mut Outp
     }
     let (count, end) = match source.bytes {
         ByteInput::Base64 if is_byte => {
+            if !matches!(ty.shape, Shape::Sequence) {
+                let length = decoded_len(source.text.as_bytes(), start)?;
+                if length > limit || (is_array && length != limit) { return Err(CdrError::InvalidJson); }
+            }
             let before = out.frame.len();
             let end = parse_base64(&mut out.frame, source.text.as_bytes(), start)?;
             (out.frame.len().saturating_sub(before), end)

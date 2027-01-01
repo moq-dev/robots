@@ -9,7 +9,7 @@ pub const EMPTY_PLACEHOLDER: &str = "structure_needs_at_least_one_member";
 #[derive(PartialEq, Eq, Drop)]
 pub enum ParseError {
     InputTooLarge, TooManyFields, TextTooLong, MissingType, MissingName,
-    InvalidIdentifier, InvalidType, InvalidBound, InvalidSeparator, OutOfMemory,
+    InvalidIdentifier, InvalidType, InvalidBound, InvalidSeparator, OutOfMemory, NoMatchingStruct,
 }
 
 #[derive(PartialEq, Eq, Drop)]
@@ -394,7 +394,7 @@ fn split_idl_statements(value: &str) -> Result<Vec<String>, ParseError> {
         if slash_pending {
             slash_pending = false;
             if character == '/' { line_comment = true; continue; }
-            if character == '*' { block_comment = true; continue; }
+            if character == '*' { block_comment = true; if current.try_push(' ').is_err() { return Err(ParseError::OutOfMemory); } continue; }
             if current.try_push('/').is_err() { return Err(ParseError::OutOfMemory); }
         }
         if character == '"' { quoted = true; if current.try_push(character).is_err() { return Err(ParseError::OutOfMemory); } continue; }
@@ -485,16 +485,24 @@ pub fn parse_srv_wrappers(type_name: &str, input: &str) -> Result<Vec<Message>, 
     Ok(messages)
 }
 
-pub fn parse_srv_wrappers_text(type_name: &str, input: &str) -> bool { parse_srv_wrappers(type_name, input).is_ok() }
+fn insert_reference(references: &mut Vec<Message>, message: Message) -> Result<(), ParseError> {
+    if references.len() >= crate::rihs01::MAX_REFERENCES { return Err(ParseError::TooManyFields); }
+    match references.binary_search_by(|other| other.type_name.as_str().cmp(message.type_name.as_str())) {
+        Ok(_) => Err(ParseError::InvalidType),
+        Err(index) => references.try_insert(index, message).map_err(|_| ParseError::OutOfMemory),
+    }
+}
 
-pub(crate) fn parse_reference_text(references_text: &str) -> Result<Vec<Message>, ParseError> {
-    if references_text.len() > crate::rihs01::MAX_HASH_BYTES { return Err(ParseError::InputTooLarge); }
+/// Parse name/newline/source records once at setup. Normalize names before sorting
+/// so shorthand and fully qualified references cannot alias the same entry.
+pub fn parse_reference_text(references_text: &str, max_bytes: usize) -> Result<Vec<Message>, ParseError> {
+    if references_text.len() > max_bytes { return Err(ParseError::InputTooLarge); }
     let mut references = Vec::new();
     if !references_text.is_empty() {
         for record in references_text.split("\n===\n") {
             if references.len() >= crate::rihs01::MAX_REFERENCES { return Err(ParseError::TooManyFields); }
             let (name, source) = record.split_once('\n').ok_or(ParseError::InvalidType)?;
-            references.try_push(parse_msg(name, source)?).map_err(|_| ParseError::OutOfMemory)?;
+            insert_reference(&mut references, parse_msg(name, source)?)?;
         }
     }
     Ok(references)
@@ -504,9 +512,9 @@ pub fn hash_srv_text(type_name: &str, input: &str, references_text: &str) -> Str
     let mut messages = match parse_srv_wrappers(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
     if messages.is_empty() { return String::new(); }
     let root = match messages.remove(0) { value => value };
-    let mut references = match parse_reference_text(references_text) { Ok(value) => value, Err(_) => return String::new() };
-    for message in messages { if references.try_push(message).is_err() { return String::new(); } }
-    crate::rihs01::hash_with_owned_references(&root, references)
+    let mut references = match parse_reference_text(references_text, crate::rihs01::MAX_HASH_BYTES) { Ok(value) => value, Err(_) => return String::new() };
+    for message in messages { if insert_reference(&mut references, message).is_err() { return String::new(); } }
+    crate::rihs01::hash_with_references(&root, &references)
 }
 
 /// Parse an action into its Goal, Result, and Feedback message definitions.
@@ -608,23 +616,21 @@ fn format_service_source(request: &str, response: &str, event: &str) -> Result<S
     Ok(value)
 }
 
-pub fn parse_action_wrappers_text(type_name: &str, input: &str) -> bool { parse_action_wrappers(type_name, input).is_ok() }
-
 pub fn hash_action_text(type_name: &str, input: &str, references_text: &str) -> String {
     let mut messages = match parse_action_wrappers(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
     if messages.is_empty() { return String::new(); }
     let root = match messages.remove(0) { value => value };
-    let mut references = match parse_reference_text(references_text) { Ok(value) => value, Err(_) => return String::new() };
-    for message in messages { if references.try_push(message).is_err() { return String::new(); } }
-    crate::rihs01::hash_with_owned_references(&root, references)
+    let mut references = match parse_reference_text(references_text, crate::rihs01::MAX_HASH_BYTES) { Ok(value) => value, Err(_) => return String::new() };
+    for message in messages { if insert_reference(&mut references, message).is_err() { return String::new(); } }
+    crate::rihs01::hash_with_references(&root, &references)
 }
 
 pub fn parse_srv_text(type_name: &str, input: &str) -> bool { parse_srv(type_name, input).is_ok() }
 
 pub fn parse_action_text(type_name: &str, input: &str) -> bool { parse_action(type_name, input).is_ok() }
 
-fn split_idl_struct(value: &str) -> Result<Option<(String, String)>, ParseError> {
-    let mut prefix = String::new();
+fn split_idl_struct(value: &str) -> Result<Option<String>, ParseError> {
+    let mut word = String::new();
     let mut suffix = String::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -634,47 +640,64 @@ fn split_idl_struct(value: &str) -> Result<Option<(String, String)>, ParseError>
             if suffix.try_push(character).is_err() { return Err(ParseError::OutOfMemory); }
             continue;
         }
-        if prefix.try_push(character).is_err() { return Err(ParseError::OutOfMemory); }
         if quoted {
             if escaped { escaped = false; }
             else if character == '\\' { escaped = true; }
             else if character == '"' { quoted = false; }
             continue;
         }
-        if character == '"' { quoted = true; continue; }
-        if character == ' ' && prefix.ends_with("struct ") {
-            for _ in 0..7 { prefix.pop(); }
-            found = true;
+        if character.is_ascii_alphanumeric() || character == '_' {
+            if word.try_push(character).is_err() { return Err(ParseError::OutOfMemory); }
+        } else {
+            if character == '"' { quoted = true; }
+            if word == "struct" && character.is_ascii_whitespace() { found = true; }
+            word.clear();
         }
     }
     if quoted { return Err(ParseError::InvalidType); }
-    if found { Ok(Some((prefix, suffix))) } else { Ok(None) }
+    if found { Ok(Some(suffix)) } else { Ok(None) }
+}
+
+/// Select a single definition by its unqualified ROS name. Statements end
+/// at semicolons, so the opening statement also contains the first member
+/// (or the closing brace for an empty struct).
+fn idl_body(name: &str, input: &str) -> Result<(String, String), ParseError> {
+    let mut prefix = String::new();
+    let mut body = String::new();
+    let mut found = false;
+    let mut inside = false;
+    let mut selected = false;
+    for statement in split_idl_statements(input)?.iter() {
+        if inside {
+            if statement.trim().starts_with('}') { inside = false; }
+            else if selected && (body.try_push(';').is_err() || body.try_push_str(statement).is_err()) {
+                return Err(ParseError::OutOfMemory);
+            }
+        } else if let Some(after_struct) = split_idl_struct(statement)? {
+            let (declared, first) = after_struct.split_once('{').ok_or(ParseError::InvalidType)?;
+            if !valid_identifier(declared.trim()) { return Err(ParseError::InvalidIdentifier); }
+            selected = declared.trim() == name;
+            inside = !first.trim_start().starts_with('}');
+            if selected {
+                if found { return Err(ParseError::InvalidType); }
+                found = true;
+                if inside && body.try_push_str(first).is_err() { return Err(ParseError::OutOfMemory); }
+            }
+        } else if !found && (prefix.try_push_str(statement).is_err() || prefix.try_push(';').is_err()) {
+            return Err(ParseError::OutOfMemory);
+        }
+    }
+    if inside { return Err(ParseError::InvalidType); }
+    if !found { return Err(ParseError::NoMatchingStruct); }
+    Ok((prefix, body))
 }
 
 /// Parse the bounded ROS IDL struct subset used by generated interfaces.
 /// Comments, module wrappers, and annotations are ignored at this boundary.
 pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
     if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
-    let statements = split_idl_statements(input)?;
-    let mut prefix = String::new();
-    let mut body = String::new();
-    let mut found = false;
-    for statement in statements.iter() {
-        if !found {
-            if let Some((before, after_struct)) = split_idl_struct(statement)? {
-                let after_open = after_struct.split_once('{').ok_or(ParseError::InvalidType)?.1;
-                if prefix.try_push_str(&before).is_err() || body.try_push_str(after_open).is_err() { return Err(ParseError::OutOfMemory); }
-                found = true;
-            } else if prefix.try_push_str(statement).is_err() || prefix.try_push(';').is_err() {
-                return Err(ParseError::OutOfMemory);
-            }
-        } else {
-            if statement.trim().starts_with('}') { break; }
-            if body.try_push(';').is_err() || body.try_push_str(statement).is_err() { return Err(ParseError::OutOfMemory); }
-        }
-    }
-    if !found { return Err(ParseError::InvalidType); }
-    if body.trim_start().starts_with('}') { return parse_msg(type_name, ""); }
+    let name = type_name.rsplit_once('/').ok_or(ParseError::InvalidType)?.1;
+    let (prefix, body) = idl_body(name, input)?;
     let mut msg = Vec::new();
     for raw in split_idl_statements(&body)?.iter() {
         let line = raw.trim();
@@ -771,23 +794,33 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
     parse_fields(type_name, &msg, IDL_CHAR_ID)
 }
 
-pub fn parse_idl_text(type_name: &str, input: &str) -> bool { parse_idl(type_name, input).is_ok() }
+/// Only a missing definition is skippable when discovering IDL by file name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IdlError { NoMatchingStruct, InvalidDefinition }
 
-pub fn parse_msg_text(type_name: &str, input: &str) -> bool { parse_msg(type_name, input).is_ok() }
-
-pub fn hash_idl_text(type_name: &str, input: &str, references_text: &str) -> String {
-    if references_text.len() > crate::rihs01::MAX_HASH_BYTES { return String::new(); }
-    let message = match parse_idl(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
-    let mut references = Vec::new();
-    if !references_text.is_empty() {
-        for record in references_text.split("\n===\n") {
-            if references.len() >= crate::rihs01::MAX_REFERENCES { return String::new(); }
-            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
-            let reference = match parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
-            if references.try_push(reference).is_err() { return String::new(); }
-        }
+/// List the nested type of each field in the selected definition, one per line,
+/// so discovery resolves the same struct that `hash_idl_text` hashes.
+pub fn idl_dependencies_text(type_name: &str, input: &str) -> Result<String, IdlError> {
+    let message = match parse_idl(type_name, input) {
+        Ok(message) => message,
+        Err(ParseError::NoMatchingStruct) => return Err(IdlError::NoMatchingStruct),
+        Err(_) => return Err(IdlError::InvalidDefinition),
+    };
+    let mut names = String::new();
+    for field in message.fields.iter() {
+        if field.ty.nested_type_name.is_empty() { continue; }
+        if names.try_push_str(&field.ty.nested_type_name).is_err() || names.try_push('\n').is_err() { return Err(IdlError::InvalidDefinition); }
     }
-    crate::rihs01::hash_with_references(&message, &references)
+    Ok(names)
 }
 
-fn main() {}
+pub fn hash_idl_text(type_name: &str, input: &str, references_text: &str) -> Result<String, IdlError> {
+    let message = match parse_idl(type_name, input) {
+        Ok(message) => message,
+        Err(ParseError::NoMatchingStruct) => return Err(IdlError::NoMatchingStruct),
+        Err(_) => return Err(IdlError::InvalidDefinition),
+    };
+    let references = parse_reference_text(references_text, crate::rihs01::MAX_HASH_BYTES).map_err(|_| IdlError::InvalidDefinition)?;
+    let hash = crate::rihs01::hash_with_references(&message, &references);
+    if hash.is_empty() { Err(IdlError::InvalidDefinition) } else { Ok(hash) }
+}

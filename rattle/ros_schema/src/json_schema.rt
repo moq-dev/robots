@@ -60,17 +60,16 @@ fn append_schema_object_inner(message: &Message, root_name: &str, references: &V
         } else if !append_schema_atom(&field.ty, root_name, references, out) { return false; }
         if !append(out, "}") { return false; }
     }
-    append(out, "},\"additionalProperties\":false")
+    if !append(out, "},\"required\":[") { return false; }
+    for (index, field) in message.fields.iter().enumerate() {
+        if index != 0 && !append(out, ",") { return false; }
+        if !json_escape(&field.name, out) { return false; }
+    }
+    append(out, "],\"additionalProperties\":false")
 }
 
 fn append_schema_object(message: &Message, root_name: &str, references: &Vec<Message>, out: &mut String) -> bool {
     append(out, "{") && append_schema_object_inner(message, root_name, references, out) && append(out, "}")
-}
-
-/// Generate a bounded Draft 2020-12 object schema from the canonical AST.
-pub fn json_schema(message: &Message) -> String {
-    let references = Vec::new();
-    json_schema_with_references(message, &references)
 }
 
 /// Generate a schema whose `$defs` hold a resolved, unique, acyclic reference
@@ -91,21 +90,8 @@ pub fn json_schema_with_references(message: &Message, references: &Vec<Message>)
     out
 }
 
-pub fn json_schema_text(type_name: &str, input: &str) -> String {
-    match crate::ast::parse_msg(type_name, input) { Ok(value) => json_schema(&value), Err(_) => String::new() }
-}
-
 pub fn json_schema_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
-    if references_text.len() > crate::rihs01::MAX_HASH_BYTES { return String::new(); }
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
-    let mut references = Vec::new();
-    if !references_text.is_empty() {
-        for record in references_text.split("\n===\n") {
-            if references.len() >= crate::rihs01::MAX_REFERENCES { return String::new(); }
-            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
-            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
-            if references.try_push(reference).is_err() { return String::new(); }
-        }
-    }
+    let references = match crate::ast::parse_reference_text(references_text, crate::rihs01::MAX_HASH_BYTES) { Ok(value) => value, Err(_) => return String::new() };
     json_schema_with_references(&message, &references)
 }

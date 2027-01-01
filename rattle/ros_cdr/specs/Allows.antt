@@ -41,7 +41,6 @@ allowances = [
   ("schema::compile_schema_text", fallible_allocations),
   ("schema::load", fallible_allocations),
   ("schema::parse", fallible_allocations),
-  ("schema::parse_references", fallible_allocations),
   ("wire::append", fallible_allocations),
   ("wire::write", fallible_allocations)
 ]

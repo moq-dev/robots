@@ -1,10 +1,7 @@
-use ros_schema::DescriptorError::{Invalid, OutOfMemory, TooLarge};
 use ros_schema::{
-    canonical_json_msg, canonical_json_with_references_text, decodes, encode_text,
-    hash_action_text, hash_canonical_text, hash_idl_text, hash_msg_text,
-    hash_msg_with_references_text, hash_srv_text, json_schema_text,
-    json_schema_with_references_text, parse_action_text, parse_action_wrappers_text,
-    parse_idl_text, parse_msg_text, parse_srv_text, parse_srv_wrappers_text, validate_bytes,
+    IdlError, canonical_json_with_references_text, hash_action_text, hash_idl_text,
+    hash_msg_with_references_text, hash_srv_text, idl_dependencies_text,
+    json_schema_with_references_text, parse_action_text, parse_srv_text,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -50,6 +47,18 @@ unsafe impl GlobalAlloc for FailAlloc {
 #[global_allocator]
 static ALLOCATOR: FailAlloc = FailAlloc;
 
+fn msg_hash(name: &str, source: &str) -> String {
+    hash_msg_with_references_text(name, source, "")
+}
+
+fn canonical(name: &str, source: &str) -> String {
+    canonical_json_with_references_text(name, source, "")
+}
+
+fn schema_for(name: &str, source: &str) -> String {
+    json_schema_with_references_text(name, source, "")
+}
+
 fn golden() -> [(&'static str, &'static str, &'static str); 3] {
     [
         (
@@ -69,23 +78,26 @@ fn golden() -> [(&'static str, &'static str, &'static str); 3] {
 #[test]
 fn official_hashes_and_comment_whitespace_normalization() {
     let (name, source, expected) = golden()[0];
-    assert_eq!(hash_msg_text(name, source), expected);
+    assert_eq!(msg_hash(name, source), expected);
     let mutated = "\n# injected comment\n  string   data   # trailing comment\n";
-    assert_eq!(hash_msg_text(name, mutated), expected);
+    assert_eq!(msg_hash(name, mutated), expected);
     let pose = golden()[1];
-    assert!(hash_msg_text(pose.0, pose.1).is_empty());
-    assert_eq!(
-        hash_canonical_text(include_str!(
-            "fixtures/ros_schema/jazzy/canonical/geometry_msgs_Pose.json"
-        )),
-        pose.2
-    );
+    assert!(msg_hash(pose.0, pose.1).is_empty());
     let refs = format!(
         "geometry_msgs/msg/Point\n{}\n===\ngeometry_msgs/msg/Quaternion\n{}",
         include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Point.msg"),
         include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Quaternion.msg"),
     );
     assert_eq!(hash_msg_with_references_text(pose.0, pose.1, &refs), pose.2);
+    let reverse = refs.rsplit("\n===\n").collect::<Vec<_>>().join("\n===\n");
+    assert_eq!(
+        hash_msg_with_references_text(pose.0, pose.1, &reverse),
+        pose.2
+    );
+    assert_eq!(
+        canonical_json_with_references_text(pose.0, pose.1, &reverse),
+        include_str!("fixtures/ros_schema/jazzy/canonical/geometry_msgs_Pose.json")
+    );
     let extra_refs = format!(
         "{}\n===\n{}\n===\nstd_msgs/msg/String\nstring data\n",
         refs.split("\n===\n").next().unwrap(),
@@ -130,30 +142,27 @@ fn hardened_bounds_and_field_text() {
         "wstring<=005 value\n",
     ] {
         assert!(
-            !parse_msg_text("example/msg/Bad", source),
+            msg_hash("example/msg/Bad", source).is_empty(),
             "accepted {source:?}"
         );
     }
-    assert!(!parse_msg_text(
-        "example/msg/Duplicate",
-        "uint8 value\nuint16 value\n"
-    ));
-    assert!(!parse_msg_text(
-        "example/msg/Long",
-        &format!("uint8 {}\n", "x".repeat(4097))
-    ));
-    assert!(!parse_msg_text(
-        "example/msg/LongDefault",
-        &format!("string value {}\n", "x".repeat(4097))
-    ));
+    assert!(msg_hash("example/msg/Duplicate", "uint8 value\nuint16 value\n").is_empty());
+    assert!(msg_hash("example/msg/Long", &format!("uint8 {}\n", "x".repeat(4097))).is_empty());
+    assert!(
+        msg_hash(
+            "example/msg/LongDefault",
+            &format!("string value {}\n", "x".repeat(4097))
+        )
+        .is_empty()
+    );
 }
 
 /// The IDL must describe exactly what the `.msg` source does.
 fn assert_idl_matches_msg(idl: &str, msg: &str) {
-    let expected = hash_msg_text("example/msg/Same", msg);
+    let expected = msg_hash("example/msg/Same", msg);
     assert!(expected.starts_with("RIHS01_"), "bad oracle {msg:?}");
     assert_eq!(
-        hash_idl_text("example/msg/Same", idl, ""),
+        hash_idl_text("example/msg/Same", idl, "").unwrap(),
         expected,
         "{idl:?}"
     );
@@ -178,32 +187,42 @@ fn idl_sequences_match_msg_types() {
         "struct Bad { uint8 a[0]; };",
         "struct Bad { uint8 a; uint16 a; };",
     ] {
-        assert!(!parse_idl_text("example/msg/Bad", idl), "accepted {idl:?}");
+        assert!(
+            hash_idl_text("example/msg/Bad", idl, "").is_err(),
+            "accepted {idl:?}"
+        );
     }
 }
 
 #[test]
-fn idl_char_is_distinct_from_msg_char() {
-    for (idl, msg, msg_id, idl_id) in [
-        ("char value", "char value", 3, 13),
-        ("char value[4]", "char[4] value", 51, 61),
-        ("sequence<char, 4> value", "char[<=4] value", 99, 109),
-        ("sequence<char> value", "char[] value", 147, 157),
-    ] {
-        let canonical = canonical_json_msg("example/msg/Char", &format!("{msg}\n"));
-        let from = format!("\"type_id\": {msg_id},");
-        assert!(canonical.contains(&from), "{canonical}");
-        assert_eq!(
-            hash_idl_text(
-                "example/msg/Char",
-                &format!("struct Char {{ {idl}; }};"),
-                ""
-            ),
-            hash_canonical_text(&canonical.replace(&from, &format!("\"type_id\": {idl_id},"))),
+fn idl_matches_complete_struct_tokens_and_exactly_one_requested_definition() {
+    for separator in [" ", "\t", "\n", "\r", "\r\n", "/* gap */"] {
+        assert_idl_matches_msg(
+            &format!("struct Other {{}}; struct{separator}Same {{ long a; }}; struct End {{}};"),
+            "int32 a",
         );
     }
-    // The IDL character type has no spelling in `.msg` source.
-    assert!(hash_msg_text("example/msg/Char", "idl_char value\n").is_empty());
+    for input in [
+        "construct Same {};",
+        "_struct Same {};",
+        "1struct Same {};",
+        "struct Other {};",
+        "// struct Same {};",
+    ] {
+        assert_eq!(
+            hash_idl_text("example/msg/Same", input, ""),
+            Err(IdlError::NoMatchingStruct)
+        );
+    }
+    for input in [
+        "struct Same {}; struct Same {};",
+        "struct Same { long a; }; struct Other {}; struct Same { long b; };",
+    ] {
+        assert_eq!(
+            hash_idl_text("example/msg/Same", input, ""),
+            Err(IdlError::InvalidDefinition)
+        );
+    }
 }
 
 #[test]
@@ -225,14 +244,19 @@ fn idl_empty_structs_and_scoped_names() {
             "example/msg/Root",
             "struct Root { ::geometry_msgs::msg::Point point; };",
             point
-        ),
+        )
+        .unwrap(),
         expected
     );
     for name in ["9pkg::msg::Point", "::::msg::Point", "a-b::msg::Point"] {
-        assert!(!parse_idl_text(
-            "example/msg/Root",
-            &format!("struct Root {{ {name} point; }};")
-        ));
+        assert!(
+            hash_idl_text(
+                "example/msg/Root",
+                &format!("struct Root {{ {name} point; }};"),
+                ""
+            )
+            .is_err()
+        );
     }
 }
 
@@ -260,7 +284,10 @@ fn idl_stacked_annotations_are_stripped() {
         "struct Bad { @key(\"a) uint8 a; };",
         "struct Bad { @key-x uint8 a; };",
     ] {
-        assert!(!parse_idl_text("example/msg/Bad", idl), "accepted {idl:?}");
+        assert!(
+            hash_idl_text("example/msg/Bad", idl, "").is_err(),
+            "accepted {idl:?}"
+        );
     }
 }
 
@@ -269,7 +296,7 @@ const HEADER: &str = "std_msgs/msg/Header\nbuiltin_interfaces/msg/Time stamp\nst
 
 #[test]
 fn json_schema_references_and_string_bounds() {
-    let schema = json_schema_text(
+    let schema = schema_for(
         "example/msg/Wide",
         "wchar value\nstring<=8 text\nwstring<=4[<=2] wide\nstring free\n",
     );
@@ -282,10 +309,15 @@ fn json_schema_references_and_string_bounds() {
         json_schema_with_references_text("example/msg/Root", "std_msgs/Header header\n", references)
     };
     // Dependency order, sorted order, and unused entries all generate.
-    assert!(
-        schema(&format!("{HEADER}\n===\n{TIME}")).contains("\"$defs\":{\"std_msgs/msg/Header\"")
+    let sorted = schema(&format!("{TIME}\n===\n{HEADER}"));
+    assert_eq!(schema(&format!("{HEADER}\n===\n{TIME}")), sorted);
+    assert_eq!(
+        sorted,
+        expected_schema(
+            "example/msg/Root",
+            r##""type":"object","properties":{"header":{"$ref":"#/$defs/std_msgs~1msg~1Header"}},"required":["header"],"additionalProperties":false,"$defs":{"builtin_interfaces/msg/Time":{"type":"object","properties":{"sec":{"type":"integer"},"nanosec":{"type":"integer"}},"required":["sec","nanosec"],"additionalProperties":false},"std_msgs/msg/Header":{"type":"object","properties":{"stamp":{"$ref":"#/$defs/builtin_interfaces~1msg~1Time"},"frame_id":{"type":"string"}},"required":["stamp","frame_id"],"additionalProperties":false}}"##
+        )
     );
-    assert!(!schema(&format!("{TIME}\n===\n{HEADER}")).is_empty());
     let unused = schema(&format!(
         "{HEADER}\n===\n{TIME}\n===\nexample/msg/User\nexample/msg/Root root"
     ));
@@ -339,7 +371,7 @@ fn json_schema_omits_the_empty_message_placeholder() {
             "example/action/Empty_Feedback",
         ] {
             assert_eq!(
-                json_schema_text(name, source),
+                schema_for(name, source),
                 expected_schema(name, EMPTY_OBJECT),
                 "{name} {source:?}"
             );
@@ -349,7 +381,7 @@ fn json_schema_omits_the_empty_message_placeholder() {
         for (root, object) in [
             (
                 "std_msgs/Empty trigger\n",
-                r##""type":"object","properties":{"trigger":{"$ref":"#/$defs/std_msgs~1msg~1Empty"}},"additionalProperties":false"##,
+                r##""type":"object","properties":{"trigger":{"$ref":"#/$defs/std_msgs~1msg~1Empty"}},"required":["trigger"],"additionalProperties":false"##,
             ),
             (source, EMPTY_OBJECT),
         ] {
@@ -384,12 +416,17 @@ fn json_schema_keeps_fields_that_only_look_like_the_placeholder() {
         ("uint8 other\n", r#""other":{"type":"integer"}"#),
     ] {
         let name = "example/msg/Named";
+        let required = fields
+            .lines()
+            .map(|l| format!(r#""{}""#, l.split_whitespace().nth(1).unwrap()))
+            .collect::<Vec<_>>()
+            .join(",");
         assert_eq!(
-            json_schema_text(name, fields),
+            schema_for(name, fields),
             expected_schema(
                 name,
                 &format!(
-                    r#""type":"object","properties":{{{properties}}},"additionalProperties":false"#
+                    r#""type":"object","properties":{{{properties}}},"required":[{required}],"additionalProperties":false"#
                 )
             )
         );
@@ -402,12 +439,12 @@ fn json_schema_keeps_fields_that_only_look_like_the_placeholder() {
 fn empty_definitions_keep_their_placeholder_in_hashes() {
     for source in &EMPTY_DEFINITIONS[..4] {
         assert_eq!(
-            hash_msg_text("std_msgs/msg/Empty", source),
+            msg_hash("std_msgs/msg/Empty", source),
             "RIHS01_20b625256f32d5dbc0d04fee44f43c41e51c70d3502f84b4a08e7a9c26a96312"
         );
     }
     assert_eq!(
-        hash_idl_text("example/msg/Empty", "struct Empty {};", ""),
+        hash_idl_text("example/msg/Empty", "struct Empty {};", "").unwrap(),
         "RIHS01_e26c7a54dea779dcf4b26a9a7441d2cd92c18af320f08f77b378dda771553c01"
     );
     let info = "service_msgs/msg/ServiceEventInfo\nuint8 event_type\nbuiltin_interfaces/msg/Time stamp\nuint8[16] client_gid\nint64 sequence_number";
@@ -448,514 +485,10 @@ fn canonical_output_is_capped_while_it_grows() {
     let long = "x".repeat(4000);
     let fields: String = (0..261).map(|i| format!("bool f{i}{long}\n")).collect();
     assert!(fields.len() < 1024 * 1024);
-    let fits: String = fields.lines().take(200).map(|l| format!("{l}\n")).collect();
-    assert!(parse_msg_text("example/msg/Long", &fields));
-    assert!(!json_schema_text("example/msg/Long", &fits).is_empty());
-    assert!(json_schema_text("example/msg/Long", &fields).is_empty());
-    assert!(canonical_json_msg("example/msg/Long", &fields).is_empty());
-}
-
-#[test]
-fn descriptor_accepts_any_reference_order() {
-    let encode = |references: &str| {
-        encode_text(
-            "sensor_msgs/msg/Range",
-            "std_msgs/Header header\nfloat32 range\n",
-            references,
-        )
-    };
-    // The WASM test compares these exact bytes against its own encoding.
-    let path = std::env::current_exe().unwrap().with_file_name("range.rsc");
-    std::fs::write(path, encode(&format!("{HEADER}\n===\n{TIME}")).unwrap()).unwrap();
-    for references in [
-        format!("{HEADER}\n===\n{TIME}"),
-        format!("{TIME}\n===\n{HEADER}"),
-        format!("{HEADER}\n===\n{TIME}\n===\nexample/msg/Unused\nuint8 a"),
-    ] {
-        let bytes = encode(&references).unwrap();
-        assert_eq!(decodes(&bytes), Ok(()));
-        assert_eq!(validate_bytes(&bytes), Ok(()));
-    }
-    for references in [
-        HEADER.to_owned(),
-        format!("{HEADER}\n===\n{TIME}\n===\n{TIME}"),
-        format!("{HEADER}\n===\nbuiltin_interfaces/msg/Time\nstd_msgs/msg/Header h"),
-    ] {
-        assert_eq!(encode(&references), Err(Invalid), "accepted {references:?}");
-    }
-    // Every accepted text length still encodes, even once `/msg/` is implied.
-    let name = "x".repeat(4096 - "p/msg/".len());
-    encode_text(&format!("p/{name}"), "uint8 a\n", "").unwrap();
-    assert_eq!(
-        encode_text(&format!("p/{name}x"), "uint8 a\n", ""),
-        Err(TooLarge)
-    );
-    assert!(!parse_msg_text(&format!("p/{name}x"), "uint8 a\n"));
-}
-
-/// Hand-written descriptor field, so tests can state contradictions that the
-/// encoder refuses to produce.
-#[derive(Clone)]
-struct RawField {
-    name: &'static str,
-    ty: &'static str,
-    id: u16,
-    capacity: u64,
-    string_capacity: u64,
-    capacity_text: &'static str,
-    string_capacity_text: &'static str,
-    nested: &'static str,
-    shape: u8,
-}
-
-const SCALAR: RawField = RawField {
-    name: "a",
-    ty: "uint8",
-    id: 3,
-    capacity: 0,
-    string_capacity: 0,
-    capacity_text: "0",
-    string_capacity_text: "0",
-    nested: "",
-    shape: 0,
-};
-const ARRAY: RawField = RawField {
-    id: 51,
-    capacity: 4,
-    capacity_text: "4",
-    shape: 1,
-    ..SCALAR
-};
-const TEXT: RawField = RawField {
-    ty: "string",
-    id: 21,
-    string_capacity: 8,
-    string_capacity_text: "8",
-    ..SCALAR
-};
-const NESTED: RawField = RawField {
-    ty: "nested_type",
-    id: 1,
-    nested: "example/msg/B",
-    ..SCALAR
-};
-
-fn raw_descriptor(messages: &[(&str, &[RawField])]) -> Vec<u8> {
-    fn text(out: &mut Vec<u8>, value: &str) {
-        out.extend((value.len() as u32).to_le_bytes());
-        out.extend(value.as_bytes());
-    }
-    let mut out = b"RSC\x01".to_vec();
-    out.extend((messages.len() as u32).to_le_bytes());
-    for (type_name, fields) in messages {
-        text(&mut out, type_name);
-        out.extend((fields.len() as u32).to_le_bytes());
-        for field in *fields {
-            text(&mut out, field.name);
-            text(&mut out, field.ty);
-            out.extend(field.id.to_le_bytes());
-            out.extend(field.capacity.to_le_bytes());
-            out.extend(field.string_capacity.to_le_bytes());
-            text(&mut out, field.capacity_text);
-            text(&mut out, field.string_capacity_text);
-            text(&mut out, field.nested);
-            out.push(field.shape);
-            text(&mut out, "");
-        }
-    }
-    out
-}
-
-#[test]
-fn descriptor_decode_rejects_contradictory_fields() {
-    let decode = |field: RawField| decodes(&raw_descriptor(&[("example/msg/A", &[field])]));
-    // The hand-written layout is the encoder's own.
-    assert_eq!(
-        raw_descriptor(&[("example/msg/A", &[ARRAY])]),
-        encode_text("example/msg/A", "uint8[4] a\n", "").unwrap()
-    );
-    assert_eq!(
-        raw_descriptor(&[("example/msg/A", &[TEXT])]),
-        encode_text("example/msg/A", "string<=8 a\n", "").unwrap()
-    );
-    for field in [
-        SCALAR,
-        ARRAY,
-        TEXT,
-        NESTED,
-        RawField {
-            ty: "char",
-            ..SCALAR
-        },
-        RawField {
-            ty: "char",
-            id: 13,
-            ..SCALAR
-        },
-        RawField {
-            ty: "char",
-            id: 61,
-            ..ARRAY
-        },
-        RawField {
-            id: 99,
-            shape: 2,
-            ..ARRAY
-        },
-        RawField {
-            id: 147,
-            shape: 3,
-            ..SCALAR
-        },
-        RawField {
-            id: 49,
-            ty: "nested_type",
-            nested: "example/srv/B",
-            ..ARRAY
-        },
-    ] {
-        assert_eq!(
-            decode(field.clone()),
-            Ok(()),
-            "rejected {} {}",
-            field.ty,
-            field.id
-        );
-    }
-    for (reason, field) in [
-        ("empty name", RawField { name: "", ..SCALAR }),
-        (
-            "bad name",
-            RawField {
-                name: "a b",
-                ..SCALAR
-            },
-        ),
-        (
-            "unknown type",
-            RawField {
-                ty: "uint128",
-                ..SCALAR
-            },
-        ),
-        (
-            "internal type name",
-            RawField {
-                ty: "idl_char",
-                id: 13,
-                ..SCALAR
-            },
-        ),
-        ("wrong id", RawField { id: 4, ..SCALAR }),
-        ("zero id", RawField { id: 0, ..SCALAR }),
-        ("array id on a scalar", RawField { id: 51, ..SCALAR }),
-        ("scalar id on an array", RawField { id: 3, ..ARRAY }),
-        ("sequence id on an array", RawField { id: 99, ..ARRAY }),
-        (
-            "unknown shape",
-            RawField {
-                id: 195,
-                shape: 4,
-                ..SCALAR
-            },
-        ),
-        (
-            "zero array",
-            RawField {
-                capacity: 0,
-                capacity_text: "0",
-                ..ARRAY
-            },
-        ),
-        (
-            "zero bounded sequence",
-            RawField {
-                id: 99,
-                shape: 2,
-                ..SCALAR
-            },
-        ),
-        (
-            "scalar with capacity",
-            RawField {
-                shape: 0,
-                id: 3,
-                ..ARRAY
-            },
-        ),
-        (
-            "sequence with capacity",
-            RawField {
-                shape: 3,
-                id: 147,
-                ..ARRAY
-            },
-        ),
-        (
-            "mismatched capacity text",
-            RawField {
-                capacity_text: "5",
-                ..ARRAY
-            },
-        ),
-        (
-            "leading zero",
-            RawField {
-                capacity_text: "04",
-                ..ARRAY
-            },
-        ),
-        (
-            "signed text",
-            RawField {
-                capacity_text: "+4",
-                ..ARRAY
-            },
-        ),
-        (
-            "empty text",
-            RawField {
-                capacity_text: "",
-                ..SCALAR
-            },
-        ),
-        (
-            "JSON in text",
-            RawField {
-                capacity_text: "4,\"x\":1",
-                ..ARRAY
-            },
-        ),
-        (
-            "mismatched string text",
-            RawField {
-                string_capacity_text: "9",
-                ..TEXT
-            },
-        ),
-        (
-            "bounded string without bound id",
-            RawField { id: 17, ..TEXT },
-        ),
-        (
-            "bound id without bound",
-            RawField {
-                string_capacity: 0,
-                string_capacity_text: "0",
-                ..TEXT
-            },
-        ),
-        (
-            "string bound on an integer",
-            RawField {
-                ty: "uint8",
-                id: 3,
-                ..TEXT
-            },
-        ),
-        (
-            "string bound on a nested type",
-            RawField {
-                ty: "nested_type",
-                id: 1,
-                nested: "example/msg/B",
-                ..TEXT
-            },
-        ),
-        (
-            "nested name on a primitive",
-            RawField {
-                nested: "example/msg/B",
-                ..SCALAR
-            },
-        ),
-        (
-            "nested type without a name",
-            RawField {
-                nested: "",
-                ..NESTED
-            },
-        ),
-        (
-            "nested type with a primitive id",
-            RawField { id: 3, ..NESTED },
-        ),
-        (
-            "short nested name",
-            RawField {
-                nested: "example/B",
-                ..NESTED
-            },
-        ),
-        (
-            "long nested name",
-            RawField {
-                nested: "example/msg/B/C",
-                ..NESTED
-            },
-        ),
-        (
-            "bad nested name",
-            RawField {
-                nested: "example/msg/9B",
-                ..NESTED
-            },
-        ),
-        (
-            "bad nested kind",
-            RawField {
-                nested: "example/idl/B",
-                ..NESTED
-            },
-        ),
-    ] {
-        assert_eq!(decode(field), Err(Invalid), "accepted {reason}");
-    }
-    for name in [
-        "",
-        "A",
-        "example/A",
-        "example/msg/A/B",
-        "example/msg/",
-        "a b/msg/A",
-    ] {
-        assert_eq!(
-            decodes(&raw_descriptor(&[(name, &[SCALAR])])),
-            Err(Invalid),
-            "accepted {name:?}"
-        );
-        assert_eq!(
-            decodes(&raw_descriptor(&[
-                ("example/msg/A", &[SCALAR]),
-                (name, &[SCALAR])
-            ])),
-            Err(Invalid)
-        );
-    }
-}
-
-#[test]
-fn descriptor_graph_is_checked_at_setup_not_per_frame() {
-    let to = |nested| RawField { nested, ..NESTED };
-    let a = "example/msg/A";
-    let b = "example/msg/B";
-    assert_eq!(
-        validate_bytes(&raw_descriptor(&[(a, &[to(b)]), (b, &[SCALAR])])),
-        Ok(())
-    );
-    for (reason, bytes) in [
-        ("self cycle", raw_descriptor(&[(a, &[to(a)])])),
-        ("cycle", raw_descriptor(&[(a, &[to(b)]), (b, &[to(a)])])),
-        ("unresolved", raw_descriptor(&[(a, &[to(b)])])),
-        (
-            "duplicate reference",
-            raw_descriptor(&[(a, &[to(b)]), (b, &[SCALAR]), (b, &[SCALAR])]),
-        ),
-        (
-            "duplicate root field",
-            raw_descriptor(&[(a, &[SCALAR, ARRAY])]),
-        ),
-        (
-            "duplicate field",
-            raw_descriptor(&[(a, &[to(b)]), (b, &[SCALAR, SCALAR])]),
-        ),
-    ] {
-        assert_eq!(decodes(&bytes), Ok(()), "{reason} is not a local invariant");
-        assert_eq!(validate_bytes(&bytes), Err(Invalid), "accepted {reason}");
-    }
-}
-
-#[test]
-fn descriptor_truncation_and_mutation_never_panic() {
-    let bytes = encode_text(
-        "example/msg/Root",
-        "std_msgs/Header header\nstring<=8[<=4] names\nuint8[3] raw 1\n",
-        &format!("{HEADER}\n===\n{TIME}"),
-    )
-    .unwrap();
-    assert_eq!(validate_bytes(&bytes), Ok(()));
-    for end in 0..bytes.len() {
-        assert_eq!(
-            decodes(&bytes[..end]),
-            Err(Invalid),
-            "accepted a {end} byte prefix"
-        );
-    }
-    let mut longer = bytes.clone();
-    longer.push(0);
-    assert_eq!(decodes(&longer), Err(Invalid));
-    for index in 0..bytes.len() {
-        for flip in [0x01, 0x20, 0x80, 0xff] {
-            let mut mutated = bytes.clone();
-            mutated[index] ^= flip;
-            let _ = validate_bytes(&mutated);
-        }
-    }
-}
-
-#[test]
-fn root_name_is_checked_before_allocating() {
-    let implicit = format!("p/{}", "x".repeat(4091));
-    for (name, error) in [
-        ("pkg/msg/9Bad", Invalid),
-        ("pkg/Type/extra", Invalid),
-        ("pkg/msg/Type/extra", Invalid),
-        (implicit.as_str(), TooLarge),
-    ] {
-        ALLOCATION_ATTEMPTS.set(0);
-        let result = encode_text(name, "", "");
-        assert_eq!(ALLOCATION_ATTEMPTS.get(), 0);
-        assert_eq!(result, Err(error));
-    }
-}
-
-#[test]
-fn descriptor_limits_and_invalid_data_are_distinct() {
-    let name = "example/msg/A";
-    assert_eq!(encode_text(name, "bool", ""), Err(Invalid));
-    assert_eq!(encode_text(name, "A a", ""), Err(Invalid));
-    let fields: String = (0..513).map(|i| format!("bool f{i}\n")).collect();
-    for input in [
-        fields,
-        " ".repeat(1024 * 1024 + 1),
-        format!("bool {}", "a".repeat(4097)),
-    ] {
-        assert_eq!(encode_text(name, &input, ""), Err(TooLarge));
-    }
-    let refs = (0..513)
-        .map(|i| format!("example/msg/B{i}\nbool b"))
-        .collect::<Vec<_>>();
-    assert_eq!(encode_text(name, "", &refs.join("\n===\n")), Err(TooLarge));
-
-    // Two sets of 512 relative names expand to 4 MiB of type names alone.
-    let package = "p".repeat(4090);
-    let body: String = (0..512).map(|i| format!("C f{i}\n")).collect();
-    let refs = format!("{package}/B\n{body}\n===\n{package}/C\nbool a");
-    assert_eq!(
-        encode_text(&format!("{package}/A"), &body, &refs),
-        Err(TooLarge)
-    );
-
-    let bytes = encode_text(name, "bool a", "").unwrap();
-    let changed = |offset: usize, value: u32| {
-        let mut v = bytes.clone();
-        v[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        v
-    };
-    let mut invalid_utf8 = bytes.clone();
-    invalid_utf8[12] = 0xff;
-    for (bad, error) in [
-        (changed(0, 0), Invalid),
-        (changed(4, 0), Invalid),
-        (invalid_utf8, Invalid),
-        (changed(4, 514), TooLarge),
-        (changed(8, 4097), TooLarge),
-        (changed(12 + name.len(), 513), TooLarge),
-        (vec![0; 4 * 1024 * 1024 + 1], TooLarge),
-    ] {
-        assert_eq!(decodes(&bad), Err(error));
-        assert_eq!(validate_bytes(&bad), Err(error));
-    }
+    let fits: String = fields.lines().take(130).map(|l| format!("{l}\n")).collect();
+    assert!(!schema_for("example/msg/Long", &fits).is_empty());
+    assert!(schema_for("example/msg/Long", &fields).is_empty());
+    assert!(canonical("example/msg/Long", &fields).is_empty());
 }
 
 /// Force exactly one allocation failure per run, including the first allocation.
@@ -977,19 +510,6 @@ fn sweep<T: PartialEq + std::fmt::Debug>(call: impl Fn() -> T, rejected: T) -> T
 }
 
 #[test]
-fn descriptor_fails_closed_on_every_allocation_failure() {
-    let references = format!("{HEADER}\n===\n{TIME}");
-    let source = "std_msgs/Header header\nstring<=8 name\n";
-    let bytes = sweep(
-        || encode_text("example/Root", source, &references),
-        Err(OutOfMemory),
-    )
-    .unwrap();
-    assert_eq!(sweep(|| decodes(&bytes), Err(OutOfMemory)), Ok(()));
-    assert_eq!(sweep(|| validate_bytes(&bytes), Err(OutOfMemory)), Ok(()));
-}
-
-#[test]
 fn idl_allocation_failure_cannot_skip_a_struct_or_alias() {
     let name = "example/msg/Root";
     let idl = r#"typedef unsigned long Values[3];
@@ -1002,19 +522,21 @@ fn idl_allocation_failure_cannot_skip_a_struct_or_alias() {
     let msg = "uint32[3] values\nuint8[4] bytes\nChild[<=2] children";
     let expected = hash_msg_with_references_text(name, msg, refs);
     assert!(expected.starts_with("RIHS01_"));
-    assert!(sweep(|| parse_idl_text(name, idl), false));
     assert_eq!(
-        sweep(|| hash_idl_text(name, idl, refs), String::new()),
+        sweep(
+            || hash_idl_text(name, idl, refs),
+            Err(IdlError::InvalidDefinition)
+        )
+        .unwrap(),
         expected
     );
-}
-
-#[test]
-fn sha256_padding_covers_second_block_without_allocation() {
-    let input = "x".repeat(56);
     assert_eq!(
-        hash_canonical_text(&input),
-        "RIHS01_04c26261370ee7541549d16dee320c723e3fd14671e66a099afe0a377c16888e"
+        sweep(
+            || idl_dependencies_text(name, idl),
+            Err(IdlError::InvalidDefinition)
+        )
+        .unwrap(),
+        "example/msg/Child\n"
     );
 }
 
@@ -1022,7 +544,7 @@ fn sha256_padding_covers_second_block_without_allocation() {
 fn bounded_parser_fails_closed_when_allocator_refuses_memory() {
     ALLOCATION_ATTEMPTS.with(|value| value.set(0));
     FAIL_ALLOCATIONS.with(|value| value.set(0));
-    let result = hash_msg_text("example/msg/Oom", "string data\n");
+    let result = msg_hash("example/msg/Oom", "string data\n");
     FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
     assert!(result.is_empty());
 }
@@ -1030,15 +552,15 @@ fn bounded_parser_fails_closed_when_allocator_refuses_memory() {
 #[test]
 fn malformed_and_bounds_fail_closed() {
     assert!(
-        hash_msg_text(
+        msg_hash(
             "std_msgs/msg/String",
             "string data\n".repeat(200_000).as_str()
         )
         .is_empty()
     );
-    assert!(hash_msg_text("std_msgs/msg/String", "string[<=] data\n").is_empty());
+    assert!(msg_hash("std_msgs/msg/String", "string[<=] data\n").is_empty());
     assert!(
-        hash_msg_text(
+        msg_hash(
             "std_srvs/srv/SetBool",
             "bool data\n---\nbool success\n---\n"
         )
@@ -1051,20 +573,20 @@ fn truncation_mutations_never_panic() {
     let input = b"uint32 width\nuint8[] data\n# comment\n";
     for end in 0..=input.len() {
         let text = std::str::from_utf8(&input[..end]).unwrap();
-        let _ = hash_msg_text("sensor_msgs/msg/Image", text);
+        let _ = msg_hash("sensor_msgs/msg/Image", text);
     }
 }
 
 #[test]
 fn canonical_json_is_stable_and_excludes_defaults() {
-    let json = canonical_json_msg("std_msgs/msg/String", "string data # comment\n");
+    let json = canonical("std_msgs/msg/String", "string data # comment\n");
     assert!(json.contains("\"type_name\": \"std_msgs/msg/String\""));
     assert!(json.contains("\"name\": \"data\""));
     assert!(!json.contains("default_value"));
-    let schema = ros_schema::json_schema_text("sensor_msgs/msg/Image", "uint8[] data\n");
+    let schema = schema_for("sensor_msgs/msg/Image", "uint8[] data\n");
     assert!(schema.contains("\"data\":{\"type\":\"array\""));
     assert!(schema.contains("\"items\":{\"type\":\"integer\"}"));
-    let wide_integer_schema = ros_schema::json_schema_text(
+    let wide_integer_schema = schema_for(
         "example/msg/WideIntegers",
         "int64 signed\nuint64 unsigned\n",
     );
@@ -1082,32 +604,29 @@ fn canonical_json_is_stable_and_excludes_defaults() {
 
 #[test]
 fn comments_inside_quoted_defaults_and_constants_are_preserved() {
-    assert!(parse_msg_text(
-        "example/msg/Color",
-        "string COLOR=\"#ff0000\"\nstring data \"a#b\" # trailing comment\n",
-    ));
+    assert!(
+        !msg_hash(
+            "example/msg/Color",
+            "string COLOR=\"#ff0000\"\nstring data \"a#b\" # trailing comment\n",
+        )
+        .is_empty()
+    );
     assert_eq!(
-        hash_msg_text(
+        msg_hash(
             "example/msg/Color",
             "string COLOR=\"#ff0000\"\nstring data\n"
         ),
-        hash_msg_text(
+        msg_hash(
             "example/msg/Color",
             "string COLOR=\"#00ff00\"\nstring data\n"
         ),
     );
     assert_eq!(
-        hash_msg_text("example/msg/Color", "string data \"a#b\" # trailing\n"),
-        hash_msg_text("example/msg/Color", "string data\n"),
+        msg_hash("example/msg/Color", "string data \"a#b\" # trailing\n"),
+        msg_hash("example/msg/Color", "string data\n"),
     );
-    assert!(parse_msg_text(
-        "example/msg/Color",
-        "string data '#ff0000' # trailing\n"
-    ));
-    assert!(!parse_msg_text(
-        "example/msg/Color",
-        "string data=\"a#b\"\n"
-    ));
+    assert!(!msg_hash("example/msg/Color", "string data '#ff0000' # trailing\n").is_empty());
+    assert!(msg_hash("example/msg/Color", "string data=\"a#b\"\n").is_empty());
 }
 
 #[test]
@@ -1121,92 +640,50 @@ fn cyclic_references_reject_even_when_parsing_runs_out_of_memory() {
 #[test]
 fn parser_matches_char_empty_defaults_and_bounded_strings() {
     assert_eq!(
-        hash_msg_text("std_msgs/msg/Char", "char data\n"),
+        msg_hash("std_msgs/msg/Char", "char data\n"),
         "RIHS01_3ad2d04dd29ba19d04b16659afa3ccaedd691914b02a64e82e252f2fa6a586a9"
     );
     assert_eq!(
-        hash_msg_text("std_msgs/msg/Empty", ""),
+        msg_hash("std_msgs/msg/Empty", ""),
         "RIHS01_20b625256f32d5dbc0d04fee44f43c41e51c70d3502f84b4a08e7a9c26a96312"
     );
     assert_eq!(
-        hash_msg_text(
+        msg_hash(
             "geometry_msgs/msg/Quaternion",
             "float64 x 0.0\nfloat64 y 0.0\nfloat64 z 0.0\nfloat64 w 1.0\n"
         ),
         "RIHS01_8a765f66778c8ff7c8ab94afcc590a2ed5325a1d9a076ffff38fbce36f458684"
     );
-    let bounded = canonical_json_msg("example/msg/Bounded", "string<=10[<=5] names\n");
+    let bounded = canonical("example/msg/Bounded", "string<=10[<=5] names\n");
     assert!(bounded.contains("\"type_id\": 117"));
     assert!(bounded.contains("\"capacity\": 5"));
     assert!(bounded.contains("\"string_capacity\": 10"));
-    assert!(hash_msg_text("example/msg/Bounded", "string<=10 name\n").starts_with("RIHS01_"));
+    assert!(msg_hash("example/msg/Bounded", "string<=10 name\n").starts_with("RIHS01_"));
 }
 
 #[test]
-fn official_package_corpus_and_humble_negative_control() {
-    let cases = [
-        (
-            "std_msgs/msg/String",
-            "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18",
-            include_str!("fixtures/ros_schema/jazzy/canonical/std_msgs_String.json"),
-        ),
-        (
-            "geometry_msgs/msg/Pose",
-            "RIHS01_d501954e9476cea2996984e812054b68026ae0bfae789d9a10b23daf35cc90fa",
-            include_str!("fixtures/ros_schema/jazzy/canonical/geometry_msgs_Pose.json"),
-        ),
-        (
-            "sensor_msgs/msg/Image",
-            "RIHS01_d31d41a9a4c4bc8eae9be757b0beed306564f7526c88ea6a4588fb9582527d47",
-            include_str!("fixtures/ros_schema/jazzy/canonical/sensor_msgs_Image.json"),
-        ),
-        (
-            "nav_msgs/msg/Odometry",
-            "RIHS01_3cc97dc7fb7502f8714462c526d369e35b603cfc34d946e3f2eda2766dfec6e0",
-            include_str!("fixtures/ros_schema/jazzy/canonical/nav_msgs_Odometry.json"),
-        ),
-        (
-            "tf2_msgs/msg/TFMessage",
-            "RIHS01_e369d0f05a23ae52508854b66f6aa0437f3449d652e8cbf22d5abe85d020f087",
-            include_str!("fixtures/ros_schema/jazzy/canonical/tf2_msgs_TFMessage.json"),
-        ),
-        (
-            "std_srvs/srv/SetBool",
-            "RIHS01_abe9e4bb6b41b40e6789712c00ec8871923e089af3f667a79992a428cff2da0a",
-            include_str!("fixtures/ros_schema/jazzy/canonical/std_srvs_SetBool.json"),
-        ),
-        (
-            "rcl_interfaces/msg/Parameter",
-            "RIHS01_ddfe6442cffc462317adb5c92536a7b6dd55858c5c3e1e328165a6b73c2831af",
-            include_str!("fixtures/ros_schema/jazzy/canonical/rcl_interfaces_Parameter.json"),
-        ),
-        (
-            "action_msgs/msg/GoalInfo",
-            "RIHS01_6398fe763154554353930716b225947f93b672f0fb2e49fdd01bb7a7e37933e9",
-            include_str!("fixtures/ros_schema/jazzy/canonical/action_msgs_GoalInfo.json"),
-        ),
-        (
-            "rcl_interfaces/msg/ParameterDescriptor",
-            "RIHS01_52175dbfda6c51153101d33d2a9da05743f66f02d5ab2ca9ec4709b46b73d704",
-            include_str!(
-                "fixtures/ros_schema/jazzy/canonical/rcl_interfaces_ParameterDescriptor.json"
-            ),
-        ),
-    ];
-    for (name, expected, canonical) in cases {
-        assert_eq!(hash_canonical_text(canonical), expected, "{name}");
-    }
-    let jazzy = include_str!("fixtures/ros_schema/jazzy/canonical/sensor_msgs_Range.json");
-    let humble = include_str!("fixtures/ros_schema/humble/canonical/sensor_msgs_Range.json");
-    assert_ne!(hash_canonical_text(jazzy), hash_canonical_text(humble));
-    assert!(parse_msg_text(
-        "sensor_msgs/msg/Range",
-        include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/Range.msg")
-    ));
-    assert!(parse_msg_text(
-        "sensor_msgs/msg/Range",
-        include_str!("fixtures/ros_schema/humble/official/sensor_msgs/msg/Range.msg")
-    ));
+fn parameter_matches_official_description_and_hash() {
+    let name = "rcl_interfaces/msg/Parameter";
+    let root = "string name\nParameterValue value";
+    let refs = "rcl_interfaces/msg/ParameterValue
+        uint8 type
+        bool bool_value
+        int64 integer_value
+        float64 double_value
+        string string_value
+        byte[] byte_array_value
+        bool[] bool_array_value
+        int64[] integer_array_value
+        float64[] double_array_value
+        string[] string_array_value";
+    assert_eq!(
+        canonical_json_with_references_text(name, root, refs),
+        include_str!("fixtures/ros_schema/jazzy/canonical/rcl_interfaces_Parameter.json")
+    );
+    assert_eq!(
+        hash_msg_with_references_text(name, root, refs),
+        "RIHS01_ddfe6442cffc462317adb5c92536a7b6dd55858c5c3e1e328165a6b73c2831af"
+    );
 }
 
 #[test]
@@ -1237,8 +714,8 @@ fn official_parser_hashes_match_across_jazzy_and_humble() {
     let jazzy_string = include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/String.msg");
     let humble_string = include_str!("fixtures/ros_schema/humble/official/std_msgs/msg/String.msg");
     assert_eq!(
-        hash_msg_text("std_msgs/msg/String", jazzy_string),
-        hash_msg_text("std_msgs/msg/String", humble_string)
+        msg_hash("std_msgs/msg/String", jazzy_string),
+        msg_hash("std_msgs/msg/String", humble_string)
     );
 
     let jazzy_pose_refs = format!(
@@ -1342,10 +819,6 @@ fn service_and_action_dividers_are_structural() {
         "std_srvs/srv/SetBool",
         "bool data\n---\nbool success\n---\n"
     ));
-    assert!(parse_srv_wrappers_text(
-        "std_srvs/srv/SetBool",
-        "bool data\n---\nbool success\nstring message\n"
-    ));
     let service_refs = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n===\nservice_msgs/msg/ServiceEventInfo\nuint8 event_type\nbuiltin_interfaces/msg/Time stamp\nuint8[16] client_gid\nint64 sequence_number\n";
     assert_eq!(
         hash_srv_text(
@@ -1356,10 +829,6 @@ fn service_and_action_dividers_are_structural() {
         "RIHS01_abe9e4bb6b41b40e6789712c00ec8871923e089af3f667a79992a428cff2da0a"
     );
     assert!(parse_action_text(
-        "example/action/DoThing",
-        "int32 goal\n---\nbool result\n---\nstring feedback\n"
-    ));
-    assert!(parse_action_wrappers_text(
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n---\nstring feedback\n"
     ));
@@ -1376,83 +845,78 @@ fn service_and_action_dividers_are_structural() {
         "example/action/DoThing",
         "int32 goal\n---\nbool result\n"
     ));
-    assert!(parse_idl_text(
-        "example/msg/Point",
-        "module example { struct Point { double x; double y; }; };"
-    ));
-    assert!(parse_idl_text(
+    assert!(
+        hash_idl_text(
+            "example/msg/Point",
+            "module example { struct Point { double x; double y; }; };",
+            ""
+        )
+        .is_ok()
+    );
+    assert!(hash_idl_text(
         "example/msg/Idl",
-        "// struct in a comment\nmodule example { struct Idl { unsigned long count; octet bytes[4]; sequence<double> values; sequence<unsigned long> more; }; };"
-    ));
-    assert!(parse_idl_text(
+        "// struct in a comment\nmodule example { struct Idl { unsigned long count; octet bytes[4]; sequence<double> values; sequence<unsigned long> more; }; };", ""
+    ).is_ok());
+    assert!(hash_idl_text(
         "example/msg/IdlBounded",
-        "module example { struct IdlBounded { string<10> label; sequence<double, 4> values; geometry_msgs::msg::Point point; }; };"
-    ));
-    assert!(parse_idl_text(
+        "module example { struct IdlBounded { string<10> label; sequence<double, 4> values; geometry_msgs::msg::Point point; }; };", "geometry_msgs/msg/Point\nfloat64 x"
+    ).is_ok());
+    assert!(hash_idl_text(
         "sensor_msgs/msg/Image",
-        "module sensor_msgs { module msg { typedef double double__36[36]; @verbatim(language=\"comment\") struct Image { sequence<uint8> data; sequence<string> labels; double__36 covariance; }; }; };"
-    ));
-    assert!(parse_idl_text(
+        "module sensor_msgs { module msg { typedef double double__36[36]; @verbatim(language=\"comment\") struct Image { sequence<uint8> data; sequence<string> labels; double__36 covariance; }; }; };", ""
+    ).is_ok());
+    assert!(hash_idl_text(
         "unique_identifier_msgs/msg/UUID",
-        "// struct before the declaration\nmodule unique_identifier_msgs { module msg { typedef uint8 uint8__16[16]; struct UUID { uint8__16 uuid; }; }; };"
-    ));
-    assert!(parse_idl_text(
+        "// struct before the declaration\nmodule unique_identifier_msgs { module msg { typedef uint8 uint8__16[16]; struct UUID { uint8__16 uuid; }; }; };", ""
+    ).is_ok());
+    assert!(hash_idl_text(
         "example/msg/IdlExtra",
-        "/* leading */ module example { typedef double Covariance[9]; @verbatim(language=\"comment;with:semicolon\") struct IdlExtra { @key boolean enabled; sequence<boolean> flags; Covariance covariance; // trailing\n }; };"
-    ));
-    assert!(parse_idl_text(
+        "/* leading */ module example { typedef double Covariance[9]; @verbatim(language=\"comment;with:semicolon\") struct IdlExtra { @key boolean enabled; sequence<boolean> flags; Covariance covariance; // trailing\n }; };", ""
+    ).is_ok());
+    assert!(hash_idl_text(
         "example/msg/Commented",
-        "module example { @verbatim(language=\"comment\", text=\"Mirrors struct Foo { int x; }\") struct Commented { int32 value; }; };"
-    ));
-    assert!(parse_idl_text(
+        "module example { @verbatim(language=\"comment\", text=\"Mirrors struct Foo { int x; }\") struct Commented { int32 value; }; };", ""
+    ).is_ok());
+    assert!(hash_idl_text(
         "example/msg/CommentedAlias",
-        "module example { @verbatim(language=\"comment\", text=\"construct a four-element alias\") typedef geometry_msgs::msg::Point geometry_msgs__msg__Point__4[4]; struct CommentedAlias { geometry_msgs__msg__Point__4 points; }; };"
-    ));
-    assert!(ros_schema::hash_idl_text(
+        "module example { @verbatim(language=\"comment\", text=\"construct a four-element alias\") typedef geometry_msgs::msg::Point geometry_msgs__msg__Point__4[4]; struct CommentedAlias { geometry_msgs__msg__Point__4 points; }; };", "geometry_msgs/msg/Point\nfloat64 x"
+    ).is_ok());
+    assert!(hash_idl_text(
         "example/msg/IdlExtra",
         "module example { typedef double Covariance[9]; struct IdlExtra { sequence<boolean> flags; Covariance covariance; }; };",
         ""
     )
-    .starts_with("RIHS01_"));
+    .is_ok());
     assert_eq!(
-        ros_schema::hash_idl_text(
+        hash_idl_text(
             "example/msg/Root",
             "module example { struct Root { geometry_msgs::msg::Point point; }; };",
             "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n"
-        ),
+        )
+        .unwrap(),
         "RIHS01_84ae195686f09abe8bd1c40370d6c2cd7ee72477ef84ea188b1b5305affb4fed"
     );
 }
 
 #[test]
 fn official_sources_are_parsed_before_fixture_hashes() {
-    let image = include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/Image.msg");
-    assert!(ros_schema::parse_msg_text("sensor_msgs/msg/Image", image));
-    let tf = include_str!("fixtures/ros_schema/jazzy/official/tf2_msgs/msg/TFMessage.msg");
-    assert!(ros_schema::parse_msg_text("tf2_msgs/msg/TFMessage", tf));
     let action =
         include_str!("fixtures/ros_schema/jazzy/official/tf2_msgs/action/LookupTransform.action");
     assert!(parse_action_text("tf2_msgs/action/LookupTransform", action));
-    assert!(parse_action_wrappers_text(
-        "tf2_msgs/action/LookupTransform",
-        action
-    ));
     let time_idl =
         include_str!("fixtures/ros_schema/jazzy/official/builtin_interfaces/msg/Time.idl");
-    assert!(parse_idl_text("builtin_interfaces/msg/Time", time_idl));
     assert_eq!(
-        ros_schema::hash_idl_text("builtin_interfaces/msg/Time", time_idl, ""),
-        hash_msg_text(
+        hash_idl_text("builtin_interfaces/msg/Time", time_idl, "").unwrap(),
+        msg_hash(
             "builtin_interfaces/msg/Time",
             include_str!("fixtures/ros_schema/jazzy/official/builtin_interfaces/msg/Time.msg")
         )
     );
     let uuid_idl =
         include_str!("fixtures/ros_schema/jazzy/official/unique_identifier_msgs/msg/UUID.idl");
-    assert!(parse_idl_text("unique_identifier_msgs/msg/UUID", uuid_idl));
     assert_eq!(
-        ros_schema::hash_idl_text("unique_identifier_msgs/msg/UUID", uuid_idl, ""),
-        hash_msg_text(
+        hash_idl_text("unique_identifier_msgs/msg/UUID", uuid_idl, "").unwrap(),
+        msg_hash(
             "unique_identifier_msgs/msg/UUID",
             include_str!("fixtures/ros_schema/jazzy/official/unique_identifier_msgs/msg/UUID.msg")
         )

@@ -236,6 +236,19 @@ async fn live() {
             ))
         }
     }
+    client.tool(17, "topic_info", json!({"name":"/tf_static"}));
+    let info = client.receive(17).await;
+    let schema = &info["structuredContent"]["json_schema"];
+    assert_eq!(schema["required"], json!(["transforms"]));
+    assert_eq!(
+        schema["$defs"]["std_msgs/msg/Header"]["required"],
+        json!(["stamp", "frame_id"])
+    );
+    let validator = jsonschema::validator_for(schema).unwrap();
+    assert!(validator.is_valid(&json!({"transforms":[]})));
+    assert!(!validator.is_valid(&json!({})));
+    assert!(!validator.is_valid(&json!({"transforms":[{}]})));
+
     client.tool(4, "topic_sample", json!({"topic":"/tf_static"}));
     let batch = client.receive(4).await;
     assert_eq!(batch["structuredContent"]["returned_frames"], 2, "{batch}");

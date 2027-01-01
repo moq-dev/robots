@@ -64,14 +64,6 @@ pub fn append_type(ty: &FieldType, out: &mut String) -> bool {
     append_capped(out, "}")
 }
 
-/// The exact hashable JSON form emitted by rosidl_generator_type_description.
-pub fn canonical_json(message: &Message) -> String {
-    if !references_are_resolved(message, &Vec::new()) { return String::new(); }
-    let mut out = String::new();
-    if !append_capped(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append_capped(&mut out, ", \"referenced_type_descriptions\": []}") { return String::new(); }
-    out
-}
-
 fn has_reference_name(name: &str, references: &[Message]) -> bool {
     for reference in references.iter() { if reference.type_name == name { return true; } }
     false
@@ -234,25 +226,9 @@ pub fn canonical_json_with_references(message: &Message, references: &[Message])
 
 fn nibble(value: u8) -> char { match value { 0 => '0', 1 => '1', 2 => '2', 3 => '3', 4 => '4', 5 => '5', 6 => '6', 7 => '7', 8 => '8', 9 => '9', 10 => 'a', 11 => 'b', 12 => 'c', 13 => 'd', 14 => 'e', _ => 'f' } }
 
-/// Return `RIHS01_` followed by the SHA-256 digest of hashable canonical JSON.
-pub fn hash(message: &Message) -> String {
-    let text = canonical_json(message);
-    if text.is_empty() || text.len() > MAX_HASH_BYTES { return String::new(); }
-    let digest = match bounded_digest(&text) { Some(value) => value, None => return String::new() };
-    let mut result = String::new();
-    if !append(&mut result, "RIHS01_") { return result; }
-    for byte in digest { if result.try_push(nibble(byte >> 4)).is_err() || result.try_push(nibble(byte & 15)).is_err() { return String::new(); } }
-    result
-}
-
 /// Hash a root definition after resolving its bounded reference set. Callers
 /// must pass references in canonical lexicographic type-name order.
 pub fn hash_with_references(message: &Message, references: &[Message]) -> String {
-    let mut previous = "";
-    for reference in references.iter() {
-        if !previous.is_empty() && previous >= reference.type_name.as_str() { return String::new(); }
-        previous = &reference.type_name;
-    }
     let text = canonical_json_with_references(message, references);
     if text.is_empty() || text.len() > MAX_HASH_BYTES { return String::new(); }
     let digest = match bounded_digest(&text) { Some(value) => value, None => return String::new() };
@@ -262,37 +238,12 @@ pub fn hash_with_references(message: &Message, references: &[Message]) -> String
     result
 }
 
-fn insert_sorted_message(messages: &mut Vec<Message>, message: Message) -> bool {
-    let mut index = 0usize;
-    for current in messages.iter() {
-        if message.type_name.as_str() < current.type_name.as_str() { break; }
-        index = match index.checked_add(1) { Some(value) => value, None => return false };
-    }
-    if index > messages.len() { return false; }
-    messages.try_insert(index, message).is_ok()
-}
-
-pub fn hash_with_owned_references(message: &Message, references: Vec<Message>) -> String {
-    let mut sorted = Vec::new();
-    for reference in references { if !insert_sorted_message(&mut sorted, reference) { return String::new(); } }
-    hash_with_references(message, &sorted)
-}
-
 /// Parse a root definition and newline-delimited reference definitions. Each
 /// reference record is `pkg/msg/Type\n<msg text>`, separated by `\n===\n`,
-/// and records must already be lexicographically ordered by type name.
+/// and records are sorted by normalized type name.
 pub fn hash_msg_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
-    if references_text.len() > MAX_HASH_BYTES { return String::new(); }
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
-    let mut references = Vec::new();
-    if !references_text.is_empty() {
-        for record in references_text.split("\n===\n") {
-            if references.len() >= MAX_REFERENCES { return String::new(); }
-            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
-            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
-            if references.try_push(reference).is_err() { return String::new(); }
-        }
-    }
+    let references = match crate::ast::parse_reference_text(references_text, crate::rihs01::MAX_HASH_BYTES) { Ok(value) => value, Err(_) => return String::new() };
     hash_with_references(&message, &references)
 }
 
@@ -300,43 +251,7 @@ pub fn hash_msg_with_references_text(type_name: &str, input: &str, references_te
 /// reference set. This is the differential boundary used by official ROS
 /// TypeDescription fixtures.
 pub fn canonical_json_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {
-    if references_text.len() > MAX_HASH_BYTES { return String::new(); }
     let message = match crate::ast::parse_msg(type_name, input) { Ok(value) => value, Err(_) => return String::new() };
-    let mut references = Vec::new();
-    if !references_text.is_empty() {
-        for record in references_text.split("\n===\n") {
-            if references.len() >= MAX_REFERENCES { return String::new(); }
-            let (name, source) = match record.split_once('\n') { Some(value) => value, None => return String::new() };
-            let reference = match crate::ast::parse_msg(name, source) { Ok(value) => value, Err(_) => return String::new() };
-            if references.try_push(reference).is_err() { return String::new(); }
-        }
-    }
+    let references = match crate::ast::parse_reference_text(references_text, crate::rihs01::MAX_HASH_BYTES) { Ok(value) => value, Err(_) => return String::new() };
     canonical_json_with_references(&message, &references)
-}
-
-/// Hash an already canonical REP-2011 TypeDescription document. This is the
-/// narrow differential boundary used when an official ROS generator supplies
-/// the resolved reference graph.
-pub fn hash_canonical_text(text: &str) -> String {
-    if text.len() > MAX_HASH_BYTES { return String::new(); }
-    let digest = match bounded_digest(text) { Some(value) => value, None => return String::new() };
-    let mut result = String::new();
-    if !append(&mut result, "RIHS01_") { return result; }
-    for byte in digest { if result.try_push(nibble(byte >> 4)).is_err() || result.try_push(nibble(byte & 15)).is_err() { return String::new(); } }
-    result
-}
-
-pub fn hash_msg(type_name: &str, input: &str) -> Result<String, crate::ast::ParseError> {
-    let message = crate::ast::parse_msg(type_name, input)?; Ok(hash(&message))
-}
-
-/// Fallible-free binding for Rust and WASM callers. Invalid or over-budget
-/// definitions return the empty string instead of crossing an error ABI.
-pub fn hash_msg_text(type_name: &str, input: &str) -> String {
-    match hash_msg(type_name, input) { Ok(value) => value, Err(_) => String::new() }
-}
-
-/// Canonical JSON binding for Rust and WASM callers.
-pub fn canonical_json_msg(type_name: &str, input: &str) -> String {
-    match crate::ast::parse_msg(type_name, input) { Ok(message) => canonical_json(&message), Err(_) => String::new() }
 }
