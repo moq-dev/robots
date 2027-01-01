@@ -41,6 +41,7 @@ struct RosCatalogExt {
 type MediaCatalog = moq_mux::catalog::Producer<RosCatalogExt>;
 
 mod cli;
+mod foxglove;
 mod media_writer;
 pub mod rpc;
 mod topic_forward;
@@ -59,6 +60,7 @@ Usage:
   moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt>]
   moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
   moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] --command-path <path> [--msg-path <dir>]... [--token <jwt>]
+  moq-ros foxglove <url> [--listen 127.0.0.1:8765] [--allow-origin <origin>]... [--allow-write] [--allow-teleop --command-path <path>] [--token <jwt>]
   moq-ros graph [<url>] [--json] [--token <jwt>]
   moq-ros service list <url>
   moq-ros service call <url> <srv> [json] [--lease-epoch <u64>]
@@ -74,6 +76,7 @@ Commands:
   topic echo  Decode remote ROS samples as JSON or raw CDR
   topic hz    Measure remote sample rate, frame size, and jitter
   topic pub   Publish a remote ROS sample, holding the robot's lease with --lease
+  foxglove    Serve Foxglove Studio and Lichtblick over WebSocket (read-only by default)
   graph       Discover ROS broadcasts under a fleet prefix
   service     List or call remote ROS 2 Services without a ROS installation
   action      List or send a goal to remote ROS 2 Actions without a ROS installation
@@ -434,7 +437,7 @@ where
     let Some(command) = args.next() else {
         return Ok(Command::Help);
     };
-    if command == "topic" || command == "graph" {
+    if matches!(command.as_str(), "topic" | "graph" | "foxglove") {
         let rest = args.collect::<Vec<_>>();
         if rest.iter().any(|value| value == "--help") {
             return Ok(Command::Help);
@@ -809,10 +812,7 @@ fn ensure_join_media_schemas(schemas: &mut SchemaCatalog) -> Result<(), CliError
         ),
     ];
     const MEDIA: [(&str, &str); 3] = [
-        (
-            "foxglove_msgs/msg/CompressedVideo",
-            "builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format",
-        ),
+        (foxglove::VIDEO_TYPE, foxglove::VIDEO_MSG),
         (
             "foxglove_msgs/msg/CompressedAudio",
             "builtin_interfaces/Time timestamp\nuint8[] data\nstring format",
@@ -1927,6 +1927,7 @@ const BRIDGE_MARKER_DDS_TYPE: &str = "moq::ros::BridgeOrigin";
 #[derive(Debug, Deserialize)]
 struct CommandWire {
     kind: String,
+    expected_broadcast_identity: Option<String>,
     #[serde(default)]
     expected_lease_epoch: Option<u64>,
     #[serde(default)]
@@ -1959,6 +1960,13 @@ fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, Cl
         return Err(CliError::Session("command frame exceeds 1 MiB".into()));
     }
     let mut wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
+    // A new robot can join the retained command track before the previous
+    // robot's route has gone offline. Check the fence at the receiver.
+    if let Some(identity) = &wire.expected_broadcast_identity
+        && *identity != broadcast_identity()
+    {
+        return Err(session_error("command targets a different robot broadcast"));
+    }
     if let Some(encoded) = wire.payload_base64.take() {
         if !wire.payload.is_empty() {
             return Err(CliError::Session(
@@ -2060,6 +2068,10 @@ fn rpc_transport(
     origin: moq_net::origin::Producer,
     consumer: moq_net::origin::Consumer,
 ) -> Result<rpc::MoqSocketTransport, CliError> {
+    rpc::MoqSocketTransport::new(origin, consumer, &operator_id()?).map_err(session_error)
+}
+
+fn operator_id() -> Result<String, CliError> {
     // Unconfigured clients have no shared identity. A fixed default would
     // let unrelated CLI processes contend for the same callback namespace.
     let operator = match std::env::var("MOQ_OPERATOR_ID") {
@@ -2071,7 +2083,7 @@ fn rpc_transport(
         }
         Err(error) => return Err(session_error(error)),
     };
-    rpc::MoqSocketTransport::new(origin, consumer, &operator).map_err(session_error)
+    Ok(operator)
 }
 
 fn rpc_lease_snapshot(lease: moq_ros_dds::LeaseSnapshot) -> rpc::LeaseSnapshot {
@@ -2385,7 +2397,16 @@ async fn open_camera_catalog(
     let catalog_track = broadcast
         .track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME)
         .map_err(session_error)?;
-    let mut catalogs = moq_mux::catalog::Consumer::<RosCatalogExt>::hang(catalog_track);
+    let catalogs = moq_mux::catalog::Consumer::<RosCatalogExt>::hang(catalog_track);
+    next_camera_catalog(catalogs, camera, rendition, None).await
+}
+
+async fn next_camera_catalog(
+    mut catalogs: moq_mux::catalog::Consumer<RosCatalogExt>,
+    camera: &moq_ros_dds::CatalogCamera,
+    rendition: Option<&str>,
+    previous: Option<&str>,
+) -> Result<Option<CameraTrack>, CliError> {
     loop {
         let snapshot = match catalogs.next().await {
             Ok(Some(snapshot)) => snapshot,
@@ -2422,13 +2443,15 @@ async fn open_camera_catalog(
                     })
             }),
         };
-        if let Some((name, config)) = found {
+        if let Some((name, config)) = found
+            && Some(name.as_str()) != previous
+        {
             return Ok(Some(CameraTrack {
                 name: name.clone(),
                 config: config.clone(),
                 clock: snapshot.value.sync.clock,
                 frame_id: snapshot.value.ext.ros.map(|ros| ros.frame_id),
-                _catalogs: catalogs,
+                catalogs,
             }));
         }
     }
@@ -2440,7 +2463,7 @@ struct CameraTrack {
     clock: Option<hang::catalog::Clock>,
     frame_id: Option<String>,
     /// Kept open so a topic source stays in demand until its track is subscribed.
-    _catalogs: moq_mux::catalog::Consumer<RosCatalogExt>,
+    catalogs: moq_mux::catalog::Consumer<RosCatalogExt>,
 }
 
 async fn create_local_media_writer(

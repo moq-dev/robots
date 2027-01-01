@@ -99,6 +99,23 @@ pub struct CommandResult {
     pub state: LeaseSnapshot,
 }
 
+fn rejected(state: Lease) -> LeaseResult {
+    LeaseResult {
+        state,
+        event: LeaseEvent::Rejected,
+        emit_zero_twist: false,
+        accepted: false,
+        state_changed: false,
+    }
+}
+
+/// Whether a heartbeat or release names a grant other than the current one, as
+/// when another session of the same operator has reclaimed control. Commands
+/// without an epoch stay unfenced.
+fn stale(lease: &Lease, expected: Option<u64>) -> bool {
+    expected.is_some_and(|epoch| epoch != lease.lease_epoch)
+}
+
 /// Lease and command admission state for the live RTPS edge.
 ///
 /// DDS publication is deliberately kept outside this reducer.  The caller owns
@@ -145,6 +162,11 @@ impl LiveCommandBridge {
                 command.expected_lease_epoch,
                 now,
             ),
+            CommandKind::Heartbeat | CommandKind::Release
+                if stale(&self.lease, command.expected_lease_epoch) =>
+            {
+                rejected(self.lease)
+            }
             CommandKind::Heartbeat => proven::heartbeat(self.lease, operator, now),
             CommandKind::Release => proven::release(self.lease, operator, now),
             CommandKind::Estop => proven::estop(self.lease, operator, verified_rank, now),
@@ -674,6 +696,11 @@ impl CommandBridge {
                 command.expected_lease_epoch,
                 now,
             ),
+            CommandKind::Heartbeat | CommandKind::Release
+                if stale(&self.lease, command.expected_lease_epoch) =>
+            {
+                rejected(self.lease)
+            }
             CommandKind::Heartbeat => proven::heartbeat(self.lease, operator, now),
             CommandKind::Release => proven::release(self.lease, operator, now),
             CommandKind::Estop => proven::estop(self.lease, operator, verified_rank, now),

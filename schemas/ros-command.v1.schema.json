@@ -11,6 +11,12 @@
 			"type": "string",
 			"enum": ["claim", "heartbeat", "release", "takeover", "estop", "clear_estop", "publish"]
 		},
+		"expected_broadcast_identity": {
+			"description": "When present, the receiver must reject the command unless this matches its ros/lease broadcast_identity.",
+			"type": "string",
+			"minLength": 1,
+			"maxLength": 256
+		},
 		"expected_lease_epoch": {
 			"type": ["integer", "null"],
 			"minimum": 0

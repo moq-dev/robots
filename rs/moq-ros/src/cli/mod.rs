@@ -19,6 +19,7 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    Foxglove(crate::foxglove::Options),
     TopicList {
         url: RelayUrl,
         token: Option<String>,
@@ -133,6 +134,51 @@ where
 {
     let mut a = input.into_iter().map(Into::into).peekable();
     let group = a.next().ok_or(CliError::MissingValue("topic or graph"))?;
+    if group == "foxglove" {
+        let url = parse_url(&mut a)?;
+        let mut options = crate::foxglove::Options {
+            url,
+            token: std::env::var("MOQ_TOKEN").ok(),
+            listen: ([127, 0, 0, 1], 8765).into(),
+            origins: Vec::new(),
+            write: false,
+            teleop: false,
+            command_path: None,
+        };
+        while let Some(arg) = a.next() {
+            match arg.as_str() {
+                "--token" => options.token = Some(take_value(&mut a, "--token")?),
+                "--listen" => {
+                    options.listen = take_value(&mut a, "--listen")?
+                        .parse()
+                        .map_err(|_| CliError::UnknownArgument("invalid --listen address".into()))?
+                }
+                "--allow-origin" => options.origins.push(take_value(&mut a, "--allow-origin")?),
+                "--allow-write" => options.write = true,
+                "--allow-teleop" => {
+                    options.write = true;
+                    options.teleop = true;
+                }
+                "--command-path" => {
+                    options.command_path = Some(take_value(&mut a, "--command-path")?)
+                }
+                _ => return Err(CliError::UnknownArgument(arg)),
+            }
+        }
+        if options.teleop && options.command_path.is_none() {
+            return Err(CliError::MissingValue("--command-path"));
+        }
+        if let Some(path) = &options.command_path {
+            if !options.write || !path.starts_with(".ros/cmd/") || path.len() > 4096 {
+                return Err(CliError::UnknownArgument(
+                    "expected --allow-write and a relative .ros/cmd/ path".into(),
+                ));
+            }
+            moq_ros_dds::CommandMessage::new(path, moq_ros_dds::CommandKind::Claim, [])
+                .map_err(session_error)?;
+        }
+        return Ok(Command::Foxglove(options));
+    }
     if group == "graph" {
         let url = parse_url(&mut a)?;
         let mut token = None;
@@ -394,6 +440,7 @@ async fn catalog(
 
 pub async fn run(command: Command) -> Result<(), CliError> {
     match command {
+        Command::Foxglove(options) => crate::foxglove::run(options).await?,
         Command::TopicList {
             url,
             token,
@@ -711,7 +758,7 @@ fn description_text(description: &CatalogDescription) -> Result<String, CliError
 }
 
 /// Reconstruct a catalog definition and its references, and check their RIHS01 hash.
-fn verified_schema_text(
+pub(super) fn verified_schema_text(
     entry: &CatalogType,
     definition: &CatalogDefinition,
 ) -> Result<(String, String), CliError> {
@@ -727,7 +774,7 @@ fn verified_schema_text(
     Ok((root, refs))
 }
 
-fn catalog_schema(
+pub(super) fn catalog_schema(
     entry: &CatalogType,
     definition: &CatalogDefinition,
 ) -> Result<CompiledSchema, CliError> {
@@ -836,14 +883,19 @@ async fn retained_group(subscriber: &mut moq_net::track::Subscriber) -> Option<u
         .map(|position| position.group)
 }
 
+/// Match Rattle's bulk CDR limit for a single sample.
+pub(super) const MAX_CDR: usize = 64 * 1024 * 1024;
+
 /// Picks the new samples out of `transient_local` groups.
 ///
 /// The robot republishes every retained sample in each group so late joiners
 /// get full state from one group, which means most frames repeat the last one.
 #[derive(Default)]
 struct SnapshotDiff {
-    previous: HashMap<Bytes, usize>,
-    current: HashMap<Bytes, usize>,
+    // Retain only content fingerprints and one last payload. A full
+    // point-cloud history can be many times the size of a single sample.
+    previous: HashMap<u128, usize>,
+    current: HashMap<u128, usize>,
     frames: usize,
     fresh: bool,
     last: Option<Bytes>,
@@ -858,9 +910,10 @@ impl SnapshotDiff {
                 "transient_local group exceeds the retained sample limit".into(),
             ));
         }
-        let count = self.current.entry(payload.clone()).or_default();
+        let fingerprint = xxhash_rust::xxh3::xxh3_128(payload);
+        let count = self.current.entry(fingerprint).or_default();
         *count += 1;
-        let fresh = *count > self.previous.get(payload).copied().unwrap_or(0);
+        let fresh = *count > self.previous.get(&fingerprint).copied().unwrap_or(0);
         self.fresh |= fresh;
         self.last = Some(payload.clone());
         Ok(fresh)
@@ -883,8 +936,8 @@ impl SnapshotDiff {
     /// End a group that was cut short: what it did not carry may still repeat.
     fn abandon(&mut self) {
         let current = std::mem::take(&mut self.current);
-        for (payload, count) in &current {
-            let previous = self.previous.entry(payload.clone()).or_default();
+        for (fingerprint, count) in &current {
+            let previous = self.previous.entry(*fingerprint).or_default();
             *previous = (*previous).max(*count);
         }
         // A peer that never completes a group must not grow this forever.
@@ -972,44 +1025,71 @@ async fn run_echo(
     } else {
         None
     };
-    let mut ordered = subscriber.ordered();
-    let mut diff = SnapshotDiff::default();
-    loop {
-        let mut group = match ordered.next_group().await {
-            Ok(Some(group)) => group,
-            Ok(None) => break,
-            Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
-            Err(error) => return Err(session_error(error)),
-        };
-        if retained.is_some_and(|retained| group.start <= retained) {
-            continue;
-        }
-        loop {
-            let (sample, ended) = match group.read_frame().await {
-                Ok(Some(frame)) if transient_local => {
-                    let fresh = diff.push(&frame.payload)?;
-                    (fresh.then_some(frame.payload), false)
-                }
-                Ok(Some(frame)) => (Some(frame.payload), false),
-                Ok(None) => (diff.finish(), true),
-                Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => {
-                    diff.abandon();
-                    (None, true)
-                }
-                Err(error) => return Err(session_error(error)),
-            };
-            if let Some(payload) = sample {
-                let line = format_sample(&payload, schema.as_ref(), &topic, pretty)?;
-                if !print_line(&line)? || once {
-                    return Ok(());
-                }
-            }
-            if ended {
-                break;
-            }
+    let mut samples = topic_samples(subscriber, transient_local, retained);
+    while let Some(sample) = futures_util::StreamExt::next(&mut samples).await {
+        let (_, payload) = sample?;
+        let line = format_sample(&payload, schema.as_ref(), &topic, pretty)?;
+        if !print_line(&line)? || once {
+            return Ok(());
         }
     }
     Ok(())
+}
+
+/// Both echo and Foxglove consume samples, not whole retained snapshots.
+pub(super) fn topic_samples(
+    subscriber: moq_net::track::Subscriber,
+    transient_local: bool,
+    retained: Option<u64>,
+) -> futures_util::stream::BoxStream<'static, Result<(moq_net::Timestamp, Bytes), CliError>> {
+    Box::pin(async_stream::try_stream! {
+        let mut ordered = subscriber.ordered();
+        let mut diff = SnapshotDiff::default();
+        loop {
+            let mut group = match ordered.next_group().await {
+                Ok(Some(group)) => group,
+                Ok(None) => break,
+                Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
+                Err(error) => Err(session_error(error))?,
+            };
+            if retained.is_some_and(|retained| group.start <= retained) {
+                continue;
+            }
+            let mut last = None;
+            loop {
+                match group.next_frame().await {
+                    Ok(Some(mut frame)) => {
+                        if frame.size > MAX_CDR as u64 {
+                            Err(session_error("ROS sample exceeds CDR limit"))?;
+                        }
+                        let payload = match frame.read_all().await {
+                            Ok(payload) => payload,
+                            Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => {
+                                diff.abandon();
+                                break;
+                            }
+                            Err(error) => Err(session_error(error))?,
+                        };
+                        last = Some(frame.timestamp);
+                        if !transient_local || diff.push(&payload)? {
+                            yield (frame.timestamp, payload);
+                        }
+                    }
+                    Ok(None) => {
+                        if let (Some(stamp), Some(payload)) = (last, diff.finish()) {
+                            yield (stamp, payload);
+                        }
+                        break;
+                    }
+                    Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => {
+                        diff.abandon();
+                        break;
+                    }
+                    Err(error) => Err(session_error(error))?,
+                }
+            }
+        }
+    })
 }
 
 async fn run_hz(
@@ -1499,8 +1579,14 @@ async fn run_pub(
         Ok(())
     }
     .await;
-    if lease && (lease_owned || claim_sent || interrupted) {
-        let _ = send("release", lease_epoch);
+    if claim_sent {
+        // A claim still in flight is granted the epoch after the one it names.
+        let granted = if lease_owned {
+            lease_epoch
+        } else {
+            lease_epoch.saturating_add(1)
+        };
+        let _ = send("release", granted);
     }
     // The robot reads both tracks for as long as they are open, so either one
     // left unfinished keeps the session busy until the drain times out.

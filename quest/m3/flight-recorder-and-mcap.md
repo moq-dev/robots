@@ -27,4 +27,3 @@ Non-goals: cloud video transcoding/compositing (like LiveKit Egress), custom pro
 ## Related
 
 - [Instant embeddable web cockpit (moq-ros element)](/quest/m2/web-cockpit.md) - rewinds into `--ring` and `moq-archive` streams via the DVR scrubber
-- [Foxglove and Lichtblick local WebSocket bridge (moq-ros foxglove)](/quest/m3/foxglove-bridge.md) - connects stock Foxglove Studio and Lichtblick to live streams and `moq-ros replay` timelines

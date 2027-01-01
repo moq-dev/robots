@@ -14,7 +14,8 @@ contains two dedicated tracks. `lease` is a reliable, ordered stream with priori
 127. It carries the bounded JSON objects defined by
 [`schemas/ros-command.v1.schema.json`](../../schemas/ros-command.v1.schema.json),
 which are limited to `claim`, `heartbeat`, `release`, `takeover`, `estop`,
-`clear_estop`, and non-motion `publish`. A `twist` JSON object is invalid on this
+`clear_estop`, and non-motion `publish`. A `heartbeat` or `release` that carries
+`expected_lease_epoch` applies only to that grant. A `twist` JSON object is invalid on this
 track and cannot bypass the motion gate.
 
 `cmd_vel` is a separate priority-120 newest-first datagram track with `max_age = 0`.

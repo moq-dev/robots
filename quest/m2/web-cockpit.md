@@ -4,7 +4,7 @@
 
 Ship `js/cockpit` (`@moq/ros-cockpit`), exposing a zero-install `<moq-ros>` custom element (plus standalone page entry) that opens any robot MoQ URL in a browser with an adaptive multi-camera WebCodecs grid, live topic tree and JSON inspector/plotter, auto-generated Service & Action forms, keyboard/gamepad `cmd_vel` teleop with dead-man E-stop, and a live ↔ DVR scrubber—all embeddable directly on `moq.dev` or `moq-dev/demos`.
 
-Non-goals: replacing RViz/Foxglove's full 3D plugin ecosystem (handled by `/quest/m3/foxglove-bridge.md` and `moq-ros join`), SaaS accounts/billing UI, or heavy WebGL simulator scenes.
+Non-goals: replacing RViz/Foxglove's full 3D plugin ecosystem (handled by `moq-ros foxglove` and `moq-ros join`), SaaS accounts/billing UI, or heavy WebGL simulator scenes.
 
 ## Plan
 

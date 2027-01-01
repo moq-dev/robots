@@ -51,6 +51,10 @@ export class Kernel {
 	apply(command: Command, operator: string, rank: number, now: bigint): boolean {
 		const { ros_bridge: bridge, types } = api;
 		const owner = operatorKey(operator);
+		// As in the Rust reducers, these apply only to the grant they name, if any.
+		const fenced = command.kind === "heartbeat" || command.kind === "release";
+		const expected = command.expected_lease_epoch;
+		if (fenced && typeof expected === "bigint" && expected !== this.state.lease_epoch) return false;
 		const epoch = () =>
 			typeof command.expected_lease_epoch === "bigint"
 				? types.Option_u64.make("Some", { _0: command.expected_lease_epoch })

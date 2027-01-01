@@ -69,5 +69,4 @@ Implementation guidance:
 ## Related
 
 - The landed `rattle/ros_schema` crate supplies schema definitions for `topic_info` and tool argument validation.
-- [Foxglove and Lichtblick local WebSocket bridge (moq-ros foxglove)](/quest/m3/foxglove-bridge.md) - shares loopback Origin/Host hardening and read-only / `--allow-write` / `--allow-teleop` CLI conventions
 - [Native kixel-00 DIAL and MoqPush transport upgrade](/quest/m3/kixel-native-transport.md) - upgrades `moq-ros mcp`'s underlying Service/Action and teleop transport seamlessly when connected to a `kixel-00`-capable local `kixel` daemon

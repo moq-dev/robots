@@ -342,3 +342,37 @@ fn non_motion_publish_is_admitted_only_when_estop_is_clear() {
     assert!(bridge.apply(&estop, 2).unwrap().accepted);
     assert!(bridge.apply(&publish, 3).is_err());
 }
+
+#[test]
+fn a_stale_session_cannot_release_or_renew_a_reclaimed_lease() {
+    let path = "robot/.ros/cmd/rank-3/operator";
+    let config = || BridgeConfig::default().authorize_operator("operator", 3);
+    let command = |kind, epoch: Option<u64>| {
+        let command = CommandMessage::new(path, kind, []).unwrap();
+        match epoch {
+            Some(epoch) => command.with_expected_epoch(epoch),
+            None => command,
+        }
+    };
+    let mut live = LiveCommandBridge::new(config());
+    let mut mock = CommandBridge::new(
+        DdsParticipant::new(DdsConfig::default()),
+        MockRelay::new(),
+        config(),
+    );
+    let mut apply = |command: CommandMessage, now| {
+        let result = live.apply(&command, now).unwrap();
+        assert_eq!(result, mock.apply(command, now).unwrap());
+        result
+    };
+    let old = apply(command(CommandKind::Claim, None), 1).state;
+    let new = apply(command(CommandKind::Claim, None), 2).state;
+    for kind in [CommandKind::Heartbeat, CommandKind::Release] {
+        let result = apply(command(kind, Some(old.lease_epoch)), 3);
+        assert!(!result.accepted && !result.emitted_zero_twist);
+        assert_eq!(result.state, new);
+    }
+    assert!(apply(command(CommandKind::Heartbeat, Some(new.lease_epoch)), 4).accepted);
+    assert!(apply(command(CommandKind::Heartbeat, None), 5).accepted);
+    assert!(apply(command(CommandKind::Release, Some(new.lease_epoch)), 6).accepted);
+}
