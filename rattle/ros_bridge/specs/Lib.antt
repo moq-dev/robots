@@ -1,10 +1,13 @@
 pub mod Allows
 
-from Rattle.ros_bridge.types use demand-DemandOrigin, qos-TrackKind, lease-Lease
+from Rattle.ros_bridge.types use demand-DemandOrigin, qos-TrackKind, qos-TransportOverride, lease-Lease
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
 from std.Option use Option, none, some
-from Prim.Native.Nat use ◌+◌, ◌<◌
+from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌*◌
+from RattleGenerated.Prelude use cond, eqb
 from std.Path use ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
 
 abbrev pub OriginLocal : demand-DemandOrigin → Type 0
 OriginLocal Rattle.ros_bridge.types.Local = Unit
@@ -32,3 +35,69 @@ EpochMatches state (some epoch) = state.lease_epoch ≡ epoch
 
 abbrev pub Expired : lease-Lease → ℕ → Type 0
 Expired state now = state.ttl_ms < now - state.last_heartbeat
+
+abbrev pub ForcesDatagram : qos-TransportOverride → Type 0
+ForcesDatagram Rattle.ros_bridge.types.Inherit = ⊥
+ForcesDatagram Rattle.ros_bridge.types.Datagram = Unit
+ForcesDatagram Rattle.ros_bridge.types.Reliable = ⊥
+
+abbrev pub ForcesReliable : qos-TransportOverride → Type 0
+ForcesReliable Rattle.ros_bridge.types.Inherit = ⊥
+ForcesReliable Rattle.ros_bridge.types.Datagram = ⊥
+ForcesReliable Rattle.ros_bridge.types.Reliable = Unit
+
+-- Paths are byte lists: 37 is `%`, 46 is `.`, 47 is `/` and 92 is `\`.
+
+abbrev pub Control : ℕ → Type 0
+Control byte = (byte < 32) ⊎ (byte ≡ 127)
+
+-- `value` is what the hex digit `byte` stands for, in either case.
+abbrev pub HexDigit : ℕ → ℕ → Type 0
+HexDigit byte value = ((byte ≡ 48 + value) × (value < 10)) ⊎
+  (((byte ≡ 55 + value) ⊎ (byte ≡ 87 + value)) × (10 ≤ value) × (value < 16))
+
+-- `%` with these two digits decodes to `value`. The digits are given by their numerals, so that this fixes `value`.
+pub data Escape (high low value : ℕ) : Type 0 where
+  escape : (upper lower : ℕ) → HexDigit high upper → HexDigit low lower → value ≡ upper * 16 + lower → Escape high low value
+
+-- No escape that starts at this byte decodes to a `Bad` one.
+abbrev pub EscapeFree : (ℕ → Type 0) → ℕ → List ℕ → Type 0
+EscapeFree Bad byte [] = Unit
+EscapeFree Bad byte (high ∷ []) = Unit
+EscapeFree Bad byte (high ∷ low ∷ rest) = byte ≡ 37 → (value : ℕ) → Escape high low value → Bad value → ⊥
+
+-- Neither a raw byte nor a decoded escape is a control character.
+abbrev pub ControlFree : List ℕ → Type 0
+ControlFree [] = Unit
+ControlFree (byte ∷ rest) = (Control byte → ⊥) × EscapeFree Control byte rest × ControlFree rest
+
+abbrev pub Structure : ℕ → Type 0
+Structure byte = (byte ≡ 46) ⊎ (byte ≡ 47) ⊎ (byte ≡ 92)
+
+abbrev pub StructureFree : List ℕ → Type 0
+StructureFree [] = Unit
+StructureFree (byte ∷ rest) = EscapeFree Structure byte rest × StructureFree rest
+
+abbrev pub SegmentEnd : List ℕ → Type 0
+SegmentEnd [] = Unit
+SegmentEnd (byte ∷ rest) = byte ≡ 47
+
+abbrev pub DotEnd : List ℕ → Type 0
+DotEnd [] = ⊥
+DotEnd (byte ∷ rest) = (byte ≡ 46) × SegmentEnd rest
+
+-- The segment that starts here is `.` or `..`.
+abbrev pub DotSegment : List ℕ → Type 0
+DotSegment [] = ⊥
+DotSegment (byte ∷ rest) = (byte ≡ 46) × (SegmentEnd rest ⊎ DotEnd rest)
+
+abbrev pub LaterNavigationFree : List ℕ → Type 0
+LaterNavigationFree [] = Unit
+LaterNavigationFree (byte ∷ rest) = (byte ≡ 47 → DotSegment rest → ⊥) × LaterNavigationFree rest
+
+abbrev pub NavigationFree : List ℕ → Type 0
+NavigationFree bytes = (DotSegment bytes → ⊥) × LaterNavigationFree bytes
+
+abbrev pub separators : List ℕ → ℕ
+separators [] = 0
+separators (byte ∷ rest) = cond (eqb byte 47) 1 0 + separators rest
