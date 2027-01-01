@@ -118,7 +118,16 @@ impl SchemaCatalog {
         let mut catalog = Self::new();
         let definitions = files.clone();
         for (type_name, (source, definition)) in files {
-            let references = references_for(&type_name, &definition, &definitions);
+            // rosidl adds these dependencies to generated service events and
+            // action wrappers even though the source does not mention them.
+            let reference_source = match source.extension().and_then(|s| s.to_str()) {
+                Some("srv") => format!("{definition}\nservice_msgs/msg/ServiceEventInfo info"),
+                Some("action") => format!(
+                    "{definition}\nservice_msgs/msg/ServiceEventInfo info\nunique_identifier_msgs/msg/UUID goal_id"
+                ),
+                _ => definition.clone(),
+            };
+            let references = references_for(&type_name, &reference_source, &definitions);
             let hash = hash_definition(&type_name, &source, &definition, &references);
             let interface_without_whole_hash =
                 matches!(
@@ -254,6 +263,83 @@ impl SchemaCatalog {
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The ROS action protocol uses three independently hashed wrapper types.
+    /// Feed the generated interface declarations to the same Rattle entrypoints
+    /// as regular AMENT definitions. No peer-supplied hash enters the index.
+    pub fn endpoint_hashes(&self) -> BTreeMap<String, String> {
+        let mut hashes = self
+            .iter()
+            .filter(|e| valid_type_hash(&e.type_hash))
+            .map(|e| (e.type_name.clone(), e.type_hash.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let definitions = self
+            .iter()
+            .map(|e| {
+                (
+                    e.type_name.clone(),
+                    (e.source.clone(), e.definition.clone()),
+                )
+            })
+            .collect();
+        for entry in self.iter().filter(|e| e.type_name.contains("/action/")) {
+            let sections = split_interface_sections(&entry.definition, 3);
+            let [goal, result, feedback] = sections.as_slice() else {
+                continue;
+            };
+            let base = &entry.type_name;
+            for (suffix, part, body, wrapper) in [
+                (
+                    "SendGoal",
+                    "Goal",
+                    goal,
+                    format!(
+                        "unique_identifier_msgs/UUID goal_id\n{base}_Goal goal\n---\nbool accepted\nbuiltin_interfaces/Time stamp\n"
+                    ),
+                ),
+                (
+                    "GetResult",
+                    "Result",
+                    result,
+                    format!(
+                        "unique_identifier_msgs/UUID goal_id\n---\nint8 status\n{base}_Result result\n"
+                    ),
+                ),
+                (
+                    "FeedbackMessage",
+                    "Feedback",
+                    feedback,
+                    format!("unique_identifier_msgs/UUID goal_id\n{base}_Feedback feedback\n"),
+                ),
+            ] {
+                let name = format!("{base}_{suffix}");
+                let event = if part == "Feedback" {
+                    ""
+                } else {
+                    "service_msgs/ServiceEventInfo info"
+                };
+                let refs = references_for(
+                    base,
+                    &format!("{body}\nunique_identifier_msgs/UUID goal_id\n{event}"),
+                    &definitions,
+                );
+                let section = format!("{base}_{part}\n{body}");
+                let mut records: Vec<_> = refs.split("\n===\n").collect();
+                records.push(&section);
+                records.sort_unstable();
+                let refs = records.join("\n===\n");
+                let hash = if part == "Feedback" {
+                    ros_schema::hash_msg_with_references_text(&name, &wrapper, &refs)
+                } else {
+                    ros_schema::hash_srv_text(&name, &wrapper, &refs)
+                };
+                if valid_type_hash(&hash) {
+                    hashes.insert(name, hash);
+                }
+            }
+        }
+        hashes
     }
 
     /// Return service definitions and the RIHS01 hashes of their request and

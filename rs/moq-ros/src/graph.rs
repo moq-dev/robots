@@ -1,0 +1,486 @@
+//! The local middleware boundary. The rest of the bridge owns demand, policy,
+//! the catalog, and MoQ tracks regardless of which transport supplied a frame.
+use super::*;
+use moq_ros_dds::{CatalogAction, CatalogService, DdsQos, Durability, Reliability};
+use moq_ros_zenoh as z;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rmw {
+    #[default]
+    Auto,
+    Dds,
+    Zenoh,
+}
+
+impl std::str::FromStr for Rmw {
+    type Err = CliError;
+    fn from_str(value: &str) -> Result<Self, CliError> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "dds" => Ok(Self::Dds),
+            "zenoh" => Ok(Self::Zenoh),
+            _ => Err(CliError::UnknownArgument(format!(
+                "invalid --rmw {value}, expected auto, dds or zenoh"
+            ))),
+        }
+    }
+}
+
+pub(super) type Graph = Arc<dyn LocalGraph>;
+type Marker = Arc<tokio::sync::Mutex<RawCdrWriter>>;
+#[derive(Clone)]
+pub(crate) enum RpcGraph {
+    Dds(rustdds::DomainParticipant, Option<Marker>),
+    Zenoh(z::Graph),
+}
+
+struct Dds {
+    participant: rustdds::DomainParticipant,
+    publisher: rustdds::Publisher,
+    subscriber: rustdds::Subscriber,
+    marker: Marker,
+}
+
+pub(super) struct Discovery {
+    monitor: DiscoveryMonitor,
+    marker: Option<RawCdrReader>,
+    ignored: BTreeSet<rustdds::GUID>,
+    services: Vec<CatalogService>,
+    actions: Vec<CatalogAction>,
+}
+
+pub(super) struct Topic {
+    pub name: String,
+    pub ty: String,
+    pub qos: rustdds::QosPolicies,
+    pub retained_limit: usize,
+    pub input_only: bool,
+}
+
+pub(super) trait LocalGraph: Send + Sync {
+    fn rpc(&self) -> RpcGraph;
+    fn observe(&self, discovery: &mut Discovery) -> Result<(), CliError>;
+    fn discover(
+        &self,
+        discovery: &Discovery,
+        services: &mut Vec<CatalogService>,
+        actions: &mut Vec<CatalogAction>,
+    ) -> Result<Vec<Topic>, CliError>;
+    fn subscribe(&self, topic: &Topic) -> Result<Reader, CliError>;
+    fn writers(&self, topic: &Topic) -> BTreeSet<[u8; 16]>;
+    fn has_reader(&self, name: &str, ty: &str) -> bool;
+    fn publisher(
+        &self,
+        name: &str,
+        ty: &str,
+        qos: &rustdds::QosPolicies,
+    ) -> Result<Writer, CliError>;
+    fn media(&self, name: &str, ty: &str, depth: u16) -> Result<Media, CliError>;
+}
+
+async fn select(
+    rmw: Rmw,
+    domain: u32,
+    schemas: &SchemaCatalog,
+    port: u16,
+) -> Result<Option<z::Graph>, CliError> {
+    if rmw == Rmw::Dds {
+        return Ok(None);
+    }
+    z::Graph::open(domain, schemas, port, rmw == Rmw::Auto)
+        .await
+        .map_err(session_error)
+}
+
+pub(super) async fn open(
+    rmw: Rmw,
+    config: &DdsConfig,
+    schemas: &SchemaCatalog,
+    up: bool,
+) -> Result<(Graph, Discovery), CliError> {
+    let mut discovery = Discovery {
+        monitor: Default::default(),
+        marker: None,
+        ignored: Default::default(),
+        services: schemas.services(),
+        actions: schemas.actions(),
+    };
+    if let Some(graph) = select(rmw, config.domain_id, schemas, 7447).await? {
+        return Ok((Arc::new(graph), discovery));
+    }
+    let participant = moq_ros_dds::open_rtps_participant(config)?;
+    let publisher = participant
+        .create_publisher(&topic_qos())
+        .map_err(session_error)?;
+    let subscriber = participant
+        .create_subscriber(&topic_qos())
+        .map_err(session_error)?;
+    let topic = participant
+        .create_topic(
+            BRIDGE_MARKER_DDS_TOPIC.into(),
+            BRIDGE_MARKER_DDS_TYPE.into(),
+            &bridge_marker_qos(),
+            rustdds::TopicKind::NoKey,
+        )
+        .map_err(session_error)?;
+    if up {
+        discovery.marker = Some(
+            subscriber
+                .create_datareader_no_key(&topic, Some(bridge_marker_qos()))
+                .map_err(session_error)?,
+        );
+    }
+    let marker = Arc::new(tokio::sync::Mutex::new(
+        publisher
+            .create_datawriter_no_key(&topic, Some(bridge_marker_qos()))
+            .map_err(session_error)?,
+    ));
+    Ok((
+        Arc::new(Dds {
+            participant,
+            publisher,
+            subscriber,
+            marker,
+        }),
+        discovery,
+    ))
+}
+
+fn names(name: &str, ty: &str) -> Result<(String, String), CliError> {
+    Ok((
+        dds_topic_name(name).ok_or_else(|| session_error("invalid topic"))?,
+        dds_type_name(ty).ok_or_else(|| session_error("invalid type"))?,
+    ))
+}
+
+impl Dds {
+    fn topic(
+        &self,
+        name: &str,
+        ty: &str,
+        qos: &rustdds::QosPolicies,
+    ) -> Result<rustdds::Topic, CliError> {
+        let (name, ty) = names(name, ty)?;
+        self.participant
+            .create_topic(name, ty, qos, rustdds::TopicKind::NoKey)
+            .map_err(session_error)
+    }
+}
+
+impl LocalGraph for Dds {
+    fn rpc(&self) -> RpcGraph {
+        RpcGraph::Dds(self.participant.clone(), Some(self.marker.clone()))
+    }
+    fn observe(&self, d: &mut Discovery) -> Result<(), CliError> {
+        observe_fastdds_transport(&self.participant, &mut d.monitor);
+        if let Some(reader) = &mut d.marker {
+            while let Some(s) = reader.take_next_sample().map_err(session_error)? {
+                if let Some(gid) = is_bridge_marker(&s.into_value()) {
+                    d.ignored.insert(gid);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn discover(
+        &self,
+        d: &Discovery,
+        services: &mut Vec<CatalogService>,
+        actions: &mut Vec<CatalogAction>,
+    ) -> Result<Vec<Topic>, CliError> {
+        merge_discovered_rpc_catalog(
+            &self.participant,
+            &d.ignored,
+            &d.services,
+            &d.actions,
+            services,
+            actions,
+        );
+        Ok(self
+            .participant
+            .discovered_topics()
+            .into_iter()
+            .filter_map(|t| {
+                if t.topic_name() == BRIDGE_MARKER_DDS_TOPIC
+                    || action_endpoint(t.topic_name(), t.type_name(), "").is_some()
+                {
+                    return None;
+                }
+                Some(Topic {
+                    name: ros_topic_name(t.topic_name())?,
+                    ty: ros_type_name(t.type_name())?,
+                    qos: discovered_qos(&t.topic_data.qos()),
+                    retained_limit: retained_limit(&t.topic_data.qos()),
+                    input_only: false,
+                })
+            })
+            .collect())
+    }
+    fn subscribe(&self, t: &Topic) -> Result<Reader, CliError> {
+        let topic = self.topic(&t.name, &t.ty, &t.qos)?;
+        Ok(Reader::Dds(
+            Box::new(
+                self.subscriber
+                    .create_datareader_no_key(&topic, Some(t.qos.clone()))
+                    .map_err(session_error)?,
+            ),
+            self.participant.guid(),
+        ))
+    }
+    fn writers(&self, t: &Topic) -> BTreeSet<[u8; 16]> {
+        let name = format!("rt{}", t.name);
+        self.participant
+            .discovered_writers()
+            .into_iter()
+            .filter(|w| w.publication_topic_data.topic_name == name)
+            .map(|w| w.publication_topic_data.key.to_bytes())
+            .collect()
+    }
+    fn has_reader(&self, name: &str, _: &str) -> bool {
+        has_local_reader(&self.participant, &format!("rt{name}"))
+    }
+    fn publisher(
+        &self,
+        name: &str,
+        ty: &str,
+        qos: &rustdds::QosPolicies,
+    ) -> Result<Writer, CliError> {
+        let topic = self.topic(name, ty, qos)?;
+        Ok(Writer::Dds(Box::new(
+            self.publisher
+                .create_datawriter_no_key(&topic, Some(qos.clone()))
+                .map_err(session_error)?,
+        )))
+    }
+    fn media(&self, name: &str, ty: &str, depth: u16) -> Result<Media, CliError> {
+        let (name, ty) = names(name, ty)?;
+        Ok(Media::Dds(Box::new(MediaWriter::new(
+            &self.participant,
+            &self.publisher,
+            name,
+            ty,
+            depth,
+        )?)))
+    }
+}
+
+pub(super) fn profile(q: &rustdds::QosPolicies) -> DdsQos {
+    use rustdds::dds::qos::policy;
+    DdsQos {
+        reliability: if matches!(q.reliability(), Some(policy::Reliability::Reliable { .. })) {
+            Reliability::Reliable
+        } else {
+            Reliability::BestEffort
+        },
+        durability: if q.durability() == Some(policy::Durability::TransientLocal) {
+            Durability::TransientLocal
+        } else {
+            Durability::Volatile
+        },
+        history_depth: match q.history() {
+            Some(policy::History::KeepLast { depth }) => {
+                depth.clamp(1, MAX_RETAINED_FRAMES as i32) as u64
+            }
+            _ => retained_limit(q) as u64,
+        },
+    }
+}
+
+impl LocalGraph for z::Graph {
+    fn rpc(&self) -> RpcGraph {
+        RpcGraph::Zenoh(self.clone())
+    }
+    fn observe(&self, _: &mut Discovery) -> Result<(), CliError> {
+        self.check().map_err(session_error)
+    }
+    fn discover(
+        &self,
+        d: &Discovery,
+        services: &mut Vec<CatalogService>,
+        actions: &mut Vec<CatalogAction>,
+    ) -> Result<Vec<Topic>, CliError> {
+        let snapshot = self.snapshot().map_err(session_error)?;
+        *services = snapshot
+            .services
+            .into_iter()
+            .filter_map(|(name, ty)| {
+                let def = d
+                    .services
+                    .iter()
+                    .find(|s| s.request_type.strip_suffix("_Request") == Some(&ty))?;
+                Some(CatalogService {
+                    name,
+                    ..def.clone()
+                })
+            })
+            .collect();
+        *actions = snapshot
+            .actions
+            .into_iter()
+            .filter_map(|(name, ty)| {
+                let def = d
+                    .actions
+                    .iter()
+                    .find(|a| a.goal_type.strip_suffix("_Goal") == Some(&ty))?;
+                Some(CatalogAction {
+                    name,
+                    ..def.clone()
+                })
+            })
+            .collect();
+        Ok(snapshot
+            .topics
+            .into_iter()
+            .map(|entry| (entry, false))
+            .chain(snapshot.inputs.into_iter().map(|entry| (entry, true)))
+            .map(|((name, (ty, q)), input_only)| Topic {
+                input_only,
+                name,
+                ty,
+                retained_limit: q.history_depth.clamp(1, MAX_RETAINED_PER_WRITER as u64) as usize,
+                qos: remote_topic_qos(
+                    (q.durability == Durability::TransientLocal).then_some("transient_local"),
+                    (q.reliability == Reliability::Reliable).then_some("reliable"),
+                    Some(q.history_depth),
+                ),
+            })
+            .collect())
+    }
+    fn subscribe(&self, t: &Topic) -> Result<Reader, CliError> {
+        Ok(Reader::Zenoh(Box::new(
+            self.subscribe(&t.name, &t.ty, profile(&t.qos))
+                .map_err(session_error)?,
+        )))
+    }
+    fn writers(&self, t: &Topic) -> BTreeSet<[u8; 16]> {
+        self.writers(&t.name, &t.ty).into_iter().collect()
+    }
+    fn has_reader(&self, name: &str, ty: &str) -> bool {
+        self.has_reader(name, ty)
+    }
+    fn publisher(
+        &self,
+        name: &str,
+        ty: &str,
+        qos: &rustdds::QosPolicies,
+    ) -> Result<Writer, CliError> {
+        Ok(Writer::Zenoh(Box::new(
+            self.publisher(name, ty, profile(qos))
+                .map_err(session_error)?,
+        )))
+    }
+    fn media(&self, name: &str, ty: &str, depth: u16) -> Result<Media, CliError> {
+        Ok(Media::Zenoh(Box::new(
+            self.publisher(
+                name,
+                ty,
+                DdsQos {
+                    history_depth: depth.into(),
+                    reliability: Reliability::Reliable,
+                    ..Default::default()
+                },
+            )
+            .map_err(session_error)?,
+        )))
+    }
+}
+
+pub(super) enum Reader {
+    Dds(Box<RawCdrReader>, rustdds::GUID),
+    Zenoh(Box<z::Reader>),
+}
+type Sample = ([u8; 16], i64, Vec<u8>);
+impl Reader {
+    pub fn history(&mut self, writers: &BTreeSet<[u8; 16]>) -> Result<(), CliError> {
+        if let Self::Zenoh(reader) = self {
+            reader.history(writers).map_err(session_error)?;
+        }
+        Ok(())
+    }
+
+    pub fn take(&mut self, d: &Discovery) -> Result<Option<Sample>, CliError> {
+        match self {
+            Self::Zenoh(r) => Ok(r.take()),
+            Self::Dds(r, local) => {
+                while let Some((id, seq, payload)) = next_topic_sample(r)? {
+                    if id.prefix != local.prefix && !d.ignored.contains(&id) {
+                        return Ok(Some((id.to_bytes(), seq, payload)));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+pub(super) enum Writer {
+    Dds(Box<RawCdrWriter>),
+    Zenoh(Box<z::Publisher>),
+}
+impl Writer {
+    pub fn write(&self, data: Vec<u8>) -> Result<(), CliError> {
+        match self {
+            Self::Dds(w) => w.write(data, None).map_err(session_error),
+            Self::Zenoh(w) => w.write(data).map_err(session_error),
+        }
+    }
+    pub fn guid(&self) -> Option<rustdds::GUID> {
+        match self {
+            Self::Dds(w) => Some(w.guid()),
+            Self::Zenoh(_) => None,
+        }
+    }
+    pub async fn matched(&self) {
+        if let Self::Dds(w) = self {
+            let mut status = w.as_async_status_stream();
+            while let Some(event) = futures_util::StreamExt::next(&mut status).await {
+                if let DataWriterStatus::PublicationMatched { current, .. } = event
+                    && current.count() > 0
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(super) enum Media {
+    Dds(Box<MediaWriter>),
+    Zenoh(Box<z::Publisher>),
+}
+impl Media {
+    pub fn guid(&self) -> Option<rustdds::GUID> {
+        match self {
+            Self::Dds(w) => Some(w.guid()),
+            Self::Zenoh(_) => None,
+        }
+    }
+    pub fn write(&mut self, data: Vec<u8>, keyframe: bool) -> Result<bool, CliError> {
+        match self {
+            Self::Dds(w) => w.write(data, keyframe),
+            Self::Zenoh(w) => w.write(data).map(|_| true).map_err(session_error),
+        }
+    }
+}
+pub(super) async fn announce(
+    graph: &Graph,
+    name: &str,
+    guid: Option<rustdds::GUID>,
+) -> Result<bool, CliError> {
+    if let Some(id) = guid
+        && let RpcGraph::Dds(participant, Some(marker)) = graph.rpc()
+    {
+        return announce_bridge_writer(&participant, &marker, &format!("rt{name}"), id).await;
+    }
+    Ok(true)
+}
+#[cfg(test)]
+impl From<rustdds::DomainParticipant> for RpcGraph {
+    fn from(p: rustdds::DomainParticipant) -> Self {
+        Self::Dds(p, None)
+    }
+}
+
+#[cfg(test)]
+#[path = "graph_test.rs"]
+mod test;

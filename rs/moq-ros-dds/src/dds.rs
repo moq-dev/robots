@@ -26,7 +26,7 @@ use rustdds as _;
 const MAX_DOMAIN_ID: u32 = 232;
 const MAX_TOPIC_BYTES: usize = 4096;
 const MAX_TYPE_BYTES: usize = 4096;
-const MAX_RAW_CDR_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_RAW_CDR_BYTES: usize = 64 * 1024 * 1024;
 
 /// Carries whole CDR frames, encapsulation header included, between DDS and
 /// MoQ. RustDDS handles the four header bytes apart from the body, so they are

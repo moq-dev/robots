@@ -1,9 +1,11 @@
-//! DDS servers for remote Services and Actions. Open a socket only on demand.
+//! Local servers for remote Services and Actions. Open a socket only on demand.
 use super::{
     RpcTransport, action_payload_with_uuid, codec::*, dds_action_type_name, dds_service_type_name,
 };
+use crate::graph::RpcGraph;
 use crate::*;
 use moq_ros_dds::rpc::{Reader as RpcReader, RequestId, RpcCdr, Writer as RpcWriter};
+use moq_ros_zenoh as z;
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rustdds::{DomainParticipant, GUID};
@@ -25,7 +27,7 @@ fn spawn_proxy(
     let name = name.to_owned();
     tokio::spawn(async move {
         if let Err(error) = work.await {
-            eprintln!("moq-ros: DDS proxy {name} stopped: {error}");
+            eprintln!("moq-ros: local proxy {name} stopped: {error}");
         }
     })
 }
@@ -37,28 +39,30 @@ impl<T> Drop for Proxy<T> {
 }
 
 pub(crate) struct Proxies {
-    participant: rustdds::DomainParticipant,
+    graph: RpcGraph,
+    local_services: Vec<moq_ros_dds::CatalogService>,
+    local_actions: Vec<moq_ros_dds::CatalogAction>,
     transport: rpc::MoqSocketTransport,
     prefix: String,
     lease: Lease,
-    marker: Marker,
     services: BTreeMap<String, Proxy<moq_ros_dds::CatalogService>>,
     actions: BTreeMap<String, Proxy<moq_ros_dds::CatalogAction>>,
 }
 
 impl Proxies {
     pub(crate) fn new(
-        participant: rustdds::DomainParticipant,
+        graph: RpcGraph,
         transport: rpc::MoqSocketTransport,
         prefix: String,
-        marker: Marker,
+        schemas: &SchemaCatalog,
     ) -> Self {
         Self {
-            participant,
+            graph,
+            local_services: schemas.services(),
+            local_actions: schemas.actions(),
             transport,
             prefix,
             lease: Default::default(),
-            marker,
             services: Default::default(),
             actions: Default::default(),
         }
@@ -82,17 +86,30 @@ impl Proxies {
             if self.services.contains_key(name) {
                 continue;
             }
-            let task = spawn_proxy(
-                name,
-                forward_local_service_proxy(
-                    self.participant.clone(),
-                    self.transport.clone(),
-                    self.prefix.clone(),
-                    service.clone(),
-                    self.lease.clone(),
-                    self.marker.clone(),
-                ),
-            );
+            let graph = self.graph.clone();
+            let transport = self.transport.clone();
+            let prefix = self.prefix.clone();
+            let lease = self.lease.clone();
+            let def = service.clone();
+            if matches!(graph, RpcGraph::Zenoh(_))
+                && !self.local_services.iter().any(|s| {
+                    s.request_type == def.request_type
+                        && s.response_type == def.response_type
+                        && s.request_hash == def.request_hash
+                        && s.response_hash == def.response_hash
+                })
+            {
+                continue;
+            }
+            let task = spawn_proxy(name, async move {
+                match graph {
+                    RpcGraph::Dds(p, Some(marker)) => {
+                        forward_local_service_proxy(p, transport, prefix, def, lease, marker).await
+                    }
+                    RpcGraph::Dds(_, None) => Err(session_error("missing bridge marker")),
+                    RpcGraph::Zenoh(g) => zenoh_service(&g, transport, &prefix, def, lease).await,
+                }
+            });
             self.services.insert(
                 name.clone(),
                 Proxy {
@@ -121,18 +138,35 @@ impl Proxies {
                     continue;
                 }
             };
-            let task = spawn_proxy(
-                name,
-                forward_local_action_proxy(
-                    self.participant.clone(),
-                    self.transport.clone(),
-                    self.prefix.clone(),
-                    action.clone(),
-                    spec,
-                    self.lease.clone(),
-                    self.marker.clone(),
-                ),
-            );
+            let graph = self.graph.clone();
+            let transport = self.transport.clone();
+            let prefix = self.prefix.clone();
+            let lease = self.lease.clone();
+            let def = action.clone();
+            if matches!(graph, RpcGraph::Zenoh(_))
+                && !self.local_actions.iter().any(|a| {
+                    a.goal_type == def.goal_type
+                        && a.feedback_type == def.feedback_type
+                        && a.result_type == def.result_type
+                        && a.goal_hash == def.goal_hash
+                        && a.feedback_hash == def.feedback_hash
+                        && a.result_hash == def.result_hash
+                })
+            {
+                continue;
+            }
+            let task = spawn_proxy(name, async move {
+                match graph {
+                    RpcGraph::Dds(p, Some(marker)) => {
+                        forward_local_action_proxy(p, transport, prefix, def, spec, lease, marker)
+                            .await
+                    }
+                    RpcGraph::Dds(_, None) => Err(session_error("missing bridge marker")),
+                    RpcGraph::Zenoh(g) => {
+                        zenoh_action(&g, &transport, &prefix, &def, &spec, &lease).await
+                    }
+                }
+            });
             self.actions.insert(
                 name.clone(),
                 Proxy {
@@ -332,11 +366,39 @@ fn action_result_response(
 
 type Uuid = [u8; 16];
 
+enum Ticket {
+    Dds(RequestId, Arc<RpcWriter>),
+    Zenoh(z::Request),
+}
+impl Ticket {
+    fn respond(self, data: Vec<u8>) {
+        match self {
+            Self::Dds(id, writer) => reply(&writer, id, data),
+            Self::Zenoh(q) => {
+                if let Err(e) = q.reply(data) {
+                    eprintln!("moq-ros: Zenoh reply failed: {e}")
+                }
+            }
+        }
+    }
+}
+enum Output {
+    Dds(Box<RpcWriter>),
+    Zenoh(Box<z::Publisher>),
+}
+impl Output {
+    fn write(&self, data: Vec<u8>) -> Result<(), CliError> {
+        match self {
+            Self::Dds(w) => w.write(data, None).map_err(session_error),
+            Self::Zenoh(w) => w.write(data).map_err(session_error),
+        }
+    }
+}
 struct Goal {
-    request: RequestId,
+    request: Option<Ticket>,
     cancel: tokio::sync::mpsc::Sender<()>,
     status: u8,
-    waiting: BTreeSet<RequestId>,
+    waiting: Vec<Ticket>,
     result: Option<Vec<u8>>,
 }
 
@@ -346,7 +408,7 @@ struct Cancellation {
     accepted: Vec<Uuid>,
 }
 
-fn publish_status(writer: &RpcWriter, goals: &BTreeMap<Uuid, Goal>) {
+fn publish_status(writer: &Output, goals: &BTreeMap<Uuid, Goal>) {
     let mut data = vec![0, 1, 0, 0, 0, 0, 0, 0];
     let mut count = 0u32;
     for (uuid, goal) in goals {
@@ -361,8 +423,8 @@ fn publish_status(writer: &RpcWriter, goals: &BTreeMap<Uuid, Goal>) {
         count += 1;
     }
     data[4..8].copy_from_slice(&count.to_le_bytes());
-    if let Err(error) = writer.write(data, None) {
-        eprintln!("moq-ros: DDS status publish failed: {error}");
+    if let Err(error) = writer.write(data) {
+        eprintln!("moq-ros: status publish failed: {error}");
     }
 }
 
@@ -379,23 +441,23 @@ fn reply(writer: &RpcWriter, id: RequestId, value: Vec<u8>) {
     }
 }
 
-fn finish_cancellation(
-    writer: &RpcWriter,
-    requests: &mut BTreeMap<RequestId, Cancellation>,
-    uuid: Uuid,
-    accepted: bool,
-) {
-    for (id, request) in requests.iter_mut() {
+fn finish_cancellation(requests: &mut Vec<(Ticket, Cancellation)>, uuid: Uuid, accepted: bool) {
+    let mut i = 0;
+    while i < requests.len() {
+        let request = &mut requests[i].1;
         if request.pending.remove(&uuid) && accepted {
-            request.accepted.push(uuid);
+            request.accepted.push(uuid)
         }
         if request.pending.is_empty() {
-            let data =
-                action_cancel_response(u8::from(request.accepted.is_empty()), &request.accepted);
-            reply(writer, *id, data);
+            let (ticket, request) = requests.swap_remove(i);
+            ticket.respond(action_cancel_response(
+                u8::from(request.accepted.is_empty()),
+                &request.accepted,
+            ));
+        } else {
+            i += 1
         }
     }
-    requests.retain(|_, request| !request.pending.is_empty());
 }
 
 fn request_frame(
@@ -623,13 +685,13 @@ enum Control {
 }
 
 impl Control {
-    fn unowned(self, id: RequestId, result: &RpcWriter, cancel: &RpcWriter, unknown: &[u8]) {
+    fn unowned(self, ticket: Ticket, unknown: &[u8]) {
         match self {
-            Self::Result(_) => reply(result, id, unknown.to_vec()),
-            Self::Cancel(uuid) => {
-                let code = if uuid == [0; 16] { 0 } else { 2 };
-                reply(cancel, id, action_cancel_response(code, &[]));
-            }
+            Self::Result(_) => ticket.respond(unknown.to_vec()),
+            Self::Cancel(uuid) => ticket.respond(action_cancel_response(
+                if uuid == [0; 16] { 0 } else { 2 },
+                &[],
+            )),
         }
     }
 }
@@ -651,7 +713,7 @@ struct Overlap {
     reader: RpcReader,
     codec: moq_ros_rattle::CompiledSchema,
     statuses: BTreeMap<GUID, GoalStatusArray>,
-    held: BTreeMap<RequestId, (Control, Instant)>,
+    held: Vec<(Ticket, Control, Instant)>,
 }
 
 impl Overlap {
@@ -668,22 +730,12 @@ impl Overlap {
                 )),
             )
             .map_err(session_error)?;
-        // Flatten the fixed-size GoalInfo fields. The bound matches the
-        // maximum number of concurrent and retained goals on a peer.
-        let codec = moq_ros_rattle::CompiledSchema::new(
-            "action_msgs/msg/GoalStatusArray",
-            &format!(
-                "action_msgs/GoalStatus[<={}] status_list\n",
-                rpc::MAX_RPC_CONCURRENCY
-            ),
-            "action_msgs/msg/GoalStatus\nuint8[16] uuid\nint32 sec\nuint32 nanosec\nuint8 status\n",
-        )
-        .map_err(session_error)?;
+        let codec = GoalStatusArray::codec()?;
         Ok(Self {
             reader,
             codec,
             statuses: BTreeMap::new(),
-            held: BTreeMap::new(),
+            held: Vec::new(),
         })
     }
 
@@ -703,22 +755,36 @@ impl Overlap {
             let Ok(status) = serde_json::from_str::<GoalStatusArray>(&json) else {
                 continue;
             };
-            self.held.retain(|_, (request, _)| !status.owns(*request));
+            self.held.retain(|(_, request, _)| !status.owns(*request));
             self.statuses.insert(peer, status);
         }
     }
 
-    fn hold(&mut self, id: RequestId, request: Control) {
+    fn hold(&mut self, id: Ticket, request: Control) {
         if self.held.len() < rpc::MAX_RPC_CONCURRENCY
             && !self.statuses.values().any(|s| s.owns(request))
         {
             self.held
-                .insert(id, (request, Instant::now() + MAX_DDS_RPC_WAIT));
+                .push((id, request, Instant::now() + MAX_DDS_RPC_WAIT));
         }
     }
 }
 
 impl GoalStatusArray {
+    fn codec() -> Result<moq_ros_rattle::CompiledSchema, CliError> {
+        // Flatten the fixed-size GoalInfo fields. The bound matches the
+        // maximum number of concurrent and retained goals on a peer.
+        moq_ros_rattle::CompiledSchema::new(
+            "action_msgs/msg/GoalStatusArray",
+            &format!(
+                "action_msgs/GoalStatus[<={}] status_list\n",
+                rpc::MAX_RPC_CONCURRENCY
+            ),
+            "action_msgs/msg/GoalStatus\nuint8[16] uuid\nint32 sec\nuint32 nanosec\nuint8 status\n",
+        )
+        .map_err(session_error)
+    }
+
     fn owns(&self, request: Control) -> bool {
         self.status_list.iter().any(|goal| match request {
             Control::Cancel(uuid) if uuid == [0; 16] => matches!(goal.status, 1..=3),
@@ -728,12 +794,11 @@ impl GoalStatusArray {
 }
 
 fn cancel_goals(
-    writer: &RpcWriter,
-    id: RequestId,
+    id: Ticket,
     target: Uuid,
     goals: &BTreeMap<Uuid, Goal>,
-    cancellations: &mut BTreeMap<RequestId, Cancellation>,
-) -> bool {
+    cancellations: &mut Vec<(Ticket, Cancellation)>,
+) -> Option<Ticket> {
     let all = target == [0; 16];
     let mut request = Cancellation::default();
     for (uuid, goal) in goals {
@@ -743,30 +808,30 @@ fn cancel_goals(
         match goal.status {
             3 => request.accepted.push(*uuid),
             2 if cancellations.len() < rpc::MAX_RPC_CONCURRENCY
-                && (cancellations.values().any(|r| r.pending.contains(uuid))
+                && (cancellations.iter().any(|(_, r)| r.pending.contains(uuid))
                     || goal.cancel.try_send(()).is_ok()) =>
             {
                 request.pending.insert(*uuid);
             }
             4..=6 if !all => {
-                reply(writer, id, action_cancel_response(3, &[]));
-                return true;
+                id.respond(action_cancel_response(3, &[]));
+                return None;
             }
             _ => {}
         }
     }
     if !request.pending.is_empty() {
-        cancellations.insert(id, request);
+        cancellations.push((id, request));
     } else if !request.accepted.is_empty() {
-        reply(writer, id, action_cancel_response(0, &request.accepted));
+        id.respond(action_cancel_response(0, &request.accepted));
     } else if (!all && goals.contains_key(&target))
         || (all && goals.values().any(|g| g.status == 2))
     {
-        reply(writer, id, action_cancel_response(1, &[]));
+        id.respond(action_cancel_response(1, &[]));
     } else {
-        return false;
+        return Some(id);
     }
-    true
+    None
 }
 
 async fn forward_local_action_proxy<F: Future<Output = ()>>(
@@ -827,7 +892,6 @@ async fn serve_action<F: Future<Output = ()>>(
     lease: &Lease,
     marker: &Marker,
 ) -> Result<(), CliError> {
-    let path = rpc::action_track_path("", &definition.name).map_err(session_error)?;
     for writer in [
         &proxy.send_goal_writer,
         &proxy.get_result_writer,
@@ -841,68 +905,145 @@ async fn serve_action<F: Future<Output = ()>>(
             .write(writer_guid_bytes(writer.guid()), None)
             .map_err(session_error)?;
     }
-    let mut overlap: Option<Overlap> = None;
-    let mut unowned = None;
-    let mut send = proxy.send_goal_reader.async_sample_stream();
-    let mut controls = futures_util::stream::select(
+    let goal = Arc::new(proxy.send_goal_writer);
+    let cancel = Arc::new(proxy.cancel_writer);
+    let result = Arc::new(proxy.get_result_writer);
+    let controls = futures_util::stream::select(
         proxy
             .cancel_reader
             .async_sample_stream()
-            .map(|sample| (Control::Cancel as fn(Uuid) -> Control, sample)),
+            .filter_map(move |s| {
+                std::future::ready(decode_request(s).map(|(id, data)| {
+                    (
+                        Control::Cancel as fn(Uuid) -> Control,
+                        Ticket::Dds(id, cancel.clone()),
+                        data,
+                    )
+                }))
+            }),
         proxy
             .get_result_reader
             .async_sample_stream()
-            .map(|sample| (Control::Result as fn(Uuid) -> Control, sample)),
+            .filter_map(move |s| {
+                std::future::ready(decode_request(s).map(|(id, data)| {
+                    (
+                        Control::Result as fn(Uuid) -> Control,
+                        Ticket::Dds(id, result.clone()),
+                        data,
+                    )
+                }))
+            }),
     );
+    let mut inputs = ActionInputs::Dds {
+        endpoint,
+        reader: proxy.send_goal_reader.async_sample_stream(),
+        writer: goal,
+    };
+    drive_action(
+        &mut inputs,
+        controls,
+        Output::Dds(Box::new(proxy.status_writer)),
+        Output::Dds(Box::new(proxy.feedback_writer)),
+        transport,
+        definition,
+        result_spec,
+        lease,
+    )
+    .await
+}
+
+enum ActionInputs<'a, 'b> {
+    Dds {
+        endpoint: &'a mut Endpoint<'b>,
+        reader: rustdds::no_key::DataReaderStream<Vec<u8>, RpcCdr>,
+        writer: Arc<RpcWriter>,
+    },
+    Zenoh(z::Server),
+}
+impl ActionInputs<'_, '_> {
+    async fn next(&mut self) -> Option<(Ticket, Vec<u8>)> {
+        match self {
+            Self::Dds {
+                endpoint,
+                reader,
+                writer,
+            } => endpoint
+                .next(reader, true)
+                .await
+                .map(|(id, data)| (Ticket::Dds(id, writer.clone()), data)),
+            Self::Zenoh(server) => {
+                let q = server.next().await?;
+                let data = q.data().ok()?;
+                Some((Ticket::Zenoh(q), data))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_action<F: Future<Output = ()>>(
+    inputs: &mut ActionInputs<'_, '_>,
+    controls: impl futures_util::Stream<Item = (fn(Uuid) -> Control, Ticket, Vec<u8>)>,
+    status_writer: Output,
+    feedback_writer: Output,
+    transport: &impl RpcTransport,
+    definition: &moq_ros_dds::CatalogAction,
+    result_spec: &ActionResultSpec<impl Fn() -> F>,
+    lease: &Lease,
+) -> Result<(), CliError> {
+    let path = rpc::action_track_path("", &definition.name).map_err(session_error)?;
+    tokio::pin!(controls);
+    let mut overlap: Option<Overlap> = None;
+    let status_codec = GoalStatusArray::codec()?;
+    let mut fallbacks = FuturesUnordered::new();
+    let mut unowned = None;
     let mut goals = BTreeMap::<Uuid, Goal>::new();
     let mut calls = FuturesUnordered::new();
     // One entry per finished goal, so `goals` bounds it.
     let mut retained = FuturesUnordered::new();
-    let mut cancellations = BTreeMap::<RequestId, Cancellation>::new();
+    let mut cancellations = Vec::new();
     // Encode the fallbacks before serving, so that no goal can end without an answer.
     let default_result =
         |status| action_result_response(&result_spec.default_payload, &result_spec.codec, status);
     let unknown_result = default_result(0)?;
     let aborted_result = default_result(6)?;
     loop {
-        if endpoint.owner.phase == Phase::Draining {
-            overlap = None;
-            if calls.is_empty() && goals.is_empty() {
-                return Ok(());
-            }
-        }
-        let peers = &endpoint.owner.peers;
-        let collision = endpoint.owner.phase == Phase::Active && !peers.is_empty();
-        if collision && overlap.is_none() {
-            overlap = Some(Overlap::new(
-                endpoint.participant,
-                proxy.status_writer.topic(),
-            )?);
-        }
-        if let Some(state) = &mut overlap {
-            state.observe(endpoint.participant.guid(), peers);
-            state.statuses.retain(|peer, _| peers.contains(peer));
-            if let Some((id, request)) = unowned.take() {
-                state.hold(id, request);
-            }
-            state.held.retain(|id, (request, deadline)| {
-                if collision && Instant::now() < *deadline {
-                    return true;
-                }
-                request.unowned(
-                    *id,
-                    &proxy.get_result_writer,
-                    &proxy.cancel_writer,
-                    &unknown_result,
-                );
-                false
-            });
-            if !collision {
+        if let ActionInputs::Dds { endpoint, .. } = inputs
+            && let Output::Dds(status) = &status_writer
+        {
+            if endpoint.owner.phase == Phase::Draining {
                 overlap = None;
+                if calls.is_empty() && goals.is_empty() {
+                    return Ok(());
+                }
+            }
+            let peers = &endpoint.owner.peers;
+            let collision = endpoint.owner.phase == Phase::Active && !peers.is_empty();
+            if collision && overlap.is_none() {
+                overlap = Some(Overlap::new(endpoint.participant, status.topic())?);
+            }
+            if let Some(state) = &mut overlap {
+                state.observe(endpoint.participant.guid(), peers);
+                state.statuses.retain(|peer, _| peers.contains(peer));
+                if let Some((id, request)) = unowned.take() {
+                    state.hold(id, request);
+                }
+                let mut i = 0;
+                while i < state.held.len() {
+                    if collision && Instant::now() < state.held[i].2 {
+                        i += 1;
+                        continue;
+                    }
+                    let (ticket, request, _) = state.held.swap_remove(i);
+                    request.unowned(ticket, &unknown_result);
+                }
+                if !collision {
+                    overlap = None;
+                }
             }
         }
         tokio::select! {
-            request = endpoint.next(&mut send, true) => {
+            request = inputs.next() => {
                 let Some((id, data)) = request else { continue };
                 let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else {
                     continue;
@@ -917,21 +1058,21 @@ async fn serve_action<F: Future<Output = ()>>(
                     transport.dial(&path, frame).map_err(session_error)
                 };
                 if goals.contains_key(&uuid) || goals.len() >= rpc::MAX_RPC_CONCURRENCY {
-                    reply(&proxy.send_goal_writer, id, action_rejected_response());
+                    id.respond(action_rejected_response());
                     continue;
                 }
                 let call = match dial() {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("moq-ros: could not send goal: {e}");
-                        reply(&proxy.send_goal_writer, id, action_rejected_response());
+                        id.respond(action_rejected_response());
                         continue;
                     }
                 };
                 goals.insert(
                     uuid,
                     Goal {
-                        request: id,
+                        request: Some(id),
                         cancel: call.cancel.clone(),
                         status: 0,
                         waiting: Default::default(),
@@ -940,35 +1081,49 @@ async fn serve_action<F: Future<Output = ()>>(
                 );
                 calls.push(advance(uuid, call));
             }
-            Some((kind, sample)) = controls.next() => {
-                let Some((id, data)) = decode_request(sample) else { continue };
+            // A full set of peer checks leaves further controls in their bounded
+            // queues. Once dequeued, a request must be answered or owned by a peer.
+            Some((kind,id,data)) = controls.next(), if fallbacks.len() < rpc::MAX_RPC_CONCURRENCY => {
                 let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else { continue };
-                if !endpoint.refresh(Some(id)) {
+                if let ActionInputs::Dds{endpoint,..}=inputs && let Ticket::Dds(key,_)=&id && !endpoint.refresh(Some(*key)) {
                     continue;
                 }
                 let request = kind(uuid);
-                if let Control::Cancel(_) = request {
-                    if cancel_goals(&proxy.cancel_writer, id, uuid, &goals, &mut cancellations) {
-                        continue;
-                    }
+                let id=if let Control::Cancel(_) = request {
+                    let Some(id)=cancel_goals(id,uuid,&goals,&mut cancellations) else{continue};
+                    id
                 } else if let Some(goal) = goals.get_mut(&uuid) {
                     if let Some(response) = &goal.result {
-                        reply(&proxy.get_result_writer, id, response.clone());
+                        id.respond(response.clone());
                     } else if goal.waiting.len() < rpc::MAX_RPC_CONCURRENCY {
-                        goal.waiting.insert(id);
+                        goal.waiting.push(id);
                     } else {
-                        reply(&proxy.get_result_writer, id, unknown_result.clone());
+                        id.respond(unknown_result.clone());
                     }
                     continue;
+                }else{id};
+                if let ActionInputs::Dds{endpoint,..}=inputs {
+                    if endpoint.owner.phase==Phase::Draining{continue}
+                    if !endpoint.owner.peers.is_empty(){unowned=Some((id,request));continue}
                 }
-                if endpoint.owner.phase == Phase::Draining {
+                if let Output::Zenoh(status) = &status_writer {
+                    let codec = status_codec.clone();
+                    fallbacks.push(async move {
+                        let Ticket::Zenoh(query) = &id else { return None };
+                        let answer = query.can_answer_unknown(status, MAX_DDS_RPC_WAIT, move |data| {
+                            codec.decode(data).ok()
+                                .and_then(|json| serde_json::from_str::<GoalStatusArray>(&json).ok())
+                                .is_none_or(|snapshot| snapshot.owns(request))
+                        }).await;
+                        answer.then_some((id, request))
+                    });
                     continue;
                 }
-                if endpoint.owner.peers.is_empty() {
-                    request.unowned(id, &proxy.get_result_writer, &proxy.cancel_writer, &unknown_result);
-                } else {
-                    // Read pending status updates before testing ownership.
-                    unowned = Some((id, request));
+                request.unowned(id, &unknown_result);
+            }
+            Some(answer) = fallbacks.next(), if !fallbacks.is_empty() => {
+                if let Some((id, request)) = answer {
+                    request.unowned(id, &unknown_result);
                 }
             }
             Some((uuid, call, event)) = calls.next(), if !calls.is_empty() => {
@@ -976,21 +1131,18 @@ async fn serve_action<F: Future<Output = ()>>(
                     continue;
                 };
                 let mut terminal = None;
+                let mut accepted = None;
                 match event {
                     Ok(Some(frame)) => match frame.kind {
                         rpc::RpcKind::ActionAccepted if frame.type_hash == definition.result_hash => {
                             goal.status = 2;
-                            reply(
-                                &proxy.send_goal_writer,
-                                goal.request,
-                                action_accepted_response(),
-                            );
+                            accepted = goal.request.take();
                         }
                         rpc::RpcKind::ActionFeedback if frame.type_hash == definition.feedback_hash => {
                             match action_payload_with_uuid(&frame.payload, &uuid) {
                                 Ok(feedback) => {
-                                    if let Err(error) = proxy.feedback_writer.write(feedback, None) {
-                                        eprintln!("moq-ros: DDS feedback publish failed: {error}");
+                                    if let Err(error) = feedback_writer.write(feedback) {
+                                        eprintln!("moq-ros: feedback publish failed: {error}");
                                     }
                                 }
                                 Err(error) => eprintln!("moq-ros: invalid action feedback: {error}"),
@@ -1003,7 +1155,6 @@ async fn serve_action<F: Future<Output = ()>>(
                                 .status
                                 .is_some_and(|s| s.code == rpc::RpcStatusCode::Ok);
                             finish_cancellation(
-                                &proxy.cancel_writer,
                                 &mut cancellations,
                                 uuid,
                                 accepted,
@@ -1033,18 +1184,14 @@ async fn serve_action<F: Future<Output = ()>>(
                     Ok(None) | Err(_) => terminal = Some((6, aborted_result.clone())),
                 }
                 if let Some((status, value)) = terminal {
-                    finish_cancellation(&proxy.cancel_writer, &mut cancellations, uuid, false);
+                    finish_cancellation( &mut cancellations, uuid, false);
                     if goal.status == 0 {
-                        reply(
-                            &proxy.send_goal_writer,
-                            goal.request,
-                            action_rejected_response(),
-                        );
+                        if let Some(ticket)=goal.request.take(){ticket.respond(action_rejected_response())}
                         goals.remove(&uuid);
                     } else {
                         goal.status = status;
                         for id in std::mem::take(&mut goal.waiting) {
-                            reply(&proxy.get_result_writer, id, value.clone());
+                            id.respond(value.clone());
                         }
                         goal.result = Some(value);
                         let retention = (result_spec.retain)();
@@ -1056,11 +1203,16 @@ async fn serve_action<F: Future<Output = ()>>(
                 } else {
                     calls.push(advance(uuid, call));
                 }
-                publish_status(&proxy.status_writer, &goals);
+                // Make ownership visible to peer cache queries before a
+                // client can request the accepted goal's result.
+                publish_status(&status_writer, &goals);
+                if let Some(ticket) = accepted {
+                    ticket.respond(action_accepted_response());
+                }
             }
             Some(uuid) = retained.next(), if !retained.is_empty() => {
                 goals.remove(&uuid);
-                publish_status(&proxy.status_writer, &goals);
+                publish_status(&status_writer, &goals);
             }
         }
     }
@@ -1220,3 +1372,121 @@ async fn serve_service(
 #[cfg(test)]
 #[path = "proxy_test.rs"]
 pub(super) mod test;
+
+async fn zenoh_service(
+    graph: &z::Graph,
+    transport: impl RpcTransport,
+    prefix: &str,
+    def: moq_ros_dds::CatalogService,
+    lease: Lease,
+) -> Result<(), CliError> {
+    let local =
+        local_topic_name(prefix, &def.name).ok_or_else(|| session_error("invalid service name"))?;
+    let ty = def
+        .request_type
+        .strip_suffix("_Request")
+        .ok_or_else(|| session_error("invalid service type"))?;
+    let mut server = graph
+        .server(&local, ty, rpc::MAX_RPC_CONCURRENCY)
+        .map_err(session_error)?;
+    let path = rpc::service_track_path("", &def.name).map_err(session_error)?;
+    let mut calls = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            Some(q) = server.next(), if calls.len() < rpc::MAX_RPC_CONCURRENCY => {
+                let frame = q.data().map_err(session_error).and_then(|data| {
+                    request_frame(&lease, rpc::RpcKind::ServiceRequest, &def.request_hash, data)
+                });
+                match frame.and_then(|f| transport.dial(&path, f).map_err(session_error)) {
+                    Ok(call) => calls.push(async move { (q, call.single().await) }),
+                    Err(e) => eprintln!("moq-ros: cannot dial service: {e}"),
+                }
+            }
+            Some((q, response)) = calls.next(), if !calls.is_empty() => {
+                match response {
+                    Ok(frame) if frame.kind == rpc::RpcKind::ServiceResponse
+                        && frame.type_hash == def.response_hash =>
+                    {
+                        Ticket::Zenoh(q).respond(frame.payload);
+                    }
+                    Ok(frame) => eprintln!("moq-ros: service refused: {:?}", frame.status),
+                    Err(e) => eprintln!("moq-ros: service proxy call failed: {e}"),
+                }
+            }
+        }
+    }
+}
+
+async fn zenoh_action<F: Future<Output = ()>>(
+    graph: &z::Graph,
+    transport: &impl RpcTransport,
+    prefix: &str,
+    def: &moq_ros_dds::CatalogAction,
+    spec: &ActionResultSpec<impl Fn() -> F>,
+    lease: &Lease,
+) -> Result<(), CliError> {
+    let local =
+        local_topic_name(prefix, &def.name).ok_or_else(|| session_error("invalid action name"))?;
+    let base = def
+        .goal_type
+        .strip_suffix("_Goal")
+        .ok_or_else(|| session_error("invalid action type"))?;
+    let server = |op: &str, ty: &str| {
+        graph
+            .server(
+                &format!("{local}/_action/{op}"),
+                ty,
+                rpc::MAX_RPC_CONCURRENCY,
+            )
+            .map_err(session_error)
+    };
+    let mut inputs = ActionInputs::Zenoh(server("send_goal", &format!("{base}_SendGoal"))?);
+    let mut cancel = server("cancel_goal", "action_msgs/srv/CancelGoal")?;
+    let mut result = server("get_result", &format!("{base}_GetResult"))?;
+    let controls = async_stream::stream! {
+        loop {
+            let (kind, q) = tokio::select! {
+                Some(q) = cancel.next() => (Control::Cancel as fn(Uuid) -> Control, q),
+                Some(q) = result.next() => (Control::Result as fn(Uuid) -> Control, q),
+            };
+            if let Ok(data) = q.data() {
+                yield (kind, Ticket::Zenoh(q), data)
+            }
+        }
+    };
+    let publisher = |topic: &str, ty: &str, durability| {
+        graph
+            .publisher(
+                &format!("{local}/_action/{topic}"),
+                ty,
+                moq_ros_dds::DdsQos {
+                    reliability: moq_ros_dds::Reliability::Reliable,
+                    durability,
+                    history_depth: 1,
+                },
+            )
+            .map(|p| Output::Zenoh(Box::new(p)))
+            .map_err(session_error)
+    };
+    let status = publisher(
+        "status",
+        "action_msgs/msg/GoalStatusArray",
+        moq_ros_dds::Durability::TransientLocal,
+    )?;
+    let feedback = publisher(
+        "feedback",
+        &format!("{base}_FeedbackMessage"),
+        moq_ros_dds::Durability::Volatile,
+    )?;
+    drive_action(
+        &mut inputs,
+        controls,
+        status,
+        feedback,
+        transport,
+        def,
+        spec,
+        lease,
+    )
+    .await
+}

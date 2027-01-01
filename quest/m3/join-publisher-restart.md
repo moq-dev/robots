@@ -39,10 +39,6 @@ Implementation guidance:
      6. **Relay disconnect (`connection.closed()`):** dropping the relay connection still exits `moq-ros join` cleanly instead of hanging.
    - Run `nix develop --command just ci`.
 
-## Required
-
-- [Native rmw_zenoh local-graph adapter](/quest/m3/rmw-zenoh-adapter.md) - refactors `Command::Join` in `rs/moq-ros/src/lib.rs` onto `graph::Graph` for DDS and `rmw_zenoh`
-
 ## Closes
 
 - [#58](https://github.com/moq-dev/robots/issues/58)

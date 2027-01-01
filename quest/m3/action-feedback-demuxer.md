@@ -45,10 +45,6 @@ Implementation guidance:
    - Live DDS and Zenoh action integration tests (with `ros_peer.rs` publishing immediately without waiting for `listeners > 0`, plus action server restart re-matching the long-lived feedback subscription).
    - Run `nix develop --command just ci`.
 
-## Required
-
-- [Native rmw_zenoh local-graph adapter](/quest/m3/rmw-zenoh-adapter.md) - refactors `rs/moq-ros/src/rpc/dispatch.rs` around `RpcGraph` for DDS and `rmw_zenoh`
-
 ## Closes
 
 - [#53](https://github.com/moq-dev/robots/issues/53)

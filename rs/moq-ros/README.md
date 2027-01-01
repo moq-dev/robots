@@ -1,5 +1,7 @@
 # moq-ros
 
+Both `moq-ros up <url>` and `moq-ros join <url>` accept `--rmw auto|dds|zenoh`. The default `auto` selects Zenoh when a router answers on TCP port 7447 on localhost at startup. Otherwise it selects DDS. Use `--rmw zenoh` to require a connection to the local router or peer. Source the ROS workspace on the bridge host so its installed message, service and action definitions are available through `AMENT_PREFIX_PATH`.
+
 ## Remote topics
 
 The `topic` and `graph` commands inspect and drive a robot running `moq-ros up` and need no ROS installation. Schemas come from the robot's catalog.
@@ -72,7 +74,9 @@ Restrict the robot's `ros` and `.server/robot` publish grants to the robot. For 
 
 Every request includes a causal fence. Immediately before the DDS write the robot checks the broadcast identity, epoch, E-stop and lease owner against the verified callback. Rejections include the current lease. An E-stop, takeover, reset or explicit cancellation triggers a UUID-specific ROS CancelGoal request. The caller receives a cancellation acknowledgement followed by the actual terminal outcome. A ROS server may refuse cancellation.
 
-Acknowledged topic writes are disabled by default. Set an exact list of non-motion topics in the file passed to `up --config`.
+Acknowledged topic writes require DDS and are disabled by default. Native Zenoh publishers cannot confirm receipt by a subscriber, so a bridge using Zenoh always leaves `publishable` false. Command-track publication via `topic pub` works with either middleware.
+
+To allow acknowledged writes, set an exact list of non-motion topics in the file passed to `up --rmw dds --config`.
 
 ```toml
 publish_topics = ["/indicator"]

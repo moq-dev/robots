@@ -27,7 +27,7 @@ Implementation guidance:
      2. Best-effort publish the updated `ros/lease` snapshot via `publish_lease_snapshot(...)`, ignoring errors (the relay connection may already be closed).
      3. If `shutdown.emitted_zero_twist` and `cmd_writer` is `Some(writer)`, write one `moq_ros_dds::zero_twist_payload()` to `cmd_writer`, logging and continuing on write error so teardown never masks the exit or aborts cleanly exiting.
      4. Only when a local `/cmd_vel` reader exists (`has_local_reader(&rtps, "rt/cmd_vel")`), await `tokio::time::timeout(ACK_TIMEOUT, writer.async_wait_for_acknowledgments())` with a short bounded timeout (e.g. `500 ms`–`1 s`, well inside `main.rs`'s `SHUTDOWN = 5s` budget).
-     5. **Coordinate with `/quest/m3/rmw-zenoh-adapter.md`:** if PR `#61`'s `graph::Writer` (`rs/moq-ros/src/graph.rs`) has already landed, expose a `Writer::wait_for_ack(&self, timeout: Duration)` seam on `graph::Writer` (guarded bounded DDS acknowledgment wait for `Writer::Dds`; immediate no-op for `Writer::Zenoh`).
+     5. **Coordinate with PR `#61`:** its `graph::Writer` (`rs/moq-ros/src/graph.rs`) wraps `cmd_writer`, so expose a `Writer::wait_for_ack(&self, timeout: Duration)` seam on `graph::Writer` (guarded bounded DDS acknowledgment wait for `Writer::Dds`; immediate no-op for `Writer::Zenoh`).
 4. **Verification (`rs/moq-ros-dds` and `rs/moq-ros`):**
    - Unit-test `LiveCommandBridge::shutdown` for both active-lease revocation (`estop == true`, `emitted_zero_twist == true`, `lease_epoch` bumped, `owner == 0`) and idle no-op (`emitted_zero_twist == false`, state unchanged).
    - Add regression tests covering:
@@ -38,10 +38,6 @@ Implementation guidance:
      5. Unacknowledged `/cmd_vel` reader hits the bounded timeout and exits cleanly within budget.
      6. `/cmd_vel` publish failure logs and still exits cleanly.
    - Confirm `up_exits_cleanly_when_it_is_stopped` still passes and run `nix develop --command just ci`.
-
-## Related
-
-- [Native rmw_zenoh local-graph adapter](/quest/m3/rmw-zenoh-adapter.md) - wraps `cmd_writer` in `graph::Writer`; coordinate a `Writer::wait_for_ack(timeout)` seam if it lands first
 
 ## Closes
 

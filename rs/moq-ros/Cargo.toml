@@ -29,6 +29,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 base64 = "0.23"
 moq-ros-dds = { path = "../moq-ros-dds" }
+moq-ros-zenoh = { path = "../moq-ros-zenoh" }
 moq-ros-rattle = { path = "../moq-ros-rattle" }
 moq-net = "0.22.6"
 moq-json = { version = "0.22.6", features = ["async"] }
@@ -72,3 +73,7 @@ tempfile = "3"
 ferroscope-mcap = { version = "0.1.9", features = ["zstd"] }
 kio = { version = "0.7.4", features = ["sim"] }
 moq-net = { version = "0.22.6", features = ["test-support"] }
+zenoh = { version = "1.10.2", default-features = false, features = [
+  "transport_tcp",
+  "unstable",
+] }

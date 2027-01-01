@@ -956,3 +956,177 @@ async fn cached_unsupported_encoding_does_not_block_promotion() {
     let mut fresh = request_reader(&sub, &topic, &qos).unwrap();
     assert!(fresh.take_next_sample().unwrap().is_none());
 }
+
+/// Refuse goals at once. A rejection proves that the proxy loop took a turn.
+struct Offline;
+impl RpcTransport for Offline {
+    fn dial(&self, _: &str, _: RpcFrame) -> Result<RpcCall, RpcError> {
+        Err(RpcError::Closed)
+    }
+}
+
+fn move_schemas() -> SchemaCatalog {
+    let root = tempfile::tempdir().unwrap();
+    for (path, definition) in [
+        (
+            "demo/action/Move.action",
+            "uint8 value\n---\nuint8 value\n---\nuint8 value\n",
+        ),
+        (
+            "action_msgs/srv/CancelGoal.srv",
+            "GoalInfo goal_info\n---\nint8 return_code\nGoalInfo[] goals_canceling\n",
+        ),
+        (
+            "action_msgs/msg/GoalInfo.msg",
+            "unique_identifier_msgs/UUID goal_id\nbuiltin_interfaces/Time stamp\n",
+        ),
+        (
+            "action_msgs/msg/GoalStatus.msg",
+            "GoalInfo goal_info\nint8 status\n",
+        ),
+        (
+            "action_msgs/msg/GoalStatusArray.msg",
+            "GoalStatus[] status_list\n",
+        ),
+        ("unique_identifier_msgs/msg/UUID.msg", "uint8[16] uuid\n"),
+        (
+            "builtin_interfaces/msg/Time.msg",
+            "int32 sec\nuint32 nanosec\n",
+        ),
+        (
+            "service_msgs/msg/ServiceEventInfo.msg",
+            "uint8 event_type\nbuiltin_interfaces/Time stamp\nuint8[16] client_gid\nint64 sequence_number\n",
+        ),
+    ] {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, definition).unwrap();
+    }
+    SchemaCatalog::from_prefixes([root.path()]).unwrap()
+}
+
+/// A native client of one action endpoint on a raw Zenoh session.
+struct NativeClient<'a> {
+    session: &'a zenoh::Session,
+    key: String,
+    gid: [u8; 16],
+    _token: zenoh::liveliness::LivelinessToken,
+}
+impl<'a> NativeClient<'a> {
+    /// Derive the client from the liveliness token of the server it calls.
+    async fn new(session: &'a zenoh::Session, server: &str) -> Self {
+        let token = server
+            .replace("/SS/", "/SC/")
+            .replace("/moq_ros_bridge/", "/native/");
+        let chunks: Vec<_> = token.split('/').collect();
+        let (domain, name, ty, hash) = (chunks[1], chunks[9], chunks[10], chunks[11]);
+        Self {
+            session,
+            key: format!("{domain}{}/{ty}/{hash}", name.replace('%', "/")),
+            gid: xxhash_rust::xxh3::xxh3_128(token.as_bytes()).to_le_bytes(),
+            _token: session.liveliness().declare_token(token).await.unwrap(),
+        }
+    }
+
+    async fn call(&self, uuid: Uuid) -> zenoh::handlers::FifoChannelHandler<zenoh::query::Reply> {
+        let mut header = 1i64.to_le_bytes().to_vec();
+        header.extend(0i64.to_le_bytes());
+        header.push(16);
+        header.extend(self.gid);
+        let mut data = vec![0, 1, 0, 0];
+        data.extend(uuid);
+        data.push(0);
+        self.session
+            .get(&self.key)
+            .target(zenoh::query::QueryTarget::AllComplete)
+            .payload(data)
+            .attachment(header)
+            .timeout(Duration::from_secs(60))
+            .await
+            .unwrap()
+    }
+}
+
+async fn response(
+    reply: zenoh::handlers::FifoChannelHandler<zenoh::query::Reply>,
+) -> Option<Vec<u8>> {
+    let reply = reply.recv_async().await.ok()?.into_result().unwrap();
+    Some(reply.payload().to_bytes().into_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zenoh_controls_wait_for_a_peer_check_slot_instead_of_being_dropped() {
+    let config = zenoh::Config::from_json5(
+        r#"{mode:"router",listen:{endpoints:["tcp/127.0.0.1:0"]},
+            scouting:{multicast:{enabled:false},gossip:{enabled:false}}}"#,
+    )
+    .unwrap();
+    let router = zenoh::open(config).await.unwrap();
+    let locator = router.info().locators().await[0].to_string();
+    let port = locator.rsplit(':').next().unwrap().parse().unwrap();
+    // A peer bridge which holds every status query keeps its check pending.
+    let peer = router.declare_queryable("0/**/@adv/**").await.unwrap();
+    let graph = z::Graph::open(0, &move_schemas(), port, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let proxy = tokio::spawn(async move {
+        let spec = result_spec(std::future::pending::<()>);
+        zenoh_action(&graph, &Offline, "", &action(), &spec, &lease()).await
+    });
+
+    // The feedback publisher is the last endpoint that the proxy declares.
+    let tokens = router
+        .liveliness()
+        .declare_subscriber("@ros2_lv/0/**")
+        .history(true)
+        .await
+        .unwrap();
+    let mut servers = BTreeMap::new();
+    loop {
+        let token = tokens.recv_async().await.unwrap();
+        let token = token.key_expr().to_string();
+        if token.contains("%_action%feedback/") {
+            break;
+        }
+        for op in ["send_goal", "get_result"] {
+            if token.contains(&format!("%_action%{op}/")) {
+                servers.insert(op, token.clone());
+            }
+        }
+    }
+    let result = &servers["get_result"];
+    let zid = result.split('/').nth(2).unwrap();
+    // The lowest session ID is elected, so the highest is always a standby.
+    let _standby = router
+        .liveliness()
+        .declare_token(result.replace(zid, &"f".repeat(32)))
+        .await
+        .unwrap();
+    let goals = NativeClient::new(&router, &servers["send_goal"]).await;
+    let results = NativeClient::new(&router, result).await;
+
+    let mut replies = Vec::new();
+    let mut held = Vec::new();
+    for i in 0..rpc::MAX_RPC_CONCURRENCY {
+        replies.push(results.call([i as u8; 16]).await);
+        held.push(peer.recv_async().await.unwrap());
+    }
+    replies.push(results.call([255; 16]).await);
+    // Each rejection is another turn of the proxy loop, which picks among the
+    // ready inputs at random. Goals keep flowing and the extra control waits.
+    for i in 0..32 {
+        let reply = response(goals.call([i; 16]).await).await;
+        assert_eq!(reply, Some(action_rejected_response()));
+    }
+    assert!(peer.try_recv().unwrap().is_none());
+    assert!(!proxy.is_finished());
+
+    drop((held, peer));
+    let spec = result_spec(());
+    let unknown = action_result_response(&spec.default_payload, &spec.codec, 0).unwrap();
+    for (i, reply) in replies.into_iter().enumerate() {
+        assert_eq!(response(reply).await, Some(unknown.clone()), "request {i}");
+    }
+    proxy.abort();
+}

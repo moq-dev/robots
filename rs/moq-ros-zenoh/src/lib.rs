@@ -1,0 +1,612 @@
+//! Native rmw_zenoh edge. Zenoh and hiroz own transport and graph syntax.
+//! Only endpoints matching the local AMENT contract can enter the bridge.
+use hiroz_protocol::{
+    EndpointEntity, EndpointKind as Kind, Entity, KeyExprFormatter, NodeEntity,
+    RmwZenohFormatter as Rmw, TypeHash, TypeInfo,
+    qos::{QosDurability, QosHistory, QosProfile, QosReliability},
+};
+use moq_ros_dds::{
+    DdsQos, Durability, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, Reliability, SchemaCatalog,
+    dds::MAX_RAW_CDR_BYTES,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use zenoh::{
+    Result, Session, Wait,
+    bytes::ZBytes,
+    key_expr::KeyExpr,
+    liveliness::LivelinessToken,
+    sample::{Sample, SampleKind},
+};
+use zenoh_ext::{AdvancedPublisherBuilderExt, CacheConfig, z_deserialize, z_serialize};
+
+mod rpc;
+pub use rpc::{Client, Request, Server};
+#[cfg(test)]
+mod test;
+
+type Gid = [u8; 16];
+type Hashes = BTreeMap<String, String>;
+type Attachment = (i64, i64, Gid);
+
+fn attachment(sequence: i64, gid: Gid) -> Result<ZBytes> {
+    let now: i64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .try_into()?;
+    Ok(z_serialize(&(sequence, now, gid)))
+}
+
+fn decode(bytes: Option<&ZBytes>) -> Option<Attachment> {
+    // Two int64 values and a Zenoh length-prefixed, fixed-size rmw_gid_t.
+    let bytes = bytes.filter(|b| b.len() == 8 + 8 + 1 + 16)?;
+    z_deserialize(bytes).ok()
+}
+
+fn gid(token: &str) -> Gid {
+    xxhash_rust::xxh3::xxh3_128(token.as_bytes()).to_le_bytes()
+}
+
+fn qos(q: DdsQos) -> QosProfile {
+    QosProfile {
+        reliability: if q.reliability == Reliability::Reliable {
+            QosReliability::Reliable
+        } else {
+            QosReliability::BestEffort
+        },
+        durability: if q.durability == Durability::TransientLocal {
+            QosDurability::TransientLocal
+        } else {
+            QosDurability::Volatile
+        },
+        history: QosHistory::KeepLast(q.history_depth.clamp(1, MAX_CATALOG_ENTRIES as u64) as usize),
+        ..Default::default()
+    }
+}
+
+fn local(q: QosProfile) -> DdsQos {
+    DdsQos {
+        reliability: if q.reliability == QosReliability::Reliable {
+            Reliability::Reliable
+        } else {
+            Reliability::BestEffort
+        },
+        durability: if q.durability == QosDurability::TransientLocal {
+            Durability::TransientLocal
+        } else {
+            Durability::Volatile
+        },
+        history_depth: match q.history {
+            QosHistory::KeepLast(depth) => depth.min(MAX_CATALOG_ENTRIES),
+            QosHistory::KeepAll => MAX_CATALOG_ENTRIES,
+        } as u64,
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    name.strip_prefix('/').is_some_and(|name| {
+        name.split('/')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    })
+}
+
+fn wire_name(ty: &str) -> Option<String> {
+    let (namespace, name) = ty.rsplit_once('/')?;
+    Some(hiroz_protocol::format::rmw_zenoh::dds_type_name(
+        &namespace.replace('/', "::"),
+        name,
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct Endpoint {
+    kind: Kind,
+    name: String,
+    ty: String,
+    qos: DdsQos,
+    bridge: bool,
+    zid: zenoh::session::ZenohId,
+}
+
+const NODE: &str = "moq_ros_bridge";
+fn parse(key: &KeyExpr, hashes: &Hashes) -> Option<Endpoint> {
+    if !key.is_ascii() || key.split('/').count() != 13 {
+        return None;
+    }
+    let Entity::Endpoint(e) = Rmw::parse_liveliness(key).ok()? else {
+        return None;
+    };
+    let node = e.node?;
+    let info = e.type_info?;
+    let ty = hiroz_protocol::format::rmw_zenoh::ros_type_name(&info.name);
+    if !valid_name(&e.topic)
+        || wire_name(&ty)? != info.name
+        || hashes.get(&ty)? != &info.hash.to_string()
+    {
+        return None;
+    }
+    Some(Endpoint {
+        kind: e.kind,
+        name: e.topic,
+        ty,
+        qos: local(e.qos),
+        bridge: node.name == NODE,
+        zid: node.z_id,
+    })
+}
+
+#[derive(Debug, Default)]
+struct Discovery {
+    endpoints: BTreeMap<Gid, Endpoint>,
+    bytes: usize,
+    overflow: bool,
+}
+
+impl Discovery {
+    fn observe(&mut self, s: Sample, hashes: &Hashes) {
+        let key = s.key_expr();
+        let id = gid(key.as_str());
+        if s.kind() == SampleKind::Delete {
+            if self.endpoints.remove(&id).is_some() {
+                self.bytes -= key.len()
+            }
+        } else if !self.endpoints.contains_key(&id)
+            && let Some(endpoint) = parse(key, hashes)
+        {
+            if self.endpoints.len() >= MAX_CATALOG_ENTRIES
+                || self.bytes + key.len() > MAX_CATALOG_BYTES
+            {
+                self.overflow = true;
+                return;
+            }
+            self.bytes += key.len();
+            self.endpoints.insert(id, endpoint);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Graph(Arc<Inner>);
+#[derive(Debug)]
+struct Inner {
+    session: Session,
+    node: NodeEntity,
+    _token: LivelinessToken,
+    next: AtomicUsize,
+    discovery: Arc<Mutex<Discovery>>,
+    hashes: Arc<Hashes>,
+    // One full-size frame in transit and one being replaced. Charge the
+    // entire graph, not a separate allowance per peer, writer or topic.
+    incoming: Arc<Semaphore>,
+    outgoing: Arc<Semaphore>,
+    requests: Arc<Semaphore>,
+}
+
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub topics: BTreeMap<String, (String, DdsQos)>,
+    pub inputs: BTreeMap<String, (String, DdsQos)>,
+    pub services: BTreeMap<String, String>,
+    pub actions: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+struct Declaration {
+    _token: LivelinessToken,
+    key: String,
+    gid: Gid,
+    sequence: AtomicI64,
+}
+impl Declaration {
+    fn next(&self) -> Result<(i64, ZBytes)> {
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
+        Ok((seq, attachment(seq, self.gid)?))
+    }
+}
+
+impl Graph {
+    /// In auto mode only a successful Zenoh handshake with a router is a
+    /// positive probe. Keep the probed session to avoid a reconnect race.
+    pub async fn open(
+        domain: u32,
+        schemas: &SchemaCatalog,
+        port: u16,
+        auto: bool,
+    ) -> Result<Option<Self>> {
+        let cfg = zenoh::Config::from_json5(&format!(
+            r#"{{
+            mode:"client",connect:{{endpoints:["tcp/127.0.0.1:{port}"]}},
+            scouting:{{multicast:{{enabled:false}},gossip:{{enabled:false}}}},
+            transport:{{link:{{protocols:["tcp"],rx:{{max_message_size:{}}}}}}}
+        }}"#,
+            MAX_RAW_CDR_BYTES + usize::from(u16::MAX)
+        ))?;
+        let session = match zenoh::open(cfg).await {
+            Ok(s) => s,
+            Err(_) if auto => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if auto && session.info().routers_zid().await.next().is_none() {
+            return Ok(None);
+        }
+        let node = NodeEntity::new(
+            domain as usize,
+            session.zid(),
+            0,
+            NODE.into(),
+            "/".into(),
+            String::new(),
+        );
+        let token = session
+            .liveliness()
+            .declare_token(Rmw::node_liveliness_key_expr(&node)?.0)
+            .await?;
+        let hashes = Arc::new(schemas.endpoint_hashes());
+        let discovery = Arc::new(Mutex::new(Discovery::default()));
+        let state = discovery.clone();
+        let types = hashes.clone();
+        session
+            .liveliness()
+            .declare_subscriber(format!("@ros2_lv/{domain}/**"))
+            .history(true)
+            .callback(move |s| {
+                if let Ok(mut state) = state.lock() {
+                    state.observe(s, &types)
+                }
+            })
+            .background()
+            .await?;
+        Ok(Some(Self(Arc::new(Inner {
+            session,
+            node,
+            _token: token,
+            next: AtomicUsize::new(1),
+            discovery,
+            hashes,
+            incoming: Arc::new(Semaphore::new(MAX_RAW_CDR_BYTES * 2)),
+            outgoing: Arc::new(Semaphore::new(MAX_RAW_CDR_BYTES * 2)),
+            requests: Arc::new(Semaphore::new(MAX_RAW_CDR_BYTES)),
+        }))))
+    }
+
+    fn declare(&self, kind: Kind, name: &str, ty: &str, qos: QosProfile) -> Result<Declaration> {
+        if !valid_name(name) {
+            return Err("invalid ROS name".into());
+        }
+        let hash = self
+            .0
+            .hashes
+            .get(ty)
+            .and_then(|h| TypeHash::from_rihs_string(h))
+            .ok_or_else(|| format!("missing RIHS01 for {ty}"))?;
+        let endpoint = EndpointEntity {
+            id: self.0.next.fetch_add(1, Ordering::Relaxed),
+            node: Some(self.0.node.clone()),
+            kind,
+            topic: name.into(),
+            type_info: Some(TypeInfo::new(
+                &wire_name(ty).ok_or("invalid ROS type")?,
+                hash,
+            )),
+            qos,
+        };
+        let key = Rmw::topic_key_expr(&endpoint)?.to_string();
+        let lv = Rmw::liveliness_key_expr(&endpoint, &self.0.node.z_id)?;
+        let gid = gid(lv.as_str());
+        let token = self.0.session.liveliness().declare_token(lv.0).wait()?;
+        Ok(Declaration {
+            key,
+            gid,
+            _token: token,
+            sequence: AtomicI64::new(1),
+        })
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self
+            .0
+            .discovery
+            .lock()
+            .map_err(|_| "Zenoh discovery poisoned")?
+            .overflow
+        {
+            return Err("Zenoh graph exceeds catalog limits".into());
+        }
+        Ok(())
+    }
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        let state = self
+            .0
+            .discovery
+            .lock()
+            .map_err(|_| "Zenoh discovery poisoned")?;
+        if state.overflow {
+            return Err("Zenoh graph exceeds catalog limits".into());
+        }
+        let mut out = Snapshot::default();
+        let mut publishers = BTreeMap::new();
+        for e in state.endpoints.values().filter(|e| !e.bridge) {
+            match e.kind {
+                Kind::Service => {
+                    out.services.insert(e.name.clone(), e.ty.clone());
+                }
+                Kind::Publisher => {
+                    publishers.insert(&e.name, &e.ty);
+                    if !e.name.contains("/_action/") {
+                        out.topics.insert(e.name.clone(), (e.ty.clone(), e.qos));
+                    }
+                }
+                // Include command schemas for ROS-free operators, without
+                // treating a reader's requested QoS as a writer's offer.
+                Kind::Subscription if e.ty.contains("/msg/") && !e.name.contains("/_action/") => {
+                    out.inputs.insert(e.name.clone(), (e.ty.clone(), e.qos));
+                }
+                _ => {}
+            }
+        }
+        out.inputs.retain(|name, _| !out.topics.contains_key(name));
+        for (name, ty) in &out.services {
+            if let Some(base) = name.strip_suffix("/_action/send_goal")
+                && let Some(action) = ty.strip_suffix("_SendGoal")
+                && out.services.get(&format!("{base}/_action/get_result"))
+                    == Some(&format!("{action}_GetResult"))
+                && out
+                    .services
+                    .get(&format!("{base}/_action/cancel_goal"))
+                    .is_some_and(|v| v == "action_msgs/srv/CancelGoal")
+                && publishers
+                    .get(&format!("{base}/_action/feedback"))
+                    .is_some_and(|v| **v == format!("{action}_FeedbackMessage"))
+                && publishers
+                    .get(&format!("{base}/_action/status"))
+                    .is_some_and(|v| v.as_str() == "action_msgs/msg/GoalStatusArray")
+            {
+                out.actions.insert(base.to_owned(), action.to_owned());
+            }
+        }
+        out.services.retain(|k, _| !k.contains("/_action/"));
+        Ok(out)
+    }
+
+    pub fn has_reader(&self, name: &str, ty: &str) -> bool {
+        self.0.discovery.lock().is_ok_and(|s| {
+            !s.overflow
+                && s.endpoints.values().any(|e| {
+                    !e.bridge && e.kind == Kind::Subscription && e.name == name && e.ty == ty
+                })
+        })
+    }
+
+    pub fn writers(&self, name: &str, ty: &str) -> Vec<Gid> {
+        self.0
+            .discovery
+            .lock()
+            .map(|s| {
+                s.endpoints
+                    .iter()
+                    .filter(|(_, e)| {
+                        !e.bridge && e.kind == Kind::Publisher && e.name == name && e.ty == ty
+                    })
+                    .map(|(id, _)| *id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn subscribe(&self, name: &str, ty: &str, profile: DdsQos) -> Result<Reader> {
+        let qos = qos(profile);
+        let declaration = self.declare(Kind::Subscription, name, ty, qos)?;
+        // History can arrive in one burst from several writers, even
+        // with KeepLast(1). Allocate channel blocks only as samples arrive.
+        let (tx, rx) = tokio::sync::mpsc::channel(MAX_CATALOG_ENTRIES);
+        let inbox = Arc::new(Inbox {
+            name: name.to_owned(),
+            ty: ty.to_owned(),
+            key: declaration.key.clone(),
+            discovery: self.0.discovery.clone(),
+            budget: self.0.incoming.clone(),
+            tx,
+        });
+        let live = inbox.clone();
+        // AdvancedSubscriber keeps unbounded per-source maps before delivering
+        // to a handler. Subscribe first, then fetch from advanced publishers
+        // through the same admission path as live samples.
+        let sub = self
+            .0
+            .session
+            .declare_subscriber(declaration.key.clone())
+            .callback(move |sample| live.push(sample))
+            .wait()?;
+        Ok(Reader {
+            _declaration: declaration,
+            _sub: sub,
+            rx,
+            inbox,
+            session: self.0.session.clone(),
+            depth: qos.history.depth(),
+            known: Default::default(),
+            pending: Default::default(),
+        })
+    }
+
+    pub fn publisher(&self, name: &str, ty: &str, profile: DdsQos) -> Result<Publisher> {
+        let qos = qos(profile);
+        let declaration = self.declare(Kind::Publisher, name, ty, qos)?;
+        let mut publisher = self
+            .0
+            .session
+            .declare_publisher(declaration.key.clone())
+            .congestion_control(if profile.reliability == Reliability::Reliable {
+                zenoh::qos::CongestionControl::Block
+            } else {
+                zenoh::qos::CongestionControl::Drop
+            })
+            .advanced();
+        if profile.durability == Durability::TransientLocal {
+            publisher = publisher
+                .cache(CacheConfig::default().max_samples(qos.history.depth()))
+                .publisher_detection()
+                .sample_miss_detection(Default::default());
+        }
+        Ok(Publisher {
+            session: self.0.session.clone(),
+            declaration,
+            publisher: publisher.wait()?,
+            budget: self.0.outgoing.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Inbox {
+    name: String,
+    ty: String,
+    key: String,
+    discovery: Arc<Mutex<Discovery>>,
+    budget: Arc<Semaphore>,
+    tx: tokio::sync::mpsc::Sender<Queued>,
+}
+impl Inbox {
+    fn push(&self, s: Sample) {
+        if s.kind() != SampleKind::Put
+            || s.key_expr().as_str() != self.key
+            || !(4..=MAX_RAW_CDR_BYTES).contains(&s.payload().len())
+        {
+            return;
+        }
+        let Some((seq, _, gid)) = decode(s.attachment()) else {
+            return;
+        };
+        if !self.discovery.lock().is_ok_and(|st| {
+            !st.overflow
+                && st.endpoints.get(&gid).is_some_and(|e| {
+                    !e.bridge && e.kind == Kind::Publisher && e.name == self.name && e.ty == self.ty
+                })
+        }) {
+            return;
+        }
+        let Ok(permit) = self
+            .budget
+            .clone()
+            .try_acquire_many_owned((s.payload().len() + size_of::<Queued>()) as u32)
+        else {
+            return;
+        };
+        let _ = self.tx.try_send(Queued {
+            _permit: permit,
+            data: s.payload().clone(),
+            gid,
+            seq,
+        });
+    }
+}
+struct Queued {
+    _permit: OwnedSemaphorePermit,
+    data: ZBytes,
+    gid: Gid,
+    seq: i64,
+}
+
+#[derive(Debug)]
+pub struct Reader {
+    _declaration: Declaration,
+    _sub: zenoh::pubsub::Subscriber<()>,
+    rx: tokio::sync::mpsc::Receiver<Queued>,
+    inbox: Arc<Inbox>,
+    session: Session,
+    depth: usize,
+    known: BTreeSet<Gid>,
+    pending: std::sync::Weak<()>,
+}
+impl Reader {
+    /// Fetch cache history only when a new publisher is discovered. The
+    /// callback's lifetime prevents overlapping queries during writer churn.
+    pub fn history(&mut self, writers: &BTreeSet<Gid>) -> Result<()> {
+        self.known.retain(|id| writers.contains(id));
+        if writers.is_subset(&self.known) || self.pending.upgrade().is_some() {
+            return Ok(());
+        }
+        let flight = Arc::new(());
+        self.pending = Arc::downgrade(&flight);
+        let fresh = writers
+            .difference(&self.known)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let inbox = Arc::downgrade(&self.inbox);
+        let selector = format!(
+            "{}/{}/**?_max={}",
+            self.inbox.key,
+            zenoh::KE_ADV_PREFIX,
+            self.depth
+        );
+        self.session
+            .get(selector)
+            .accept_replies(zenoh::query::ReplyKeyExpr::Any)
+            .target(zenoh::query::QueryTarget::All)
+            .consolidation(zenoh::query::ConsolidationMode::None)
+            .callback(move |reply| {
+                let _guard = &flight;
+                if let Ok(s) = reply.into_result()
+                    && let Some((_, _, gid)) = decode(s.attachment())
+                    && fresh.contains(&gid)
+                    && let Some(inbox) = inbox.upgrade()
+                {
+                    inbox.push(s)
+                }
+            })
+            .wait()?;
+        self.known.clone_from(writers);
+        Ok(())
+    }
+    pub fn take(&mut self) -> Option<(Gid, i64, Vec<u8>)> {
+        let s = self.rx.try_recv().ok()?;
+        Some((s.gid, s.seq, s.data.to_bytes().into_owned()))
+    }
+}
+struct Outgoing {
+    data: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for Outgoing {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+#[derive(Debug)]
+pub struct Publisher {
+    session: Session,
+    budget: Arc<Semaphore>,
+    declaration: Declaration,
+    publisher: zenoh_ext::AdvancedPublisher<'static>,
+}
+impl Publisher {
+    pub fn matched(&self) -> Result<bool> {
+        Ok(self.publisher.matching_status().wait()?.matching())
+    }
+    pub fn write(&self, data: Vec<u8>) -> Result<()> {
+        if !(4..=MAX_RAW_CDR_BYTES).contains(&data.len()) {
+            return Err("invalid CDR frame length".into());
+        }
+        // Keep the reservation until the last Zenoh cache or transport
+        // reference drops, including samples retained for late joiners.
+        let permit = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(data.len() as u32)?;
+        let bytes = bytes::Bytes::from_owner(Outgoing {
+            data,
+            _permit: permit,
+        });
+        self.publisher
+            .put(bytes)
+            .attachment(self.declaration.next()?.1)
+            .wait()
+    }
+}
