@@ -28,6 +28,12 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
    - Verify `https://esm.sh/@moq/ros` loads its WASM cleanly in a real browser (headless Chromium importing `https://esm.sh/@moq/ros` and calling an exported WASM-backed schema/CDR helper with zero console or fetch errors). If a packaging or export snag surfaces (for example WASM asset URL resolution under `esm.sh`), fix it in `js/ros/` and add a regression test.
    - Delete this quest once both verifications pass.
 
+## Required
+
+- [Consolidate operator_key and MRPC into ros_bridge, prune demand.rt, and wire prefix_matches + snapshot bounds](/quest/m0/rattle-bridge-boundary.md) - fixes `operator_key`'s truncated FNV-1a constant on `ros/lease` before `v0.1.0`
+- [Delete legacy .ros/cmd CommandKind::Publish and enforce .ros/pub + Foxglove write guards](/quest/m1/remove-legacy-cmd-publish.md) - removes legacy `publish` from `ros-command.v1.schema.json` before `v0.1.0`
+- [Fix @moq/ros bulk blobs, int8[], bounds/leaks, @moq/ros-cockpit tarball bloat & UX bugs, and release polish](/quest/m2/js-sdk-and-cockpit-fixes.md) - fixes `@moq/ros` `Int8Array` decoding, removes `dist/page/` from `@moq/ros-cockpit`'s npm tarball, and fixes `release.yml`/`nix/image.nix` before publishing immutable `0.1.0`
+
 ## Waiting
 
 - Maintainer (action): as an `@moq` scope owner, run `nix develop --command release/npm.sh .tmp/release` and manually `npm publish --access public` on `@moq/ros` and then `@moq/ros-cockpit`, ensuring the version on `main` (`Cargo.toml`, `js/ros/package.json`, `js/cockpit/package.json`, plus lockfiles) is a higher strict-semver `X.Y.Z` than the bootstrapped npm version before tagging (verify: `npm view @moq/ros version` and `npm view @moq/ros-cockpit version` both return the bootstrapped version, and `release/version.sh` on `main` prints a newer `X.Y.Z`)
