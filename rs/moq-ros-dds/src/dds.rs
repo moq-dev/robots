@@ -257,6 +257,42 @@ pub fn ros_type_name(dds_name: &str) -> Option<String> {
     Some(format!("{package}/msg/{type_name}"))
 }
 
+/// Convert generated ROS 2 service/action endpoint type spellings to their
+/// canonical interface names.  Request/response wrapper suffixes are removed
+/// so discovery can join the two DDS endpoints without an identity allowlist.
+pub fn ros_service_type_name(dds_name: &str) -> Option<String> {
+    let (package, type_name) = dds_name.split_once("::srv::dds_::")?;
+    let type_name = type_name.strip_suffix('_')?;
+    let type_name = type_name
+        .strip_suffix("_Request")
+        .or_else(|| type_name.strip_suffix("_Response"))
+        .unwrap_or(type_name);
+    if package.is_empty() || type_name.is_empty() || type_name.contains('/') {
+        return None;
+    }
+    Some(format!("{package}/srv/{type_name}"))
+}
+
+pub fn ros_action_type_name(dds_name: &str) -> Option<String> {
+    let (package, type_name) = dds_name.split_once("::action::dds_::")?;
+    let type_name = type_name.strip_suffix('_')?;
+    let type_name = type_name
+        .strip_suffix("_SendGoal_Request")
+        .or_else(|| type_name.strip_suffix("_SendGoal_Response"))
+        .or_else(|| type_name.strip_suffix("_GetResult_Request"))
+        .or_else(|| type_name.strip_suffix("_GetResult_Response"))
+        .or_else(|| type_name.strip_suffix("_CancelGoal_Request"))
+        .or_else(|| type_name.strip_suffix("_FeedbackMessage"))
+        .or_else(|| type_name.strip_suffix("_Goal"))
+        .or_else(|| type_name.strip_suffix("_Result"))
+        .or_else(|| type_name.strip_suffix("_Feedback"))
+        .unwrap_or(type_name);
+    if package.is_empty() || type_name.is_empty() || type_name.contains('/') {
+        return None;
+    }
+    Some(format!("{package}/action/{type_name}"))
+}
+
 /// Convert a canonical ROS message type to the generated DDS type spelling.
 pub fn dds_type_name(ros_name: &str) -> Option<String> {
     let (package, type_name) = ros_name.split_once("/msg/")?;
