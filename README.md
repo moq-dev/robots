@@ -14,6 +14,31 @@ See [`VISION.md`](VISION.md) for the architecture and north star, [`quest/README
 - **Local LAN P2P + global CDN via `kixel` (or any MoQ relay):** Point `moq-ros` at a local [`kixel`](https://github.com/kixel-ai/kixel) daemon (`localhost`) for automatic LAN peering, local black-box caching, and managed WAN uplinks—or connect directly to any standalone `moq-relay` or MoQ CDN with zero lock-in.
 - **Built-in flight recorder & MCAP:** Keep an in-RAM pre-incident ring buffer (`max_age`) for instant rewind, archive every camera and CDR track straight to S3 via `moq-archive`, and export Foxglove-ready `.mcap` files losslessly.
 
+## Install
+
+Everything below is released together by a `vX.Y.Z` tag.
+
+```sh
+# Linux (x86_64, aarch64) and macOS (Apple silicon), into ~/.local/bin after checking the SHA-256:
+curl -fsSL https://github.com/moq-dev/robots/releases/latest/download/install.sh | sh
+
+# Nix:
+nix run github:moq-dev/robots -- --help
+
+# Docker or Podman, with the same image for every ROS 2 distro. Run it where ROS is sourced:
+docker run --rm --init --network host -v /opt/ros:/opt/ros:ro -e AMENT_PREFIX_PATH -e ROS_DOMAIN_ID \
+    ghcr.io/moq-dev/robots up https://relay.example.com/fleet/bot-42
+
+# TypeScript:
+npm install @moq/ros @moq/ros-cockpit
+```
+
+The Linux binary needs only glibc 2.31 or later (Ubuntu 20.04, JetPack 5), and links its C++ runtime statically. It loads Jetson `libnvv4l2`, NVENC, and VAAPI when a camera wants them, so the same file runs on a headless robot without any GPU library. A fully static binary couldn't load them. On an older glibc or on musl, such as Alpine, use the image, which has its own libc. It encodes video in software, so install the binary on a robot with a hardware encoder. The Nix package finds VAAPI and NVIDIA drivers on NixOS. macOS 14 or later is required.
+
+The container finds the graph over the host's network, and reads the message definitions of every prefix in `AMENT_PREFIX_PATH`, so mount your own workspaces too. Topics without a definition aren't bridged.
+
+Put the installer's settings after the pipe: `curl -fsSL … | MOQ_ROS_VERSION=v0.1.0 sh` installs that release, and `MOQ_ROS_INSTALL_DIR` changes where.
+
 ## Planned CLI & Packages
 
 ```sh

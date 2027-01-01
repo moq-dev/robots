@@ -27,7 +27,12 @@
       rust.extensions = [ ];
       fmt.programs.taplo.enable = true;
       perSystem =
-        { pkgs, system, ... }:
+        {
+          pkgs,
+          system,
+          rustToolchain,
+          ...
+        }:
         let
           snekTool = snek.packages.${system}.snek;
           llvm = snek.devShells.${system}.llvm;
@@ -59,8 +64,22 @@
             buildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.stdenv.cc.cc.lib;
             installPhase = "install -Dm755 bin/moq-relay $out/bin/moq-relay";
           };
+          # What a release ships. All of it is this one binary.
+          binary = pkgs.callPackage ./nix/binary.nix {
+            inherit rustToolchain;
+            snek = snekTool;
+          };
+          moq-ros = pkgs.callPackage ./nix/moq-ros.nix { inherit binary; };
         in
         {
+          packages = {
+            inherit moq-ros;
+            default = moq-ros;
+            tarball = pkgs.callPackage ./nix/tarball.nix { inherit binary; };
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            image = pkgs.callPackage ./nix/image.nix { inherit moq-ros; };
+          };
           devShells.check = pkgs.mkShell {
             inputsFrom = [ self.devShells.${system}.lint ];
             packages = [

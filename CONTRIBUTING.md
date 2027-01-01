@@ -28,6 +28,25 @@ just prove
 
 `just upload` uses `SNEK_R2_*` when exported or loads them unprinted via `bws exec`. Only the upload needs write credentials; CI verifies public availability with `snek upload --check`.
 
+## Releasing
+
+Everything has one version. Set it in `Cargo.toml`, `js/ros/package.json`, and `js/cockpit/package.json`, then run `cargo update --workspace` and `bun install --lockfile-only`, and check what a release would publish:
+
+```sh
+nix develop --command just release-dry-run
+```
+
+It builds and runs the Nix package, the tarball (also on the oldest glibc it supports), `install.sh`, and the OCI image, which also bridges a live DDS node, then installs both npm tarballs into a project of their own. On Linux it needs Podman. Once that is merged, push the tag `vX.Y.Z` from `main`. It has to be the highest one. The [release workflow](.github/workflows/release.yml) repeats those checks on every platform before it publishes anything, and a manual run of it stops there. Rerun its failed jobs after fixing an outside problem.
+
+### First release
+
+The registries need setting up once.
+
+- npm takes the first version of a new package only from a signed-in owner. Run `nix develop --command release/npm.sh .tmp/release`, then `npm publish --access public` on `moq-ros-X.Y.Z.tgz` and then on `moq-ros-cockpit-X.Y.Z.tgz`. npm never takes the same version twice, so bump it before the first tag.
+- For both packages add a trusted publisher on npm: GitHub repository `moq-dev/robots`, workflow `release.yml`, environment `npm`, allowed to publish.
+- Restrict the `npm` environment in the repository settings to `v*` tags, and who may create those tags with a ruleset.
+- After the first tag, make the `ghcr.io/moq-dev/robots` package public.
+
 ## Commits and PRs
 
 PRs target `main` and land as squash commits, so the PR title becomes the commit subject.

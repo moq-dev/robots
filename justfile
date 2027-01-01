@@ -104,6 +104,20 @@ test-js-ros:
         ROS_CDR_PARITY="$out/parity.tsv" \
         bun test js/ros
 
+# Build, pack, and run everything that `.github/workflows/release.yml` publishes, and publish none of it. Takes Podman on
+# Linux, and leaves the files in .tmp/release.
+release-dry-run:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -rf .tmp/release
+    trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+    release/binary.sh .tmp/release &
+    binary=$!
+    release/npm.sh .tmp/release
+    wait "$binary"
+    if [ "$(uname -s)" = Linux ]; then release/bridge.sh .tmp/release; fi
+    ls -l .tmp/release
+
 [positional-arguments]
 ci *args:
     quest check

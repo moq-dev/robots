@@ -1,0 +1,190 @@
+name: Release
+
+# A `vX.Y.Z` tag releases everything at that version: binaries, the OCI image, and the npm packages. Any other run builds
+# and checks the same files, and publishes nothing. The weekly one finds what no gate does, as they never build with Nix.
+on:
+  push:
+    tags: ["v*"]
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+# A release that started has to finish.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Version
+    if: github.repository == 'moq-dev/robots'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag is the version of every package
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          release/version.sh "$TAG"
+          # `latest` of the image, npm, and GitHub would move back.
+          newest=$(git ls-remote --tags --refs origin | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+          if [[ -n "$TAG" && "$TAG" != "$newest" ]]; then
+            echo "$newest is newer than $TAG" >&2
+            exit 1
+          fi
+
+  binary:
+    name: Binary (${{ matrix.platform }})
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - platform: darwin-aarch64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The flake's own config names the cache that has `snek`.
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: accept-flake-config = true
+      - name: Build and run the release files
+        run: release/binary.sh dist
+      - name: Bridge a ROS graph with the image
+        if: runner.os == 'Linux'
+        run: nix develop --command release/bridge.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.platform }}
+          path: dist/moq-ros-*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: image-${{ matrix.platform }}
+          path: dist/image-*
+          if-no-files-found: error
+
+  packages:
+    name: npm packages
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: accept-flake-config = true
+      - name: Pack both packages and use the tarballs
+        run: nix develop --command release/npm.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/*.tgz
+          if-no-files-found: error
+
+  # Each job below holds one credential and runs no code of this repository or its dependencies.
+
+  publish-image:
+    name: Publish the image
+    needs: [binary, packages]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Push both architectures under one tag
+        env:
+          IMAGE: ghcr.io/moq-dev/robots
+          TAG: ${{ github.ref_name }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          podman manifest create release
+          podman manifest add release docker-archive:image-linux-x86_64.tar.gz
+          podman manifest add release docker-archive:image-linux-aarch64.tar.gz
+          podman login ghcr.io --username "$GH_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          podman manifest push --all release "docker://$IMAGE:$TAG"
+          podman manifest push --all release "docker://$IMAGE:latest"
+
+  publish-npm:
+    name: Publish to npm
+    needs: [binary, packages]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # npm trusts this workflow file in this environment, and no stored token.
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+      # Trusted publishing needs npm 11.5.1, which Node 24 brings.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Publish with provenance
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          for name in ros ros-cockpit; do
+            tarball=./moq-$name-${VERSION#v}.tgz
+            # A rerun skips what an earlier attempt published, if it is this very file.
+            published=$(npm view "@moq/$name@${VERSION#v}" dist.integrity 2>/dev/null || true)
+            if [[ "$published" == "sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w 0)" ]]; then
+              echo "@moq/$name@${VERSION#v} is published already"
+              continue
+            fi
+            npm publish "$tarball" --provenance --access public
+          done
+
+  # Last, as `releases/latest` is what `install.sh` follows.
+  publish-release:
+    name: Publish the GitHub release
+    needs: [publish-image, publish-npm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --verify-tag --generate-notes dist/* release/install.sh

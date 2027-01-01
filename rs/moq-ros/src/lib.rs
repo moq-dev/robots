@@ -3133,6 +3133,11 @@ async fn run_up(
     ring: Option<bag::Ring>,
 ) -> Result<(), CliError> {
     let (dds, schemas, config_file) = load_runtime(config, &msg_paths)?;
+    if schemas.is_empty() {
+        eprintln!(
+            "moq-ros: no message definitions found, so no ROS topic is bridged: source ROS for AMENT_PREFIX_PATH or pass --msg-path"
+        );
+    }
     let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
     let mut discovery_monitor = DiscoveryMonitor::default();
     let (origin, mut budget) = bag::Budget::origin(ring);
@@ -4000,7 +4005,12 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             config,
             msg_paths,
             cameras,
-        } => run_up(url, token, config, msg_paths, cameras, ring).await,
+        } => tokio::select! {
+            // Listen before anything else starts. As a container's first process, a signal without a handler is ignored.
+            biased;
+            _ = cli::shutdown_signal() => Ok(()),
+            result = run_up(url, token, config, msg_paths, cameras, ring) => result,
+        },
         Command::Join {
             url,
             prefix,

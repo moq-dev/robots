@@ -149,6 +149,14 @@ done
 exit "$fail"
 '''
 
+[tests.installer]
+dev_shell = "check"
+tier = "gate"
+phase = "fast"
+tags = ["check"]
+paths = ["release/install*.sh"]
+run = "release/install.test.sh"
+
 # The measurements run on demand. Only their arithmetic is checked here.
 [tests.bench]
 dev_shell = "check"
