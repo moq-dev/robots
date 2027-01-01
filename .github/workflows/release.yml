@@ -1,7 +1,8 @@
 name: Release
 
 # A `vX.Y.Z` tag releases everything at that version: binaries, the OCI image, and the npm packages. Any other run builds
-# and checks the same files, and publishes nothing. The weekly one finds what no gate does, as they never build with Nix.
+# and checks the same files, and publishes nothing. The weekly one finds what the gates miss, as they build with Nix only
+# on the queue's platform, and only when dependencies or packaging change.
 on:
   push:
     tags: ["v*"]

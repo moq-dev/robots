@@ -251,6 +251,27 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 '''
 
+# Builds what a release ships when its dependencies or packaging change. Rust sources are left out to keep their PRs fast,
+# so a cached pass could hide a break that they caused.
+[tests.nix_package]
+dev_shell = "check"
+tier = "gate"
+cache = false
+paths = [
+  "Cargo.lock",
+  "nix/**",
+  "flake.nix",
+  "flake.lock",
+  "rust-toolchain.toml",
+  "snek.toml",
+  "rattle/*/mir/**",
+]
+run = '''
+linux=
+if [ "$(uname -s)" = Linux ]; then linux=1; fi
+nix build --no-link .#moq-ros .#tarball ${linux:+.#image}
+'''
+
 [tests.ros_schema]
 dev_shell = "default"
 tier = "gate"
