@@ -16,7 +16,6 @@ paths = [
   "**/*.nix",
   "**/*.toml",
   "**/*.sh",
-  ".githooks/**",
   ".editorconfig",
   "js/**",
   "schemas/**",
@@ -34,7 +33,7 @@ format_files() {
 format_files '*.rs' | xargs -0 -r rustfmt --edition 2024 --check
 format_files '*.nix' | xargs -0 -r nixfmt --check
 format_files '*.toml' | xargs -0 -r taplo fmt --check
-format_files '*.sh' '.githooks/*' | xargs -0 -r shfmt -d
+format_files '*.sh' | xargs -0 -r shfmt -d
 biome check js schemas tests package.json tsconfig.json biome.jsonc
 '''
 
