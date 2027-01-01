@@ -29,7 +29,3 @@ Implementation guidance:
      3. `join`, `foxglove`, and `mcp` survive a relay restart without exiting or leaking stale tasks/fences.
      4. `record` never silently drops post-outage samples into a sealed or restarted-clock prefix.
    - Run `nix develop --command just ci`.
-
-## Related
-
-- [Make moq-ros up event-driven for commands, announcements, and local graph samples](/quest/m1/event-driven-up-loop.md) - drives `run_up`'s `tokio::select!` where `connection.monitor()` plugs in

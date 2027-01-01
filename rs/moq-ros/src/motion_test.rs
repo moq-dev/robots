@@ -57,7 +57,25 @@ async fn reader(domain_id: u32, motion: &Motion) -> (Reader, rustdds::DomainPart
     let reader = subscriber
         .create_datareader_no_key(&topic, Some(qos))
         .unwrap();
-    motion.writer.as_ref().unwrap().matched().await;
+    let publisher = motion.writer.as_ref().unwrap();
+    publisher.matched().await;
+    // DDS discovery is bidirectional. The publisher can see this reader
+    // before the reader recognizes the writer's first volatile sample.
+    {
+        use futures_util::StreamExt;
+        use rustdds::dds::statusevents::DataReaderStatus;
+        let mut subscriptions = reader.as_async_status_stream();
+        loop {
+            if let DataReaderStatus::SubscriptionMatched {
+                current, writer, ..
+            } = subscriptions.next().await.unwrap()
+                && current.count() > 0
+                && Some(writer) == publisher.guid()
+            {
+                break;
+            }
+        }
+    }
     (reader, node)
 }
 
@@ -144,4 +162,283 @@ fn claim_again(motion: &mut Motion) {
             .unwrap();
     assert!(motion.apply(&clear).unwrap().accepted);
     claim(motion);
+}
+
+#[tokio::test]
+async fn late_datagrams_and_estop_write_without_a_timer_tick() {
+    use futures_util::FutureExt;
+    let (mut motion, _graph, _route) = motion(113).await;
+    let (mut reader, _node) = reader(113, &motion).await;
+    claim(&mut motion);
+    let path = ".ros/cmd/rank-3/driver";
+    let broadcast = moq_net::broadcast::Info::new().produce();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let consumer = moq_tokio::origin::spawn().consume();
+    let robot = motion.robot.clone();
+    let lease = async {
+        let ordered = subscribe_commands(&broadcast.consume()).await.unwrap();
+        consume_command_track(ordered, &tx, path, &robot).await;
+    };
+    tokio::pin!(lease);
+    assert!(lease.as_mut().now_or_never().is_none());
+    let consume = consume_cmd_vel_track(&consumer, broadcast.consume(), &tx, path);
+    tokio::pin!(consume);
+
+    let zero = moq_ros_dds::zero_twist_payload();
+    let mut moving = zero.clone();
+    moving[4..12].copy_from_slice(&1.0f64.to_le_bytes());
+    let frame = CmdVelFrame::new(motion.bridge.lease().lease_epoch, moving.clone())
+        .unwrap()
+        .encode()
+        .unwrap();
+    tokio::time::pause();
+    let now = tokio::time::Instant::now();
+    // First poll finds no track. A late track and its replacement both wake the
+    // subscription, and a stale packet on the replacement must not move the robot.
+    assert!(consume.as_mut().now_or_never().is_none());
+    for timestamp in [2, 1] {
+        let mut velocity = broadcast
+            .create_datagrams(
+                "cmd_vel",
+                moq_net::datagram::Info::default().with_timescale(moq_net::Timescale::MICRO),
+            )
+            .unwrap();
+        assert!(consume.as_mut().now_or_never().is_none());
+        assert!(velocity.priority().is_some());
+        velocity
+            .write(moq_net::datagram::Datagram::new(
+                moq_net::Timestamp::from_micros(timestamp).unwrap(),
+                frame.clone(),
+            ))
+            .unwrap();
+        assert!(consume.as_mut().now_or_never().is_none());
+        if timestamp == 2 {
+            motion.command(rx.try_recv().unwrap()).unwrap();
+        } else {
+            assert!(rx.is_empty());
+        }
+        velocity.finish();
+        assert!(consume.as_mut().now_or_never().is_none());
+    }
+    let mut commands = broadcast
+        .create_track(
+            "lease",
+            moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO),
+        )
+        .unwrap();
+    assert!(lease.as_mut().now_or_never().is_none());
+    assert!(commands.demand().wanted());
+    commands
+        .write_frame(moq_net::frame::Frame::new(
+            moq_net::Timestamp::from_micros(3).unwrap(),
+            Bytes::from_static(br#"{"kind":"estop"}"#),
+        ))
+        .unwrap();
+    assert!(lease.as_mut().now_or_never().is_none());
+    motion.command(rx.try_recv().unwrap()).unwrap();
+    assert!(motion.bridge.lease().estop);
+    assert_eq!(tokio::time::Instant::now(), now);
+    tokio::time::resume();
+    assert!(
+        motion
+            .writer
+            .as_ref()
+            .unwrap()
+            .wait_for_ack(ACK_TIMEOUT)
+            .await
+    );
+    assert_eq!(received(&mut reader), [moving, zero]);
+}
+
+#[tokio::test]
+async fn heartbeat_moves_the_exact_stop_deadline() {
+    use futures_util::FutureExt;
+    use kio::clock::sim;
+    let (mut motion, _graph, _route) = motion(114).await;
+    let (mut reader, _node) = reader(114, &motion).await;
+    sim::run(async {
+        motion.clock = moq_mux::Clock::new();
+        assert_eq!(motion.bridge.expires_at_ms(), None);
+        assert!(motion.expired().now_or_never().is_none());
+        claim(&mut motion);
+        let ttl = motion.bridge.lease().ttl_ms;
+        sim::advance(Duration::from_millis(ttl)).await;
+        assert!(motion.expired().now_or_never().is_none());
+        let beat =
+            CommandMessage::from_relay_path(".ros/cmd/rank-3/driver", CommandKind::Heartbeat, [])
+                .unwrap();
+        assert!(motion.apply(&beat).unwrap().accepted);
+        let renewed = kio::clock::now();
+        motion.expired().await;
+        assert_eq!(renewed.elapsed(), Duration::from_millis(ttl + 1));
+        motion.expire().unwrap();
+        assert!(motion.bridge.lease().estop);
+        assert_eq!(motion.bridge.expires_at_ms(), None);
+        assert!(motion.expired().now_or_never().is_none());
+    });
+    assert!(
+        motion
+            .writer
+            .as_ref()
+            .unwrap()
+            .wait_for_ack(ACK_TIMEOUT)
+            .await
+    );
+    assert_eq!(received(&mut reader), [moq_ros_dds::zero_twist_payload()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn velocity_rejoins_unchanged_listings_across_source_handovers() {
+    let origin = moq_tokio::origin::spawn();
+    let path = ".ros/cmd/rank-3/driver";
+    let identity = moq_net::Identity::random();
+    let source = |epoch| {
+        let route = origin
+            .route(
+                path,
+                moq_net::origin::RouteOptions::hidden().with_identity(identity.clone(), epoch),
+            )
+            .unwrap();
+        let velocity = route
+            .broadcast()
+            .create_datagrams(
+                "cmd_vel",
+                moq_net::datagram::Info::default().with_timescale(moq_net::Timescale::MICRO),
+            )
+            .unwrap();
+        route.announce().unwrap();
+        (route, velocity)
+    };
+    let (mut route, mut velocity) = source(0);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (_hold, withdrawn) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(consume_command_path(
+        origin.consume(),
+        path.into(),
+        tx,
+        moq_net::Identity::random(),
+        withdrawn,
+    ));
+    for epoch in 0..3 {
+        if epoch > 0 {
+            let next = source(epoch);
+            route.withdraw();
+            velocity.finish();
+            (route, velocity) = next;
+        }
+        while velocity.priority().is_none() {
+            velocity.priority_changed().await;
+        }
+        let payload = CmdVelFrame::new(1, moq_ros_dds::zero_twist_payload())
+            .unwrap()
+            .encode()
+            .unwrap();
+        velocity
+            .write(moq_net::datagram::Datagram::new(
+                moq_net::Timestamp::from_micros(epoch + 1).unwrap(),
+                payload,
+            ))
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().kind, CommandKind::Twist);
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_estop_drains_after_withdrawal() {
+    let origin = moq_tokio::origin::spawn();
+    let path = ".ros/cmd/rank-3/driver";
+    let route = origin.route(path, Default::default()).unwrap();
+    let mut lease = route
+        .broadcast()
+        .create_track(
+            "lease",
+            moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO),
+        )
+        .unwrap();
+    let mut velocity = route
+        .broadcast()
+        .create_datagrams(
+            "cmd_vel",
+            moq_net::datagram::Info::default().with_timescale(moq_net::Timescale::MICRO),
+        )
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (hold, withdrawn) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(consume_command_path(
+        origin.consume(),
+        path.into(),
+        tx,
+        moq_net::Identity::random(),
+        withdrawn,
+    ));
+    let mut demand = lease.demand();
+    while !demand.wanted_changed().await.unwrap() {}
+    lease
+        .write_frame(moq_net::frame::Frame::new(
+            moq_net::Timestamp::from_micros(0).unwrap(),
+            Bytes::from_static(br#"{"kind":"claim","grant_id":1}"#),
+        ))
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap().unwrap().kind, CommandKind::Claim);
+    while velocity.priority_changed().await.is_none() {}
+    route.withdraw();
+    drop(hold);
+    // The route task has handled withdrawal once it drops velocity.
+    assert_eq!(velocity.priority_changed().await, None);
+    lease
+        .write_frame(moq_net::frame::Frame::new(
+            moq_net::Timestamp::from_micros(1).unwrap(),
+            Bytes::from_static(br#"{"kind":"estop"}"#),
+        ))
+        .unwrap();
+    let _finished = lease.finish().unwrap();
+    assert_eq!(rx.recv().await.unwrap().unwrap().kind, CommandKind::Estop);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_route_update_wakes_unlisted_velocity_after_unroutable() {
+    use futures_util::FutureExt;
+    let origin = moq_tokio::origin::spawn();
+    let path = ".ros/cmd/rank-3/driver";
+    let route = origin
+        .route(path, moq_net::origin::RouteOptions::default().with_cost(1))
+        .unwrap();
+    let mut requests = route.broadcast().requests().datagrams();
+    let consumer = origin.consume();
+    let broadcast = consumer.request(path, None).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let read = consume_cmd_vel_track(&consumer, broadcast, &tx, path);
+    tokio::pin!(read);
+    // Reject both the original request and the current route's answer.
+    // No listing change follows. The next lookup needs a new route event.
+    for _ in 0..2 {
+        let request = tokio::select! {
+            _ = &mut read => panic!("velocity reader ended"),
+            request = requests.requested() => request.unwrap(),
+        };
+        request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+    }
+    assert!(read.as_mut().now_or_never().is_none());
+    assert!(requests.requested().now_or_never().is_none());
+    route.set_cost(2).unwrap();
+    let request = tokio::select! {
+        _ = &mut read => panic!("velocity reader ended"),
+        request = requests.requested() => request.unwrap(),
+    };
+    let mut velocity = request
+        .accept(moq_net::datagram::Info::default().with_timescale(moq_net::Timescale::MICRO));
+    let frame = CmdVelFrame::new(1, moq_ros_dds::zero_twist_payload())
+        .unwrap()
+        .encode()
+        .unwrap();
+    velocity
+        .write(moq_net::datagram::Datagram::new(
+            moq_net::Timestamp::from_micros(1).unwrap(),
+            frame,
+        ))
+        .unwrap();
+    assert!(read.as_mut().now_or_never().is_none());
+    assert_eq!(rx.try_recv().unwrap().unwrap().kind, CommandKind::Twist);
 }

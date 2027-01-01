@@ -23,9 +23,75 @@ impl Motion {
         self.transition(|bridge, now| bridge.apply(command, now))
     }
 
-    /// Revoke a lease whose operator went silent.
-    pub fn tick(&mut self) -> CommandResult {
-        self.transition(LiveCommandBridge::tick)
+    /// The kernel uses whole milliseconds and admits the last millisecond of the TTL.
+    /// Recheck on the broadcast clock after waking: it can slew relative to monotonic time.
+    pub async fn expired(&self) {
+        let Some(at) = self.bridge.expires_at_ms() else {
+            return std::future::pending().await;
+        };
+        loop {
+            let now = kio::clock::now();
+            let remaining = at
+                .saturating_mul(1000)
+                .saturating_sub(self.clock.now().value());
+            if remaining == 0 {
+                return;
+            }
+            kio::clock::sleep_until(
+                now.saturating_add(std::time::Duration::from_micros(remaining)),
+            )
+            .await;
+        }
+    }
+
+    pub fn expire(&mut self) -> Result<(), CliError> {
+        let result = self.transition(LiveCommandBridge::tick);
+        if result.accepted {
+            if result.emitted_zero_twist {
+                self.stop()?;
+            }
+            self.publish()?;
+        }
+        Ok(())
+    }
+
+    /// Apply motion immediately. Only the legacy generic publish needs a writer match.
+    pub fn command(
+        &mut self,
+        command: Result<CommandMessage, CliError>,
+    ) -> Result<Option<CommandMessage>, CliError> {
+        let command = match command {
+            Ok(command) => command,
+            Err(error) => {
+                eprintln!("moq-ros: dropping malformed command: {error}");
+                return Ok(None);
+            }
+        };
+        let result = match self.apply(&command) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("moq-ros: dropping unauthorized command: {error}");
+                return Ok(None);
+            }
+        };
+        if result.emitted_zero_twist {
+            self.stop()?;
+        }
+        if result.accepted && command.kind == CommandKind::Publish {
+            self.publish()?;
+            return Ok(Some(command));
+        }
+        if result.accepted
+            && command.kind == CommandKind::Twist
+            && let Some(writer) = self.writer.as_ref()
+        {
+            // An operator picks the encoding, so a bad one must not end the bridge.
+            if let Err(error) = writer.write(command.payload) {
+                eprintln!("moq-ros: dropping cmd_vel: {error}");
+            }
+        }
+        self.publish()?;
+        Ok(None)
     }
 
     fn transition<T>(&mut self, apply: impl FnOnce(&mut LiveCommandBridge, u64) -> T) -> T {

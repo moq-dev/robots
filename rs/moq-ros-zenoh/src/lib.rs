@@ -602,6 +602,15 @@ pub struct Publisher {
     publisher: zenoh_ext::AdvancedPublisher<'static>,
 }
 impl Publisher {
+    /// Wait for a subscriber without missing a match during registration.
+    pub async fn wait_matched(&self) -> Result<()> {
+        let listener = self.publisher.matching_listener().await?;
+        while !self.matched()? {
+            listener.recv_async().await?;
+        }
+        Ok(())
+    }
+
     pub fn matched(&self) -> Result<bool> {
         Ok(self.publisher.matching_status().wait()?.matching())
     }

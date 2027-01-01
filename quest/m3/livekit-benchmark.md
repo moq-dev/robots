@@ -28,7 +28,6 @@ Implementation guidance:
 ## Related
 
 - [Jetson Orin NX hardware-encode numbers for the transport benchmark](/quest/m3/jetson-hardware-benchmark.md) - runs the `aarch64` Jetson Orin NX hardware measurements into the same `bench/RESULTS.md`
-- [Make moq-ros up event-driven for commands, announcements, and local graph samples](/quest/m1/event-driven-up-loop.md) - removes the 20 ms poll sleep behind the +10 ms `/cmd_vel` latency and 1.2% idle CPU overhead
 - [Bridge local-to-remote topic publications and leased /cmd_vel in moq-ros join](/quest/m3/join-bidirectional-publish.md) - lets `moq-ros` cross the same local DDS hop as LiveKit and Zenoh instead of `examples/bench_operator.rs`
 - [RFC 10069 multipath bonding across Wi-Fi, 5G, and Starlink](/quest/m3/multipath-bonding.md) - adds a link-cutover scenario to the same harness
 

@@ -126,6 +126,18 @@ impl LiveCommandBridge {
         self.lease.into()
     }
 
+    /// First bridge millisecond at which the lease kernel accepts a timeout.
+    /// Heartbeats renew the lease without changing the published changed_at.
+    pub fn expires_at_ms(&self) -> Option<u64> {
+        if self.lease.owner == 0 {
+            return None;
+        }
+        self.lease
+            .last_heartbeat
+            .checked_add(self.lease.ttl_ms)?
+            .checked_add(1)
+    }
+
     pub fn apply(
         &mut self,
         command: &CommandMessage,

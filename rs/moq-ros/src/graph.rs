@@ -49,6 +49,21 @@ pub(super) struct Discovery {
     actions: Vec<CatalogAction>,
 }
 
+impl Discovery {
+    // A joined writer waits for its marker to be acknowledged before writing.
+    // Drain these before filtering samples, independently of graph discovery.
+    fn observe_markers(&mut self) -> Result<(), CliError> {
+        if let Some(reader) = &mut self.marker {
+            while let Some(s) = reader.take_next_sample().map_err(session_error)? {
+                if let Some(gid) = is_bridge_marker(&s.into_value()) {
+                    self.ignored.insert(gid);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Topic {
     pub name: String,
     pub ty: String,
@@ -173,14 +188,7 @@ impl LocalGraph for Dds {
     }
     fn observe(&self, d: &mut Discovery) -> Result<(), CliError> {
         observe_fastdds_transport(&self.participant, &mut d.monitor);
-        if let Some(reader) = &mut d.marker {
-            while let Some(s) = reader.take_next_sample().map_err(session_error)? {
-                if let Some(gid) = is_bridge_marker(&s.into_value()) {
-                    d.ignored.insert(gid);
-                }
-            }
-        }
-        Ok(())
+        d.observe_markers()
     }
     fn discover(
         &self,
@@ -222,7 +230,8 @@ impl LocalGraph for Dds {
             Box::new(
                 self.subscriber
                     .create_datareader_no_key(&topic, Some(t.qos.clone()))
-                    .map_err(session_error)?,
+                    .map_err(session_error)?
+                    .async_sample_stream(),
             ),
             self.participant.guid(),
         ))
@@ -386,10 +395,21 @@ impl LocalGraph for z::Graph {
 }
 
 pub(super) enum Reader {
-    Dds(Box<RawCdrReader>, rustdds::GUID),
+    Dds(
+        Box<rustdds::no_key::DataReaderStream<Vec<u8>, RawCdrAdapter>>,
+        rustdds::GUID,
+    ),
     Zenoh(Box<z::Reader>),
 }
-type Sample = ([u8; 16], i64, Vec<u8>);
+pub(super) type Sample = ([u8; 16], i64, Vec<u8>);
+
+impl Discovery {
+    pub fn ignored(&mut self, id: [u8; 16]) -> Result<bool, CliError> {
+        self.observe_markers()?;
+        Ok(self.ignored.contains(&rustdds::GUID::from_bytes(id)))
+    }
+}
+
 impl Reader {
     pub fn history(&mut self, writers: &BTreeSet<[u8; 16]>) -> Result<(), CliError> {
         if let Self::Zenoh(reader) = self {
@@ -398,17 +418,28 @@ impl Reader {
         Ok(())
     }
 
-    pub fn take(&mut self, d: &Discovery) -> Result<Option<Sample>, CliError> {
+    pub async fn next_sample(&mut self) -> Result<Sample, CliError> {
+        use futures_util::StreamExt;
         match self {
-            Self::Zenoh(r) => Ok(r.take()),
-            Self::Dds(r, local) => {
-                while let Some((id, seq, payload)) = next_topic_sample(r)? {
-                    if id.prefix != local.prefix && !d.ignored.contains(&id) {
-                        return Ok(Some((id.to_bytes(), seq, payload)));
-                    }
+            Self::Zenoh(r) => std::future::poll_fn(|cx| r.poll_take(cx))
+                .await
+                .ok_or_else(|| session_error("Zenoh topic reader closed")),
+            Self::Dds(r, local) => loop {
+                let sample = r
+                    .next()
+                    .await
+                    .ok_or_else(|| session_error("DDS topic reader closed"))?
+                    .map_err(session_error)?;
+                let info = sample.sample_info();
+                let id = info.writer_guid();
+                if id.prefix != local.prefix {
+                    return Ok((
+                        id.to_bytes(),
+                        info.sample_identity().sequence_number.into(),
+                        sample.into_value(),
+                    ));
                 }
-                Ok(None)
-            }
+            },
         }
     }
 }

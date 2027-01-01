@@ -923,13 +923,6 @@ fn create_topic_track(
         .ok_or_else(|| CliError::Session("DDS topic track already exists".into()))
 }
 
-fn command_route(prefix: &str) -> bool {
-    prefix == ".ros/cmd"
-        || prefix.starts_with(".ros/cmd/")
-        || prefix.contains("/.ros/cmd/")
-        || prefix.ends_with("/.ros/cmd")
-}
-
 fn topic_qos() -> rustdds::QosPolicies {
     rustdds::QosPolicyBuilder::new()
         .history(rustdds::dds::qos::policy::History::KeepLast { depth: 64 })
@@ -1344,19 +1337,13 @@ fn command_subscription() -> moq_net::track::Subscription {
 type RawCdrReader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
 type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
-fn next_topic_sample(
-    reader: &mut RawCdrReader,
-) -> Result<Option<(rustdds::GUID, i64, Vec<u8>)>, CliError> {
-    let Some(sample) = reader.take_next_sample().map_err(session_error)? else {
-        return Ok(None);
-    };
-    let info = sample.sample_info();
-    let writer_guid = info.writer_guid();
-    let sequence: i64 = info.sample_identity().sequence_number.into();
-    Ok(Some((writer_guid, sequence, sample.into_value())))
-}
-
 struct LiveTopic {
+    demand: moq_net::track::Demand,
+    // Lifecycle follows the last delivered edges. A fresh snapshot can disagree
+    // with a watch that coalesced a departure and return between polls.
+    raw_wanted: bool,
+    media_wanted: bool,
+    refresh: Arc<tokio::sync::Notify>,
     ringed: bool,
     topic: graph::Topic,
     track: moq_net::track::Producer,
@@ -1367,8 +1354,264 @@ struct LiveTopic {
     last_emit_micros: Option<u64>,
     max_rate_hz: u64,
     media: Option<MediaIngress>,
-    /// Whether media was wanted on the previous tick.
+    /// Whether media was wanted on the previous event.
     media_active: bool,
+}
+
+impl LiveTopic {
+    // One outstanding future per discovered topic. FuturesUnordered only polls
+    // the readers and demand watches that woke, including the initial demand.
+    async fn ready(mut self) -> Result<(Self, Option<graph::Sample>), CliError> {
+        let sample = tokio::select! {
+            biased;
+            change = self.demand.wanted_changed() => {
+                self.raw_wanted = change.map_err(session_error)?;
+                None
+            }
+            _ = self.refresh.notified() => None,
+            change = async {
+                let Some(media) = &mut self.media else { return std::future::pending().await };
+                media.demand.wanted_changed().await
+            } => {
+                self.media_wanted = change.unwrap_or_else(|_| {
+                    if let Some(media) = &self.media {
+                        media.unsupported.store(true, Ordering::Release);
+                    }
+                    false
+                });
+                None
+            }
+            sample = async {
+                let Some(reader) = &mut self.reader else { return std::future::pending().await };
+                reader.next_sample().await
+            } => Some(sample?),
+        };
+        Ok((self, sample))
+    }
+
+    fn forward(
+        &mut self,
+        graph: &graph::Graph,
+        discovery: &mut graph::Discovery,
+        mut sample: Option<graph::Sample>,
+        budget: Option<&bag::Budget>,
+        retained_bytes: &mut usize,
+        catalog_topics: &mut [CatalogTopic],
+    ) -> Result<bool, CliError> {
+        use futures_util::FutureExt;
+        let mut catalog_dirty = false;
+        let transient_local = self.topic.qos.durability()
+            == Some(rustdds::dds::qos::policy::Durability::TransientLocal);
+        let raw_wanted = (self.ringed && budget.is_some()) || self.raw_wanted;
+        let media_wanted = self.media_wanted;
+        let media_started = self
+            .media
+            .as_ref()
+            .is_some_and(|media| media_wanted && media.started(self.media_active));
+        self.media_active = media_wanted;
+        if media_started && let Some(media) = self.media.as_ref() {
+            media.mark_discontinuity();
+            // A latched sample is already consumed from DDS, so replay it
+            // for a viewer that arrived after it was published.
+            for payload in self.retained.values().flatten().map(|(_, payload)| payload) {
+                media.send(payload);
+            }
+        }
+        if !raw_wanted && !media_wanted && !transient_local {
+            self.reader = None;
+            return Ok(false);
+        }
+        if self.reader.is_none() {
+            self.reader = Some(graph.subscribe(&self.topic)?);
+        }
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| session_error("missing local reader"))?;
+        if transient_local {
+            let writers = graph.writers(&self.topic);
+            if sample.is_none() {
+                reader.history(&writers)?;
+            }
+            self.retained.retain(|id, samples| {
+                let keep = writers.contains(id);
+                if !keep {
+                    *retained_bytes -= samples.iter().map(|(_, b)| b.len()).sum::<usize>();
+                }
+                keep
+            });
+        }
+        let mut changed = false;
+        // A transient-local publication includes every retained writer.
+        let mut pending_bytes = if budget.is_some() && transient_local {
+            self.retained
+                .values()
+                .flatten()
+                .map(|(_, payload)| payload.len() as u64)
+                .sum()
+        } else {
+            0u64
+        };
+        // Bound the drain even if a publisher continuously fills the queue.
+        for _ in 0..MAX_RETAINED_FRAMES {
+            let next = match sample.take() {
+                Some(first) => first,
+                None if transient_local => match reader.next_sample().now_or_never() {
+                    Some(sample) => sample?,
+                    None => break,
+                },
+                None => break,
+            };
+            let (writer_guid, sequence, sample_payload) = next;
+            if discovery.ignored(writer_guid)? {
+                continue;
+            }
+            if transient_local
+                && self
+                    .retained
+                    .get(&writer_guid)
+                    .is_some_and(|samples| samples.iter().any(|(sn, _)| *sn == sequence))
+            {
+                continue;
+            }
+            if media_wanted && let Some(media) = self.media.as_ref() {
+                media.send(&sample_payload);
+            }
+            if !raw_wanted && !transient_local {
+                continue;
+            }
+            if let Some(budget) = budget {
+                let size = sample_payload.len() as u64;
+                let needed = if transient_local {
+                    pending_bytes.saturating_add(size)
+                } else {
+                    size
+                };
+                if let Err(error) = budget.prepare(needed) {
+                    static WARN: std::sync::Once = std::sync::Once::new();
+                    WARN.call_once(|| {
+                        eprintln!(
+                            "moq-ros: dropping CDR sample on {}: {error}",
+                            self.topic.name
+                        )
+                    });
+                    continue;
+                }
+                pending_bytes = needed;
+            }
+            let payload = Bytes::from(sample_payload);
+            if transient_local {
+                // Account for an eviction before admitting a replacement.
+                // A full graph must not shut down command processing or
+                // erase the last good snapshot.
+                let previous = self.retained.get(&writer_guid);
+                let replaced = previous
+                    .filter(|q| q.len() == self.topic.retained_limit)
+                    .and_then(|q| q.front());
+                if replaced.is_some_and(|(sn, _)| sequence <= *sn) {
+                    continue;
+                }
+                let reclaimed = replaced.map_or(0, |(_, b)| b.len());
+                if *retained_bytes - reclaimed + payload.len() > moq_ros_dds::dds::MAX_RAW_CDR_BYTES
+                {
+                    static WARN: std::sync::Once = std::sync::Once::new();
+                    WARN.call_once(|| {
+                        eprintln!(
+                            "moq-ros: transient history full, dropping sample on {}",
+                            self.topic.name
+                        )
+                    });
+                    pending_bytes = pending_bytes.saturating_sub(payload.len() as u64);
+                    continue;
+                }
+                *retained_bytes += payload.len();
+                let writer_samples = self.retained.entry(writer_guid).or_default();
+                // A historical reply can race a newer live publication.
+                let pos = writer_samples.partition_point(|(sn, _)| *sn < sequence);
+                writer_samples.insert(pos, (sequence, payload));
+                while writer_samples.len() > self.topic.retained_limit {
+                    if let Some((_, removed)) = writer_samples.pop_front() {
+                        *retained_bytes -= removed.len();
+                        pending_bytes = pending_bytes.saturating_sub(removed.len() as u64);
+                    }
+                }
+                while self.retained.values().map(VecDeque::len).sum::<usize>() > MAX_RETAINED_FRAMES
+                {
+                    let Some((oldest_writer, _)) = self
+                        .retained
+                        .iter()
+                        .filter_map(|(guid, samples)| {
+                            samples.front().map(|(sequence, _)| (*guid, *sequence))
+                        })
+                        .min_by_key(|(_, sequence)| *sequence)
+                    else {
+                        break;
+                    };
+                    let remove_writer =
+                        self.retained
+                            .get_mut(&oldest_writer)
+                            .is_some_and(|samples| {
+                                if let Some((_, removed)) = samples.pop_front() {
+                                    *retained_bytes -= removed.len();
+                                    pending_bytes =
+                                        pending_bytes.saturating_sub(removed.len() as u64);
+                                }
+                                samples.is_empty()
+                            });
+                    if remove_writer {
+                        self.retained.remove(&oldest_writer);
+                    }
+                }
+                changed = true;
+            } else {
+                let allowed = self.max_rate_hz == 0
+                    || self.last_emit_micros.is_none_or(|last| {
+                        now_micros().ok().is_some_and(|now| {
+                            now.value() >= last.saturating_add(1_000_000 / self.max_rate_hz)
+                        })
+                    });
+                if allowed {
+                    self.track
+                        .write_frame(moq_net::frame::Frame::new(self.timestamp.next()?, payload))
+                        .map_err(session_error)?;
+                    self.last_emit_micros = Some(now_micros()?.value());
+                }
+            }
+        }
+        if transient_local && changed {
+            let retained = self
+                .retained
+                .values()
+                .flat_map(|samples| samples.iter().map(|(_, payload)| payload.clone()))
+                .collect::<Vec<_>>();
+            // join multiplexes every source writer onto one local writer.
+            // Its history must hold the whole group for a second reader.
+            let profile = qos_profile(&self.topic.qos, retained.len());
+            let entry = &mut catalog_topics[self.catalog_index];
+            if entry.qos_profile != profile {
+                entry.qos_profile = profile;
+                catalog_dirty = true;
+            }
+            let Some(first) = retained.first().cloned() else {
+                return Ok(catalog_dirty);
+            };
+            let mut group = self
+                .track
+                .append_group(moq_net::frame::Frame::new(self.timestamp.next()?, first))
+                .map_err(session_error)?;
+            for payload in retained.iter().skip(1) {
+                group
+                    .write_frame(moq_net::frame::Frame::new(
+                        self.timestamp.next()?,
+                        payload.clone(),
+                    ))
+                    .map_err(session_error)?;
+            }
+            group.finish().map_err(session_error)?;
+        }
+
+        Ok(catalog_dirty)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1450,6 +1693,8 @@ impl LiveMedia {
         let worker_unsupported = unsupported.clone();
         let released = Arc::new(AtomicBool::new(false));
         let worker_released = released.clone();
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let worker_refresh = refresh.clone();
         tokio::spawn(async move {
             let mut media = self;
             let mut viewers = media.broadcast.demand();
@@ -1472,6 +1717,7 @@ impl LiveMedia {
                     changed = viewers.wanted_changed() => match changed {
                         Ok(true) => {
                             wanted = true;
+                            worker_refresh.notify_one();
                             continue;
                         }
                         Ok(false) => {
@@ -1481,6 +1727,7 @@ impl LiveMedia {
                                 eprintln!("moq-ros: releasing idle media failed: {error}");
                             }
                             worker_released.store(true, Ordering::Release);
+                            worker_refresh.notify_one();
                             continue;
                         }
                         Err(_) => return,
@@ -1525,6 +1772,7 @@ impl LiveMedia {
                             eprintln!("moq-ros: disabling unsupported media: {message}");
                             let _ = media.catalog.finish();
                             worker_unsupported.store(true, Ordering::Release);
+                            worker_refresh.notify_one();
                             return;
                         }
                         // A source that cannot be bridged fails on every sample.
@@ -1538,6 +1786,7 @@ impl LiveMedia {
             }
         });
         MediaIngress {
+            refresh,
             demand,
             queue,
             clock,
@@ -1813,6 +2062,7 @@ impl LiveMedia {
 }
 
 struct MediaIngress {
+    refresh: Arc<tokio::sync::Notify>,
     demand: moq_net::broadcast::Demand,
     queue: Arc<MediaFifo>,
     clock: moq_mux::Clock,
@@ -1946,12 +2196,13 @@ impl MediaIngress {
         self.queue.clear();
     }
 
-    /// Whether viewers arrived since the last tick, when media was `active` or
-    /// not. They may have left and returned between two ticks, which only the
-    /// worker saw.
+    /// The worker can observe a viewer leave and return between ingress events.
     fn started(&self, active: bool) -> bool {
-        let released = self.released.swap(false, Ordering::AcqRel);
-        self.wanted() && (!active || released)
+        // Preserve the replay request until a returning viewer can receive it.
+        if !self.wanted() {
+            return false;
+        }
+        self.released.swap(false, Ordering::AcqRel) || !active
     }
 }
 
@@ -1980,23 +2231,135 @@ struct PublishWriter {
     type_hash: String,
     writer: graph::Writer,
     matched_readers: i32,
+    pending: VecDeque<(tokio::time::Instant, Vec<u8>)>,
 }
 
 const MAX_DDS_RPC_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_DDS_ACTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 impl PublishWriter {
-    fn poll_status(&mut self) {
-        let graph::Writer::Dds(writer) = &self.writer else {
-            if let graph::Writer::Zenoh(w) = &self.writer {
-                self.matched_readers = i32::from(w.matched().unwrap_or(false));
+    async fn enqueue(
+        publish_writers: &mut BTreeMap<String, Self>,
+        command: CommandMessage,
+        graph: &graph::Graph,
+        config_file: Option<&BridgeConfigFile>,
+        schemas: &SchemaCatalog,
+    ) -> Result<(), CliError> {
+        let target = command
+            .publish
+            .as_ref()
+            .ok_or_else(|| CliError::Session("publish command has no target metadata".into()))?;
+        if config_file.is_some_and(|file| !file.allows_topic(&target.topic)) {
+            return Err(CliError::Session("topic is excluded by policy".into()));
+        }
+        let Some(schema) = schemas.get(&target.type_name) else {
+            return Err(CliError::Session(format!(
+                "unknown ROS type {}",
+                target.type_name
+            )));
+        };
+        if schema.type_hash != target.type_hash {
+            return Err(CliError::Session("RIHS01 hash mismatch".into()));
+        }
+        let writer = if let Some(existing) = publish_writers.get_mut(&target.topic) {
+            if existing.type_name != target.type_name || existing.type_hash != target.type_hash {
+                return Err(CliError::Session(
+                    "publish target type changed for an existing topic".into(),
+                ));
             }
+            existing
+        } else {
+            let qos = qos_with_override(
+                &remote_topic_qos(Some("volatile"), Some("reliable"), Some(64)),
+                &target.topic,
+                config_file,
+            );
+            if publish_writers.len() >= MAX_LOCAL_TOPICS {
+                return Err(session_error("publish writer limit exceeded"));
+            }
+            let writer = graph.publisher(&target.topic, &target.type_name, &qos)?;
+            if let Some(id) = writer.guid()
+                && let graph::RpcGraph::Dds(_, Some(marker)) = graph.rpc()
+            {
+                marker
+                    .lock()
+                    .await
+                    .write(writer_guid_bytes(id), None)
+                    .map_err(session_error)?;
+            }
+            publish_writers.insert(
+                target.topic.clone(),
+                PublishWriter {
+                    type_name: target.type_name.clone(),
+                    type_hash: target.type_hash.clone(),
+                    writer,
+                    matched_readers: 0,
+                    pending: VecDeque::new(),
+                },
+            );
+            publish_writers
+                .get_mut(&target.topic)
+                .ok_or_else(|| CliError::Session("publish writer was not retained".into()))?
+        };
+        let pending = &mut writer.pending;
+        if pending.len() >= 64 {
+            return Err(CliError::Session("publish queue is full".into()));
+        }
+        pending.push_back((
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(MAX_PENDING_PUBLISH_AGE_MS + 1),
+            command.payload,
+        ));
+        Ok(())
+    }
+
+    async fn matched(&mut self) -> Result<(), CliError> {
+        use futures_util::StreamExt;
+        match &self.writer {
+            graph::Writer::Zenoh(w) => w.wait_matched().await.map_err(session_error),
+            graph::Writer::Dds(w) => {
+                let mut events = w.as_async_status_stream();
+                loop {
+                    let status = match w.try_recv_status() {
+                        Some(status) => status,
+                        None if self.matched_readers > 0 => return Ok(()),
+                        None => events
+                            .next()
+                            .await
+                            .ok_or_else(|| session_error("DDS writer closed"))?,
+                    };
+                    if let DataWriterStatus::PublicationMatched { current, .. } = status {
+                        self.matched_readers = current.count();
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush_one(writers: &mut BTreeMap<String, Self>) {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        let mut waits = FuturesUnordered::new();
+        for (name, writer) in writers {
+            if let Some(&(deadline, _)) = writer.pending.front() {
+                waits.push(async move {
+                    let result = tokio::time::timeout_at(deadline, writer.matched()).await;
+                    (name, writer, result)
+                });
+            }
+        }
+        let Some((name, writer, result)) = waits.next().await else {
+            return std::future::pending().await;
+        };
+        let Some((deadline, payload)) = writer.pending.pop_front() else {
             return;
         };
-        while let Some(status) = writer.try_recv_status() {
-            if let DataWriterStatus::PublicationMatched { current, .. } = status {
-                self.matched_readers = current.count();
-            }
+        if tokio::time::Instant::now() >= deadline || result.is_err() {
+            eprintln!("moq-ros: dropping expired queued publish for {name}");
+        } else if let Ok(matched) = result
+            && let Err(error) = matched.and_then(|()| writer.writer.write(payload))
+        {
+            eprintln!("moq-ros: dropping queued publish for {name}: {error}");
+            writer.pending.clear();
         }
     }
 }
@@ -3033,16 +3396,46 @@ async fn forward_remote_audio(
     Ok(())
 }
 
+// Command publishers can serve unlisted tracks, so always do the initial lookup.
+// Register the listing first to catch late tracks and replacements on handover.
+async fn track_added(
+    tracks: &mut moq_net::broadcast::Tracks,
+    wanted: &str,
+    kind: moq_net::broadcast::Kind,
+) -> bool {
+    while let Ok(Some(event)) = tracks.next().await {
+        if let moq_net::broadcast::TracksEvent::Added { name, info, .. } = event
+            && name.as_ref() == wanted
+            && info.kind() == kind
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn subscribe_commands(
+    broadcast: &moq_net::broadcast::Consumer,
+) -> Option<moq_net::track::Ordered> {
+    let mut tracks = broadcast.tracks().ok()?;
+    loop {
+        if let Ok(track) = broadcast.track("lease")
+            && let Ok(sub) = track.subscribe(command_subscription()).await
+        {
+            return Some(sub.ordered());
+        }
+        if !track_added(&mut tracks, "lease", moq_net::broadcast::Kind::Track).await {
+            return None;
+        }
+    }
+}
+
 async fn consume_command_track(
-    track: moq_net::track::Consumer,
-    sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
-    trusted_path: String,
-    robot: moq_net::Identity,
+    mut ordered: moq_net::track::Ordered,
+    sender: &tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+    trusted_path: &str,
+    robot: &moq_net::Identity,
 ) {
-    let Ok(subscription) = track.subscribe(command_subscription()).await else {
-        return;
-    };
-    let mut ordered = subscription.ordered();
     loop {
         let group = match ordered.next_group().await {
             Ok(Some(group)) => group,
@@ -3053,11 +3446,7 @@ async fn consume_command_track(
             match group.read_frame().await {
                 Ok(Some(frame)) => {
                     if sender
-                        .send(decode_command(
-                            &frame.payload,
-                            &trusted_path,
-                            robot.as_str(),
-                        ))
+                        .send(decode_command(&frame.payload, trusted_path, robot.as_str()))
                         .await
                         .is_err()
                     {
@@ -3072,67 +3461,104 @@ async fn consume_command_track(
 }
 
 async fn consume_cmd_vel_track(
-    broadcast: moq_net::broadcast::Consumer,
-    sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
-    trusted_path: String,
+    consumer: &moq_net::origin::Consumer,
+    mut broadcast: moq_net::broadcast::Consumer,
+    sender: &tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+    trusted_path: &str,
 ) {
+    use moq_net::{Error, StreamError, origin::RouteKind};
     let mut last_timestamp = None;
-    let mut next_datagram_lookup = Instant::now();
+    let Ok(mut tracks) = broadcast.tracks() else {
+        return;
+    };
+    let Ok(scope) = consumer.scope(trusted_path, &moq_net::Prefixes::all()) else {
+        return;
+    };
+    let mut routes = None;
     loop {
-        if broadcast.is_closed() {
-            return;
-        }
-        if Instant::now() < next_datagram_lookup {
-            tokio::time::sleep(next_datagram_lookup.saturating_duration_since(Instant::now()))
-                .await;
-        }
-        let mut datagrams = match broadcast.datagrams("cmd_vel") {
-            Ok(datagrams) => datagrams,
-            Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
-                next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
-                continue;
-            }
-            Err(_) => {
-                next_datagram_lookup = Instant::now() + std::time::Duration::from_millis(20);
-                continue;
-            }
+        // A local front reports a routing gap at lookup. A relay reports it
+        // later, when it answers the DATAGRAMS request.
+        let lookup = async {
+            let datagrams = broadcast.datagrams("cmd_vel")?;
+            datagrams.info().await?;
+            Ok::<_, Error>(datagrams)
         };
-        next_datagram_lookup = Instant::now();
-        loop {
-            let datagram = match datagrams.recv().await {
-                Ok(Some(datagram)) => datagram,
-                Ok(None) => break,
-                Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
-                    next_datagram_lookup = Instant::now() + std::time::Duration::from_secs(1);
-                    break;
+        match lookup.await {
+            Ok(mut datagrams) => {
+                while let Ok(Some(datagram)) = datagrams.recv().await {
+                    // QUIC datagrams can arrive out of order. Keep the newest timestamp
+                    // across a source handover so a late packet cannot move the robot
+                    // backward in command time.
+                    if last_timestamp.is_some_and(|last| datagram.timestamp.value() <= last) {
+                        continue;
+                    }
+                    last_timestamp = Some(datagram.timestamp.value());
+                    let command = CmdVelFrame::decode(&datagram.payload)
+                        .and_then(|frame| {
+                            CommandMessage::from_relay_path(
+                                trusted_path,
+                                CommandKind::Twist,
+                                frame.cdr,
+                            )
+                            .map(|command| command.with_expected_epoch(frame.lease_epoch))
+                        })
+                        .map_err(|error| CliError::Session(error.to_string()));
+                    if sender.send(command).await.is_err() {
+                        return;
+                    }
                 }
-                Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)) | Err(_) => {
-                    next_datagram_lookup = Instant::now() + std::time::Duration::from_millis(20);
-                    break;
+            }
+            Err(
+                Error::Stream(
+                    StreamError::Unroutable | StreamError::Session(_) | StreamError::GoingAway,
+                )
+                | Error::Session(_)
+                | Error::Transport(_)
+                | Error::Dropped
+                | Error::GoingAway
+                | Error::Closed,
+            ) => {
+                // Following ignores same-identity availability changes. Watch
+                // this path's current route and subsequent updates directly.
+                // A repeated refusal parks until another usable route event.
+                let routes = routes.get_or_insert_with(|| scope.routes());
+                loop {
+                    let Some(event) = routes.next().await else {
+                        return;
+                    };
+                    if event.announce.prefix.as_str().is_empty()
+                        && matches!(
+                            event.kind,
+                            RouteKind::Start | RouteKind::Update | RouteKind::Restart
+                        )
+                        && event.announce.route.available()
+                        && Some(event.announce.route.identity())
+                            == broadcast.info().identity.as_ref()
+                    {
+                        break;
+                    }
                 }
-            };
-            // QUIC datagrams can arrive out of order. Keep the newest timestamp
-            // across a source handover so a late packet cannot move the robot
-            // backward in command time.
-            if last_timestamp.is_some_and(|last| datagram.timestamp.value() <= last) {
+            }
+            _ => {
+                if !track_added(&mut tracks, "cmd_vel", moq_net::broadcast::Kind::Datagrams).await {
+                    return;
+                }
                 continue;
             }
-            last_timestamp = Some(datagram.timestamp.value());
-            let command = CmdVelFrame::decode(&datagram.payload)
-                .and_then(|frame| {
-                    CommandMessage::from_relay_path(&trusted_path, CommandKind::Twist, frame.cdr)
-                        .map(|command| command.with_expected_epoch(frame.lease_epoch))
-                })
-                .map_err(|error| CliError::Session(error.to_string()));
-            if sender.send(command).await.is_err() {
+        }
+        // A datagram subscription ends with its source. A replacement serving
+        // the same identity can keep the same listing, without another Added.
+        // Resolve the current source before looking up the track again.
+        let Some(identity) = broadcast.info().identity.clone() else {
+            if broadcast.is_closed() {
                 return;
             }
-        }
-        if !broadcast.is_closed() {
-            // A datagram consumer is tied to one source session. Rejoin after a
-            // handover while the broadcast identity remains available.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+            continue;
+        };
+        let Ok(current) = consumer.request(trusted_path, identity).await else {
+            return;
+        };
+        broadcast = current;
     }
 }
 
@@ -3141,30 +3567,48 @@ async fn consume_command_path(
     path: String,
     sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
     robot: moq_net::Identity,
-) -> String {
-    let trusted_path = path.clone();
-    let Ok(mut following) = consumer.follow(path, None) else {
-        return trusted_path;
+    mut withdrawn: tokio::sync::oneshot::Receiver<()>,
+) {
+    let Ok(mut following) = consumer.follow(path.clone(), None) else {
+        return;
     };
+    use futures_util::{
+        FutureExt,
+        future::{Fuse, FusedFuture},
+    };
+    let mut lookup = Fuse::terminated();
+    let mut velocity = Fuse::terminated();
+    let mut drain = Fuse::terminated();
     loop {
-        let broadcast = match following.available().await {
-            Ok(Some(broadcast)) => broadcast,
-            Ok(None) => continue,
-            Err(_) => return trusted_path,
-        };
-        if let Ok(track) = broadcast.track("lease") {
-            tokio::spawn(consume_command_track(
-                track,
-                sender.clone(),
-                trusted_path.clone(),
-                robot.clone(),
-            ));
+        tokio::select! {
+            _ = &mut withdrawn => break,
+            changed = following.available() => {
+                lookup = Fuse::terminated();
+                velocity = Fuse::terminated();
+                let broadcast = match changed {
+                    Ok(Some(broadcast)) => broadcast,
+                    Err(moq_net::Error::Closed) => break,
+                    Ok(None) | Err(_) => continue,
+                };
+                // Only an identity takeover supersedes an in-flight lease.
+                drain = Fuse::terminated();
+                let commands = broadcast.clone();
+                lookup = Box::pin(async move { subscribe_commands(&commands).await }).fuse();
+                velocity = Box::pin(consume_cmd_vel_track(&consumer, broadcast, &sender, &path)).fuse();
+            }
+            Some(ordered) = &mut lookup => {
+                drain = Box::pin(consume_command_track(ordered, &sender, &path, &robot)).fuse();
+            }
+            _ = &mut velocity => {}
+            _ = &mut drain => {}
         }
-        tokio::spawn(consume_cmd_vel_track(
-            broadcast.clone(),
-            sender.clone(),
-            trusted_path.clone(),
-        ));
+    }
+    // A withdrawn path takes no new lookups or velocities, but the last
+    // reliable release or E-stop can still be in flight.
+    drop(lookup);
+    drop(velocity);
+    if !drain.is_terminated() {
+        drain.await;
     }
 }
 
@@ -3254,7 +3698,9 @@ async fn run_up(
     let mut catalog_clock = MonotonicTimestamp::with_clock(shared_media_clock.clone());
     let mut lease_clock = MonotonicTimestamp::with_clock(shared_media_clock.clone());
     let mut catalog = snapshot_producer(catalog_track);
-    let mut live_topics = BTreeMap::<String, LiveTopic>::new();
+    let mut live_topics = BTreeMap::<String, Arc<tokio::sync::Notify>>::new();
+    let mut latched = Vec::<Arc<tokio::sync::Notify>>::new();
+    let mut topics = futures_util::stream::FuturesUnordered::new();
     // Share one maximum CDR frame of retained data across all publishers.
     // Reserve a second frame for a replacement before evicting its predecessor.
     let mut retained_bytes = 0usize;
@@ -3384,14 +3830,13 @@ async fn run_up(
     );
 
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
-    let (command_done_tx, mut command_done_rx) = tokio::sync::mpsc::channel(64);
+    let mut routes = tokio::task::JoinSet::new();
     let mut announcements = remote_consumer
         .scope(".ros/cmd", &moq_net::Prefixes::all())
         .map_err(session_error)?
         .announced();
-    let mut command_paths = BTreeSet::<String>::new();
+    let mut command_paths = BTreeMap::<String, tokio::sync::oneshot::Sender<()>>::new();
     let mut publish_writers = BTreeMap::<String, PublishWriter>::new();
-    let mut pending_publishes = BTreeMap::<String, VecDeque<(u64, Vec<u8>)>>::new();
     let cmd_writer = if schemas.get("geometry_msgs/msg/Twist").is_some() {
         Some(graph.publisher(
             "/cmd_vel",
@@ -3412,186 +3857,131 @@ async fn run_up(
         unsent_stop: false,
     };
     let serve = async {
+        use futures_util::StreamExt;
+        // Discovery only maintains graph metadata and transient writer histories.
+        let mut discovery_timer = tokio::time::interval(std::time::Duration::from_millis(250));
+        discovery_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            graph.observe(&mut discovery)?;
-            while let Ok(path) = command_done_rx.try_recv() {
-                command_paths.remove(&path);
-            }
-            while let Some(event) = announcements.try_next() {
-                let prefix = match &event {
-                    moq_net::announce::Event::Present(announce)
-                    | moq_net::announce::Event::Absent(announce) => {
-                        format!(".ros/cmd/{}", announce.prefix)
-                    }
-                    _ => continue,
+            tokio::task::consume_budget().await;
+            if catalog_dirty {
+                // A subscription alone contributes schema metadata, never a live
+                // track. A later publisher chooses that track's offered QoS.
+                let topics: Vec<_> = catalog_topics
+                    .iter()
+                    .chain(&catalog_inputs)
+                    .cloned()
+                    .collect();
+                let topic_types = schemas
+                    .catalog_types_for(topics.iter().map(|topic| topic.type_name.as_str()))?;
+                let mut document = CatalogDocument {
+                    version: 1,
+                    clock: clock_origin,
+                    types: topic_types,
+                    services: catalog_services.clone(),
+                    actions: catalog_actions.clone(),
+                    cameras: catalog_cameras.clone(),
+                    audio: catalog_audio.clone(),
+                    qos_profiles: topics
+                        .iter()
+                        .map(|t| t.qos_profile.clone())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                    topics,
                 };
-                if command_route(&prefix)
-                    && matches!(event, moq_net::announce::Event::Present(_))
-                    && command_paths.insert(prefix.clone())
-                {
-                    let done = command_done_tx.clone();
-                    let consumer = remote_consumer.clone();
-                    let sender = command_tx.clone();
-                    let robot = robot.clone();
-                    tokio::spawn(async move {
-                        let path = consume_command_path(consumer, prefix, sender, robot).await;
-                        let _ = done.send(path).await;
-                    });
-                }
-            }
-            while let Ok(command) = command_rx.try_recv() {
-                // A reader that stops acknowledging blocks each write, so steady teleop could otherwise hold off a shutdown.
-                tokio::task::yield_now().await;
-                let command = match command {
-                    Ok(command) => command,
-                    Err(error) => {
-                        eprintln!("moq-ros: dropping malformed command: {error}");
-                        continue;
-                    }
-                };
-                let result = match motion.apply(&command) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        eprintln!("moq-ros: dropping unauthorized command: {error}");
-                        continue;
-                    }
-                };
-                if result.accepted
-                    && command.kind == CommandKind::Twist
-                    && let Some(writer) = motion.writer.as_ref()
-                {
-                    // An operator picks the encoding, so a bad one must not end the bridge.
-                    if let Err(error) = writer.write(command.payload.clone()) {
-                        eprintln!("moq-ros: dropping cmd_vel: {error}");
-                    }
-                }
-                if result.accepted && command.kind == CommandKind::Publish {
-                    let publish_result: Result<(), CliError> = async {
-                        let target = command.publish.as_ref().ok_or_else(|| {
-                            CliError::Session("publish command has no target metadata".into())
-                        })?;
-                        if config_file
-                            .as_ref()
-                            .is_some_and(|file| !file.allows_topic(&target.topic))
-                        {
-                            return Err(CliError::Session("topic is excluded by policy".into()));
-                        }
-                        let Some(schema) = schemas.get(&target.type_name) else {
-                            return Err(CliError::Session(format!(
-                                "unknown ROS type {}",
-                                target.type_name
-                            )));
-                        };
-                        if schema.type_hash != target.type_hash {
-                            return Err(CliError::Session("RIHS01 hash mismatch".into()));
-                        }
-                        let writer = if let Some(existing) = publish_writers.get_mut(&target.topic)
-                        {
-                            if existing.type_name != target.type_name
-                                || existing.type_hash != target.type_hash
-                            {
-                                return Err(CliError::Session(
-                                    "publish target type changed for an existing topic".into(),
-                                ));
-                            }
-                            existing
-                        } else {
-                            let qos = qos_with_override(
-                                &remote_topic_qos(Some("volatile"), Some("reliable"), Some(64)),
-                                &target.topic,
-                                config_file.as_ref(),
-                            );
-                            if publish_writers.len() >= MAX_LOCAL_TOPICS {
-                                return Err(session_error("publish writer limit exceeded"));
-                            }
-                            let writer = graph.publisher(&target.topic, &target.type_name, &qos)?;
-                            if let Some(id) = writer.guid()
-                                && let graph::RpcGraph::Dds(_, Some(marker)) = graph.rpc()
-                            {
-                                marker
-                                    .lock()
-                                    .await
-                                    .write(writer_guid_bytes(id), None)
-                                    .map_err(session_error)?;
-                            }
-                            publish_writers.insert(
-                                target.topic.clone(),
-                                PublishWriter {
-                                    type_name: target.type_name.clone(),
-                                    type_hash: target.type_hash.clone(),
-                                    writer,
-                                    matched_readers: 0,
-                                },
-                            );
-                            publish_writers.get_mut(&target.topic).ok_or_else(|| {
-                                CliError::Session("publish writer was not retained".into())
-                            })?
-                        };
-                        let pending = pending_publishes.entry(target.topic.clone()).or_default();
-                        if pending.len() >= 64 {
-                            return Err(CliError::Session("publish queue is full".into()));
-                        }
-                        pending.push_back((
-                            bridge_millis(&shared_media_clock),
-                            command.payload.clone(),
-                        ));
-                        let _ = writer;
-                        Ok(())
-                    }
-                    .await;
-                    if let Err(error) = publish_result {
-                        eprintln!("moq-ros: dropping publish: {error}");
-                    }
-                }
-                if result.emitted_zero_twist {
-                    motion.stop()?;
-                }
-                motion.publish()?;
-            }
-            if motion.bridge.lease().estop {
-                pending_publishes.clear();
-            }
-            for (topic, pending) in &mut pending_publishes {
-                let Some(writer) = publish_writers.get_mut(topic) else {
-                    pending.clear();
-                    continue;
-                };
-                while pending.front().is_some_and(|(enqueued_at, _)| {
-                    bridge_millis(&shared_media_clock).saturating_sub(*enqueued_at)
-                        > MAX_PENDING_PUBLISH_AGE_MS
-                }) {
-                    pending.pop_front();
-                    eprintln!("moq-ros: dropping expired queued publish for {topic}");
-                }
-                if pending.is_empty() {
-                    continue;
-                }
-                writer.poll_status();
-                if writer.matched_readers <= 0 {
-                    continue;
-                }
-                while let Some((enqueued_at, payload)) = pending.pop_front() {
-                    if bridge_millis(&shared_media_clock).saturating_sub(enqueued_at)
-                        > MAX_PENDING_PUBLISH_AGE_MS
-                    {
-                        eprintln!("moq-ros: dropping expired queued publish for {topic}");
-                        continue;
-                    }
-                    if let Err(error) = writer.writer.write(payload) {
-                        eprintln!("moq-ros: dropping queued publish for {topic}: {error}");
-                        pending.clear();
-                        break;
-                    }
-                }
-            }
-            let timeout = motion.tick();
-            if timeout.accepted {
-                if timeout.emitted_zero_twist {
-                    motion.stop()?;
-                }
-                motion.publish()?;
+                fit_rpc_catalog(&mut document, &schemas)?;
+                let paths = dispatch.replace(
+                    &document.services,
+                    &document.actions,
+                    &document.topics,
+                    &document.types,
+                )?;
+                rpc_server.update(paths).map_err(session_error)?;
+                publish_catalog(&mut catalog, &mut catalog_clock, &document)?;
+                catalog_dirty = false;
             }
 
+            tokio::select! {
+                Some(result) = workers.join_next(), if !workers.is_empty() => {
+                    if let Err(error) = result.map_err(session_error).and_then(|status| status) {
+                        eprintln!("moq-ros: disabling ring, live bridge remains active: {error}");
+                        workers.shutdown().await;
+                        if let Some(b) = budget.take() {
+                            b.disable();
+                            for refresh in live_topics.values() { refresh.notify_one(); }
+                        }
+                    }
+                    continue;
+                }
+                result = connection.closed() => {
+                    result.map_err(|error| {
+                        CliError::Session(format!("up connection closed: {error}"))
+                    })?;
+                    break;
+                }
+                _ = motion.expired() => {
+                    motion.expire()?;
+                    for writer in publish_writers.values_mut() { writer.pending.clear(); }
+                    continue;
+                }
+                Some(command) = command_rx.recv() => {
+                    let publish = motion.command(command)?;
+                    if motion.bridge.lease().estop {
+                        for writer in publish_writers.values_mut() { writer.pending.clear(); }
+                    }
+                    // Even a continuously ready channel must let shutdown run.
+                    tokio::task::yield_now().await;
+                    let Some(command) = publish else { continue };
+                    if let Err(error) = PublishWriter::enqueue(
+                        &mut publish_writers, command, &graph, config_file.as_ref(), &schemas,
+                    ).await {
+                        eprintln!("moq-ros: dropping publish: {error}");
+                    }
+                    continue;
+                }
+                _ = PublishWriter::flush_one(&mut publish_writers), if !publish_writers.is_empty() => continue,
+                Some(done) = routes.join_next(), if !routes.is_empty() => {
+                    done.map_err(session_error)?;
+                    continue;
+                }
+                event = announcements.next() => {
+                    use moq_net::announce::Event;
+                    match event.ok_or_else(|| session_error("command announcements closed"))? {
+                        Event::Present(announce) => {
+                            let path = format!(".ros/cmd/{}", announce.prefix);
+                            command_paths.entry(path.clone()).or_insert_with(|| {
+                                let (hold, withdrawn) = tokio::sync::oneshot::channel();
+                                routes.spawn(consume_command_path(remote_consumer.clone(), path, command_tx.clone(), robot.clone(), withdrawn));
+                                hold
+                            });
+                        }
+                        Event::Absent(announce) => {
+                            command_paths.remove(&format!(".ros/cmd/{}", announce.prefix));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                Some(ready) = topics.next(), if !topics.is_empty() => {
+                    let (mut live, sample): (LiveTopic, _) = ready?;
+                    if live.media.as_ref().is_some_and(|m| m.unsupported.load(Ordering::Acquire)) {
+                        live.media = None;
+                        live.media_wanted = false;
+                        catalog_cameras.retain(|camera| camera.name != live.topic.name);
+                        catalog_audio.retain(|audio| audio.name != live.topic.name);
+                        catalog_dirty = true;
+                    }
+                    catalog_dirty |= live.forward(&graph, &mut discovery, sample, budget.as_ref(), &mut retained_bytes, &mut catalog_topics)?;
+                    topics.push(live.ready());
+                    continue;
+                }
+                _ = discovery_timer.tick() => {}
+            }
+
+            graph.observe(&mut discovery)?;
+            for refresh in &latched {
+                refresh.notify_one();
+            }
             let mut inputs = Vec::new();
             let previous_services = catalog_services.clone();
             let previous_actions = catalog_actions.clone();
@@ -3741,9 +4131,20 @@ async fn run_up(
                     None
                 };
                 catalog_dirty = true;
-                live_topics.insert(
-                    remote_name.clone(),
+                let refresh = media
+                    .as_ref()
+                    .map(|m| m.refresh.clone())
+                    .unwrap_or_default();
+                if qos.durability() == Some(rustdds::dds::qos::policy::Durability::TransientLocal) {
+                    latched.push(refresh.clone());
+                }
+                live_topics.insert(remote_name.clone(), refresh.clone());
+                topics.push(
                     LiveTopic {
+                        demand: track.demand(),
+                        raw_wanted: false,
+                        media_wanted: false,
+                        refresh,
                         ringed,
                         topic: graph::Topic {
                             name: remote_name,
@@ -3761,296 +4162,15 @@ async fn run_up(
                         max_rate_hz: policy.max_rate_hz,
                         media,
                         media_active: false,
-                    },
+                    }
+                    .ready(),
                 );
-            }
-            let unsupported = live_topics
-                .iter()
-                .filter_map(|(name, live)| {
-                    live.media
-                        .as_ref()
-                        .filter(|media| media.unsupported.load(Ordering::Acquire))
-                        .map(|_| name.clone())
-                })
-                .collect::<Vec<_>>();
-            for name in unsupported {
-                if let Some(live) = live_topics.get_mut(&name) {
-                    live.media = None;
-                    live.media_active = false;
-                }
-                let before_cameras = catalog_cameras.len();
-                catalog_cameras.retain(|camera| camera.name != name);
-                let before_audio = catalog_audio.len();
-                catalog_audio.retain(|audio| audio.name != name);
-                catalog_dirty |=
-                    before_cameras != catalog_cameras.len() || before_audio != catalog_audio.len();
             }
             catalog_dirty |=
                 previous_services != catalog_services || previous_actions != catalog_actions;
             if inputs != catalog_inputs {
                 catalog_inputs = inputs;
                 catalog_dirty = true;
-            }
-            if catalog_dirty {
-                // A subscription alone contributes schema metadata, never a live
-                // track. A later publisher chooses that track's offered QoS.
-                let topics: Vec<_> = catalog_topics
-                    .iter()
-                    .chain(&catalog_inputs)
-                    .cloned()
-                    .collect();
-                let topic_types = schemas
-                    .catalog_types_for(topics.iter().map(|topic| topic.type_name.as_str()))?;
-                let mut document = CatalogDocument {
-                    version: 1,
-                    clock: clock_origin,
-                    types: topic_types,
-                    services: catalog_services.clone(),
-                    actions: catalog_actions.clone(),
-                    cameras: catalog_cameras.clone(),
-                    audio: catalog_audio.clone(),
-                    qos_profiles: topics
-                        .iter()
-                        .map(|t| t.qos_profile.clone())
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect(),
-                    topics,
-                };
-                fit_rpc_catalog(&mut document, &schemas)?;
-                let paths = dispatch.replace(
-                    &document.services,
-                    &document.actions,
-                    &document.topics,
-                    &document.types,
-                )?;
-                rpc_server.update(paths).map_err(session_error)?;
-                publish_catalog(&mut catalog, &mut catalog_clock, &document)?;
-                catalog_dirty = false;
-            }
-
-            for live in live_topics.values_mut() {
-                let transient_local = live.topic.qos.durability()
-                    == Some(rustdds::dds::qos::policy::Durability::TransientLocal);
-                let raw_wanted = (live.ringed && budget.is_some()) || live.track.demand().wanted();
-                let media_started =
-                    (live.media.as_ref()).is_some_and(|media| media.started(live.media_active));
-                let media_wanted =
-                    media_started || live.media.as_ref().is_some_and(MediaIngress::wanted);
-                live.media_active = media_wanted;
-                if media_started && let Some(media) = live.media.as_ref() {
-                    media.mark_discontinuity();
-                    // A latched sample is already consumed from DDS, so replay it
-                    // for a viewer that arrived after it was published.
-                    for payload in live.retained.values().flatten().map(|(_, payload)| payload) {
-                        media.send(payload);
-                    }
-                }
-                if !raw_wanted && !media_wanted && !transient_local {
-                    live.reader = None;
-                    continue;
-                }
-                if live.reader.is_none() {
-                    live.reader = Some(graph.subscribe(&live.topic)?);
-                }
-                let reader = live
-                    .reader
-                    .as_mut()
-                    .ok_or_else(|| session_error("missing local reader"))?;
-                if transient_local {
-                    let writers = graph.writers(&live.topic);
-                    reader.history(&writers)?;
-                    live.retained.retain(|id, samples| {
-                        let keep = writers.contains(id);
-                        if !keep {
-                            retained_bytes -= samples.iter().map(|(_, b)| b.len()).sum::<usize>();
-                        }
-                        keep
-                    });
-                }
-                let mut changed = false;
-                // A transient-local publication includes every retained writer.
-                let mut pending_bytes = if budget.is_some() && transient_local {
-                    live.retained
-                        .values()
-                        .flatten()
-                        .map(|(_, payload)| payload.len() as u64)
-                        .sum()
-                } else {
-                    0u64
-                };
-                // Bound the drain even if a publisher continuously fills the queue.
-                for _ in 0..MAX_RETAINED_FRAMES {
-                    let Some((writer_guid, sequence, sample_payload)) = reader.take(&discovery)?
-                    else {
-                        break;
-                    };
-                    if transient_local
-                        && live
-                            .retained
-                            .get(&writer_guid)
-                            .is_some_and(|samples| samples.iter().any(|(sn, _)| *sn == sequence))
-                    {
-                        continue;
-                    }
-                    if media_wanted && let Some(media) = live.media.as_ref() {
-                        media.send(&sample_payload);
-                    }
-                    if !raw_wanted && !transient_local {
-                        continue;
-                    }
-                    if let Some(budget) = &budget {
-                        let size = sample_payload.len() as u64;
-                        let needed = if transient_local {
-                            pending_bytes.saturating_add(size)
-                        } else {
-                            size
-                        };
-                        if let Err(error) = budget.prepare(needed) {
-                            static WARN: std::sync::Once = std::sync::Once::new();
-                            WARN.call_once(|| {
-                                eprintln!(
-                                    "moq-ros: dropping CDR sample on {}: {error}",
-                                    live.topic.name
-                                )
-                            });
-                            continue;
-                        }
-                        pending_bytes = needed;
-                    }
-                    let payload = Bytes::from(sample_payload);
-                    if transient_local {
-                        // Account for an eviction before admitting a replacement.
-                        // A full graph must not shut down command processing or
-                        // erase the last good snapshot.
-                        let previous = live.retained.get(&writer_guid);
-                        let replaced = previous
-                            .filter(|q| q.len() == live.topic.retained_limit)
-                            .and_then(|q| q.front());
-                        if replaced.is_some_and(|(sn, _)| sequence <= *sn) {
-                            continue;
-                        }
-                        let reclaimed = replaced.map_or(0, |(_, b)| b.len());
-                        if retained_bytes - reclaimed + payload.len()
-                            > moq_ros_dds::dds::MAX_RAW_CDR_BYTES
-                        {
-                            static WARN: std::sync::Once = std::sync::Once::new();
-                            WARN.call_once(|| {
-                                eprintln!(
-                                    "moq-ros: transient history full, dropping sample on {}",
-                                    live.topic.name
-                                )
-                            });
-                            pending_bytes = pending_bytes.saturating_sub(payload.len() as u64);
-                            continue;
-                        }
-                        retained_bytes += payload.len();
-                        let writer_samples = live.retained.entry(writer_guid).or_default();
-                        // A historical reply can race a newer live publication.
-                        let pos = writer_samples.partition_point(|(sn, _)| *sn < sequence);
-                        writer_samples.insert(pos, (sequence, payload));
-                        while writer_samples.len() > live.topic.retained_limit {
-                            if let Some((_, removed)) = writer_samples.pop_front() {
-                                retained_bytes -= removed.len();
-                                pending_bytes = pending_bytes.saturating_sub(removed.len() as u64);
-                            }
-                        }
-                        while live.retained.values().map(VecDeque::len).sum::<usize>()
-                            > MAX_RETAINED_FRAMES
-                        {
-                            let Some((oldest_writer, _)) = live
-                                .retained
-                                .iter()
-                                .filter_map(|(guid, samples)| {
-                                    samples.front().map(|(sequence, _)| (*guid, *sequence))
-                                })
-                                .min_by_key(|(_, sequence)| *sequence)
-                            else {
-                                break;
-                            };
-                            let remove_writer =
-                                live.retained
-                                    .get_mut(&oldest_writer)
-                                    .is_some_and(|samples| {
-                                        if let Some((_, removed)) = samples.pop_front() {
-                                            retained_bytes -= removed.len();
-                                            pending_bytes =
-                                                pending_bytes.saturating_sub(removed.len() as u64);
-                                        }
-                                        samples.is_empty()
-                                    });
-                            if remove_writer {
-                                live.retained.remove(&oldest_writer);
-                            }
-                        }
-                        changed = true;
-                    } else {
-                        let allowed = live.max_rate_hz == 0
-                            || live.last_emit_micros.is_none_or(|last| {
-                                now_micros().ok().is_some_and(|now| {
-                                    now.value() >= last.saturating_add(1_000_000 / live.max_rate_hz)
-                                })
-                            });
-                        if allowed {
-                            live.track
-                                .write_frame(moq_net::frame::Frame::new(
-                                    live.timestamp.next()?,
-                                    payload,
-                                ))
-                                .map_err(session_error)?;
-                            live.last_emit_micros = Some(now_micros()?.value());
-                        }
-                    }
-                }
-                if transient_local && changed {
-                    let retained = live
-                        .retained
-                        .values()
-                        .flat_map(|samples| samples.iter().map(|(_, payload)| payload.clone()))
-                        .collect::<Vec<_>>();
-                    // join multiplexes every source writer onto one local writer.
-                    // Its history must hold the whole group for a second reader.
-                    let profile = qos_profile(&live.topic.qos, retained.len());
-                    let entry = &mut catalog_topics[live.catalog_index];
-                    if entry.qos_profile != profile {
-                        entry.qos_profile = profile;
-                        catalog_dirty = true;
-                    }
-                    let Some(first) = retained.first().cloned() else {
-                        continue;
-                    };
-                    let mut group = live
-                        .track
-                        .append_group(moq_net::frame::Frame::new(live.timestamp.next()?, first))
-                        .map_err(session_error)?;
-                    for payload in retained.iter().skip(1) {
-                        group
-                            .write_frame(moq_net::frame::Frame::new(
-                                live.timestamp.next()?,
-                                payload.clone(),
-                            ))
-                            .map_err(session_error)?;
-                    }
-                    group.finish().map_err(session_error)?;
-                }
-            }
-            tokio::select! {
-                Some(result) = workers.join_next(), if !workers.is_empty() => {
-                    if let Err(error) = result.map_err(session_error).and_then(|status| status) {
-                        eprintln!("moq-ros: disabling ring, live bridge remains active: {error}");
-                        workers.shutdown().await;
-                        if let Some(b) = budget.take() {
-                            b.disable();
-                        }
-                    }
-                }
-                result = connection.closed() => {
-                    result.map_err(|error| {
-                        CliError::Session(format!("up connection closed: {error}"))
-                    })?;
-                    break;
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
             }
         }
         Ok(())
