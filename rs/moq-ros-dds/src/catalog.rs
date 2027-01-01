@@ -40,6 +40,10 @@ pub struct CatalogTopic {
     pub type_name: String,
     pub type_hash: String,
     pub qos_profile: String,
+    /// Whether the robot accepts acknowledged fenced writes on `.ros/pub`.
+    /// Read-only topic entries remain the default when this field is absent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub publishable: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -240,6 +244,10 @@ fn validate_text(value: &str) -> Result<(), CatalogError> {
     } else {
         Ok(())
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_name(value: &str) -> Result<(), CatalogError> {
