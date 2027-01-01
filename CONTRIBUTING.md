@@ -35,4 +35,4 @@ PRs target `main` and land as squash commits, so the PR title becomes the commit
 - Use conventional-commit PR titles (`feat: ...`, `fix: ...`, `chore: ...`, `docs: ...`).
 - Never commit compiled binaries or build output.
 - Include **Validation** showing what was proven vs. tested.
-- PR branches run no CI; run local checks before pushing.
+- PR branches run no CI; run local checks before pushing. The merge queue runs `just ci` on `linux/aarch64` and lands a PR only once `Queue / Check` passes.
