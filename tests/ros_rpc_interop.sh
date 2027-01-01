@@ -53,7 +53,7 @@ def start(cmd, ready, **overrides):
         try:
             if not event.wait(20) or child.poll() is not None:
                 raise RuntimeError("".join(lines))
-            yield lines[-1]
+            yield lines[-1], child
         finally:
             child.terminate()
             child.wait(timeout=15)
@@ -70,7 +70,7 @@ def ros(*args, graph=joined):
     return response.stdout
 
 with contextlib.ExitStack() as stack:
-    line = stack.enter_context(start([relay, "--listen-tcp-bind", "127.0.0.1:0",
+    line, _ = stack.enter_context(start([relay, "--listen-tcp-bind", "127.0.0.1:0",
         "--auth-public", ""], "listening (tcp)", RUST_LOG="info"))
     url = "tcp://" + re.search(r"127\.0\.0\.1:\d+",line)[0]
     stack.enter_context(start([bridge,"up",url,"--msg-path",prefix],"up connected",ROS_DOMAIN_ID=domain))
@@ -92,7 +92,75 @@ with contextlib.ExitStack() as stack:
         capture_output=True, env=env, text=True, timeout=25)
     assert stale.returncode and '"STALE_FENCE"' in stale.stderr and '"lease_epoch":0' in stale.stderr, stale
     print("STALE_FENCE with fresh lease")
-    stack.enter_context(start([bridge,"join",url,"--prefix","/proxy"],"join connected",ROS_DOMAIN_ID=joined))
+    def python_node(script):
+        return [engine,"exec","-e",f"ROS_DOMAIN_ID={joined}",container,"bash","-ec",
+            f'source /opt/ros/{distro}/setup.bash; exec timeout 45 python3 -u -c "$1"',
+            "rpc",script]
+
+    # Claim just /spawn natively before join. A duplicate remote execution
+    # would reserve the name on Turtlesim and break the later /spawn call.
+    native = """
+import rclpy
+from turtlesim.srv import Spawn
+rclpy.init()
+node = rclpy.create_node("native_spawn")
+served = False
+def spawn(req, response):
+    global served
+    served = True
+    response.name = "native"
+    return response
+server = node.create_service(Spawn, "/proxy/spawn", spawn)
+print("native ready")
+while not served:
+    rclpy.spin_once(node)
+node.destroy_node()
+rclpy.shutdown()
+"""
+    join = [bridge,"join",url,"--prefix","/proxy"]
+    with start(python_node(native), "native ready") as (_, server):
+        _, owner = stack.enter_context(start(join, "rr/proxy/spawnReply yielding to native server", ROS_DOMAIN_ID=joined))
+        spawn_args = ("service","call","/proxy/spawn","turtlesim/srv/Spawn",
+                      "{x: 3.0, y: 3.0, theta: 0.0, name: native_only}")
+        assert "name='native'" in ros(*spawn_args)
+        assert server.wait(timeout=10) == 0
+    assert "name='native_only'" in ros(*spawn_args)
+    print("Native /spawn precedence, then proxy promotion")
+
+    controls = """
+import rclpy
+from turtlesim.action import RotateAbsolute
+from action_msgs.srv import CancelGoal
+rclpy.init()
+node = rclpy.create_node("check_unknown_goals")
+base = "/proxy/turtle1/rotate_absolute/_action/"
+result = RotateAbsolute.Impl.GetResultService
+def call(service, path, request):
+    client = node.create_client(service, base + path)
+    assert client.wait_for_service(timeout_sec=5), path
+    future = client.call_async(request)
+    rclpy.spin_until_future_complete(node, future, timeout_sec=5)
+    assert future.done(), path
+    return future.result()
+req = result.Request()
+req.goal_id.uuid = [42] * 16
+assert call(result, "get_result", req).status == 0
+for target, code in [(42, 2), (0, 0)]:
+    req = CancelGoal.Request()
+    req.goal_info.goal_id.uuid = [target] * 16
+    reply = call(CancelGoal, "cancel_goal", req)
+    assert reply.return_code == code and not reply.goals_canceling, reply
+node.destroy_node()
+rclpy.shutdown()
+print("Unknown GetResult, CancelGoal and idle cancel-all answered")
+"""
+    stack.enter_context(start(join, "rr/proxy"+action+"/_action/send_goalReply yielding to peer bridge", ROS_DOMAIN_ID=joined))
+    subprocess.run(python_node(controls), check=True, timeout=30)
+    owner.send_signal(signal.SIGTERM)
+    assert owner.wait(timeout=5) == 0
+    subprocess.run(python_node(controls), check=True, timeout=30)
+    print("SIGTERM promoted standby")
+
     response = ros("service","call","/proxy/reset","std_srvs/srv/Empty","{}")
     assert "Empty_Response()" in response, response
     print("/proxy/reset",response.strip().splitlines()[-1])

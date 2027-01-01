@@ -804,7 +804,7 @@ fn print_line(line: &str) -> Result<bool, CliError> {
     }
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
     #[cfg(unix)]
     {

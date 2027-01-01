@@ -41,7 +41,7 @@ pub(in crate::rpc) async fn accept_and_check_cancellation(
                     // must not acknowledge cancellation of our goal.
                     vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                 } else {
-                    action_cancel_response(Some(&uuid))
+                    action_cancel_response(0, &[uuid])
                 },
                 reply,
             )
@@ -51,7 +51,7 @@ pub(in crate::rpc) async fn accept_and_check_cancellation(
             assert_eq!(cancel[4..20], uuid);
             proxy
                 .cancel_writer
-                .write_with_options(action_cancel_response(Some(&uuid)), reply)
+                .write_with_options(action_cancel_response(0, &[uuid]), reply)
                 .unwrap();
         }
         let terminal = if i == 4 { 6 } else { 5 };
@@ -89,13 +89,68 @@ fn action_result_response_round_trips_through_full_schema() {
 }
 
 #[test]
-fn joining_mid_goal_only_changes_election_for_new_requests() {
-    for lower in [false, true] {
-        assert_eq!(RequestRoute::New.yield_to_peer(false, lower), lower);
-        assert!(RequestRoute::New.yield_to_peer(true, lower));
-        assert!(!RequestRoute::Goal { owned: true }.yield_to_peer(false, lower));
-        assert!(RequestRoute::Goal { owned: false }.yield_to_peer(false, lower));
+fn simultaneous_owners_never_both_withdraw_during_marker_race() {
+    let now = Instant::now();
+    let low = GUID::from_bytes([1; 16]);
+    let high = GUID::from_bytes([2; 16]);
+    let mut winner = Ownership::default();
+    let mut loser = Ownership::default();
+    for (state, local) in [(&mut winner, low), (&mut loser, high)] {
+        state.observe("test", now, local, BTreeSet::new(), &BTreeSet::new());
+        assert!(state.serving());
     }
+    winner.observe("test", now, low, [high].into(), &BTreeSet::new());
+    loser.observe("test", now, high, [low].into(), &BTreeSet::new());
+    assert_eq!(winner.phase, Phase::Active);
+    assert!(!winner.serving());
+    assert_eq!(loser.phase, Phase::Draining);
+    winner.observe(
+        "test",
+        now + MARKER_WINDOW,
+        low,
+        [high].into(),
+        &[high].into(),
+    );
+    assert!(winner.serving());
+    loser.observe("test", now, high, [low].into(), &[low].into());
+    assert_eq!(loser.phase, Phase::Draining);
+    loser.observe("test", now, high, BTreeSet::new(), &BTreeSet::new());
+    assert!(loser.serving());
+}
+
+#[test]
+fn standby_does_not_preempt_and_native_confirmation_has_a_deadline() {
+    let now = Instant::now();
+    let low = GUID::from_bytes([1; 16]);
+    let high = GUID::from_bytes([2; 16]);
+    let mut owner = Ownership::default();
+    owner.observe("test", now, low, [high].into(), &[high].into());
+    assert_eq!(owner.phase, Phase::Passive);
+    for disappeared in [true, false] {
+        owner.observe("test", now, low, BTreeSet::new(), &BTreeSet::new());
+        assert!(owner.serving());
+        owner.observe("test", now, low, [high].into(), &BTreeSet::new());
+        assert_eq!(owner.phase, Phase::Active);
+        assert!(!owner.serving());
+        if disappeared {
+            owner.observe(
+                "test",
+                now + DISCOVERY_POLL,
+                low,
+                BTreeSet::new(),
+                &BTreeSet::new(),
+            );
+            assert!(owner.serving());
+        }
+    }
+    owner.observe(
+        "test",
+        now + MARKER_WINDOW,
+        low,
+        [high].into(),
+        &BTreeSet::new(),
+    );
+    assert_eq!(owner.phase, Phase::Draining);
 }
 
 #[test]
@@ -141,4 +196,564 @@ fn empty_action_results_have_a_default() {
         let response = action_result_response(&payload, &codec, 6).unwrap();
         assert_eq!(codec.full.decode(&response).unwrap(), json);
     }
+}
+
+// Exercise the actual RustDDS server loops. Control the remote completion at
+// the transport boundary so the two discovery races have deterministic order.
+use rpc::{RpcCall, RpcError, RpcFrame, RpcKind, RpcStatus};
+use tokio::time::timeout;
+
+const HASH: &str = "RIHS01_0000000000000000000000000000000000000000000000000000000000000000";
+
+#[derive(Clone, Default)]
+struct Robot {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    finish: Arc<tokio::sync::Notify>,
+}
+
+impl RpcTransport for Robot {
+    fn dial(&self, _: &str, mut frame: RpcFrame) -> Result<RpcCall, RpcError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let finish = self.finish.clone();
+        Ok(RpcCall::spawn(move |tx, mut cancel| async move {
+            if frame.kind == RpcKind::ServiceRequest {
+                frame.kind = RpcKind::ServiceResponse;
+            } else {
+                frame.kind = RpcKind::ActionAccepted;
+                tx.send(frame.clone()).await.map_err(|_| RpcError::Closed)?;
+                frame.kind = RpcKind::ActionFeedback;
+                tx.send(frame.clone()).await.map_err(|_| RpcError::Closed)?;
+                cancel.recv().await.ok_or(RpcError::Closed)?;
+                frame.kind = RpcKind::ActionCancel;
+                frame.status = Some(RpcStatus::ok());
+                tx.send(frame.clone()).await.map_err(|_| RpcError::Closed)?;
+                frame.kind = RpcKind::ActionResult;
+                frame.status = Some(RpcStatus::error(
+                    rpc::RpcStatusCode::Cancelled,
+                    "cancelled",
+                    None,
+                ));
+            }
+            finish.notified().await;
+            tx.send(frame).await.map_err(|_| RpcError::Closed)
+        }))
+    }
+}
+
+fn lease() -> Lease {
+    Arc::new(std::sync::Mutex::new(Some(rpc::LeaseSnapshot {
+        broadcast_identity: "test".into(),
+        lease_epoch: 1,
+        owner: 0,
+        rank: 0,
+        estop_rank: 0,
+        changed_at: 0,
+        ttl_ms: 0,
+        estop: false,
+    })))
+}
+
+fn participant(domain_id: u32) -> DomainParticipant {
+    moq_ros_dds::open_rtps_participant(&DdsConfig {
+        domain_id,
+        localhost_only: true,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn marker(node: &DomainParticipant) -> Marker {
+    let topic = create_raw_topic(
+        node,
+        BRIDGE_MARKER_DDS_TOPIC.into(),
+        BRIDGE_MARKER_DDS_TYPE.into(),
+        &bridge_marker_qos(),
+    )
+    .unwrap();
+    let writer = node
+        .create_publisher(&topic_qos())
+        .unwrap()
+        .create_datawriter_no_key(&topic, Some(bridge_marker_qos()))
+        .unwrap();
+    Arc::new(tokio::sync::Mutex::new(writer))
+}
+
+fn action() -> moq_ros_dds::CatalogAction {
+    moq_ros_dds::CatalogAction {
+        name: format!("/move_{}", std::process::id()),
+        goal_type: "demo/action/Move_Goal".into(),
+        feedback_type: "demo/action/Move_Feedback".into(),
+        result_type: "demo/action/Move_Result".into(),
+        goal_hash: HASH.into(),
+        result_hash: HASH.into(),
+        feedback_hash: HASH.into(),
+    }
+}
+
+fn result_spec() -> ActionResultSpec {
+    ActionResultSpec {
+        codec: ActionResultCodec {
+            result: CompiledSchema::new("demo/action/Move_Result", "uint8 value\n", "").unwrap(),
+            full: CompiledSchema::new(
+                "demo/action/Move_GetResult_Response",
+                "int8 status\ndemo/action/Move_Result result\n",
+                "demo/action/Move_Result\nuint8 value\n",
+            )
+            .unwrap(),
+        },
+        default_payload: vec![0, 1, 0, 0, 0],
+    }
+}
+
+fn join(node: &DomainParticipant, robot: &Robot) -> tokio::task::JoinHandle<Result<(), CliError>> {
+    tokio::spawn(forward_local_action_proxy(
+        node.clone(),
+        robot.clone(),
+        String::new(),
+        action(),
+        result_spec(),
+        lease(),
+        marker(node),
+    ))
+}
+
+#[track_caller]
+fn until(mut condition: impl FnMut() -> bool) -> impl Future<Output = ()> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let mut poll = tokio::time::interval(Duration::from_millis(2));
+        timeout(MAX_DDS_RPC_WAIT, async {
+            while !condition() {
+                poll.tick().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("DDS condition never met at {caller}"));
+    }
+}
+
+fn writers(node: &DomainParticipant, name: &str) -> Vec<GUID> {
+    node.discovered_writers()
+        .into_iter()
+        .map(|w| w.publication_topic_data)
+        .filter(|t| t.topic_name == name)
+        .map(|t| t.key.from_prefix(node.guid().entity_id))
+        .collect()
+}
+
+fn reader(node: &DomainParticipant, name: String, ty: &str) -> RpcReader {
+    let qos = rpc_qos();
+    let topic = create_raw_topic(node, name, ty.into(), &qos).unwrap();
+    node.create_subscriber(&topic_qos())
+        .unwrap()
+        .create_datareader_no_key(&topic, Some(qos))
+        .unwrap()
+}
+
+fn writer(node: &DomainParticipant, name: String, ty: &str) -> RpcWriter {
+    let qos = rpc_qos();
+    let topic = create_raw_topic(node, name, ty.into(), &qos).unwrap();
+    node.create_publisher(&topic_qos())
+        .unwrap()
+        .create_datawriter_no_key(&topic, Some(qos))
+        .unwrap()
+}
+
+struct Client {
+    tx: RpcWriter,
+    rx: RpcReader,
+}
+
+impl Client {
+    fn new(node: &DomainParticipant, name: &str, ty: &str) -> Self {
+        Self {
+            tx: writer(node, format!("rq{name}Request"), &format!("{ty}_Request_")),
+            rx: reader(node, format!("rr{name}Reply"), &format!("{ty}_Response_")),
+        }
+    }
+
+    async fn matched(&self, count: i32) {
+        self.match_counts(count, count).await;
+    }
+
+    async fn match_counts(&self, request_count: i32, reply_count: i32) {
+        use rustdds::dds::statusevents::DataReaderStatus;
+        let (mut requests, mut replies) = (None, None);
+        until(|| {
+            while let Some(status) = self.tx.try_recv_status() {
+                if let DataWriterStatus::PublicationMatched { current, .. } = status {
+                    requests = Some(current.count());
+                }
+            }
+            while let Some(status) = self.rx.try_recv_status() {
+                if let DataReaderStatus::SubscriptionMatched { current, .. } = status {
+                    replies = Some(current.count());
+                }
+            }
+            requests == Some(request_count) && replies == Some(reply_count)
+        })
+        .await;
+    }
+
+    fn send(&self, data: Vec<u8>) -> RequestId {
+        RequestId {
+            identity: self
+                .tx
+                .write_with_options(data, Default::default())
+                .unwrap(),
+            header: None,
+        }
+    }
+
+    async fn expect(&mut self, id: RequestId, owner: GUID, data: &[u8]) {
+        let sample = receive(&mut self.rx).await;
+        assert_eq!(
+            sample.sample_info().sample_identity().writer_guid.prefix,
+            owner.prefix
+        );
+        let mut expected = data.to_vec();
+        expected.resize(data.len().next_multiple_of(4), 0);
+        assert_eq!(
+            sample.sample_info().related_sample_identity(),
+            Some(id.identity),
+            "expected {expected:?}, got {sample:?}"
+        );
+        assert_eq!(id.response(sample).unwrap(), expected);
+    }
+}
+
+async fn receive(reader: &mut RpcReader) -> rustdds::no_key::DataSample<Vec<u8>> {
+    let mut sample = None;
+    until(|| {
+        sample = reader.take_next_sample().unwrap();
+        sample.is_some()
+    })
+    .await;
+    sample.unwrap()
+}
+
+struct ActionClient {
+    goal: Client,
+    result: Client,
+    cancel: Client,
+    feedback: RpcReader,
+}
+
+impl ActionClient {
+    fn new(node: &DomainParticipant) -> Self {
+        let base = format!("{}/_action", action().name);
+        Self {
+            goal: Client::new(
+                node,
+                &format!("{base}/send_goal"),
+                "demo::action::dds_::Move_SendGoal",
+            ),
+            result: Client::new(
+                node,
+                &format!("{base}/get_result"),
+                "demo::action::dds_::Move_GetResult",
+            ),
+            cancel: Client::new(
+                node,
+                &format!("{base}/cancel_goal"),
+                "action_msgs::srv::dds_::CancelGoal",
+            ),
+            feedback: reader(
+                node,
+                format!("rt{base}/feedback"),
+                "demo::action::dds_::Move_FeedbackMessage_",
+            ),
+        }
+    }
+
+    async fn matched(&self, count: i32) {
+        tokio::join!(
+            self.goal.matched(count),
+            self.result.matched(count),
+            self.cancel.matched(count)
+        );
+    }
+
+    async fn start(&mut self, owner: GUID, uuid: Uuid) {
+        let goal = action_payload_with_uuid(&[0, 1, 0, 0, 42], &uuid).unwrap();
+        let id = self.goal.send(goal.clone());
+        self.goal
+            .expect(id, owner, &action_accepted_response())
+            .await;
+        let mut padded = goal;
+        padded.resize(padded.len().next_multiple_of(4), 0);
+        assert_eq!(receive(&mut self.feedback).await.into_value(), padded);
+    }
+
+    async fn cancel(&mut self, owner: GUID, uuid: Uuid, code: u8) {
+        let id = self.cancel.send(rpc::action_cancel_request(&uuid));
+        let targets = if code == 0 && uuid != [0; 16] {
+            vec![uuid]
+        } else {
+            vec![]
+        };
+        self.cancel
+            .expect(id, owner, &action_cancel_response(code, &targets))
+            .await;
+    }
+
+    async fn unknown(&mut self, owner: GUID, uuid: Uuid) {
+        let id = self.result.send(rpc::action_uuid_request(&uuid));
+        self.result.expect(id, owner, &[0, 1, 0, 0, 0, 0]).await;
+        self.cancel(owner, uuid, 2).await;
+        self.cancel(owner, [0; 16], 0).await;
+    }
+
+    async fn finish(&mut self, owner: GUID, uuid: Uuid, robot: &Robot) {
+        let id = self.result.send(rpc::action_uuid_request(&uuid));
+        self.cancel(owner, uuid, 0).await;
+        self.cancel(owner, uuid, 0).await;
+        robot.finish.notify_one();
+        self.result.expect(id, owner, &[0, 1, 0, 0, 5, 42]).await;
+        self.cancel(owner, uuid, 3).await;
+    }
+}
+
+#[tokio::test]
+async fn sequential_join_mid_goal_stays_passive_then_promotes() {
+    let (node, first, second) = (participant(91), participant(91), participant(91));
+    let robot = Robot::default();
+    let mut client = ActionClient::new(&node);
+    let owner = join(&first, &robot);
+    client.matched(1).await;
+    let uuid = [7; 16];
+    client.start(first.guid(), uuid).await;
+    let standby = join(&second, &robot);
+    let status = format!("rt{}/_action/status", action().name);
+    until(|| writers(&second, &status) == [first.guid()]).await;
+    // Observe through the whole discovery settle window, including promotion.
+    let end = Instant::now() + MARKER_WINDOW + DISCOVERY_POLL;
+    until(|| {
+        assert_eq!(writers(&node, &status), [first.guid()]);
+        Instant::now() >= end
+    })
+    .await;
+    client.finish(first.guid(), uuid, &robot).await;
+    client.unknown(first.guid(), [9; 16]).await;
+    owner.abort();
+    let _ = owner.await;
+    until(|| writers(&node, &status) == [second.guid()]).await;
+    client.matched(1).await;
+    client.unknown(second.guid(), uuid).await;
+    client.start(second.guid(), [8; 16]).await;
+    client.finish(second.guid(), [8; 16], &robot).await;
+    assert_eq!(robot.calls.load(Ordering::SeqCst), 2);
+    standby.abort();
+}
+
+#[tokio::test]
+async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
+    let node = participant(92);
+    let mut joins = [participant(92), participant(92)];
+    joins.sort_by_key(|p| p.guid());
+    let [low, high] = joins;
+    let robot = Robot::default();
+    let mut client = ActionClient::new(&node);
+    let action = action();
+    let reply = format!("rr{}/_action/send_goalReply", action.name);
+    // Both pass the vacant-topic check before either binds. Stall the lower
+    // participant between check and bind until the other accepts its goal.
+    let mut endpoint = Endpoint::new(&low, reply.clone());
+    let low_marker = marker(&low);
+    timeout(MAX_DDS_RPC_WAIT, endpoint.promote()).await.unwrap();
+    let high_task = join(&high, &robot);
+    client.matched(1).await;
+    client.start(high.guid(), [1; 16]).await;
+    let proxy = create_action_proxy(&low, &action, &action.name).unwrap();
+    let spec = result_spec();
+    let fence = lease();
+    let serve = serve_action(
+        &mut endpoint,
+        proxy,
+        &robot,
+        &action,
+        &spec,
+        &fence,
+        &low_marker,
+    );
+    let exercise = async {
+        client.matched(2).await;
+        until(|| writers(&high, &reply) == [low.guid()] && writers(&low, &reply) == [high.guid()])
+            .await;
+        client.start(low.guid(), [2; 16]).await;
+        client.finish(high.guid(), [1; 16], &robot).await;
+        // Any delayed UNKNOWN from the winner would be the next sample.
+        timeout(MAX_DDS_RPC_WAIT + MARKER_WINDOW + DISCOVERY_POLL, async {
+            let mut tick = tokio::time::interval(DISCOVERY_POLL);
+            while writers(&node, &reply) != [low.guid()] || !writers(&low, &reply).is_empty() {
+                tick.tick().await;
+            }
+        })
+        .await
+        .unwrap();
+        client.finish(low.guid(), [2; 16], &robot).await;
+        client.unknown(low.guid(), [1; 16]).await;
+        assert_eq!(robot.calls.load(Ordering::SeqCst), 2);
+        assert!(!high_task.is_finished());
+        high_task.abort();
+    };
+    tokio::select! {
+        result = serve => panic!("winner withdrew: {result:?}"),
+        _ = exercise => {}
+    }
+}
+
+#[tokio::test]
+async fn native_action_preempts_then_leaves_during_drain() {
+    let node = participant(93);
+    let mut pair = [participant(93), participant(93)];
+    pair.sort_by_key(|p| p.guid());
+    let [bridge, native] = pair;
+    let action = action();
+    let reply_topic = format!("rr{}/_action/send_goalReply", action.name);
+    let server = create_action_proxy(&native, &action, &action.name).unwrap();
+    let robot = Robot::default();
+    let task = join(&bridge, &robot);
+    until(|| writers(&bridge, &reply_topic) == [native.guid()]).await;
+    let settle = Instant::now() + MARKER_WINDOW + DISCOVERY_POLL;
+    until(|| {
+        assert!(writers(&native, &reply_topic).is_empty());
+        Instant::now() >= settle
+    })
+    .await;
+    drop(server);
+    let mut client = ActionClient::new(&node);
+    client.matched(1).await;
+    client.start(bridge.guid(), [3; 16]).await;
+    let mut server = create_action_proxy(&native, &action, &action.name).unwrap();
+    client.matched(2).await;
+    until(|| writers(&bridge, &reply_topic) == [native.guid()]).await;
+    let goal = action_payload_with_uuid(&[0, 1, 0, 0, 42], &[4; 16]).unwrap();
+    let id = client.goal.send(goal);
+    let request = receive(&mut server.send_goal_reader).await;
+    assert_eq!(request.sample_info().sample_identity(), id.identity);
+    reply(&server.send_goal_writer, id, action_rejected_response());
+    client
+        .goal
+        .expect(id, native.guid(), &action_rejected_response())
+        .await;
+    let confirmed = Instant::now() + MARKER_WINDOW + DISCOVERY_POLL;
+    until(|| Instant::now() >= confirmed).await;
+    assert_eq!(robot.calls.load(Ordering::SeqCst), 1);
+    drop(server);
+    until(|| writers(&bridge, &reply_topic).is_empty()).await;
+    // Do not finish the first goal until the same live proxy accepts the next.
+    client.start(bridge.guid(), [5; 16]).await;
+    client.finish(bridge.guid(), [3; 16], &robot).await;
+    client.finish(bridge.guid(), [5; 16], &robot).await;
+    assert_eq!(robot.calls.load(Ordering::SeqCst), 2);
+    task.abort();
+}
+
+#[tokio::test]
+async fn service_holds_for_marker_and_flushes_accepted_call_before_withdrawal() {
+    let node = participant(94);
+    let mut pair = [participant(94), participant(94)];
+    pair.sort_by_key(|p| p.guid());
+    let [bridge, peer] = pair;
+    let name = format!("/set_{}", std::process::id());
+    let definition = moq_ros_dds::CatalogService {
+        name: name.clone(),
+        request_type: "demo/srv/Set_Request".into(),
+        response_type: "demo/srv/Set_Response".into(),
+        request_hash: HASH.into(),
+        response_hash: HASH.into(),
+    };
+    let reply_topic = format!("rr{name}Reply");
+    let robot = Robot::default();
+    let task = tokio::spawn(forward_local_service_proxy(
+        bridge.clone(),
+        robot.clone(),
+        String::new(),
+        definition,
+        lease(),
+        marker(&bridge),
+    ));
+    let mut client = Client::new(&node, &name, "demo::srv::dds_::Set");
+    client.matched(1).await;
+    let other = writer(&peer, reply_topic.clone(), "demo::srv::dds_::Set_Response_");
+    until(|| writers(&bridge, &reply_topic) == [peer.guid()]).await;
+    let data = vec![0, 1, 0, 0, 42, 0, 0, 0];
+    let first = client.send(data.clone());
+    // A delayed marker releases the held request, without mutual withdrawal.
+    let before_marker = Instant::now() + DISCOVERY_POLL;
+    until(|| Instant::now() >= before_marker).await;
+    assert_eq!(robot.calls.load(Ordering::SeqCst), 0);
+    let delayed = marker(&peer);
+    until(|| robot.calls.load(Ordering::SeqCst) == 1).await;
+    drop(delayed);
+    // The unmarked writer now has native precedence. Keep the first
+    // remote call open through confirmation, then verify its final reply.
+    until(|| writers(&bridge, BRIDGE_MARKER_DDS_TOPIC).is_empty()).await;
+    client.send(data.clone());
+    let confirmed = Instant::now() + MARKER_WINDOW + DISCOVERY_POLL;
+    until(|| Instant::now() >= confirmed).await;
+    robot.finish.notify_one();
+    client.expect(first, bridge.guid(), &data).await;
+    until(|| writers(&node, &reply_topic) == [peer.guid()]).await;
+    // RustDDS uses a four-event status channel. Observe the unmatch
+    // before removing the competitor so the re-match cannot be lost.
+    client.match_counts(0, 1).await;
+    assert_eq!(robot.calls.load(Ordering::SeqCst), 1);
+    drop(other);
+    until(|| writers(&node, &reply_topic) == [bridge.guid()]).await;
+    client.matched(1).await;
+    let next = client.send(data.clone());
+    until(|| robot.calls.load(Ordering::SeqCst) == 2).await;
+    robot.finish.notify_one();
+    client.expect(next, bridge.guid(), &data).await;
+    assert_eq!(robot.calls.load(Ordering::SeqCst), 2);
+    task.abort();
+}
+
+#[tokio::test]
+async fn cached_unsupported_encoding_does_not_block_promotion() {
+    // RpcCdr only accepts little-endian requests. Populate the participant's
+    // shared cache with a real incompatible sample before replacing its reader.
+    struct BigEndian;
+    impl rustdds::no_key::SerializerAdapter<u32> for BigEndian {
+        type Error = std::convert::Infallible;
+        fn output_encoding() -> rustdds::RepresentationIdentifier {
+            rustdds::RepresentationIdentifier::CDR_BE
+        }
+        fn to_bytes(value: &u32) -> Result<Bytes, Self::Error> {
+            Ok(Bytes::copy_from_slice(&value.to_be_bytes()))
+        }
+    }
+    let (node, bridge) = (participant(90), participant(90));
+    let name = format!("rq/set_{}Request", std::process::id());
+    let ty = "demo::srv::dds_::Set_Request_";
+    let qos = rpc_qos();
+    let topic = create_raw_topic(&node, name.clone(), ty.into(), &qos).unwrap();
+    let tx = node
+        .create_publisher(&topic_qos())
+        .unwrap()
+        .create_datawriter_no_key::<u32, BigEndian>(&topic, Some(qos.clone()))
+        .unwrap();
+    let mut rx = reader(&bridge, name.clone(), ty);
+    until(|| {
+        matches!(
+            tx.try_recv_status(),
+            Some(DataWriterStatus::PublicationMatched { .. })
+        )
+    })
+    .await;
+    tx.write(42, None).unwrap();
+    until(|| {
+        matches!(
+            rx.take_next_sample(),
+            Err(rustdds::dds::result::ReadError::Deserialization { .. })
+        )
+    })
+    .await;
+    drop(rx);
+    let topic = create_raw_topic(&bridge, name, ty.into(), &qos).unwrap();
+    let sub = bridge.create_subscriber(&topic_qos()).unwrap();
+    let mut fresh = request_reader(&sub, &topic, &qos).unwrap();
+    assert!(fresh.take_next_sample().unwrap().is_none());
 }

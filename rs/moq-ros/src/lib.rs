@@ -3694,9 +3694,12 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 .map_err(session_error)?
                 .ok_or_else(|| session_error("ros/lease ended before a snapshot"))?;
             proxies.lease(parse_rpc_lease(initial.value)?)?;
+            let shutdown = cli::shutdown_signal();
+            tokio::pin!(shutdown);
             loop {
                 observe_fastdds_transport(&rtps, &mut discovery_monitor);
                 tokio::select! {
+                    _ = &mut shutdown => break,
                     snapshot = catalog_reader.next() => {
                         let Some(snapshot) = snapshot.map_err(|error| {
                             CliError::Session(format!("ros catalog snapshot failed: {error}"))
