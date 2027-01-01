@@ -32,6 +32,28 @@ moq-ros join https://relay.example.com/fleet/bot-42 --prefix /bot42
 - `rs/` — Rust IO shell and static `moq-ros` CLI/bridge binary (`moq-net`, `moq-tokio`, `moq-video`, `moq-audio`, `moq-archive`, RTPS/DDS, Zenoh).
 - `js/` — [`@moq/ros`](js/ros/README.md) TypeScript/WASM SDK and the planned `<moq-ros>` embeddable web cockpit.
 
+## Record and rewind
+
+Use the same relay URL for the robot, dump, and recorder. The URL path selects the robot. Replay to a separate path.
+
+```sh
+robot=https://relay.example.com/fleet/bot-42
+moq-ros up "$robot" --ring 60s --ring-bytes 256MiB
+
+# From another machine
+moq-ros dump "$robot" --from -60s --to now --out incident.mcap
+moq-ros record "$robot" --store file:///var/tmp/run-42 --retention 30m
+# Stop record with Ctrl-C or SIGTERM to flush and seal the archive.
+moq-ros replay file:///var/tmp/run-42 --url https://relay.example.com/review/run-42
+moq-ros export mcap file:///var/tmp/run-42 --out run-42.mcap --zstd
+```
+
+- Ring mode activates selected DDS readers and camera encoders even without viewers. By default it records admitted topics except raw `sensor_msgs/msg/Image` CDR, which can fill the ring in seconds. Camera renditions are retained independently. Set `ring = true` or `ring = false` under `[topics."/front"]` in the bridge config to select CDR history by topic prefix. An explicit `max_age_ms` takes precedence. Otherwise the cache allows another window of transfer time for a dump running at the source rate.
+- One byte budget (default 256 MiB) covers optional MoQ history across topics, lease snapshots and cameras. Pressure can shorten the window. Oversized CDR samples are skipped with a warning. If protected live groups exceed the budget the bridge disables history and continues serving live traffic. DDS, encoding, live groups and in-flight work also need memory.
+- Dump offsets are relative to one wall-clock instant on the client. Keep the client and robot clocks synchronized. Durations accept `ms`, `s`, or `m`. Both endpoints are inclusive. For lease and transient-local topics, the dump also includes the retained state at the start, stamped at its original time. Empty or unresponsive tracks, dropped cameras and gaps in live history produce warnings. A dump can only recover data still available at the source. Dump and export need the clock mapping from the ROS catalog. They preserve the MoQ frame timestamp as both MCAP times, including the original encapsulated CDR bytes for each ROS frame. A transient-local group contains the full retained snapshot. Each video rendition gets its own channel under `/cam/`. The JSON `/moq/lease` channel records ownership and E-stop history.
+- Use a fresh store prefix per session. `record` refuses one that already holds a recording, and exits with an error if the robot's broadcast ends before you stop it. The native `moq-archive` trees live under `ros/` and `cam/*.hang/`. Cloud stores use `object_store` environment credentials and URLs such as `s3://bucket/run-42` (also R2 with an S3 endpoint), `gs://bucket/run-42`, or `az://container/run-42`. With retention, superseded objects are pruned after the window and a flush interval of grace. The recorder batches writes and warns when incoming data exceeds the receive cache size within a flush interval. A slow backing store can lose samples. Replay and export treat the store as a stopped recording. They can recover already flushed objects after an interruption. Replay supports MoQ time seeks. When both control tracks finish, `join` starts at the earliest recorded sample or video frame among the topics and cameras it forwards. A sample left over from before the recording, more than a minute older than everything that follows, arrives at once instead of delaying the rest, and so does the first sample of a topic that then stays silent along with everything else. Latched topics arrive as the state at that point, and the first lease is the time origin only when nothing else was recorded. The first local reader starts playback. Later readers seek to the shared playhead, including the preceding state or video keyframe. With `--decode-image`, a late reader decodes from the start of the recording but receives only current pictures.
+- `record`, `replay`, and `dump` accept `--token` or `MOQ_TOKEN`. Replay also accepts `MOQ_URL` in place of `--url`. Dump and export sort using temporary disk space beside the output. Both support `--zstd` and refuse to overwrite an existing file.
+
 ## Benchmarks
 
 [`bench/`](bench/README.md) runs `moq-ros`, LiveKit ROS Portal, and `zenoh-bridge-ros2dds` over the same bufferbloated link. See the [measured results](bench/RESULTS.md).

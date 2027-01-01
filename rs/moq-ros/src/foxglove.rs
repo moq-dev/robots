@@ -3,6 +3,7 @@
 mod catalog;
 mod write;
 
+use crate::bag::{self, Playback};
 use crate::{CliError, RelayUrl, cli, rpc, session_error};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use catalog::{Graph, Source};
@@ -10,6 +11,7 @@ use cli::MAX_CDR;
 use futures_util::{SinkExt, StreamExt, stream::BoxStream};
 use moq_net::{broadcast, origin};
 use moq_ros_dds::{CatalogClock, MAX_CATALOG_BYTES};
+use moq_ros_mcap::{VIDEO_MSG, VIDEO_TYPE};
 use moq_ros_rattle::CompiledSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,9 +40,6 @@ type Snapshots = moq_json::snapshot::Consumer<Value>;
 
 // Service call opcode, two IDs and length-prefixed "cdr".
 const MAX_INPUT: usize = rpc::MAX_RPC_FRAME_BYTES + 16;
-pub(super) const VIDEO_TYPE: &str = "foxglove_msgs/msg/CompressedVideo";
-pub(super) const VIDEO_MSG: &str =
-    "builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format\n";
 const VIDEO_REFS: &str = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +133,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
     let listener = TcpListener::bind(options.listen)
         .await
         .map_err(session_error)?;
-    let inbound = moq_tokio::origin::spawn();
+    let inbound = cli::history_origin();
     let remote = inbound.consume();
     let mut client = moq_tokio::connect::Config::default()
         .init(Default::default())
@@ -302,7 +301,10 @@ struct Subscription {
 
 #[derive(Default)]
 struct Panels {
-    channels: HashMap<u32, u32>,
+    /// The channel each open subscription shows.
+    channels: HashMap<u32, (u32, tokio::sync::OwnedSemaphorePermit)>,
+    /// This client's playhead once the robot's catalog has ended.
+    playback: Option<Playback>,
     streams: StreamMap<u32, BoxStream<'static, Result<Message>>>,
 }
 
@@ -332,13 +334,37 @@ impl Panels {
             .collect::<Result<Vec<_>>>()?;
         for (sub, permit) in subscriptions.into_iter().zip(permits) {
             let source = graph.channels[&sub.channel_id].clone();
-            self.channels.insert(sub.id, sub.channel_id);
+            self.channels.insert(sub.id, (sub.channel_id, permit));
             self.streams.insert(
                 sub.id,
-                panel(bridge.clone(), source, graph.clock, sub.id, permit),
+                panel(
+                    bridge.clone(),
+                    source,
+                    graph.clock,
+                    sub.id,
+                    self.playback.clone(),
+                ),
             );
         }
         Ok(())
+    }
+
+    /// The catalog ended, so the broadcast is a recording. Panels opened before
+    /// that was known read the live edge, so start them over at the playhead.
+    fn play(&mut self, bridge: &Arc<Bridge>, graph: &Graph) {
+        let playback = Playback::new(graph.recording(bridge));
+        for (id, (channel, _)) in &self.channels {
+            let source = graph.channels[channel].clone();
+            let stream = panel(
+                bridge.clone(),
+                source,
+                graph.clock,
+                *id,
+                Some(playback.clone()),
+            );
+            self.streams.insert(*id, stream);
+        }
+        self.playback = Some(playback);
     }
 
     fn remove(&mut self, id: u32) {
@@ -360,9 +386,13 @@ async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
     let mut writer = Writer::new(&bridge).await?;
     loop {
         let result = tokio::select! {
-            catalog = next(&mut catalogs) => {
-                let messages = graph.update(crate::decode_remote_catalog(catalog?)?, bridge.access.is_some())?;
-                panels.channels.retain(|id, channel| {
+            catalog = catalogs.next(), if panels.playback.is_none() => {
+                let Some(catalog) = catalog.map_err(session_error)? else {
+                    panels.play(&bridge, &graph);
+                    continue;
+                };
+                let messages = graph.update(crate::decode_remote_catalog(catalog.value)?, bridge.access.is_some())?;
+                panels.channels.retain(|id, (channel, _)| {
                     if graph.channels.contains_key(channel) { return true; }
                     panels.streams.remove(id);
                     false
@@ -446,6 +476,10 @@ fn unix_nanos(clock: Option<CatalogClock>, stamp: moq_net::Timestamp) -> Result<
 
 /// Panels skip samples this far behind live, like the robot's point clouds.
 const MAX_LAG: Duration = Duration::from_secs(1);
+
+fn latched(topic: &moq_ros_dds::CatalogTopic) -> bool {
+    topic.qos_profile.contains("transient_local")
+}
 
 fn topic_subscription(transient_local: bool) -> moq_net::track::Subscription {
     if transient_local {
@@ -565,6 +599,41 @@ impl<'a> Video<'a> {
     }
 }
 
+type Reader = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
+
+/// `None` once the track is gone: the encoder can replace it at any time.
+async fn open_video(
+    broadcast: &broadcast::Consumer,
+    selected: &crate::CameraTrack,
+    playback: Option<&Playback>,
+) -> Result<Option<Reader>> {
+    let wire = moq_mux::catalog::hang::Wire::try_from(&selected.config).map_err(session_error)?;
+    let track = match broadcast.track(&selected.name) {
+        Err(error) if crate::clean_media_route_error(&error) => return Ok(None),
+        track => track.map_err(session_error)?,
+    };
+    let request = match playback {
+        Some(playback) => Some(playback.subscription(&track).await?),
+        None => None,
+    };
+    match track.subscribe(request).await {
+        Err(error) if crate::clean_media_route_error(&error) => Ok(None),
+        subscriber => Ok(Some(Reader::new(subscriber.map_err(session_error)?, wire))),
+    }
+}
+
+async fn read_video(reader: &mut Reader) -> Result<Option<moq_mux::container::Frame>> {
+    loop {
+        return match reader.read().await {
+            Ok(Some(moq_mux::container::Read::Frame { frame, .. })) => Ok(Some(frame)),
+            Ok(Some(_)) => continue,
+            Ok(None) => Ok(None),
+            Err(moq_mux::Error::Moq(error)) if crate::clean_media_route_error(&error) => Ok(None),
+            Err(error) => Err(session_error(error)),
+        };
+    }
+}
+
 // Dropping the stream drops even a pending catalog lookup or track subscribe.
 // Poll only as the socket drains, so no panel can build a queue of samples.
 fn panel(
@@ -572,14 +641,16 @@ fn panel(
     source: Source,
     clock: Option<CatalogClock>,
     id: u32,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    playback: Option<Playback>,
 ) -> BoxStream<'static, Result<Message>> {
+    if let Some(playback) = playback {
+        return recorded_panel(bridge, source, clock, id, playback);
+    }
     Box::pin(async_stream::try_stream! {
-        let _permit = permit;
         match source {
             Source::Topic(topic) => {
                 let track = bridge.ros.track(&crate::topic_track_name(&topic.name)).map_err(session_error)?;
-                let transient_local = topic.qos_profile.contains("transient_local");
+                let transient_local = latched(&topic);
                 let subscriber = track.subscribe(topic_subscription(transient_local)).await.map_err(session_error)?;
                 let mut samples = cli::topic_samples(subscriber, transient_local, None);
                 while let Some(frame) = samples.next().await {
@@ -592,36 +663,68 @@ fn panel(
                 loop {
                     let Some(broadcast) = cameras.available().await.map_err(session_error)? else {continue};
                     let mut selection = crate::open_camera_catalog(&broadcast,&camera,None).await?;
-                    while let Some(selected) = selection {
+                    while let Some((selected, catalogs)) = selection {
                         let video = Video::new(&selected, &camera.name, clock)?;
-                        let wire = moq_mux::catalog::hang::Wire::try_from(&selected.config).map_err(session_error)?;
-                        let subscribed = match broadcast.track(&selected.name) {
-                            Ok(track) => track.subscribe(None).await,
-                            Err(error) => Err(error),
-                        };
-                        // The encoder can replace the track before this subscribes.
-                        let mut reader = match subscribed {
-                            Ok(subscriber) => Some(moq_mux::container::Consumer::new(subscriber,wire)),
-                            Err(error) if crate::clean_media_route_error(&error) => None,
-                            Err(error) => Err(session_error(error))?,
-                        };
-                        while let Some(reader) = &mut reader {
-                            match reader.read().await {
-                                Ok(Some(moq_mux::container::Read::Frame{frame,..})) => yield video.message(id, frame)?,
-                                Ok(Some(_)) => continue,
-                                Ok(None) => break,
-                                Err(moq_mux::Error::Moq(error)) if crate::clean_media_route_error(&error) => break,
-                                Err(error) => Err(session_error(error))?,
+                        if let Some(mut reader) = open_video(&broadcast, &selected, None).await? {
+                            while let Some(frame) = read_video(&mut reader).await? {
+                                yield video.message(id, frame)?;
                             }
                         }
                         // The encoder replaces the track on a resolution change.
                         // Keep catalog demand while waiting for that generation.
-                        selection = crate::next_camera_catalog(selected.catalogs,&camera,None,Some(&selected.name)).await?;
+                        selection = crate::next_camera_catalog(catalogs,&camera,None,Some(&selected.name)).await?;
                     }
                 }
             }
         }
         Err(session_error("Foxglove subscription ended"))?;
+    })
+}
+
+/// Plays a finished recording at the client's playhead, then stays open until
+/// the client unsubscribes.
+fn recorded_panel(
+    bridge: Arc<Bridge>,
+    source: Source,
+    clock: Option<CatalogClock>,
+    id: u32,
+    playback: Playback,
+) -> BoxStream<'static, Result<Message>> {
+    Box::pin(async_stream::try_stream! {
+        match source {
+            Source::Topic(topic) => {
+                let track = bridge.ros.track(&crate::topic_track_name(&topic.name)).map_err(session_error)?;
+                let subscription = playback.subscription(&track).await?;
+                let subscriber = track.subscribe(subscription).await.map_err(session_error)?;
+                let mut samples = cli::topic_samples(subscriber, latched(&topic), None);
+                while let Some(frame) = samples.next().await {
+                    let (stamp, payload) = frame?;
+                    playback.pace(stamp).await?;
+                    yield sample(id, unix_nanos(clock, stamp)?, &payload)?;
+                }
+            }
+            Source::Video(camera, _) => {
+                let broadcast = bridge.remote.request(camera.track.clone(), None).await.map_err(session_error)?;
+                let tracks = bag::camera_tracks(&broadcast, &camera, None).await?;
+                for (index, (_, selected)) in tracks.iter().enumerate() {
+                    // The track recorded after this one takes over when it starts.
+                    let until = tracks.get(index + 1).map_or(u64::MAX, |(start, _)| *start);
+                    if until <= playback.position().await? {
+                        continue;
+                    }
+                    let video = Video::new(selected, &camera.name, clock)?;
+                    let Some(mut reader) = open_video(&broadcast, selected, Some(&playback)).await? else {continue};
+                    while let Some(frame) = read_video(&mut reader).await? {
+                        if bag::nanos(frame.timestamp)? >= until {
+                            break;
+                        }
+                        playback.pace(frame.timestamp).await?;
+                        yield video.message(id, frame)?;
+                    }
+                }
+            }
+        }
+        std::future::pending::<()>().await;
     })
 }
 

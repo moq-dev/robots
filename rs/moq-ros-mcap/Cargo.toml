@@ -1,0 +1,17 @@
+[package]
+name = "moq-ros-mcap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+mcap = { version = "0.26", default-features = false, features = ["zstd"] }
+moq-ros-rattle = { path = "../moq-ros-rattle" }
+redb = "4"
+serde_json = "1"
+tempfile = "3"

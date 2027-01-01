@@ -104,7 +104,7 @@ fn parse_common<I: Iterator<Item = String>>(
     }
     Ok(())
 }
-fn parse_duration(value: &str) -> Result<Duration, CliError> {
+pub(super) fn parse_duration(value: &str) -> Result<Duration, CliError> {
     let value = value.trim();
     let (n, unit) = value.split_at(
         value
@@ -367,7 +367,19 @@ where
     }
 }
 
-fn connect(
+pub(super) fn history_origin() -> moq_net::origin::Producer {
+    // History reads can pull the whole backlog within one idle window.
+    // Bound the received cache as well as the transport's live edges.
+    let mut config = moq_net::origin::Config::default();
+    config.pool = moq_net::cache::Pool::new(
+        moq_net::cache::Config::default()
+            .with_capacity(moq_net::session::Limits::default().live_edges)
+            .with_expiry(moq_net::cache::DEFAULT_EXPIRY),
+    );
+    moq_tokio::origin::spawn_config(config)
+}
+
+pub(super) fn connect(
     url: &RelayUrl,
     token: Option<String>,
 ) -> impl std::future::Future<
@@ -375,7 +387,7 @@ fn connect(
 > {
     let url = url.clone();
     async move {
-        let origin = moq_tokio::origin::spawn();
+        let origin = history_origin();
         let consumer = origin.clone().consume();
         let client_config = {
             let config = moq_tokio::connect::Config::default();
@@ -404,7 +416,7 @@ fn connect(
         Ok((conn, consumer))
     }
 }
-async fn read_catalog(
+pub(super) async fn read_catalog(
     broadcast: &moq_net::broadcast::Consumer,
 ) -> Result<CatalogDocument, CliError> {
     let track = broadcast.track("catalog").map_err(session_error)?;
@@ -871,7 +883,7 @@ pub(crate) async fn shutdown_signal() {
 /// subscription. moq-net reports nothing at all for an empty track, so this is
 /// the only way to tell "empty" from "not answered yet". The report takes one
 /// round trip to the robot; a second covers cellular and satellite links.
-const BASELINE_WAIT: Duration = Duration::from_secs(1);
+pub(super) const BASELINE_WAIT: Duration = Duration::from_secs(1);
 
 /// The newest group published before this subscription, which is not a live
 /// sample, or `None` when the track was still empty.

@@ -39,7 +39,9 @@ struct RosCatalogExt {
 }
 
 type MediaCatalog = moq_mux::catalog::Producer<RosCatalogExt>;
+type MediaCatalogs = moq_mux::catalog::Consumer<RosCatalogExt>;
 
+mod bag;
 mod cli;
 mod foxglove;
 mod media_writer;
@@ -53,7 +55,11 @@ pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
 Usage: moq-ros [command]
 
 Usage:
-  moq-ros up <url> [--token <jwt>] [--camera <name>:<device>]... [--config <moq-ros.toml>] [--msg-path <dir>]...
+  moq-ros dump <url> --from -60s [--to now] --out <file.mcap> [--zstd]
+  moq-ros record <url> --store <store-url> [--retention <duration>]
+  moq-ros replay <store-url> [--url <url>]
+  moq-ros export mcap <store-url> --out <file.mcap> [--zstd]
+  moq-ros up <url> [--ring <duration> [--ring-bytes 256MiB]] [--token <jwt>] [--camera <name>:<device>]... [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros join <url> [--prefix <path>] [--decode-image] [--rendition <name>] [--config <moq-ros.toml>] [--msg-path <dir>]...
   moq-ros topic list [<url>] [--types] [--qos] [--json]
   moq-ros topic info [<url>] <topic> [--json]
@@ -169,6 +175,8 @@ pub struct BridgeConfigFile {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TopicOverride {
+    /// Select the raw CDR track for --ring independently of camera demand.
+    pub ring: Option<bool>,
     pub max_rate_hz: Option<u64>,
     pub max_age_ms: Option<u64>,
     pub priority: Option<u8>,
@@ -266,6 +274,7 @@ impl BridgeConfigFile {
 
     fn override_for(&self, topic: &str) -> TopicOverride {
         let mut value = TopicOverride {
+            ring: None,
             max_rate_hz: self.max_rate_hz,
             max_age_ms: self.max_age_ms,
             priority: self.priority,
@@ -283,6 +292,7 @@ impl BridgeConfigFile {
             .max_by_key(|(prefix, _)| prefix.len())
             .map(|(_, value)| value)
         {
+            value.ring = specific.ring;
             if specific.max_rate_hz.is_some() {
                 value.max_rate_hz = specific.max_rate_hz;
             }
@@ -320,7 +330,9 @@ fn validate_qos_override(
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    Bag(bag::Command),
     Up {
+        ring: Option<bag::Ring>,
         url: RelayUrl,
         token: Option<String>,
         config: Option<PathBuf>,
@@ -456,7 +468,10 @@ where
         return Ok(Command::Version);
     }
     match command.as_str() {
+        "dump" | "record" | "replay" | "export" => bag::parse(&command, args).map(Command::Bag),
         "up" => {
+            let mut ring = None;
+            let mut ring_bytes = None;
             let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
             let mut token = None;
             let mut config = None;
@@ -464,6 +479,11 @@ where
             let mut cameras = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
+                    "--ring" => ring = Some(args.next().ok_or(CliError::MissingValue("--ring"))?),
+                    "--ring-bytes" => {
+                        ring_bytes =
+                            Some(args.next().ok_or(CliError::MissingValue("--ring-bytes"))?)
+                    }
                     "--token" => {
                         token = Some(args.next().ok_or(CliError::MissingValue("--token"))?)
                     }
@@ -484,6 +504,7 @@ where
                 }
             }
             Ok(Command::Up {
+                ring: bag::Ring::parse(ring, ring_bytes)?,
                 url,
                 token,
                 config,
@@ -648,11 +669,12 @@ where
 pub fn execute(command: Command) -> Result<String, CliError> {
     match command {
         Command::Help => Ok(HELP.to_owned()),
-        Command::Remote(_) => Err(CliError::Session(
+        Command::Remote(_) | Command::Bag(_) => Err(CliError::Session(
             "remote command requires an async session".into(),
         )),
         Command::Version => Ok(format!("moq-ros {}", env!("CARGO_PKG_VERSION"))),
         Command::Up {
+            ring: _,
             url,
             token: _,
             config,
@@ -812,7 +834,7 @@ fn ensure_join_media_schemas(schemas: &mut SchemaCatalog) -> Result<(), CliError
         ),
     ];
     const MEDIA: [(&str, &str); 3] = [
-        (foxglove::VIDEO_TYPE, foxglove::VIDEO_MSG),
+        (moq_ros_mcap::VIDEO_TYPE, moq_ros_mcap::VIDEO_MSG),
         (
             "foxglove_msgs/msg/CompressedAudio",
             "builtin_interfaces/Time timestamp\nuint8[] data\nstring format",
@@ -1291,6 +1313,7 @@ fn next_topic_sample(
 }
 
 struct LiveTopic {
+    ringed: bool,
     dds_name: String,
     qos: rustdds::QosPolicies,
     topic: rustdds::Topic,
@@ -2237,6 +2260,17 @@ where
     }
 }
 
+// Leave the final DDS writer available until its readers leave. A later
+// viewer can then start a fresh playback without a busy resubscription loop.
+async fn wait_for_readers_to_leave(participant: &rustdds::DomainParticipant, topic: &str) {
+    while has_local_reader(participant, topic) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+type EndedTopics = Arc<std::sync::Mutex<BTreeSet<String>>>;
+
+#[allow(clippy::too_many_arguments)]
 async fn forward_remote_topic(
     participant: rustdds::DomainParticipant,
     publisher: rustdds::Publisher,
@@ -2245,6 +2279,8 @@ async fn forward_remote_topic(
     qos: rustdds::QosPolicies,
     track: moq_net::track::Consumer,
     marker: Arc<tokio::sync::Mutex<RawCdrWriter>>,
+    mut replay: tokio::sync::watch::Receiver<Option<bag::Playback>>,
+    ended: EndedTopics,
 ) -> Result<(), CliError> {
     let mut reported = false;
     loop {
@@ -2265,25 +2301,79 @@ async fn forward_remote_topic(
         if !announce_bridge_writer(&participant, &marker, &dds_name, writer.guid()).await? {
             continue;
         }
-        let stopped = topic_forward::forward(
-            &dds_name,
-            &track,
-            topic_forward::Delivery::from_qos(&qos),
-            || has_local_reader(&participant, &dds_name),
-            |sample| {
-                // One publisher's unsupported encoding must not silence the rest.
-                if let Err(error) = writer.write(sample.to_vec(), None)
-                    && !std::mem::replace(&mut reported, true)
-                {
-                    eprintln!("moq-ros: dropping samples on {dds_name}: {error}");
+        let Some(clock) = replay.borrow_and_update().clone() else {
+            let live = topic_forward::forward(
+                &dds_name,
+                &track,
+                topic_forward::Delivery::from_qos(&qos),
+                || has_local_reader(&participant, &dds_name),
+                |sample| {
+                    // One publisher's unsupported encoding must not silence the rest.
+                    if let Err(error) = writer.write(sample.to_vec(), None)
+                        && !std::mem::replace(&mut reported, true)
+                    {
+                        eprintln!("moq-ros: dropping samples on {dds_name}: {error}");
+                    }
+                },
+            );
+            let stopped = tokio::select! {
+                stopped = live => stopped.map_err(session_error)?,
+                result = replay.changed() => {
+                    result.map_err(session_error)?;
+                    continue;
                 }
-            },
-        )
-        .await
-        .map_err(session_error)?;
-        match stopped {
-            topic_forward::Stopped::Ended => return Ok(()),
-            topic_forward::Stopped::Detached => {}
+            };
+            if stopped == topic_forward::Stopped::Ended {
+                // A later catalog can forward the track again. If the whole
+                // robot ended, play back what it recorded.
+                ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(track.name().to_owned());
+                replay.changed().await.map_err(session_error)?;
+            }
+            continue;
+        };
+        // A finite stream can drain before DDS discovery matches the writer.
+        // Hold the first frame until the reader can actually receive it.
+        let mut status = writer.as_async_status_stream();
+        while let Some(event) = futures_util::StreamExt::next(&mut status).await {
+            if let DataWriterStatus::PublicationMatched { current, .. } = event
+                && current.count() > 0
+            {
+                break;
+            }
+        }
+        let subscription = clock.subscription(&track).await?;
+        let mut ordered = track
+            .subscribe(subscription)
+            .await
+            .map_err(session_error)?
+            .ordered();
+        loop {
+            tokio::select! {
+                group = ordered.next_group() => {
+                    let Some(mut group) = group.map_err(session_error)? else {
+                        // Keep the writer alive for reliable acknowledgments
+                        // and late readers of the final transient-local state.
+                        wait_for_readers_to_leave(&participant, &dds_name).await;
+                        break;
+                    };
+                    while let Some(frame) = group.read_frame().await.map_err(session_error)? {
+                        clock.pace(frame.timestamp).await?;
+                        if let Err(error) = writer.write(frame.payload.to_vec(), None)
+                            && !std::mem::replace(&mut reported, true)
+                        {
+                            eprintln!("moq-ros: dropping samples on {dds_name}: {error}");
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if !has_local_reader(&participant, &dds_name) {
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -2383,6 +2473,51 @@ fn audio_topic_name(audio: &moq_ros_dds::CatalogAudio) -> String {
     }
 }
 
+/// The track one catalog lists for `rendition`, or the full size for `None`.
+fn select_rendition<'a>(
+    renditions: &'a BTreeMap<String, hang::catalog::VideoConfig>,
+    camera: &moq_ros_dds::CatalogCamera,
+    rendition: Option<&str>,
+) -> Option<(&'a String, &'a hang::catalog::VideoConfig)> {
+    match rendition {
+        Some(name) => renditions
+            .iter()
+            .filter_map(|(key, cfg)| {
+                let suffix = key.strip_prefix("video/")?.strip_prefix(name)?;
+                let generation = if suffix.is_empty() {
+                    0
+                } else {
+                    suffix.strip_prefix('-')?.parse::<u64>().ok()?
+                };
+                Some((generation, key, cfg))
+            })
+            .max_by_key(|(generation, _, _)| *generation)
+            .map(|(_, key, cfg)| (key, cfg))
+            .or_else(|| {
+                (camera.source_kind.as_deref() == Some("topic")).then(|| {
+                    renditions.get_key_value("video").or_else(|| {
+                        renditions
+                            .iter()
+                            .filter(|(track, _)| !track.starts_with("video/"))
+                            .max_by_key(|(_, config)| {
+                                u64::from(config.coded_width.unwrap_or(0))
+                                    * u64::from(config.coded_height.unwrap_or(0))
+                            })
+                    })
+                })?
+            }),
+        None => renditions.get_key_value("video").or_else(|| {
+            renditions
+                .iter()
+                .filter(|(track, _)| !track.starts_with("video/"))
+                .max_by_key(|(_, config)| {
+                    u64::from(config.coded_width.unwrap_or(0))
+                        * u64::from(config.coded_height.unwrap_or(0))
+                })
+        }),
+    }
+}
+
 /// Wait for the track that carries `rendition`, or the full size for `None`.
 ///
 /// Scaled renditions are `video/<name>`, while the publisher picks the full-size
@@ -2393,20 +2528,20 @@ async fn open_camera_catalog(
     broadcast: &moq_net::broadcast::Consumer,
     camera: &moq_ros_dds::CatalogCamera,
     rendition: Option<&str>,
-) -> Result<Option<CameraTrack>, CliError> {
+) -> Result<Option<(CameraTrack, MediaCatalogs)>, CliError> {
     let catalog_track = broadcast
         .track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME)
         .map_err(session_error)?;
-    let catalogs = moq_mux::catalog::Consumer::<RosCatalogExt>::hang(catalog_track);
+    let catalogs = MediaCatalogs::hang(catalog_track);
     next_camera_catalog(catalogs, camera, rendition, None).await
 }
 
 async fn next_camera_catalog(
-    mut catalogs: moq_mux::catalog::Consumer<RosCatalogExt>,
+    mut catalogs: MediaCatalogs,
     camera: &moq_ros_dds::CatalogCamera,
     rendition: Option<&str>,
     previous: Option<&str>,
-) -> Result<Option<CameraTrack>, CliError> {
+) -> Result<Option<(CameraTrack, MediaCatalogs)>, CliError> {
     loop {
         let snapshot = match catalogs.next().await {
             Ok(Some(snapshot)) => snapshot,
@@ -2416,43 +2551,17 @@ async fn next_camera_catalog(
             )) => return Ok(None),
             Err(error) => return Err(session_error(error)),
         };
-        let renditions = &snapshot.value.video.renditions;
-        let found = match rendition {
-            Some(name) => renditions
-                .get_key_value(&format!("video/{name}"))
-                .or_else(|| {
-                    (camera.source_kind.as_deref() == Some("topic")).then(|| {
-                        renditions.get_key_value("video").or_else(|| {
-                            renditions
-                                .iter()
-                                .filter(|(track, _)| !track.starts_with("video/"))
-                                .max_by_key(|(_, config)| {
-                                    u64::from(config.coded_width.unwrap_or(0))
-                                        * u64::from(config.coded_height.unwrap_or(0))
-                                })
-                        })
-                    })?
-                }),
-            None => renditions.get_key_value("video").or_else(|| {
-                renditions
-                    .iter()
-                    .filter(|(track, _)| !track.starts_with("video/"))
-                    .max_by_key(|(_, config)| {
-                        u64::from(config.coded_width.unwrap_or(0))
-                            * u64::from(config.coded_height.unwrap_or(0))
-                    })
-            }),
-        };
+        let found = select_rendition(&snapshot.value.video.renditions, camera, rendition);
         if let Some((name, config)) = found
             && Some(name.as_str()) != previous
         {
-            return Ok(Some(CameraTrack {
+            let track = CameraTrack {
                 name: name.clone(),
                 config: config.clone(),
                 clock: snapshot.value.sync.clock,
                 frame_id: snapshot.value.ext.ros.map(|ros| ros.frame_id),
-                catalogs,
-            }));
+            };
+            return Ok(Some((track, catalogs)));
         }
     }
 }
@@ -2462,8 +2571,6 @@ struct CameraTrack {
     config: hang::catalog::VideoConfig,
     clock: Option<hang::catalog::Clock>,
     frame_id: Option<String>,
-    /// Kept open so a topic source stays in demand until its track is subscribed.
-    catalogs: moq_mux::catalog::Consumer<RosCatalogExt>,
 }
 
 async fn create_local_media_writer(
@@ -2547,6 +2654,7 @@ async fn forward_remote_camera(
     decode_image: bool,
     rendition: Option<&str>,
     marker: &tokio::sync::Mutex<RawCdrWriter>,
+    replay: &tokio::sync::watch::Receiver<Option<bag::Playback>>,
 ) -> Result<(), CliError> {
     let local_topic = local_topic_name(prefix, &camera_topic_name(camera, decode_image))
         .ok_or_else(|| CliError::Session("invalid camera topic in remote catalog".into()))?;
@@ -2566,18 +2674,21 @@ async fn forward_remote_camera(
     while !has_local_reader(participant, &dds_name) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let Some(selected) = open_camera_catalog(&broadcast, camera, rendition).await? else {
-        return Ok(());
+    // A live camera waits for its first track before anything is created. A
+    // recorded one plays every track it ever had.
+    let playback = replay.borrow().clone();
+    // The catalog stays open so a topic source stays in demand until its track is
+    // subscribed.
+    let (tracks, _catalogs) = match &playback {
+        Some(_) => (
+            bag::camera_tracks(&broadcast, camera, rendition).await?,
+            None,
+        ),
+        None => match open_camera_catalog(&broadcast, camera, rendition).await? {
+            Some((selected, catalogs)) => (vec![(0, selected)], Some(catalogs)),
+            None => return Ok(()),
+        },
     };
-    let (track_name, config, clock) = (&selected.name, &selected.config, selected.clock);
-    let format = match config.codec.to_string().as_str() {
-        value if value.starts_with("avc") => "h264",
-        value if value.starts_with("hvc") || value.starts_with("hev") => "h265",
-        value if value.starts_with("av01") => "av1",
-        value if value.starts_with("vp09") => "vp9",
-        value => value,
-    }
-    .to_owned();
     let mut writer = create_local_media_writer(
         participant,
         publisher,
@@ -2589,83 +2700,200 @@ async fn forward_remote_camera(
     if !announce_bridge_writer(participant, marker, &dds_name, writer.guid()).await? {
         return Ok(());
     }
-    if !decode_image {
-        let track = match broadcast.track(track_name) {
-            Ok(track) => track,
-            Err(error) if clean_media_route_error(&error) => return Ok(()),
-            Err(error) => return Err(session_error(error)),
-        };
-        let subscription = match track.subscribe(None).await {
-            Ok(subscription) => subscription,
-            Err(error) if clean_media_route_error(&error) => return Ok(()),
-            Err(error) => return Err(session_error(error)),
-        };
-        let wire = moq_mux::catalog::hang::Wire::try_from(config).map_err(session_error)?;
-        let mut reader = moq_mux::container::Consumer::new(subscription, wire);
-        loop {
-            if !has_local_reader(participant, &dds_name) {
-                break;
-            }
-            let Some(read) = (match reader.read().await {
-                Ok(read) => read,
-                Err(moq_mux::Error::Moq(error)) if clean_media_route_error(&error) => return Ok(()),
-                Err(error) => return Err(session_error(error)),
-            }) else {
-                return Ok(());
-            };
-            let moq_mux::container::Read::Frame { frame, .. } = read else {
-                continue;
-            };
-            let value = serde_json::json!({
-                "timestamp": ros_time_json(clock, frame.timestamp)?,
-                "frame_id": selected.frame_id.as_deref().unwrap_or(&camera.name),
-                "format": format,
-                "data": {"offset": 0, "length": frame.payload.len()},
-            });
-            write_media(&mut writer, schema, &value, &frame.payload, frame.keyframe)?;
-        }
-    } else {
-        let mut decoder = match moq_video::decode::Consumer::new(
-            &broadcast,
-            config,
-            track_name,
-            moq_video::decode::Options::default(),
-        )
-        .await
+    if playback.is_none() && replay.borrow().is_some() {
+        // The robot finished meanwhile, so start over at the shared playhead.
+        return Ok(());
+    }
+    for (index, (_, selected)) in tracks.iter().enumerate() {
+        let until = tracks.get(index + 1).map(|(start, _)| *start);
+        if let (Some(playback), Some(until)) = (&playback, until)
+            && until <= playback.position().await?
         {
-            Ok(decoder) => decoder,
-            Err(moq_video::Error::Net(error)) if clean_media_route_error(&error) => return Ok(()),
-            Err(error) => return Err(session_error(error)),
+            continue;
+        }
+        let mut forward = CameraForward {
+            participant,
+            dds_name: &dds_name,
+            broadcast: &broadcast,
+            camera,
+            schema,
+            writer: &mut writer,
+            playback: playback.as_ref(),
+            until,
         };
-        loop {
-            if !has_local_reader(participant, &dds_name) {
-                break;
-            }
-            let Some(read) = (match decoder.read().await {
-                Ok(read) => read,
-                Err(moq_video::Error::Net(error)) if clean_media_route_error(&error) => {
-                    return Ok(());
-                }
-                Err(error) => return Err(session_error(error)),
-            }) else {
-                return Ok(());
-            };
-            let moq_video::decode::Read::Frame(frame) = read else {
-                continue;
-            };
-            let rgba = frame
-                .surface
-                .to_rgba(&moq_video::convert::Config::default())
-                .map_err(session_error)?;
-            let value = rgba_image_json(
-                &rgba,
-                ros_time_json(clock, frame.timestamp)?,
-                selected.frame_id.as_deref().unwrap_or(&camera.name),
-            );
-            write_media(&mut writer, schema, &value, rgba.data(), true)?;
+        if !forward.run(selected, decode_image).await? {
+            return Ok(());
         }
     }
+    if playback.is_some() {
+        wait_for_readers_to_leave(participant, &dds_name).await;
+    }
     Ok(())
+}
+
+struct CameraForward<'a> {
+    participant: &'a rustdds::DomainParticipant,
+    dds_name: &'a str,
+    broadcast: &'a moq_net::broadcast::Consumer,
+    camera: &'a moq_ros_dds::CatalogCamera,
+    schema: &'a moq_ros_rattle::CompiledSchema,
+    writer: &'a mut MediaWriter,
+    playback: Option<&'a bag::Playback>,
+    /// When the track recorded after this one takes over, in nanoseconds.
+    until: Option<u64>,
+}
+
+impl CameraForward<'_> {
+    fn replaced(&self, timestamp: moq_net::Timestamp) -> Result<bool, CliError> {
+        Ok(match self.until {
+            Some(until) => bag::nanos(timestamp)? >= until,
+            None => false,
+        })
+    }
+
+    /// Forward one track, returning whether it played to its end.
+    async fn run(&mut self, selected: &CameraTrack, decode_image: bool) -> Result<bool, CliError> {
+        let Self {
+            participant,
+            dds_name,
+            broadcast,
+            camera,
+            schema,
+            playback,
+            ..
+        } = *self;
+        let (track_name, config, clock) = (&selected.name, &selected.config, selected.clock);
+        let format = match config.codec.to_string().as_str() {
+            value if value.starts_with("avc") => "h264",
+            value if value.starts_with("hvc") || value.starts_with("hev") => "h265",
+            value if value.starts_with("av01") => "av1",
+            value if value.starts_with("vp09") => "vp9",
+            value => value,
+        }
+        .to_owned();
+        if !decode_image {
+            let track = match broadcast.track(track_name) {
+                Ok(track) => track,
+                Err(error) if clean_media_route_error(&error) => return Ok(false),
+                Err(error) => return Err(session_error(error)),
+            };
+            let request = match playback {
+                Some(clock) => Some(clock.subscription(&track).await?),
+                None => None,
+            };
+            let subscription = match track.subscribe(request).await {
+                Ok(subscription) => subscription,
+                Err(error) if clean_media_route_error(&error) => return Ok(false),
+                Err(error) => return Err(session_error(error)),
+            };
+            let wire = moq_mux::catalog::hang::Wire::try_from(config).map_err(session_error)?;
+            let mut reader = moq_mux::container::Consumer::new(subscription, wire);
+            loop {
+                if !has_local_reader(participant, dds_name) {
+                    break;
+                }
+                let Some(read) = (match reader.read().await {
+                    Ok(read) => read,
+                    Err(moq_mux::Error::Moq(error)) if clean_media_route_error(&error) => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(session_error(error)),
+                }) else {
+                    return Ok(true);
+                };
+                let moq_mux::container::Read::Frame { frame, .. } = read else {
+                    continue;
+                };
+                if self.replaced(frame.timestamp)? {
+                    return Ok(true);
+                }
+                if let Some(playback) = playback {
+                    playback.pace(frame.timestamp).await?;
+                }
+                let value = serde_json::json!({
+                    "timestamp": ros_time_json(clock, frame.timestamp)?,
+                    "frame_id": selected.frame_id.as_deref().unwrap_or(&camera.name),
+                    "format": format,
+                    "data": {"offset": 0, "length": frame.payload.len()},
+                });
+                write_media(self.writer, schema, &value, &frame.payload, frame.keyframe)?;
+            }
+        } else {
+            let mut options = moq_video::decode::Options::default();
+            if playback.is_some() {
+                options.delay.max = None;
+            }
+            // Sample the playhead before opening the decoder, which takes long
+            // enough for the first reader to miss the opening pictures.
+            let mut current = match playback {
+                Some(playback) => Some(bag::Current::new(playback.position().await?)),
+                None => None,
+            };
+            let mut decoder = match moq_video::decode::Consumer::new(
+                broadcast, config, track_name, options,
+            )
+            .await
+            {
+                Ok(decoder) => decoder,
+                Err(moq_video::Error::Net(error)) if clean_media_route_error(&error) => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(session_error(error)),
+            };
+            loop {
+                if !has_local_reader(participant, dds_name) {
+                    break;
+                }
+                let read = match decoder.read().await {
+                    Ok(read) => read,
+                    Err(moq_video::Error::Net(error)) if clean_media_route_error(&error) => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(session_error(error)),
+                };
+                let read = match read {
+                    Some(moq_video::decode::Read::Frame(frame))
+                        if self.replaced(frame.timestamp)? =>
+                    {
+                        None
+                    }
+                    read => read,
+                };
+                let frame = match (read, &mut current) {
+                    (Some(moq_video::decode::Read::Frame(frame)), None) => frame,
+                    (Some(moq_video::decode::Read::Frame(frame)), Some(current)) => {
+                        match current.push(frame.timestamp, frame)? {
+                            Some(frame) => frame,
+                            None => continue,
+                        }
+                    }
+                    (Some(_), _) => continue,
+                    (None, None) => return Ok(true),
+                    (None, Some(current)) => match current.finish() {
+                        Some(frame) => frame,
+                        None => return Ok(true),
+                    },
+                };
+                if let Some(playback) = playback {
+                    playback.pace(frame.timestamp).await?;
+                }
+                let rgba = frame
+                    .surface
+                    .to_rgba(&moq_video::convert::Config::default())
+                    .map_err(session_error)?;
+                let value = rgba_image_json(
+                    &rgba,
+                    ros_time_json(clock, frame.timestamp)?,
+                    selected.frame_id.as_deref().unwrap_or(&camera.name),
+                );
+                write_media(self.writer, schema, &value, rgba.data(), true)?;
+                if let (Some(playback), Some(current)) = (playback, &mut current) {
+                    current.shown(playback.position().await?);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 async fn forward_remote_audio(
@@ -2902,11 +3130,18 @@ async fn run_up(
     config: Option<PathBuf>,
     msg_paths: Vec<PathBuf>,
     cameras: Vec<media::CameraSpec>,
+    ring: Option<bag::Ring>,
 ) -> Result<(), CliError> {
     let (dds, schemas, config_file) = load_runtime(config, &msg_paths)?;
     let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
     let mut discovery_monitor = DiscoveryMonitor::default();
-    let origin = moq_tokio::origin::spawn();
+    let (origin, mut budget) = bag::Budget::origin(ring);
+    let age = ring.map(|r| r.age);
+    let mut workers = tokio::task::JoinSet::new();
+    if let Some(budget) = budget.as_ref() {
+        let b = budget.clone();
+        workers.spawn(async move { b.monitor().await });
+    }
     let subscriber_origin = moq_tokio::origin::spawn();
     let remote_consumer = subscriber_origin.consume();
     let mut client = moq_tokio::connect::Config::default()
@@ -2943,7 +3178,7 @@ async fn run_up(
         .ok_or_else(|| CliError::Session("catalog track already exists".into()))?;
     let lease_track = route
         .broadcast()
-        .create_track("lease", track_info().with_priority(127))
+        .create_track("lease", track_info().with_priority(127).with_max_age(age))
         .ok_or_else(|| CliError::Session("lease track already exists".into()))?;
     // A route is not visible to subscribers until its announcement has been
     // published.  Keep this beside track creation so `ros/catalog` and
@@ -3026,12 +3261,15 @@ async fn run_up(
             &mut camera_broadcast,
             moq_mux::catalog::Config::default()
                 .with_catalog(hang::catalog::Catalog::<RosCatalogExt>::default())
+                .with_max_age(age.unwrap_or(hang::container::MAX_AGE))
                 .with_clock(shared_media_clock.clone())
                 .with_bandwidth(shared_allocator.clone()),
         )
         .map_err(session_error)?;
-        let sd = moq_video::encode::Rendition::new("sd", 0.25).map_err(session_error)?;
-        let hd = moq_video::encode::Rendition::new("hd", 0.5).map_err(session_error)?;
+        if ring.is_some() {
+            bag::ring::watch(&mut workers, camera_broadcast.consume()).await?;
+        }
+        let mut generation = 0u64;
         let device = camera.clone();
         let camera_allocator = shared_allocator.clone();
         tokio::spawn(async move {
@@ -3041,7 +3279,20 @@ async fn run_up(
                 capture.capture = device.capture_config();
                 capture.bandwidth = camera_allocator.clone();
                 capture.on_demand = true;
-                capture.renditions = vec![sd.clone(), hd.clone()];
+                // A replacement must not obscure the pre-failure history.
+                let suffix = if generation == 0 {
+                    String::new()
+                } else {
+                    format!("-{generation}")
+                };
+                let variants = [("sd", 0.25), ("hd", 0.5)].map(|(name, scale)| {
+                    moq_video::encode::Rendition::new(format!("{name}{suffix}"), scale)
+                });
+                let [Ok(sd), Ok(hd)] = variants else {
+                    eprintln!("moq-ros: invalid camera rendition");
+                    return;
+                };
+                capture.renditions = vec![sd, hd];
                 let driver = match moq_video::encode::publish_capture(
                     camera_broadcast.clone(),
                     camera_catalog.clone(),
@@ -3055,6 +3306,9 @@ async fn run_up(
                         continue;
                     }
                 };
+                if ring.is_some() {
+                    generation = generation.saturating_add(1);
+                }
                 match driver.run().await {
                     Ok(()) => break,
                     Err(error) => {
@@ -3359,6 +3613,18 @@ async fn run_up(
                     rustdds::TopicKind::NoKey,
                 )
                 .map_err(session_error)?;
+            let mut policy = policy;
+            let overrides = config_file
+                .as_ref()
+                .map(|file| file.override_for(&remote_name))
+                .unwrap_or_default();
+            let ringed = budget.is_some()
+                && overrides
+                    .ring
+                    .unwrap_or(type_name != "sensor_msgs/msg/Image");
+            if ringed && let Some(age) = age {
+                policy.max_age_ms = overrides.max_age_ms.unwrap_or(age.as_millis() as u64);
+            }
             let track = create_topic_track(route.broadcast(), &remote_name, &policy, track_info())?;
             let profile = qos_profile(&qos);
             qos_profiles.insert(profile.clone());
@@ -3381,10 +3647,14 @@ async fn run_up(
                     &mut media_broadcast,
                     moq_mux::catalog::Config::default()
                         .with_catalog(hang::catalog::Catalog::<RosCatalogExt>::default())
+                        .with_max_age(age.unwrap_or(hang::container::MAX_AGE))
                         .with_clock(shared_media_clock.clone())
                         .with_bandwidth(shared_allocator.clone()),
                 )
                 .map_err(session_error)?;
+                if budget.is_some() && kind.is_video() {
+                    bag::ring::watch(&mut workers, media_broadcast.consume()).await?;
+                }
                 let compiled = schemas.compiled(&type_name)?;
                 let passthrough =
                     if kind == MediaKind::CompressedVideo || kind == MediaKind::FfmpegPacket {
@@ -3451,6 +3721,7 @@ async fn run_up(
             live_topics.insert(
                 remote_name,
                 LiveTopic {
+                    ringed,
                     dds_name: discovered.topic_name().clone(),
                     qos,
                     topic,
@@ -3528,7 +3799,7 @@ async fn run_up(
         for live in live_topics.values_mut() {
             let transient_local = live.qos.durability()
                 == Some(rustdds::dds::qos::policy::Durability::TransientLocal);
-            let raw_wanted = live.track.demand().wanted();
+            let raw_wanted = (live.ringed && budget.is_some()) || live.track.demand().wanted();
             let media_wanted = live.media.as_ref().is_some_and(MediaIngress::wanted);
             let media_started = media_wanted && !live.media_active;
             live.media_active = media_wanted;
@@ -3569,6 +3840,16 @@ async fn run_up(
                     .retain(|writer_guid, _| discovered_writers.contains(writer_guid));
             }
             let mut changed = false;
+            // A transient-local publication includes every retained writer.
+            let mut pending_bytes = if budget.is_some() && transient_local {
+                live.retained
+                    .values()
+                    .flatten()
+                    .map(|(_, payload)| payload.len() as u64)
+                    .sum()
+            } else {
+                0u64
+            };
             while let Some((writer_guid, sequence, sample_payload)) = next_topic_sample(reader)? {
                 if writer_guid.prefix == local_participant.prefix
                     || ignored_bridge_writers.contains(&writer_guid)
@@ -3581,12 +3862,30 @@ async fn run_up(
                 if !raw_wanted && !transient_local {
                     continue;
                 }
+                if let Some(budget) = &budget {
+                    let size = sample_payload.len() as u64;
+                    let needed = if transient_local {
+                        pending_bytes.saturating_add(size)
+                    } else {
+                        size
+                    };
+                    if let Err(error) = budget.prepare(needed) {
+                        static WARN: std::sync::Once = std::sync::Once::new();
+                        WARN.call_once(|| {
+                            eprintln!("moq-ros: dropping CDR sample on {}: {error}", live.dds_name)
+                        });
+                        continue;
+                    }
+                    pending_bytes = needed;
+                }
                 let payload = Bytes::from(sample_payload);
                 if transient_local {
                     let writer_samples = live.retained.entry(writer_guid).or_default();
                     writer_samples.push_back((sequence, payload));
                     while writer_samples.len() > live.retained_limit {
-                        writer_samples.pop_front();
+                        if let Some((_, removed)) = writer_samples.pop_front() {
+                            pending_bytes = pending_bytes.saturating_sub(removed.len() as u64);
+                        }
                     }
                     while live.retained.values().map(VecDeque::len).sum::<usize>()
                         > MAX_RETAINED_FRAMES
@@ -3605,7 +3904,10 @@ async fn run_up(
                             live.retained
                                 .get_mut(&oldest_writer)
                                 .is_some_and(|samples| {
-                                    samples.pop_front();
+                                    if let Some((_, removed)) = samples.pop_front() {
+                                        pending_bytes =
+                                            pending_bytes.saturating_sub(removed.len() as u64);
+                                    }
                                     samples.is_empty()
                                 });
                         if remove_writer {
@@ -3656,6 +3958,15 @@ async fn run_up(
             }
         }
         tokio::select! {
+            Some(result) = workers.join_next(), if !workers.is_empty() => {
+                if let Err(error) = result.map_err(session_error).and_then(|status| status) {
+                    eprintln!("moq-ros: disabling ring, live bridge remains active: {error}");
+                    workers.shutdown().await;
+                    if let Some(b) = budget.take() {
+                        b.disable();
+                    }
+                }
+            }
             result = connection.closed() => {
                 result.map_err(|error| {
                     CliError::Session(format!("up connection closed: {error}"))
@@ -3679,13 +3990,17 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             println!("{}", execute(command)?);
             Ok(())
         }
+        Command::Bag(cmd) => bag::run(cmd)
+            .await
+            .map_err(|e| session_error(format!("{e:#}"))),
         Command::Up {
+            ring,
             url,
             token,
             config,
             msg_paths,
             cameras,
-        } => run_up(url, token, config, msg_paths, cameras).await,
+        } => run_up(url, token, config, msg_paths, cameras, ring).await,
         Command::Join {
             url,
             prefix,
@@ -3699,7 +4014,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             let rtps = moq_ros_dds::open_rtps_participant(&dds)?;
             let mut discovery_monitor = DiscoveryMonitor::default();
             let origin = moq_tokio::origin::spawn();
-            let subscriber_origin = moq_tokio::origin::spawn();
+            let subscriber_origin = cli::history_origin();
             let consumer = subscriber_origin.consume();
             let client = moq_tokio::connect::Config::default()
                 .init(Default::default())
@@ -3758,6 +4073,13 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                     )
                     .map_err(session_error)?,
             ));
+            let (replay, mode) = tokio::sync::watch::channel(None);
+            let mut volatile = BTreeSet::<String>::new();
+            let mut cameras = BTreeMap::<String, moq_ros_dds::CatalogCamera>::new();
+            let mut catalog_done = false;
+            let mut lease_done = false;
+            // Live topics whose track finished, waiting for a catalog or playback.
+            let ended = EndedTopics::default();
             let mut topic_tasks = BTreeMap::<String, tokio::task::JoinHandle<()>>::new();
             // Topics already reported as skipped, so each catalog update stays quiet.
             let mut skipped_topics = BTreeSet::<String>::new();
@@ -3775,11 +4097,21 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 observe_fastdds_transport(&rtps, &mut discovery_monitor);
                 tokio::select! {
                     _ = &mut shutdown => break,
-                    snapshot = catalog_reader.next() => {
+                    snapshot = catalog_reader.next(), if !catalog_done => {
                         let Some(snapshot) = snapshot.map_err(|error| {
                             CliError::Session(format!("ros catalog snapshot failed: {error}"))
                         })? else {
-                            break;
+                            catalog_done = true;
+                            if lease_done {
+                                replay.send_replace(Some(bag::Playback::new(bag::Sources {
+                                    ros: broadcast.clone(),
+                                    volatile: std::mem::take(&mut volatile).into_iter().collect(),
+                                    origin: consumer.clone(),
+                                    cameras: std::mem::take(&mut cameras).into_values().collect(),
+                                    rendition: rendition.clone(),
+                                })));
+                            }
+                            continue;
                         };
                         let remote = decode_remote_catalog(snapshot.value)?;
                         proxies.update(&remote)?;
@@ -3790,6 +4122,14 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             .chain(remote.audio.iter().map(|audio| audio.track.clone()))
                             .collect::<BTreeSet<_>>();
                         retain_tasks(&mut media_tasks, &active_media);
+                        cameras.retain(|track, _| active_media.contains(track));
+                        for track in std::mem::take(
+                            &mut *ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                        ) {
+                            if let Some(task) = topic_tasks.remove(&track) {
+                                task.abort();
+                            }
+                        }
                         let active_topics = remote
                             .topics
                             .iter()
@@ -3797,6 +4137,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             .collect::<BTreeSet<_>>();
                         retain_tasks(&mut topic_tasks, &active_topics);
                         skipped_topics.retain(|track| active_topics.contains(track));
+                        volatile.retain(|track| active_topics.contains(track));
                         for camera in remote.cameras.iter().cloned() {
                             if media_tasks.contains_key(&camera.track) {
                                 continue;
@@ -3823,6 +4164,8 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             let task_prefix = prefix.clone();
                             let task_marker = marker.clone();
                             let track_name = camera.track.clone();
+                            cameras.insert(track_name.clone(), camera.clone());
+                            let replay = mode.clone();
                             let task = tokio::spawn(async move {
                                 forward_with_retry(&camera.name, || {
                                     forward_remote_camera(
@@ -3835,6 +4178,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                                         decode_image,
                                         camera_rendition.as_deref(),
                                         &task_marker,
+                                        &replay,
                                     )
                                 })
                                 .await;
@@ -3933,9 +4277,14 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             let track = broadcast.track(&track_name).map_err(|error| {
                                 CliError::Session(format!("topic track {track_name} is unavailable: {error}"))
                             })?;
+                            if durability != Some("transient_local") {
+                                volatile.insert(track_name.clone());
+                            }
                             let task_rtps = rtps.clone();
                             let task_publisher = publisher.clone();
                             let task_marker = marker.clone();
+                            let replay = mode.clone();
+                            let ended = ended.clone();
                             let task = tokio::spawn(async move {
                                 if let Err(error) = forward_remote_topic(
                                     task_rtps,
@@ -3945,6 +4294,8 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                                     remote_qos,
                                     track,
                                     task_marker,
+                                    replay,
+                                    ended,
                                 )
                                 .await
                                 {
@@ -3957,11 +4308,21 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                             topic_tasks.insert(track_name, task);
                         }
                     }
-                    snapshot = lease_reader.next() => {
+                    snapshot = lease_reader.next(), if !lease_done => {
                         let Some(snapshot) = snapshot.map_err(|error| {
                             CliError::Session(format!("ros lease snapshot failed: {error}"))
                         })? else {
-                            break;
+                            lease_done = true;
+                            if catalog_done {
+                                replay.send_replace(Some(bag::Playback::new(bag::Sources {
+                                    ros: broadcast.clone(),
+                                    volatile: std::mem::take(&mut volatile).into_iter().collect(),
+                                    origin: consumer.clone(),
+                                    cameras: std::mem::take(&mut cameras).into_values().collect(),
+                                    rendition: rendition.clone(),
+                                })));
+                            }
+                            continue;
                         };
                         let lease = parse_rpc_lease(snapshot.value)?;
                         proxies.lease(lease)?;
@@ -4726,7 +5087,7 @@ mod tests {
         let sd = open_camera_catalog(&consumer, &camera, Some("sd"))
             .await
             .unwrap();
-        let sd = sd.unwrap();
+        let (sd, _catalogs) = sd.unwrap();
         assert_eq!(
             (sd.name.as_str(), sd.config.coded_width),
             ("video/sd", Some(640))
@@ -4736,7 +5097,7 @@ mod tests {
         let early = std::time::Duration::from_millis(50);
         assert!(tokio::time::timeout(early, &mut full).await.is_err());
         list("0.avc3", 1280, 720);
-        let full = tokio::time::timeout(MEDIA_TEST_LIMIT, full)
+        let (full, _catalogs) = tokio::time::timeout(MEDIA_TEST_LIMIT, full)
             .await
             .unwrap()
             .unwrap()

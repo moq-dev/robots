@@ -502,8 +502,16 @@ impl<'a> Writer<'a> {
         };
         let deadline = state.motion.as_ref().map(|m| m.deadline);
         let result = tokio::select! {
-            lease = next(&mut state.reader) => {
-                let lease = crate::parse_rpc_lease(lease?)?;
+            lease = state.reader.next() => {
+                let Some(lease) = lease.map_err(session_error)? else {
+                    // A finished recording has no robot left to command.
+                    state.stop();
+                    self.state = None;
+                    return Ok(Some(text(
+                        json!({"op":"status","level":1,"message":"the robot's session ended: read-only"}),
+                    )));
+                };
+                let lease = crate::parse_rpc_lease(lease.value)?;
                 if lease.broadcast_identity != state.lease.broadcast_identity {
                     return Err(session_error("robot identity changed"));
                 }

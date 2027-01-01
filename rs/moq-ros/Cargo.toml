@@ -9,7 +9,12 @@ publish = false
 workspace = true
 
 [dependencies]
+anyhow = "1"
 async-stream = "0.3"
+async-trait = "0.1"
+moq-ros-mcap = { path = "../moq-ros-mcap" }
+moq-archive = "0.0.32"
+object_store = { version = "0.14", features = ["aws", "azure", "gcp"] }
 bytes = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
@@ -51,6 +56,8 @@ url = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+tempfile = "3"
+ferroscope-mcap = { version = "0.1.9", features = ["zstd"] }
 kio = { version = "0.7.4", features = ["sim"] }
 moq-net = { version = "0.22.6", features = ["test-support"] }
 jsonschema = { version = "0.68.0", default-features = false }

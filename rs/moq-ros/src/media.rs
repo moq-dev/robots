@@ -16,7 +16,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::str::FromStr;
 
-const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 256;
 
 /// A camera selector from `--camera name:device`.

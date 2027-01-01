@@ -62,10 +62,6 @@ Implementation guidance:
       - Allowlist & observation fencing: assert `topic_publish` rejects unlisted motion topics (e.g. `/cmd_vel_nav`) on the robot even with `--allow-write`; assert `camera_snapshot` / `topic_sample` returns `fence: null` when `media_ts < lease.changed_at` or on `moq-ros replay`.
       - Multi-action, multi-session & fleet safety: assert `action_start` returns `action_id` immediately without a progress token and `action_cancel(action_id)` cancels it; assert concurrent `teleop_cmd` returns `ACTION_IN_FLIGHT` during any session's active Action (both same-session and cross-session HTTP clients), `action_start` returns `SESSION_TELEOP_BUSY` while another HTTP session holds teleop, and concurrent `teleop_cmd` returns `SESSION_TELEOP_BUSY` across HTTP sessions; assert `--fleet` requires explicit `robot` and derives per-robot command paths from `--command-suffix`; assert robot restart (new Broadcast `Identity`) rejects prior fences (`ROBOT_RESTARTED`); assert MCP disconnect cancels only that session's Actions and releases/zeros only that session's teleop lease.
 
-## Required
-
-- [On-robot flight recorder and lossless MCAP export (moq-archive)](/quest/m3/flight-recorder-and-mcap.md) - provides `moq-ros up --ring`, `moq-ros replay`, and recorded `lease` snapshot history required by `topic_history`, `lease_status(from=...)`, and `camera_snapshot` DVR strips
-
 ## Related
 
 - The landed `rattle/ros_schema` crate supplies schema definitions for `topic_info` and tool argument validation.
