@@ -50,19 +50,37 @@ async function session(endpoint: string) {
 	expect(response.status).toBe(200);
 	await response.json();
 	headers.set("mcp-session-id", String(response.headers.get("mcp-session-id")));
-	async function tool(name: string, args: Args = {}, code?: string) {
+	async function call(name: string, args: Args = {}) {
 		const result = (await (await post(rpc("tools/call", { name, arguments: { robot: "bot", ...args } }))).json()) as {
 			result?: { structuredContent: Record<string, unknown>; isError?: boolean };
 			error?: unknown;
 		};
 		if (!result.result) throw new Error(JSON.stringify(result));
-		const data = result.result.structuredContent;
+		return { data: result.result.structuredContent, isError: Boolean(result.result.isError) };
+	}
+	async function tool(name: string, args: Args = {}, code?: string) {
+		const { data, isError } = await call(name, args);
 		expect(data.code, JSON.stringify(data)).toBe(code);
-		expect(Boolean(result.result.isError)).toBe(Boolean(code));
+		expect(isError).toBe(Boolean(code));
 		return data;
+	}
+	/**
+	 * Read the lease until MCP has caught up with a transition seen elsewhere. The bridge stops the robot over DDS before it
+	 * publishes the new lease, and the relay delivers that to MCP and to the human separately, so neither proves that MCP
+	 * has it.
+	 */
+	async function caughtUp(reached: (lease: Args) => boolean): Promise<Args> {
+		const deadline = Date.now() + 15000;
+		for (;;) {
+			// A read that spans a robot restart can fail, which is never caught up.
+			const { data, isError } = await call("lease_status");
+			if (!isError && reached(data)) return data;
+			if (Date.now() >= deadline) throw new Error(`MCP never caught up: ${JSON.stringify(data)}`);
+		}
 	}
 	return {
 		tool,
+		caughtUp,
 		post,
 		stream: () =>
 			fetch(endpoint, { headers: new Headers({ ...Object.fromEntries(headers), Accept: "text/event-stream" }) }),
@@ -102,6 +120,11 @@ test("MCP fleet, HTTP sessions, causal fencing and robot-side stopping", async (
 		};
 		await ready();
 		const status = async () => a.tool("lease_status");
+		// Every transition takes a new epoch, and the human's own calls resolve once the robot echoes theirs.
+		const echoed = async () => {
+			const epoch = Number(human.lease.peek()?.lease_epoch);
+			return a.caughtUp((lease) => Number(lease.lease_epoch) >= epoch);
+		};
 		const first = await status();
 		const fence = first.fence as Args;
 		expect(fence).toBeTruthy();
@@ -179,6 +202,7 @@ test("MCP fleet, HTTP sessions, causal fencing and robot-side stopping", async (
 			["topic_publish", publish],
 			["teleop_cmd", drive],
 		] as const;
+		await echoed();
 		for (const [tool, args] of mutations) await a.tool(tool, args, "LEASE_HELD");
 		// The human client sends only a reliable release, no final zero datagram.
 		const handback = rig.events.length;
@@ -186,6 +210,7 @@ test("MCP fleet, HTTP sessions, causal fencing and robot-side stopping", async (
 		await rig.until((events) =>
 			events.slice(handback).find((e) => (e.cmd_vel as { linear: { x: number } } | undefined)?.linear.x === 0),
 		);
+		await echoed();
 		for (const [tool, args] of mutations) {
 			const rejection = await a.tool(tool, args, "STALE_FENCE");
 			expect(rejection.lease).toMatchObject({ lease_epoch: Number(first.lease_epoch) + 2 });
@@ -214,12 +239,12 @@ test("MCP fleet, HTTP sessions, causal fencing and robot-side stopping", async (
 			);
 		await zero();
 		await high.estop();
-		await a.tool("estop", { action: "clear", fence: (await status()).fence }, "INSUFFICIENT_RANK");
+		await a.tool("estop", { action: "clear", fence: (await echoed()).fence }, "INSUFFICIENT_RANK");
 		await high.clearEstop();
 		await high.close();
 		const stopGoal = await a.tool("action_start", {
 			...goal,
-			fence: (await status()).fence,
+			fence: (await echoed()).fence,
 			goal_json: { target: 1000003 },
 		});
 		const stopped = await a.tool("estop", { action: "assert" });
@@ -241,12 +266,16 @@ test("MCP fleet, HTTP sessions, causal fencing and robot-side stopping", async (
 			events.slice(offset).find((e) => (e.cmd_vel as { linear: { x: number } } | undefined)?.linear.x === 0),
 		);
 		const d = await session(endpoint);
-		const before = await d.tool("lease_status");
-		expect(before.owner).toBe(0);
+		// The interrupted command claimed and released, one epoch each.
+		const epoch = Number((released.lease as Args).lease_epoch) + 2;
+		const before = await d.caughtUp((lease) => Number(lease.lease_epoch) >= epoch);
+		expect(before).toMatchObject({ owner: 0, estop: false, lease_epoch: epoch });
 		await rig.restartBridge();
 		while (human.lease.peek()?.broadcast_identity === before.broadcast_identity || !human.lease.peek())
 			await human.lease.changed();
 		await ready();
+		const restarted = human.lease.peek()?.broadcast_identity;
+		await d.caughtUp((lease) => lease.broadcast_identity === restarted);
 		await d.tool("service_call", { ...call, fence: before.fence }, "ROBOT_RESTARTED");
 		await d.close();
 	} finally {
