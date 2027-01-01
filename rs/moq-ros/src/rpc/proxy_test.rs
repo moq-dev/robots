@@ -290,7 +290,7 @@ fn marker(node: &DomainParticipant) -> Marker {
     Arc::new(tokio::sync::Mutex::new(writer))
 }
 
-fn action() -> moq_ros_dds::CatalogAction {
+pub(in crate::rpc) fn action() -> moq_ros_dds::CatalogAction {
     moq_ros_dds::CatalogAction {
         name: format!("/move_{}", std::process::id()),
         goal_type: "demo/action/Move_Goal".into(),
@@ -965,7 +965,7 @@ impl RpcTransport for Offline {
     }
 }
 
-fn move_schemas() -> SchemaCatalog {
+pub(in crate::rpc) fn move_schemas() -> SchemaCatalog {
     let root = tempfile::tempdir().unwrap();
     for (path, definition) in [
         (
@@ -1129,4 +1129,30 @@ async fn zenoh_controls_wait_for_a_peer_check_slot_instead_of_being_dropped() {
         assert_eq!(response(reply).await, Some(unknown.clone()), "request {i}");
     }
     proxy.abort();
+}
+
+/// Act as a native action server for Dispatch. Publish the whole burst
+/// before the client can even observe acceptance.
+pub(in crate::rpc) async fn immediate_feedback(
+    node: &DomainParticipant,
+    burst: u8,
+    finish: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> RpcWriter {
+    let mut server = create_action_proxy(node, &action(), &action().name).unwrap();
+    let (id, goal) = RequestId::from_request(receive(&mut server.send_goal_reader).await).unwrap();
+    let uuid = goal[4..20].try_into().unwrap();
+    for value in 1..=burst {
+        let data = action_payload_with_uuid(&[0, 1, 0, 0, value], &uuid).unwrap();
+        server.feedback_writer.write(data, None).unwrap();
+    }
+    reply(&server.send_goal_writer, id, action_accepted_response());
+    let (id, request) =
+        RequestId::from_request(receive(&mut server.get_result_reader).await).unwrap();
+    assert_eq!(&request[4..20], &uuid);
+    if let Some(finish) = finish {
+        finish.await.unwrap();
+    }
+    assert!(server.cancel_reader.take_next_sample().unwrap().is_none());
+    reply(&server.get_result_writer, id, vec![0, 1, 0, 0, 4, 42]);
+    server.get_result_writer
 }

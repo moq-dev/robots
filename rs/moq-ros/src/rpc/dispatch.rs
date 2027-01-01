@@ -17,18 +17,28 @@ use moq_ros_dds::{
 use moq_ros_zenoh as z;
 use rustdds::RTPSEntity;
 use rustdds::dds::statusevents::{DataReaderStatus, DataWriterStatus, StatusEvented};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
+use std::task::{Wake, Waker};
 use std::time::{Duration, Instant};
 
 enum Endpoint {
     Service(CatalogService),
-    // One unsupported result type must not stop the other endpoints.
-    Action(CatalogAction, Result<ActionResultCodec, CliError>),
+    Action(Box<Action>),
     Topic(CatalogTopic, Mutex<Option<Box<Publication>>>),
 }
 
-#[derive(Clone, Default)]
+struct Action {
+    definition: CatalogAction,
+    result_type: Option<CatalogType>,
+    // One unsupported result type must not stop the other endpoints.
+    codec: Result<ActionResultCodec, CliError>,
+    feedback: Result<FeedbackDemuxer, CliError>,
+}
+
+#[derive(Clone)]
 pub(crate) struct Dispatch {
+    graph: RpcGraph,
     endpoints: Arc<Mutex<BTreeMap<String, Arc<Endpoint>>>>,
 }
 
@@ -68,6 +78,13 @@ impl Publication {
 }
 
 impl Dispatch {
+    pub(crate) fn new(graph: impl Into<RpcGraph>) -> Self {
+        Self {
+            graph: graph.into(),
+            endpoints: Default::default(),
+        }
+    }
+
     pub(crate) fn replace(
         &self,
         services: &[CatalogService],
@@ -82,15 +99,6 @@ impl Dispatch {
                 Arc::new(Endpoint::Service(service.clone())),
             );
         }
-        for action in actions {
-            next.insert(
-                action_track_path("", &action.name).map_err(session_error)?,
-                Arc::new(Endpoint::Action(
-                    action.clone(),
-                    action_result_codec(types, action),
-                )),
-            );
-        }
         // Expose denied paths too so a subscriber receives a typed refusal.
         for topic in topics {
             next.insert(
@@ -98,13 +106,45 @@ impl Dispatch {
                 Arc::new(Endpoint::Topic(topic.clone(), Mutex::new(None))),
             );
         }
+        let mut current = self.endpoints.lock().map_err(session_error)?;
+        for action in actions {
+            let path = action_track_path("", &action.name).map_err(session_error)?;
+            // The result entry includes the entire closure of referenced descriptions
+            // consumed by action_result_codec. Unrelated types can change freely.
+            let result_type = types.iter().find(|t| t.type_name == action.result_type);
+            let endpoint = if let Some(old) = current.get(&path)
+                && let Endpoint::Action(a) = old.as_ref()
+                && a.definition == *action
+                && a.result_type.as_ref() == result_type
+                && a.feedback.as_ref().is_ok_and(FeedbackDemuxer::is_live)
+            {
+                old.clone()
+            } else {
+                Arc::new(Endpoint::Action(Box::new(Action {
+                    definition: action.clone(),
+                    result_type: result_type.cloned(),
+                    codec: action_result_codec(types, action),
+                    feedback: FeedbackDemuxer::open(&self.graph, action),
+                })))
+            };
+            next.insert(path, endpoint);
+        }
+        // A running handler can keep the old endpoint alive long after
+        // it leaves the catalog. Close its subscription here.
+        for (path, old) in current.iter() {
+            if let Endpoint::Action(a) = old.as_ref()
+                && !next.get(path).is_some_and(|new| Arc::ptr_eq(old, new))
+                && let Ok(feedback) = &a.feedback
+            {
+                feedback.close();
+            }
+        }
         let paths = next.keys().cloned().collect();
-        *self.endpoints.lock().map_err(session_error)? = next;
+        *current = next;
         Ok(paths)
     }
 
-    pub(crate) fn handler(&self, graph: impl Into<RpcGraph>, gate: FenceGate) -> Arc<Handler> {
-        let graph = graph.into();
+    pub(crate) fn handler(&self, gate: FenceGate) -> Arc<Handler> {
         let endpoints = self.clone();
         Arc::new(move |request, tx, control| {
             let endpoint = endpoints
@@ -114,7 +154,7 @@ impl Dispatch {
                 .get(&request.path)
                 .cloned();
             let call = Call {
-                graph: &graph,
+                graph: &endpoints.graph,
                 request,
                 gate: &gate,
                 tx,
@@ -424,17 +464,17 @@ impl Call<'_> {
                 }
                 Ok(self.status(RpcStatus::ok()))
             }
-            (RpcKind::ActionGoal, Some(Endpoint::Action(action, codec))) => {
-                if frame.type_hash != action.goal_hash {
+            (RpcKind::ActionGoal, Some(Endpoint::Action(endpoint))) => {
+                if frame.type_hash != endpoint.definition.goal_hash {
                     return Err(Code::TypeMismatch);
                 }
                 // Refuse before the robot acts on a goal whose result can't be read.
-                let codec = codec.as_ref().map_err(dds_error)?;
+                let codec = endpoint.codec.as_ref().map_err(dds_error)?;
                 let (id, cancelled) = self
                     .gate
                     .check_and_register_action(&self.request.operator_id, Some(&frame.fence))
                     .map_err(|r| r.code)?;
-                let result = self.action(action, codec, &cancelled, deadline);
+                let result = self.action(endpoint, codec, &cancelled, deadline);
                 self.gate.finish_action(id);
                 result
             }
@@ -447,11 +487,13 @@ impl Call<'_> {
 
     fn action(
         &self,
-        action: &CatalogAction,
+        endpoint: &Action,
         codec: &ActionResultCodec,
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: Instant,
     ) -> Result<RpcFrame, Code> {
+        let action = &endpoint.definition;
+        let demux = endpoint.feedback.as_ref().map_err(dds_error)?;
         let base = format!("{}/_action", action.name);
         let ty = |suffix| dds_action_type_name(&action.goal_type, suffix).ok_or(Code::TypeMismatch);
         let mut send = self.service(
@@ -469,39 +511,6 @@ impl Call<'_> {
             "action_msgs::srv::dds_::CancelGoal_Request_".into(),
             "action_msgs::srv::dds_::CancelGoal_Response_".into(),
         )?;
-        let mut feedback: Box<dyn FnMut() -> Result<Option<Vec<u8>>, Code>> = match self.graph {
-            RpcGraph::Zenoh(graph) => {
-                let ty = format!(
-                    "{}_FeedbackMessage",
-                    action
-                        .goal_type
-                        .strip_suffix("_Goal")
-                        .ok_or(Code::TypeMismatch)?
-                );
-                let mut reader = graph
-                    .subscribe(
-                        &format!("{base}/feedback"),
-                        &ty,
-                        moq_ros_dds::DdsQos {
-                            reliability: moq_ros_dds::Reliability::Reliable,
-                            history_depth: MAX_RPC_CONCURRENCY as u64,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(dds_error)?;
-                Box::new(move || Ok(reader.take().map(|(_, _, data)| data)))
-            }
-            RpcGraph::Dds(..) => {
-                let mut reader =
-                    self.reader(format!("rt{base}/feedback"), ty("_FeedbackMessage")?)?;
-                Box::new(move || {
-                    Ok(reader
-                        .take_next_sample()
-                        .map_err(dds_error)?
-                        .map(|s| s.into_value()))
-                })
-            }
-        };
         for service in [&mut send, &mut result, &mut cancel] {
             service.ready(deadline)?;
         }
@@ -515,6 +524,7 @@ impl Call<'_> {
         getrandom::fill(&mut uuid).map_err(dds_error)?;
         let goal =
             action_payload_with_uuid(&self.request.frame.payload, &uuid).map_err(dds_error)?;
+        let feedback = demux.register(uuid)?;
         self.fenced(|| send.send(goal, MAX_DDS_RPC_WAIT))?;
         // An early reset must not race ahead of SendGoal on the other DDS
         // writer. Await acceptance first, then cancel even if the socket is gone.
@@ -580,14 +590,27 @@ impl Call<'_> {
                     // DDS acceptance of cancellation is not a terminal status.
                     // Preserve the actual outcome even on a lost cancellation race.
                 }
-                if let Some(sample) = feedback()?
-                    && !self.tx.is_closed()
-                    && let Some(data) = action_feedback_for_uuid(&sample, &uuid)
-                {
-                    let f = self.frame(RpcKind::ActionFeedback, &action.feedback_hash, data)?;
-                    let _ = self.tx.blocking_send(f);
+                let terminal = result.take()?;
+                if terminal.is_some() {
+                    // A result can become readable in the same turn as a burst
+                    // of feedback. Pick up that burst before retiring the UUID.
+                    feedback.flush();
                 }
-                if let Some(data) = result.take()? {
+                // Recheck cancellation between live updates. Once terminal,
+                // drain at most one queue even if the publisher keeps writing.
+                let limit = if terminal.is_some() {
+                    FEEDBACK_DEPTH
+                } else {
+                    1
+                };
+                for _ in 0..limit {
+                    let Some(data) = feedback.take() else { break };
+                    let f = self.frame(RpcKind::ActionFeedback, &action.feedback_hash, data)?;
+                    if self.tx.blocking_send(f).is_err() {
+                        break;
+                    }
+                }
+                if let Some(data) = terminal {
                     return Ok(data);
                 }
                 std::thread::park_timeout(Duration::from_millis(2));
@@ -623,3 +646,287 @@ impl Call<'_> {
         Ok(frame)
     }
 }
+
+// Match the RPC reader's KeepLast depth for small updates. A stalled goal
+// may keep one maximum frame's worth of CDR, the entire action four.
+const FEEDBACK_DEPTH: usize = 64;
+const FEEDBACK_BUDGET: usize = 4 * MAX_RPC_FRAME_BYTES;
+
+struct FeedbackDemuxer {
+    state: Arc<Mutex<Option<FeedbackState>>>,
+    wake: Arc<tokio::sync::Notify>,
+    pump: tokio::task::JoinHandle<()>,
+}
+
+// RustDDS consumes a Waker on notification. Use a stored permit so that
+// an update arriving between the last take and the wait cannot be missed.
+struct FeedbackWake(Arc<tokio::sync::Notify>);
+
+impl Wake for FeedbackWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+type FeedbackReader = Box<dyn FnMut(&Waker) -> Result<Option<Vec<u8>>, CliError> + Send>;
+
+struct FeedbackState {
+    read: FeedbackReader,
+    waker: Waker,
+    sequence: u64,
+    goals: BTreeMap<[u8; 16], GoalQueue>,
+    bytes: usize,
+}
+
+struct GoalQueue {
+    waiter: std::thread::Thread,
+    frames: VecDeque<(u64, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl GoalQueue {
+    fn pop(&mut self, total: &mut usize) -> Option<Vec<u8>> {
+        let (_, frame) = self.frames.pop_front()?;
+        self.bytes -= frame.len();
+        *total -= frame.len();
+        Some(frame)
+    }
+}
+
+impl FeedbackState {
+    fn route(&mut self, sample: &[u8]) {
+        if self.goals.is_empty() {
+            return;
+        }
+        let Some((uuid, frame)) = parse_action_feedback(sample) else {
+            return;
+        };
+        let Some(queue) = self.goals.get_mut(&uuid) else {
+            return;
+        };
+        while queue.frames.len() >= FEEDBACK_DEPTH
+            || queue.bytes + frame.len() > MAX_RPC_FRAME_BYTES
+        {
+            queue.pop(&mut self.bytes);
+        }
+        // Reclaim from the largest backlog first so small, active siblings
+        // don't compete with a stalled caller for the last free byte.
+        while self.bytes + frame.len() > FEEDBACK_BUDGET {
+            let Some(largest) = self.goals.values_mut().max_by_key(|q| {
+                // Break ties by age, never by UUID.
+                (q.bytes, std::cmp::Reverse(q.frames.front().map(|f| f.0)))
+            }) else {
+                return;
+            };
+            largest.pop(&mut self.bytes);
+        }
+        if let Some(queue) = self.goals.get_mut(&uuid) {
+            self.bytes += frame.len();
+            queue.bytes += frame.len();
+            queue.frames.push_back((self.sequence, frame));
+            self.sequence = self.sequence.wrapping_add(1);
+            queue.waiter.unpark();
+        }
+    }
+
+    // Both backends expose a non-blocking take. Serialize take + route so a
+    // terminal flush cannot overtake a sample in the pump. Release the lock
+    // between samples and never hold it across a send to the remote caller.
+    fn drain(state: &Mutex<Option<Self>>, limit: usize) {
+        for _ in 0..limit {
+            let Ok(mut slot) = state.lock() else { return };
+            let Some(live) = slot.as_mut() else { return };
+            match (live.read)(&live.waker) {
+                Ok(Some(sample)) => live.route(&sample),
+                Ok(None) => return,
+                Err(error) => {
+                    eprintln!("moq-ros: action feedback stopped: {error}");
+                    *slot = None;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FeedbackState {
+    fn drop(&mut self) {
+        for queue in self.goals.values() {
+            queue.waiter.unpark();
+        }
+    }
+}
+
+fn feedback_qos() -> rustdds::QosPolicies {
+    use rustdds::dds::qos::policy::{Durability, History, ResourceLimits};
+    // RustDDS keeps serialized samples even after take, and can only raise
+    // the topic limit. Budget a separate history of four max-size samples
+    // at every layer, including when no UUID is registered.
+    let depth = (FEEDBACK_BUDGET / MAX_RPC_FRAME_BYTES) as i32;
+    rustdds::QosPolicyBuilder::new()
+        .reliable(Duration::from_millis(100).into())
+        .durability(Durability::Volatile)
+        .history(History::KeepLast { depth })
+        .resource_limits(ResourceLimits {
+            max_samples: depth,
+            max_samples_per_instance: depth,
+            max_instances: 1,
+        })
+        .build()
+}
+
+impl FeedbackDemuxer {
+    fn open(graph: &RpcGraph, action: &CatalogAction) -> Result<Self, CliError> {
+        let name = format!("{}/_action/feedback", action.name);
+        let read: FeedbackReader = match graph {
+            RpcGraph::Zenoh(graph) => {
+                let ty = format!("{}Message", action.feedback_type);
+                let mut reader = graph
+                    .subscribe(
+                        &name,
+                        &ty,
+                        moq_ros_dds::DdsQos {
+                            reliability: moq_ros_dds::Reliability::Reliable,
+                            history_depth: FEEDBACK_DEPTH as u64,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(session_error)?;
+                Box::new(move |_| Ok(reader.take().map(|(_, _, data)| data)))
+            }
+            RpcGraph::Dds(participant, _) => {
+                let ty = dds_action_type_name(&action.feedback_type, "_FeedbackMessage")
+                    .ok_or_else(|| session_error("invalid action feedback type"))?;
+                let qos = feedback_qos();
+                let topic = participant
+                    .create_topic(format!("rt{name}"), ty, &qos, rustdds::TopicKind::NoKey)
+                    .map_err(session_error)?;
+                // A regular DataReader fills a second, KeepLast-limited
+                // cache before returning even the first sample. Take directly
+                // from the topic cache so a burst of small updates reaches
+                // the UUID queues without another history eviction.
+                let reader = participant
+                    .create_subscriber(&qos)
+                    .map_err(session_error)?
+                    .create_simple_datareader_no_key::<Vec<u8>, RpcCdr>(&topic, Some(qos))
+                    .map_err(session_error)?;
+                Box::new(move |waker| {
+                    reader.set_waker(Some(waker.clone()));
+                    reader.drain_read_notifications();
+                    match reader.try_take_one() {
+                        Ok(sample) => Ok(sample.map(|s| s.sample)),
+                        // Count skipped samples against the drain limit.
+                        Err(rustdds::dds::result::ReadError::Deserialization { .. }) => {
+                            Ok(Some(Vec::new()))
+                        }
+                        Err(error) => Err(session_error(error)),
+                    }
+                })
+            }
+        };
+        Ok(Self::new(read))
+    }
+
+    fn new(read: FeedbackReader) -> Self {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(Mutex::new(Some(FeedbackState {
+            read,
+            waker: Waker::from(Arc::new(FeedbackWake(wake.clone()))),
+            sequence: 0,
+            goals: BTreeMap::new(),
+            bytes: 0,
+        })));
+        let shared = state.clone();
+        let ready = wake.clone();
+        let pump = tokio::spawn(async move {
+            loop {
+                FeedbackState::drain(&shared, FEEDBACK_DEPTH);
+                let Ok(Some(idle)) = shared
+                    .lock()
+                    .map(|s| s.as_ref().map(|live| live.goals.is_empty()))
+                else {
+                    break;
+                };
+                // DDS wakes on data. For the polling backend use the graph
+                // cadence when idle and the service cadence during a call.
+                let interval = Duration::from_millis(if idle { 20 } else { 2 });
+                tokio::select! {
+                    _ = ready.notified() => {}
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            }
+        });
+        Self { state, wake, pump }
+    }
+
+    fn is_live(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.is_some())
+    }
+
+    fn register(&self, uuid: [u8; 16]) -> Result<Registration<'_>, Code> {
+        let mut slot = self.state.lock().map_err(|_| Code::Busy)?;
+        let live = slot.as_mut().ok_or(Code::UnknownAction)?;
+        if live.goals.len() >= MAX_RPC_CONCURRENCY || live.goals.contains_key(&uuid) {
+            return Err(Code::Busy);
+        }
+        if live.goals.is_empty() {
+            self.wake.notify_one();
+        }
+        live.goals.insert(
+            uuid,
+            GoalQueue {
+                waiter: std::thread::current(),
+                frames: VecDeque::new(),
+                bytes: 0,
+            },
+        );
+        Ok(Registration { demux: self, uuid })
+    }
+
+    fn close(&self) {
+        self.pump.abort();
+        if let Ok(mut slot) = self.state.lock() {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for FeedbackDemuxer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct Registration<'a> {
+    demux: &'a FeedbackDemuxer,
+    uuid: [u8; 16],
+}
+
+impl Registration<'_> {
+    fn flush(&self) {
+        // Zenoh's inbox holds MAX_CATALOG_ENTRIES samples across all
+        // publishers, independent of KeepLast. One inbox worth of takes
+        // covers the pending prefix even if more arrive during the flush.
+        FeedbackState::drain(&self.demux.state, moq_ros_dds::MAX_CATALOG_ENTRIES);
+    }
+
+    fn take(&self) -> Option<Vec<u8>> {
+        let mut slot = self.demux.state.lock().ok()?;
+        let live = slot.as_mut()?;
+        live.goals.get_mut(&self.uuid)?.pop(&mut live.bytes)
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.demux.state.lock()
+            && let Some(live) = slot.as_mut()
+            && let Some(queue) = live.goals.remove(&self.uuid)
+        {
+            live.bytes -= queue.bytes;
+        }
+    }
+}
+
+#[cfg(test)]
+mod test;

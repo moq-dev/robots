@@ -249,12 +249,12 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
     };
     let act = action_track_path("", &action.name).unwrap();
     let gate = FenceGate::new(lease());
-    let dispatch = Dispatch::default();
+    let dispatch = Dispatch::new(dds);
     let mut server = RpcServer::new(
         robot.local,
         robot.remote,
         gate.clone(),
-        dispatch.handler(dds, gate.clone()),
+        dispatch.handler(gate.clone()),
     )
     .unwrap();
     server
@@ -532,12 +532,12 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
         owner: moq_ros_dds::operator_key("pilot"),
         ..lease()
     });
-    let dispatch = Dispatch::default();
+    let dispatch = Dispatch::new(dds);
     let mut server = RpcServer::new(
         robot.local,
         robot.remote,
         gate.clone(),
-        dispatch.handler(dds, gate),
+        dispatch.handler(gate),
     )
     .unwrap();
     let mut paths = dispatch
@@ -678,12 +678,12 @@ async fn unsupported_action_result_fails_only_its_own_calls() {
         .unwrap(),
     };
     let gate = FenceGate::new(lease());
-    let dispatch = Dispatch::default();
+    let dispatch = Dispatch::new(dds);
     let mut server = RpcServer::new(
         robot.local,
         robot.remote,
         gate.clone(),
-        dispatch.handler(dds, gate),
+        dispatch.handler(gate),
     )
     .unwrap();
     let paths = dispatch
@@ -701,4 +701,183 @@ async fn unsupported_action_result_fails_only_its_own_calls() {
         .unwrap()
         .unwrap();
     assert_eq!(refused.status.unwrap().code, RpcStatusCode::Malformed);
+}
+
+/// Keep the same Dispatch and feedback reader while replacing the ROS server.
+/// The second goal outlives its catalog entry.
+async fn feedback_after_restart(graph: crate::graph::RpcGraph, router: Option<&zenoh::Session>) {
+    use crate::rpc::{
+        dispatch::Dispatch,
+        proxy::test::{action, immediate_feedback, move_schemas},
+    };
+    let (robot, client, _relay) = peers().await;
+    let action = action();
+    let types = move_schemas()
+        .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
+        .unwrap();
+    let path = action_track_path("", &action.name).unwrap();
+    let gate = FenceGate::new(lease());
+    let dispatch = Dispatch::new(graph.clone());
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        gate.clone(),
+        dispatch.handler(gate),
+    )
+    .unwrap();
+    server
+        .update(
+            dispatch
+                .replace(&[], std::slice::from_ref(&action), &[], &types)
+                .unwrap(),
+        )
+        .unwrap();
+    let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
+
+    // The first burst exceeds the entire configured DDS topic history.
+    for (restart, burst) in [(false, 12), (true, 4)] {
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let client = async {
+            let mut goal = frame(RpcKind::ActionGoal, 0);
+            goal.payload = vec![0, 1, 0, 0, 7];
+            let mut call = transport.dial(&path, goal).unwrap();
+            let accepted = call.next().await.unwrap().unwrap();
+            assert_eq!(accepted.kind, RpcKind::ActionAccepted, "{accepted:?}");
+            let topic = moq_ros_dds::CatalogTopic {
+                name: "/other".into(),
+                type_name: "demo/msg/Other".into(),
+                type_hash: HASH.into(),
+                qos_profile: "reliable".into(),
+                publishable: false,
+            };
+            dispatch
+                .replace(&[], std::slice::from_ref(&action), &[topic], &types)
+                .unwrap();
+            for i in 1..=burst {
+                let update = call.next().await.unwrap().unwrap();
+                assert_eq!(update.kind, RpcKind::ActionFeedback);
+                assert_eq!(update.payload[4], i);
+            }
+            if restart {
+                dispatch.replace(&[], &[], &[], &[]).unwrap();
+                finish.send(()).unwrap();
+            }
+            let result = call.single().await.unwrap();
+            assert_eq!(result.kind, RpcKind::ActionResult);
+            assert_eq!(result.status, None);
+            assert_eq!(result.payload, [0, 1, 0, 0, 42]);
+        };
+        match &graph {
+            crate::graph::RpcGraph::Dds(..) => {
+                let node = moq_ros_dds::open_rtps_participant(&feedback_dds()).unwrap();
+                tokio::join!(
+                    immediate_feedback(&node, burst, restart.then_some(wait)),
+                    client
+                );
+            }
+            crate::graph::RpcGraph::Zenoh(graph) => {
+                let router = router.unwrap();
+                let name = format!("{}/_action/feedback", action.name);
+                let ty = format!("{}Message", action.feedback_type);
+                let hash = &move_schemas().endpoint_hashes()[&ty];
+                let wire = "demo::action::dds_::Move_FeedbackMessage_";
+                let token = format!(
+                    "@ros2_lv/0/{}/0/{}/MP/%/%/native/{}/{wire}/{hash}/::,64:,:,:,,",
+                    router.zid(),
+                    u8::from(restart) + 1,
+                    name.replace('/', "%")
+                );
+                let gid = xxhash_rust::xxh3::xxh3_128(token.as_bytes()).to_le_bytes();
+                let _token = router.liveliness().declare_token(token).await.unwrap();
+                let publisher = router
+                    .declare_publisher(format!("0{name}/{wire}/{hash}"))
+                    .await
+                    .unwrap();
+                let queryable = router
+                    .declare_queryable(format!("0{}/_action/**", action.name))
+                    .complete(true)
+                    .await
+                    .unwrap();
+                // Discovery is how up learns that this server is in the catalog.
+                while !graph.writers(&name, &ty).contains(&gid) {
+                    tokio::task::yield_now().await;
+                }
+                let node = async {
+                    let send = queryable.recv_async().await.unwrap();
+                    assert!(send.key_expr().as_str().contains("/send_goal/"));
+                    let goal = send.payload().unwrap().to_bytes();
+                    let uuid = goal[4..20].try_into().unwrap();
+                    for value in 1..=burst {
+                        let mut header = i64::from(value).to_le_bytes().to_vec();
+                        header.extend(0i64.to_le_bytes());
+                        header.push(16);
+                        header.extend(gid);
+                        publisher
+                            .put(action_payload_with_uuid(&[0, 1, 0, 0, value], &uuid).unwrap())
+                            .attachment(header)
+                            .await
+                            .unwrap();
+                    }
+                    send.reply(
+                        send.key_expr(),
+                        vec![0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    )
+                    .attachment(send.attachment().unwrap().clone())
+                    .await
+                    .unwrap();
+                    let result = queryable.recv_async().await.unwrap();
+                    assert!(result.key_expr().as_str().contains("/get_result/"));
+                    assert_eq!(&result.payload().unwrap().to_bytes()[4..20], &uuid);
+                    if restart {
+                        wait.await.unwrap();
+                    }
+                    result
+                        .reply(result.key_expr(), vec![0, 1, 0, 0, 4, 42])
+                        .attachment(result.attachment().unwrap().clone())
+                        .await
+                        .unwrap();
+                };
+                tokio::join!(node, client);
+            }
+        }
+    }
+}
+
+fn feedback_dds() -> moq_ros_dds::DdsConfig {
+    moq_ros_dds::DdsConfig {
+        domain_id: 102,
+        localhost_only: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn relay_dds_feedback_after_restart() {
+    let dds = moq_ros_dds::open_rtps_participant(&feedback_dds()).unwrap();
+    timeout(HANDSHAKE, feedback_after_restart(dds.into(), None))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_zenoh_feedback_after_restart() {
+    let config = zenoh::Config::from_json5(
+        r#"{mode:"router",listen:{endpoints:["tcp/127.0.0.1:0"]},
+            scouting:{multicast:{enabled:false},gossip:{enabled:false}}}"#,
+    )
+    .unwrap();
+    let router = zenoh::open(config).await.unwrap();
+    let locator = router.info().locators().await[0].to_string();
+    let port = locator.rsplit(':').next().unwrap().parse().unwrap();
+    let graph =
+        moq_ros_zenoh::Graph::open(0, &crate::rpc::proxy::test::move_schemas(), port, false)
+            .await
+            .unwrap()
+            .unwrap();
+    timeout(
+        HANDSHAKE,
+        feedback_after_restart(crate::graph::RpcGraph::Zenoh(graph), Some(&router)),
+    )
+    .await
+    .unwrap();
 }

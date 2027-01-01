@@ -673,9 +673,10 @@ pub(super) fn strip_action_goal_id(payload: &[u8]) -> Vec<u8> {
     result
 }
 
-pub(super) fn action_feedback_for_uuid(payload: &[u8], uuid: &[u8; 16]) -> Option<Vec<u8>> {
-    if payload.len() < 20 || &payload[4..20] != uuid {
+pub(super) fn parse_action_feedback(payload: &[u8]) -> Option<([u8; 16], Vec<u8>)> {
+    if payload.len() > MAX_RPC_FRAME_BYTES {
         return None;
     }
-    Some(strip_action_goal_id(payload))
+    let uuid = payload.get(4..20)?.try_into().ok()?;
+    Some((uuid, strip_action_goal_id(payload)))
 }

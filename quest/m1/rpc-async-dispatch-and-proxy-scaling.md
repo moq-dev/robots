@@ -4,7 +4,7 @@
 
 Eliminate `rpc/dispatch.rs`'s 2 ms `spawn_blocking` busy-polling loops (up to 64 OS threads spinning at 500 Hz for 10 minutes) while preserving mid-goal disconnect cancellation, eliminate `rpc/proxy.rs`'s O(N_endpoints × 10 Hz) per-endpoint `discovered_writers()` scans while keeping single-active join proxy election, replace hand-rolled CDR packing of metadata structs (`SendGoal_Response`, `CancelGoal_Response`, `GoalStatusArray`) with `CompiledSchema`, and fail closed on non-`CDR_LE` headers in `action_payload_with_uuid`.
 
-Non-goals: removing single-active join proxy election or changing the `moq-socket` wire protocol, routing float-bearing action goals/feedback through JSON (which would turn `±inf` into `NaN`), or changing action feedback subscription lifecycle (tracked in `/quest/m3/action-feedback-demuxer.md`).
+Non-goals: removing single-active join proxy election or changing the `moq-socket` wire protocol, routing float-bearing action goals/feedback through JSON (which would turn `±inf` into `NaN`), or changing action feedback subscription lifecycle.
 
 ## Plan
 
@@ -29,5 +29,4 @@ Implementation guidance:
 
 ## Related
 
-- [Demultiplex action feedback through one long-lived reader per action](/quest/m3/action-feedback-demuxer.md) - also updates `rpc/dispatch.rs` action feedback handling
 - [Delete dead moq-ros-dds mocks, split lib.rs, extract moq-ros-client, and feature-gate operator tools](/quest/m1/split-moq-ros-and-delete-mocks.md) - removes `rpc/codec.rs`'s unverified schema duplicate

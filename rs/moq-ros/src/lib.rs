@@ -3213,7 +3213,7 @@ async fn run_up(
     let mut catalog_audio = Vec::<moq_ros_dds::CatalogAudio>::new();
     let mut catalog_services = Vec::<moq_ros_dds::CatalogService>::new();
     let mut catalog_actions = Vec::<moq_ros_dds::CatalogAction>::new();
-    let dispatch = Dispatch::default();
+    let dispatch = Dispatch::new(graph.rpc());
     let command_bridge = LiveCommandBridge::new(BridgeConfig::default());
     let mut lease_producer = snapshot_producer(lease_track);
     publish_lease_snapshot(
@@ -3306,7 +3306,7 @@ async fn run_up(
         camera_routes.push(camera_route);
     }
     let rpc_gate = rpc::FenceGate::new(rpc_lease_snapshot(command_bridge.lease(), robot.as_str()));
-    let handler = dispatch.handler(graph.rpc(), rpc_gate.clone());
+    let handler = dispatch.handler(rpc_gate.clone());
     let mut rpc_server = rpc::RpcServer::new(
         origin.clone(),
         remote_consumer.clone(),

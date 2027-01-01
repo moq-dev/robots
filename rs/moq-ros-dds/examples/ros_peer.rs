@@ -10,7 +10,6 @@
 use moq_ros_dds::rpc::{Reader, RequestId, RpcCdr, Writer};
 use moq_ros_dds::{DdsConfig, SchemaCatalog, open_rtps_participant};
 use rustdds::dds::qos::policy::{Durability, History};
-use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
 use rustdds::{DomainParticipant, QosPolicies, QosPolicyBuilder, TopicKind};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -196,7 +195,6 @@ fn main() {
     }
 
     let mut goals = BTreeMap::<Vec<u8>, Goal>::new();
-    let mut listeners = 0;
     let mut count = 0u32;
     let mut next = Instant::now();
     println!("{}", serde_json::json!({ "ready": true }));
@@ -292,14 +290,8 @@ fn main() {
             }
             cancel_goal.reply(id, &[&[0, 0, 0, 0, 1, 0, 0, 0][..], uuid, &[0; 8]].concat());
         }
-        // The bridge opens a feedback reader for each goal, and what is written before this writer finds it is lost.
-        while let Some(status) = feedback.try_recv_status() {
-            if let DataWriterStatus::PublicationMatched { current, .. } = status {
-                listeners = current.count();
-            }
-        }
         for (uuid, goal) in &mut goals {
-            if goal.status.is_none() && listeners > 0 && Instant::now() >= goal.next {
+            if goal.status.is_none() && Instant::now() >= goal.next {
                 goal.next += Duration::from_millis(20);
                 goal.current += 1;
                 let mut message = [&HEADER, &uuid[..], &goal.current.to_le_bytes()].concat();
