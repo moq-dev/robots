@@ -5,7 +5,6 @@
 //! a hardware encoder.  Encoded video is deliberately represented as access
 //! units so H.264/H.265/AV1 can pass through without a decode/re-encode cycle.
 
-use base64::Engine;
 use bytes::Bytes;
 use jpeg_decoder::Decoder as JpegDecoder;
 use moq_audio::Layout as AudioLayout;
@@ -280,43 +279,36 @@ fn annex_b(payload: &Bytes) -> Bytes {
 
 /// Decode one ROS CDR payload through the proven schema codec. Media adapters
 /// consume only the small set of fields they need and leave all other topics
-/// on their original raw-CDR path.
+/// on their original raw-CDR path. Byte fields stay in `payload`, and the value
+/// has their spans for [`value_bytes`].
 pub fn decode_message(
     schema: &moq_ros_rattle::CompiledSchema,
     payload: &[u8],
 ) -> Result<serde_json::Value, MediaError> {
     let text = schema
-        .decode_base64(payload)
+        .decode_metadata(payload)
         .map_err(|error| MediaError::Decode(error.to_string()))?;
     serde_json::from_str(&text).map_err(|error| MediaError::Decode(error.to_string()))
 }
 
-fn value_bytes(value: &serde_json::Value) -> Result<Bytes, MediaError> {
-    match value {
-        serde_json::Value::String(value) => base64::engine::general_purpose::STANDARD
-            .decode(value)
-            .map(Bytes::from)
-            .map_err(|error| MediaError::Decode(error.to_string())),
-        serde_json::Value::Array(values) => {
-            if values.len() > MAX_MEDIA_BYTES {
-                return Err(MediaError::InvalidPayload("media byte array is too large"));
-            }
-            let mut bytes = Vec::with_capacity(values.len());
-            for value in values {
-                let byte = value
-                    .as_u64()
-                    .and_then(|value| u8::try_from(value).ok())
-                    .ok_or(MediaError::InvalidPayload("media byte array is invalid"))?;
-                bytes.push(byte);
-            }
-            Ok(Bytes::from(bytes))
-        }
-        _ => Err(MediaError::InvalidPayload("media data is not bytes")),
+/// Lend the bytes of a field that [`decode_message`] left in `payload`, without
+/// copying them.
+pub fn value_bytes(value: &serde_json::Value, payload: &Bytes) -> Result<Bytes, MediaError> {
+    const NOT_BYTES: MediaError = MediaError::InvalidPayload("media data is not bytes");
+    let member = |name| {
+        object_u64(value, name)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or(NOT_BYTES)
+    };
+    if value.as_object().is_none_or(|object| object.len() != 2) {
+        return Err(NOT_BYTES);
     }
-}
-
-pub fn value_bytes_for_codec(value: &serde_json::Value) -> Result<Bytes, MediaError> {
-    value_bytes(value)
+    let (offset, length) = (member("offset")?, member("length")?);
+    let end = offset
+        .checked_add(length)
+        .filter(|end| *end <= payload.len())
+        .ok_or(MediaError::InvalidPayload("media data is out of bounds"))?;
+    Ok(payload.slice(offset..end))
 }
 
 /// The transform frame of a media message, if it is usable in the catalog.
@@ -356,7 +348,10 @@ fn header_timestamp(value: &serde_json::Value) -> Option<u64> {
 }
 
 /// Convert a decoded `sensor_msgs/msg/Image` object at the media boundary.
-pub fn decode_raw_image(value: &serde_json::Value) -> Result<RawImageFrame, MediaError> {
+pub fn decode_raw_image(
+    value: &serde_json::Value,
+    payload: &Bytes,
+) -> Result<RawImageFrame, MediaError> {
     let width =
         u32::try_from(object_u64(value, "width").ok_or(MediaError::InvalidImage("missing width"))?)
             .map_err(|_| MediaError::InvalidImage("image width overflows"))?;
@@ -375,6 +370,7 @@ pub fn decode_raw_image(value: &serde_json::Value) -> Result<RawImageFrame, Medi
         value
             .get("data")
             .ok_or(MediaError::InvalidImage("missing image data"))?,
+        payload,
     )?;
     RawImageFrame::new(
         header_timestamp(value).unwrap_or_default(),
@@ -387,11 +383,15 @@ pub fn decode_raw_image(value: &serde_json::Value) -> Result<RawImageFrame, Medi
 }
 
 /// Convert a `sensor_msgs/msg/CompressedImage` JPEG object.
-pub fn decode_jpeg_image(value: &serde_json::Value) -> Result<RawImageFrame, MediaError> {
+pub fn decode_jpeg_image(
+    value: &serde_json::Value,
+    payload: &Bytes,
+) -> Result<RawImageFrame, MediaError> {
     let data = value_bytes(
         value
             .get("data")
             .ok_or(MediaError::InvalidImage("missing JPEG data"))?,
+        payload,
     )?;
     if !data.starts_with(&[0xff, 0xd8, 0xff]) {
         return Err(MediaError::Unsupported(
@@ -404,12 +404,14 @@ pub fn decode_jpeg_image(value: &serde_json::Value) -> Result<RawImageFrame, Med
 /// Extract a pre-encoded ROS video payload while preserving its bytes.
 pub fn decode_encoded_video(
     value: &serde_json::Value,
+    payload: &Bytes,
     codec: VideoCodec,
 ) -> Result<EncodedVideoFrame, MediaError> {
     let data = value_bytes(
         value
             .get("data")
             .ok_or(MediaError::InvalidPayload("missing encoded video data"))?,
+        payload,
     )?;
     let timestamp = header_timestamp(value).unwrap_or_default();
     let declared_keyframe = value
@@ -1020,7 +1022,10 @@ pub struct AudioPcmFrame {
 }
 
 /// Extract interleaved float PCM from the common RawAudio representations.
-pub fn decode_audio_pcm(value: &serde_json::Value) -> Result<AudioPcmFrame, MediaError> {
+pub fn decode_audio_pcm(
+    value: &serde_json::Value,
+    payload: &Bytes,
+) -> Result<AudioPcmFrame, MediaError> {
     let sample_rate = object_u64(value, "sample_rate")
         .or_else(|| object_u64(value, "sampleRate"))
         .and_then(|value| u32::try_from(value).ok())
@@ -1045,7 +1050,7 @@ pub fn decode_audio_pcm(value: &serde_json::Value) -> Result<AudioPcmFrame, Medi
             })
             .collect::<Result<Vec<_>, _>>()?,
         Some(value) => {
-            let bytes = value_bytes(value)?;
+            let bytes = value_bytes(value, payload)?;
             match format.to_ascii_lowercase().as_str() {
                 "pcm-s16" | "s16" | "pcm16" => {
                     if bytes.len() % 2 != 0 {
@@ -1600,23 +1605,50 @@ mod tests {
     }
 
     #[test]
-    fn decodes_bounded_media_json_fields() {
-        let value = serde_json::json!({
-            "height": 2,
-            "width": 2,
-            "encoding": "rgb8",
-            "step": 6,
-            "data": [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
-        });
-        let image = decode_raw_image(&value).unwrap();
+    fn byte_fields_are_slices_of_the_payload() {
+        let payload = Bytes::from_static(&[9, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        let image = decode_raw_image(
+            &serde_json::json!({
+                "height": 2,
+                "width": 2,
+                "encoding": "rgb8",
+                "step": 6,
+                "data": {"offset": 1, "length": 12}
+            }),
+            &payload,
+        )
+        .unwrap();
         assert_eq!(image.size(), Size::new(2, 2));
+        assert_eq!(image.data, payload[1..]);
+        assert_eq!(image.data.as_ptr(), payload[1..].as_ptr());
         assert_eq!(image.to_i420().unwrap().size(), Size::new(2, 2));
+        let payload = Bytes::from_static(b"\0\0\x01abcdef");
         let encoded = decode_encoded_video(
-            &serde_json::json!({"data": "AAABYWJj", "keyframe": true}),
+            &serde_json::json!({"data": {"length": 6, "offset": 0}, "keyframe": true}),
+            &payload,
             VideoCodec::H264,
         )
         .unwrap();
         assert_eq!(encoded.payload, Bytes::from_static(b"\0\0\x01abc"));
+        assert_eq!(encoded.payload.as_ptr(), payload.as_ptr());
+
+        let empty = value_bytes(&serde_json::json!({"offset": 9, "length": 0}), &payload);
+        assert!(empty.unwrap().is_empty());
+        for value in [
+            serde_json::json!({"offset": 0, "length": 10}),
+            serde_json::json!({"offset": 10, "length": 0}),
+            serde_json::json!({"offset": u64::MAX, "length": 1}),
+            serde_json::json!({"offset": -1, "length": 1}),
+            serde_json::json!({"offset": 0.5, "length": 1}),
+            serde_json::json!({"offset": "0", "length": 1}),
+            serde_json::json!({"offset": 0}),
+            serde_json::json!({"offset": 0, "length": 1, "more": 1}),
+            serde_json::json!("AAAB"),
+            serde_json::json!([0, 0, 1]),
+            serde_json::json!(null),
+        ] {
+            assert!(value_bytes(&value, &payload).is_err(), "{value}");
+        }
     }
 
     #[test]

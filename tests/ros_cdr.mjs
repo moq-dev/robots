@@ -12,6 +12,7 @@ const results = {
 	cdr_to_json_metadata: "Result_String_ros_cdr_error_CdrError",
 	json_to_cdr: "Result_Vec_u8_ros_cdr_error_CdrError",
 	json_to_cdr_base64: "Result_Vec_u8_ros_cdr_error_CdrError",
+	json_to_cdr_with_blobs: "Result_Vec_u8_ros_cdr_error_CdrError",
 };
 
 /** Call an export with strings or bytes. Returns the bytes of its output, or the name of its `CdrError`. */
@@ -109,4 +110,25 @@ for (const [type, Floats, count] of [
 	assert.equal(Buffer.compare(new Uint8Array(parsed.buffer), new Uint8Array(words.buffer)), 0, type);
 	assert.equal(Buffer.compare(ok("json_to_cdr", schema, json), frame), 0, type);
 }
+
+// Frames up to 64 MiB, which are too large to replay, go through WASM's 32-bit memory too.
+const video = ok("compile_schema_text", "example/msg/Video", "uint8[] data\nstring format\nuint8 end\n", "");
+const bulk = (length) => `{"data":{"offset":1,"length":${length}},"format":"h264","end":9}`;
+const LIMIT = 64 * 1024 * 1024;
+for (const length of [3840 * 2160 * 3, LIMIT - 24]) {
+	const blobs = new Uint8Array(length + 1);
+	for (let index = 0; index < blobs.length; index += 4093) blobs[index] = random();
+	const frame = ok("json_to_cdr_with_blobs", video, bulk(length), blobs);
+	assert.equal(Buffer.compare(frame.subarray(8, 8 + length), blobs.subarray(1)), 0);
+	assert.equal(Buffer.from(frame.subarray(8 + length)).toString("hex"), "05000000683236340009");
+	const json = text(ok("cdr_to_json_metadata", video, frame));
+	assert.equal(json, `{"data":{"offset":8,"length":${length}},"format":"h264","end":9}`);
+	assert.equal(Buffer.compare(ok("json_to_cdr_with_blobs", video, json, frame), frame), 0);
+	assert.equal(call("cdr_to_json", video, frame), "PayloadTooLarge");
+	assert.equal(call("cdr_to_json_base64", video, frame), "PayloadTooLarge");
+}
+const blobs = new Uint8Array(LIMIT + 1);
+assert.equal(call("json_to_cdr_with_blobs", video, bulk(LIMIT - 12), blobs), "PayloadTooLarge");
+assert.equal(call("json_to_cdr_with_blobs", video, bulk(LIMIT + 1), blobs), "InvalidJson");
+assert.equal(call("cdr_to_json_metadata", video, blobs), "PayloadTooLarge");
 console.log(`ros_cdr wasm32 parity passed (${lines.length} calls)`);

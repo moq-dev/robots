@@ -9,6 +9,9 @@
 | `cdr_to_json`, `json_to_cdr` | An array of numbers |
 | `cdr_to_json_base64`, `json_to_cdr_base64` | A base64 string |
 | `cdr_to_json_metadata` | `{"offset":..,"length":..}` of the bytes in the frame |
+| `json_to_cdr_with_blobs` | `{"offset":..,"length":..}` of the bytes in its `blobs` argument |
+
+The last two carry images and point clouds, whose bytes never become text. A frame is its own blobs: `json_to_cdr_with_blobs` turns the metadata of a frame, with that frame, back into it.
 
 Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSchema`, `UnsupportedEncoding`, `InvalidFrame`, `InvalidJson`, `UnknownField`, `DuplicateField`, `MissingField`, `PayloadTooLarge` or `OutOfMemory`. Schema parsing and descriptor processing report `PayloadTooLarge` for size limits, `OutOfMemory` for allocation failures, and `InvalidSchema` for malformed schemas.
 
@@ -24,10 +27,11 @@ Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSche
 - Input is strict RFC 8259. Members may come in any order, but none may be unknown, missing or repeated.
 - Floats are the shortest text that reads back as the same bits, in at most 24 bytes. NaN and the infinities are `null`, and `null` is NaN.
 - 64-bit integers are strings, and may be numbers in input. Smaller integers have to be numbers.
+- The span of a blob has exactly `offset` and `length`, in either order, spelled without escapes. Both are unsigned integers and no strings. A span that reaches out of the blobs is `InvalidJson`.
 
 ## Limits
 
-16 MiB for a frame and for its JSON, 1,048,576 elements for a sequence of anything but bytes, 512 references, and 64 levels of nesting. Sizes are checked before anything is allocated for them.
+16 MiB for a frame and for its JSON, and 64 MiB for a frame of `cdr_to_json_metadata` or `json_to_cdr_with_blobs`, whose JSON keeps to 16 MiB. 1,048,576 elements for a sequence of anything but bytes, 512 references, and 64 levels of nesting. Sizes are checked before anything is allocated for them.
 
 <!-- proven -->
 | Claim | Evidence |
@@ -42,4 +46,7 @@ Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSche
 | XCDR2 frames decode to their exact values. | **Tested** with frames that CycloneDDS and Fast DDS readers received, plain and delimited, with nested structs and with arrays and sequences of structs and strings. |
 | Malformed frames and JSON fail with the right `CdrError`. | **Tested** by tables of cases, truncation and mutation. |
 | A hostile length can't allocate much, and JSON arrays need no table of their elements. | **Tested** by the peak of allocated bytes. |
+| Spans of blobs are strict, and stay in the blobs. | **Tested** by tables of spans that are malformed, out of bounds or too long for their field. |
+| `json_to_cdr_with_blobs` reverses `cdr_to_json_metadata`. | **Tested** with every capture, and byte for byte with frames of up to 64 MiB in Rust and WASM. |
+| Fields that reuse a blob can't grow a frame over 64 MiB. | **Tested** with up to 50,000 spans of one blob, by the error and the peak of allocated bytes. |
 <!-- /proven -->

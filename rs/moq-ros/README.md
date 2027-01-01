@@ -17,7 +17,7 @@ Publishing to `/cmd_vel` requires `--lease`. The flag claims motion control, ren
 
 `moq-ros up <url> --camera front:/dev/video0` publishes a V4L2 camera, and image, compressed video and audio topics are bridged automatically. Each source is a `cam/<name>.hang` broadcast listed in `ros/catalog`. Nothing is captured or encoded until someone watches.
 
-`moq-ros join` republishes cameras as `foxglove_msgs/msg/CompressedVideo`, or as `sensor_msgs/msg/Image` with `--decode-image`. Direct cameras arrive at full resolution. Pass `--rendition sd` or `--rendition hd` for a smaller one, which keeps flowing on a link too slow for the full size. Cameras bridged from a topic have a single size. Audio arrives as Opus in `foxglove_msgs/msg/CompressedAudio`. `RawAudio` must be published live, because samples are stamped on arrival and a burst that runs ahead of real time is dropped.
+`moq-ros join` republishes cameras as `foxglove_msgs/msg/CompressedVideo`, or as `sensor_msgs/msg/Image` with `--decode-image`. Subscribe to those images with best-effort QoS: DDS retains every frame that a reliable subscriber may ask for again, so those get fewer large frames, to bound the memory to 1.5 GiB per camera. Direct cameras arrive at full resolution. Pass `--rendition sd` or `--rendition hd` for a smaller one, which keeps flowing on a link too slow for the full size. Cameras bridged from a topic have a single size. Audio arrives as Opus in `foxglove_msgs/msg/CompressedAudio`. `RawAudio` must be published live, because samples are stamped on arrival and a burst that runs ahead of real time is dropped.
 
 Run `just test-video-hw` on a host with NVENC, VAAPI or Jetson hardware to check its encoder.
 

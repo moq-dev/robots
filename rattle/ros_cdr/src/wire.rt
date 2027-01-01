@@ -5,6 +5,8 @@ use crate::error::CdrError;
 use core::slice::copy_chunk_at;
 
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// The limit of a frame whose byte sequences stay out of the JSON, as spans of the frame or of blobs.
+pub const MAX_BULK_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SEQUENCE: usize = 1_048_576;
 pub const MAX_NESTING: usize = 64;
@@ -93,14 +95,15 @@ pub(crate) fn append(out: &mut Vec<u8>, value: &[u8], limit: usize) -> Result<()
     match out.try_extend_from_copies(value) { Ok(()) => Ok(()), Err(_) => Err(CdrError::OutOfMemory) }
 }
 
-/// Append a scalar of little-endian CDR behind its padding. Its size is its alignment in the CDR1 that we write.
-pub(crate) fn write(out: &mut Vec<u8>, value: &[u8]) -> Result<(), CdrError> {
+/// Append a scalar of little-endian CDR behind its padding, up to `limit` bytes in all. Its size is its
+/// alignment in the CDR1 that we write.
+pub(crate) fn write(out: &mut Vec<u8>, value: &[u8], limit: usize) -> Result<(), CdrError> {
     let size = value.len();
     if size == 0 || size > 8 { return Err(CdrError::InvalidFrame); }
     let zeros = [0u8; 8];
     let count = padding(out.len(), size);
-    append(out, &zeros[..count], MAX_PAYLOAD_BYTES)?;
-    append(out, value, MAX_PAYLOAD_BYTES)
+    append(out, &zeros[..count], limit)?;
+    append(out, value, limit)
 }
 
 /// Fill in a length whose place `write` held.

@@ -7,5 +7,6 @@ exports = [
   "ros_cdr::decode::cdr_to_json_metadata",
   "ros_cdr::encode::json_to_cdr",
   "ros_cdr::encode::json_to_cdr_base64",
+  "ros_cdr::encode::json_to_cdr_with_blobs",
 ]
 no-interp-reason = "The codec checks encapsulation, alignment, sequence and nesting budgets before every access. Rust and WASM share the same Rattle implementation."

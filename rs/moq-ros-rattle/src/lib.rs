@@ -91,7 +91,8 @@ impl CompiledSchema {
         ros_cdr::cdr_to_json_base64(&self.descriptor, frame)
     }
 
-    /// Decode a frame to JSON, with each byte sequence as its `offset` and `length` in the frame.
+    /// Decode a frame to JSON, with each byte sequence as its `offset` and `length` in the frame, which may
+    /// have up to 64 MiB. The other formats take 16 MiB.
     pub fn decode_metadata(&self, frame: &[u8]) -> Result<String, CdrError> {
         ros_cdr::cdr_to_json_metadata(&self.descriptor, frame)
     }
@@ -104,5 +105,12 @@ impl CompiledSchema {
     /// Encode JSON as a CDR1 frame, with each byte sequence as a base64 string.
     pub fn encode_base64(&self, json: &str) -> Result<Vec<u8>, CdrError> {
         ros_cdr::json_to_cdr_base64(&self.descriptor, json)
+    }
+
+    /// Encode JSON as a CDR1 frame of up to 64 MiB, with each byte sequence as its `offset` and `length` in `blobs`.
+    ///
+    /// The JSON of [`Self::decode_metadata`] is one, with the frame that it came from as the blobs.
+    pub fn encode_with_blobs(&self, json: &str, blobs: &[u8]) -> Result<Vec<u8>, CdrError> {
+        ros_cdr::json_to_cdr_with_blobs(&self.descriptor, json, blobs)
     }
 }

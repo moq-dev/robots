@@ -4,7 +4,8 @@ from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
 from std.List use List, [], ◌∷◌
 
 -- Nothing allocates but what is named here, which reports an allocator without room as `OutOfMemory`. So the float
--- formatter, the JSON lexer, base64 symbols, and all that reads the encapsulation, padding and scalars need no heap.
+-- formatter, the JSON lexer, base64 symbols, the spans of blobs, and all that reads the encapsulation, padding and
+-- scalars need no heap.
 abbrev pub allowances : List (String × Allowance)
 allowances = [
   ("", no_more),
@@ -28,6 +29,7 @@ allowances = [
   ("encode::encode_primitive", fallible_allocations),
   ("encode::json_to_cdr", fallible_allocations),
   ("encode::json_to_cdr_base64", fallible_allocations),
+  ("encode::json_to_cdr_with_blobs", fallible_allocations),
   ("encode::Output::impl-Drop", fallible_allocations),
   ("encode::read_members", fallible_allocations),
   ("encode::sort_names", fallible_allocations),

@@ -131,6 +131,14 @@ impl Schema {
         self.call("json_to_cdr_base64", json.as_bytes(), result)
     }
 
+    fn encode_with_blobs(&self, json: &str, blobs: &[u8]) -> Result<Vec<u8>, CdrError> {
+        let result = ros_cdr::json_to_cdr_with_blobs(&self.0, json, blobs);
+        let output = result.as_deref().map_err(|error| *error);
+        let inputs = [&self.0, json.as_bytes(), blobs];
+        record("json_to_cdr_with_blobs", &inputs, output);
+        result
+    }
+
     /// Check both directions of a value whose frame has no padding that isn't zero.
     #[track_caller]
     fn check(&self, json: &str, frame: &str) {
@@ -750,6 +758,302 @@ fn base64_is_strict() {
     assert!(schema.encode_base64(&json).unwrap() == frame);
     let numbers = schema.decode(&frame).unwrap();
     assert!(schema.encode(&numbers).unwrap() == frame);
+}
+
+/// The frame of `uint8[] data`, which `{"data":{"offset":8,"length":..}}` describes.
+fn bytes_frame(length: usize) -> Vec<u8> {
+    let mut frame = vec![0, 1, 0, 0];
+    frame.extend((length as u32).to_le_bytes());
+    frame.extend((0..length).map(|index| (index * 31 >> 3) as u8));
+    frame
+}
+
+#[test]
+fn blobs_fill_every_byte_field() {
+    let schema = Schema::new(
+        "example/msg/Root",
+        "uint8[] first\nuint8[3] fixed\nint8[<=4] bounded\nChild[] children\nstring name\nfloat64 last\n",
+        "example/msg/Child\nuint8 id\nbyte[] data\n",
+    )
+    .unwrap();
+    let blobs: Vec<u8> = (100..120).collect();
+    let json = concat!(
+        r#"{"first":{"offset":0,"length":5},"fixed":{"offset":17,"length":3},"bounded":{"offset":20,"length":0},"#,
+        r#""children":[{"id":7,"data":{"offset":4,"length":2}},{"id":8,"data":{"offset":0,"length":1}}],"#,
+        r#""name":"end","last":1.0}"#,
+    );
+    let frame = schema.encode_with_blobs(json, &blobs).unwrap();
+    assert_eq!(
+        hex(&frame),
+        concat!(
+            "00010000",
+            // Alignment counts from here: `first` ends at 9, `fixed` at 12.
+            "050000006465666768",
+            "757677",
+            "00000000",
+            "02000000",
+            // The children start at 20 and 30, and their lengths stand at 24 and 32.
+            "07000000020000006869",
+            "08000100000064",
+            // `name` starts at 40, and `last` at 48.
+            "00000004000000656e6400",
+            "000000000000f03f",
+        )
+    );
+    // The spans of a decoded frame are of the frame, so the frame is its own blobs.
+    let spans = schema.decode_metadata(&frame).unwrap();
+    assert_eq!(schema.encode_with_blobs(&spans, &frame).unwrap(), frame);
+    let numbers = schema.decode(&frame).unwrap();
+    assert_eq!(schema.encode(&numbers).unwrap(), frame);
+    for Capture {
+        type_name, frame, ..
+    } in captures("xcdr2").into_iter().chain(captures("official"))
+    {
+        let schema = official(&type_name);
+        let expected = schema.encode(&schema.decode(&frame).unwrap()).unwrap();
+        let spans = schema.decode_metadata(&frame).unwrap();
+        assert_eq!(
+            schema.encode_with_blobs(&spans, &frame).unwrap(),
+            expected,
+            "{type_name}"
+        );
+    }
+}
+
+#[test]
+fn blob_spans_are_strict() {
+    let schema = Schema::of("uint8[] data\n");
+    let blobs = [1, 2, 3, 4];
+    let encode = |schema: &Schema, span: &str| {
+        schema.encode_with_blobs(&format!("{{\"data\":{span}}}"), &blobs)
+    };
+    for (span, body) in [
+        (r#"{"offset":1,"length":2}"#, "020000000203"),
+        (r#"{"length":2,"offset":1}"#, "020000000203"),
+        (" {\t\"offset\" :\n1 , \r\"length\": 2 } ", "020000000203"),
+        (r#"{"offset":0,"length":4}"#, "0400000001020304"),
+        (r#"{"offset":4,"length":0}"#, "00000000"),
+    ] {
+        let frame = encode(&schema, span).unwrap();
+        assert_eq!(hex(&frame), format!("00010000{body}"), "{span}");
+    }
+    for span in [
+        // Not the two members.
+        r#"{}"#,
+        r#"{"offset":1}"#,
+        r#"{"length":1}"#,
+        r#"{"offset":1,"offset":1}"#,
+        r#"{"length":1,"length":1}"#,
+        r#"{"offset":1,"length":1,"offset":1}"#,
+        r#"{"offset":1,"length":1,"more":1}"#,
+        r#"{"more":1,"offset":1,"length":1}"#,
+        r#"{"offset":1,"size":1}"#,
+        r#"{"Offset":1,"length":1}"#,
+        // Not unsigned integers.
+        r#"{"offset":-1,"length":1}"#,
+        r#"{"offset":-0,"length":1}"#,
+        r#"{"offset":1,"length":-1}"#,
+        r#"{"offset":1.0,"length":1}"#,
+        r#"{"offset":1e0,"length":1}"#,
+        r#"{"offset":01,"length":1}"#,
+        r#"{"offset":+1,"length":1}"#,
+        r#"{"offset":"1","length":1}"#,
+        r#"{"offset":1,"length":"1"}"#,
+        r#"{"offset":null,"length":1}"#,
+        r#"{"offset":true,"length":1}"#,
+        r#"{"offset":[1],"length":1}"#,
+        r#"{"offset":,"length":1}"#,
+        // Not the grammar of an object.
+        r#"{"offset":1,"length":1,}"#,
+        r#"{,"offset":1,"length":1}"#,
+        r#"{"offset":1 "length":1}"#,
+        r#"{"offset" 1,"length":1}"#,
+        r#"{"offset":1,"length":1]"#,
+        r#"{"offset":1,"length":1"#,
+        r#"{"offset":1,"length":1}}"#,
+        r#"{"offset":1,"length":1} 1"#,
+        r#"{offset:1,length:1}"#,
+        // Not a span.
+        r#"[1,2]"#,
+        r#""AQI=""#,
+        r#"1"#,
+        r#"null"#,
+        // Out of bounds, or too large to add or to count.
+        r#"{"offset":0,"length":5}"#,
+        r#"{"offset":4,"length":1}"#,
+        r#"{"offset":5,"length":0}"#,
+        r#"{"offset":4294967295,"length":1}"#,
+        r#"{"offset":1,"length":4294967295}"#,
+        r#"{"offset":18446744073709551615,"length":1}"#,
+        r#"{"offset":1,"length":18446744073709551615}"#,
+        r#"{"offset":18446744073709551616,"length":1}"#,
+    ] {
+        assert_eq!(encode(&schema, span), Err(InvalidJson), "{span}");
+    }
+    for definition in ["uint8[2] data\n", "uint8[<=2] data\n"] {
+        let schema = Schema::of(definition);
+        let encode = |length: usize| {
+            let span = format!("{{\"offset\":0,\"length\":{length}}}");
+            encode(&schema, &span).map(|frame| frame.len())
+        };
+        let (header, fixed) = if definition.contains('<') {
+            (8, false)
+        } else {
+            (4, true)
+        };
+        assert_eq!(encode(2), Ok(header + 2), "{definition}");
+        assert_eq!(encode(3), Err(InvalidJson), "{definition}");
+        let short = if fixed {
+            Err(InvalidJson)
+        } else {
+            Ok(header + 1)
+        };
+        assert_eq!(encode(1), short, "{definition}");
+    }
+    // Spans and the other spellings of bytes don't mix.
+    let span = r#"{"data":{"offset":0,"length":1}}"#;
+    assert_eq!(schema.encode(span), Err(InvalidJson));
+    assert_eq!(schema.encode_base64(span), Err(InvalidJson));
+    // Anything but bytes stays an array, and a byte on its own a number.
+    let other = Schema::of("uint16[] data\n");
+    assert_eq!(
+        encode(&other, r#"{"offset":0,"length":1}"#),
+        Err(InvalidJson)
+    );
+    assert!(encode(&other, "[1]").is_ok());
+    assert!(encode(&Schema::of("uint8 data\n"), "1").is_ok());
+}
+
+#[test]
+fn bulk_frames_have_up_to_64_mib() {
+    const JSON_LIMIT: usize = 16 * 1024 * 1024;
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let bytes = Schema::of("uint8[] data\n");
+    for length in [JSON_LIMIT - 7, LIMIT - 8] {
+        let frame = bytes_frame(length);
+        let spans = bytes.decode_metadata(&frame).unwrap();
+        assert_eq!(
+            spans,
+            format!("{{\"data\":{{\"offset\":8,\"length\":{length}}}}}")
+        );
+        let (encoded, used) =
+            peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.0, &spans, &frame).unwrap());
+        assert!(encoded == frame, "{length}");
+        assert!(used <= frame.len() + 4096, "{used}");
+        // Neither JSON of the bytes themselves takes more than it did.
+        assert_eq!(bytes.decode(&frame), Err(PayloadTooLarge));
+        assert_eq!(bytes.decode_base64(&frame), Err(PayloadTooLarge));
+    }
+    let frame = bytes_frame(LIMIT - 7);
+    assert_eq!(bytes.decode_metadata(&frame), Err(PayloadTooLarge));
+    let span = |length: usize| format!("{{\"data\":{{\"offset\":0,\"length\":{length}}}}}");
+    let (result, used) =
+        peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.0, &span(LIMIT - 7), &frame));
+    assert_eq!(result, Err(PayloadTooLarge));
+    assert!(used < 4096, "{used}");
+    // The blobs themselves may be larger than what the frame takes of them.
+    let few = bytes.encode_with_blobs(&span(2), &frame).unwrap();
+    assert_eq!(hex(&few), "00010000020000000001");
+
+    // Fields behind the bytes have the same limit, as do their padding and their text.
+    let video =
+        Schema::of("uint8[] data\nstring format\nuint8[2] tag\nuint64[] times\nuint8 end\n");
+    let length = JSON_LIMIT + 1;
+    let blobs = bytes_frame(length);
+    let json = format!(
+        r#"{{"data":{{"offset":8,"length":{length}}},"format":"h\u0032\n","tag":{{"offset":9,"length":2}},"times":["1","2"],"end":3}}"#
+    );
+    let frame = video.encode_with_blobs(&json, &blobs).unwrap();
+    assert!(frame[8..8 + length] == blobs[8..]);
+    let tail = &frame[8 + length..];
+    assert_eq!(
+        hex(tail),
+        format!(
+            // The data ends 5 past a multiple of 8, so `times` counts at 20 and has its first value at 24.
+            "00000004000000{}{}0000020000000100000000000000020000000000000003",
+            "68320a00",
+            hex(&blobs[9..11])
+        )
+    );
+    let spans = video.decode_metadata(&frame).unwrap();
+    assert!(video.encode_with_blobs(&spans, &frame).unwrap() == frame);
+
+    // Fixed arrays may be as large, and a frame may end exactly at the limit but for one byte.
+    let fixed = Schema::of(&format!("uint8[{length}] data\nuint8 end\n"));
+    let json = format!(r#"{{"data":{{"offset":8,"length":{length}}},"end":5}}"#);
+    let frame = fixed.encode_with_blobs(&json, &blobs).unwrap();
+    assert!(frame[4..4 + length] == blobs[8..] && frame[4 + length..] == [5]);
+    assert_eq!(
+        fixed.decode_metadata(&frame).unwrap(),
+        format!(r#"{{"data":{{"offset":4,"length":{length}}},"end":5}}"#)
+    );
+    let ends = Schema::of("uint8[] data\nuint8 end\n");
+    let blobs = bytes_frame(LIMIT);
+    for (length, fits) in [(LIMIT - 9, true), (LIMIT - 8, false)] {
+        let json = format!(r#"{{"data":{{"offset":0,"length":{length}}},"end":5}}"#);
+        let result = ends.encode_with_blobs(&json, &blobs);
+        assert_eq!(
+            result.map(|frame| frame.len()),
+            if fits {
+                Ok(LIMIT)
+            } else {
+                Err(PayloadTooLarge)
+            }
+        );
+    }
+
+    // Sequences of anything else keep their own limit.
+    let words = Schema::of("uint16[] data\n");
+    let mut frame = vec![0u8; 8 + 2 * 1_048_577];
+    frame[1] = 1;
+    frame[4..8].copy_from_slice(&1_048_577u32.to_le_bytes());
+    assert_eq!(words.decode_metadata(&frame), Err(PayloadTooLarge));
+    let json = format!("{{\"data\":[{}0]}}", "0,".repeat(1_048_576));
+    assert_eq!(words.encode_with_blobs(&json, &[]), Err(PayloadTooLarge));
+    let json = " ".repeat(JSON_LIMIT + 1);
+    assert_eq!(words.encode_with_blobs(&json, &[]), Err(PayloadTooLarge));
+}
+
+#[test]
+fn json_only_frames_keep_16_mib() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    // Half of the limit goes to zeros that few characters spell, so the frame is what grows too large.
+    let schema = Schema::of("float64[] first\nfloat64[] second\nuint8[] data\n");
+    let numbers = format!("[{}0]", "0,".repeat(1_048_575));
+    let json = |data: &str| format!("{{\"first\":{numbers},\"second\":{numbers},\"data\":{data}}}");
+    assert_eq!(schema.encode(&json("[]")), Err(PayloadTooLarge));
+    assert_eq!(schema.encode_base64(&json("\"\"")), Err(PayloadTooLarge));
+    let spans = json(r#"{"offset":0,"length":0}"#);
+    let frame = schema.encode_with_blobs(&spans, &[]).unwrap();
+    assert_eq!(frame.len(), 4 + 2 * 8 + 2 * 8 * 1_048_576 + 4);
+    assert!(frame.len() > LIMIT);
+    assert_eq!(schema.decode(&frame), Err(PayloadTooLarge));
+    assert_eq!(schema.decode_base64(&frame), Err(PayloadTooLarge));
+}
+
+#[test]
+fn reused_blobs_cannot_amplify() {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let schema = Schema::new(
+        "example/msg/Root",
+        "Part[] parts\n",
+        "example/msg/Part\nuint8[] data\n",
+    )
+    .unwrap();
+    let blob = vec![7u8; 1024 * 1024 - 4];
+    let json = |count: usize| {
+        let part = format!("{{\"data\":{{\"offset\":0,\"length\":{}}}}}", blob.len());
+        format!("{{\"parts\":[{}]}}", vec![part; count].join(","))
+    };
+    let frame = schema.encode_with_blobs(&json(63), &blob).unwrap();
+    assert_eq!(frame.len(), 8 + 63 * 1024 * 1024);
+    for count in [64, 50_000] {
+        let text = json(count);
+        let (result, used) = peak(|| ros_cdr::json_to_cdr_with_blobs(&schema.0, &text, &blob));
+        assert_eq!(result, Err(PayloadTooLarge), "{count}");
+        // The output doubles as it grows, and is copied as it does.
+        assert!(used <= 3 * LIMIT, "{count}: {used}");
+    }
 }
 
 #[test]
@@ -1377,6 +1681,10 @@ fn exhausted_memory_is_an_error_at_every_allocation() {
         sweep("encode", || ros_cdr::json_to_cdr(&schema, &reordered));
         sweep("encode_base64", || {
             ros_cdr::json_to_cdr_base64(&schema, &base64)
+        });
+        let spans = ros_cdr::cdr_to_json_metadata(&schema, frame).unwrap();
+        sweep("encode_with_blobs", || {
+            ros_cdr::json_to_cdr_with_blobs(&schema, &spans, frame)
         });
     }
     assert_eq!(LIVE.get(), live, "a failed call leaked");

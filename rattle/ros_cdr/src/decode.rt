@@ -5,12 +5,21 @@ use crate::error::CdrError;
 use crate::float::{f32_text, f64_text};
 use crate::json::{emit, emit_i64, emit_string, emit_u64};
 use crate::schema::{Item, Primitive, Types, is_empty, load, resolve};
-use crate::wire::{HEADER_BYTES, MAX_NESTING, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, Wire, header, padding, read_end, read_u8, read_u16, read_u32, read_u64, take};
+use crate::wire::{HEADER_BYTES, MAX_BULK_PAYLOAD_BYTES, MAX_NESTING, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, Wire, header, padding, read_end, read_u8, read_u16, read_u32, read_u64, take};
 use ros_schema::ast::{FieldType, Message, Shape};
 
 /// How a sequence or an array of bytes appears in JSON.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ByteFormat { Numbers, Base64, Metadata }
+
+/// How long a frame may be, and so a byte sequence in it. Only a format that leaves the bytes where they are takes
+/// more than the JSON could hold.
+fn byte_limit(format: ByteFormat) -> usize {
+    match format {
+        ByteFormat::Numbers | ByteFormat::Base64 => MAX_PAYLOAD_BYTES,
+        ByteFormat::Metadata => MAX_BULK_PAYLOAD_BYTES,
+    }
+}
 
 /// What stays the same for a whole frame.
 #[derive(Clone, Copy)]
@@ -99,7 +108,7 @@ fn decode_collection(frame: Frame<'_>, ty: &FieldType, item: Item<'_>, offset: &
         Item::Struct(_) => (false, false),
     };
     let end = if frame.wire.xcdr2 && !is_plain { Some(read_end(frame.bytes, offset, frame.wire)?) } else { None };
-    let count = count_of(frame, &ty.shape, if is_byte { MAX_PAYLOAD_BYTES } else { MAX_SEQUENCE }, offset)?;
+    let count = count_of(frame, &ty.shape, if is_byte { byte_limit(frame.format) } else { MAX_SEQUENCE }, offset)?;
     if is_byte && frame.format != ByteFormat::Numbers { return decode_bytes(frame, count, offset, out); }
     emit(out, b"[")?;
     'elements: for index in 0..count {
@@ -148,7 +157,7 @@ fn is_padding(length: usize, end: usize) -> bool {
 }
 
 fn decode(schema: &[u8], bytes: &[u8], format: ByteFormat) -> Result<String, CdrError> {
-    if bytes.len() > MAX_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    if bytes.len() > byte_limit(format) { return Err(CdrError::PayloadTooLarge); }
     let wire = header(bytes)?;
     let (root, references) = load(schema)?;
     let frame = Frame { bytes, wire, types: Types { root: &root, references: &references }, format };
@@ -165,5 +174,6 @@ pub fn cdr_to_json(schema: &[u8], frame: &[u8]) -> Result<String, CdrError> { de
 /// Decode a frame to JSON, with each byte sequence as a base64 string.
 pub fn cdr_to_json_base64(schema: &[u8], frame: &[u8]) -> Result<String, CdrError> { decode(schema, frame, ByteFormat::Base64) }
 
-/// Decode a frame to JSON, with each byte sequence as `{"offset":..,"length":..}` of its bytes in the frame.
+/// Decode a frame to JSON, with each byte sequence as `{"offset":..,"length":..}` of its bytes in the frame. Since
+/// the JSON doesn't grow with them, the frame may have up to `MAX_BULK_PAYLOAD_BYTES`.
 pub fn cdr_to_json_metadata(schema: &[u8], frame: &[u8]) -> Result<String, CdrError> { decode(schema, frame, ByteFormat::Metadata) }

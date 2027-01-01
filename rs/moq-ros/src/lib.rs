@@ -41,7 +41,9 @@ struct RosCatalogExt {
 type MediaCatalog = moq_mux::catalog::Producer<RosCatalogExt>;
 
 mod cli;
+mod media_writer;
 pub mod rpc;
+use media_writer::MediaWriter;
 use rpc::{cli::*, dispatch::Dispatch, proxy::Proxies};
 
 pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
@@ -1437,14 +1439,12 @@ impl LiveMedia {
                 let result = async {
                     if drop_until_keyframe
                         && media.kind.is_encoded_video()
-                        && !media.is_keyframe(sample.payload.as_ref())?
+                        && !media.is_keyframe(&sample.payload)?
                     {
                         return Ok(true);
                     }
                     drop_until_keyframe = false;
-                    media
-                        .ingest(sample.payload.as_ref(), sample.timestamp_micros)
-                        .await
+                    media.ingest(&sample.payload, sample.timestamp_micros).await
                 }
                 .await;
                 match result {
@@ -1478,7 +1478,7 @@ impl LiveMedia {
         }
     }
 
-    fn is_keyframe(&self, payload: &[u8]) -> Result<bool, CliError> {
+    fn is_keyframe(&self, payload: &Bytes) -> Result<bool, CliError> {
         let value = media::decode_message(&self.schema, payload)?;
         let format = value
             .get("format")
@@ -1487,7 +1487,7 @@ impl LiveMedia {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("h264");
         let codec = format.parse::<media::VideoCodec>()?;
-        Ok(media::decode_encoded_video(&value, codec)?.keyframe)
+        Ok(media::decode_encoded_video(&value, payload, codec)?.keyframe)
     }
 
     /// Close codecs and groups after the last viewer leaves.
@@ -1528,15 +1528,15 @@ impl LiveMedia {
     }
 
     /// Publish one sample, returning `false` when an image had no viewer yet.
-    async fn ingest(&mut self, payload: &[u8], timestamp_micros: u64) -> Result<bool, CliError> {
+    async fn ingest(&mut self, payload: &Bytes, timestamp_micros: u64) -> Result<bool, CliError> {
         let value = media::decode_message(&self.schema, payload)?;
         self.set_frame_id(media::frame_id(&value))?;
         match self.kind {
             MediaKind::RawImage | MediaKind::JpegImage => {
                 let mut image = if self.kind == MediaKind::RawImage {
-                    media::decode_raw_image(&value)?
+                    media::decode_raw_image(&value, payload)?
                 } else {
-                    media::decode_jpeg_image(&value)?
+                    media::decode_jpeg_image(&value, payload)?
                 };
                 image.timestamp_micros = timestamp_micros;
                 if self.raw_video.is_none() {
@@ -1569,7 +1569,7 @@ impl LiveMedia {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("h264");
                 let codec = format.parse::<media::VideoCodec>()?;
-                let mut encoded = media::decode_encoded_video(&value, codec)?;
+                let mut encoded = media::decode_encoded_video(&value, payload, codec)?;
                 encoded.timestamp_micros = timestamp_micros;
                 if self
                     .passthrough
@@ -1594,7 +1594,7 @@ impl LiveMedia {
                     let codec_data = value
                         .get("codec_data")
                         .or_else(|| value.get("codecData"))
-                        .map(media::value_bytes_for_codec)
+                        .map(|value| media::value_bytes(value, payload))
                         .transpose()?;
                     self.passthrough = Some((
                         codec,
@@ -1615,7 +1615,7 @@ impl LiveMedia {
                 }
             }
             MediaKind::RawAudio => {
-                let mut pcm = media::decode_audio_pcm(&value)?;
+                let mut pcm = media::decode_audio_pcm(&value, payload)?;
                 pcm.timestamp_micros = timestamp_micros;
                 if self.audio.is_none() {
                     let config = media::AudioTrackConfig::new(pcm.sample_rate, pcm.channels)?;
@@ -1635,7 +1635,7 @@ impl LiveMedia {
                 let data = value
                     .get("data")
                     .ok_or(media::MediaError::InvalidAudio("missing Opus data"))
-                    .and_then(media::value_bytes_for_codec)?;
+                    .and_then(|value| media::value_bytes(value, payload))?;
                 if let Some(format) = value.get("format").and_then(serde_json::Value::as_str)
                     && !format.eq_ignore_ascii_case("opus")
                 {
@@ -1670,7 +1670,7 @@ impl LiveMedia {
                     let config = value
                         .get("codec_data")
                         .or_else(|| value.get("codecData"))
-                        .map(media::value_bytes_for_codec)
+                        .map(|value| media::value_bytes(value, payload))
                         .transpose()?
                         .map_or_else(
                             || {
@@ -2436,38 +2436,69 @@ async fn create_local_media_writer(
     publisher: &rustdds::Publisher,
     local_name: &str,
     type_name: &str,
-    history_depth: u64,
-) -> Result<RawCdrWriter, CliError> {
-    let qos = remote_topic_qos(Some("volatile"), Some("reliable"), Some(history_depth));
+    history_depth: u16,
+) -> Result<MediaWriter, CliError> {
     let dds_name = dds_topic_name(local_name)
         .ok_or_else(|| CliError::Session(format!("invalid local media topic {local_name:?}")))?;
     let dds_type = dds_type_name(type_name)
         .ok_or_else(|| CliError::Session(format!("invalid local media type {type_name:?}")))?;
-    let topic = participant
-        .create_topic(dds_name, dds_type, &qos, rustdds::TopicKind::NoKey)
-        .map_err(session_error)?;
-    publisher
-        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
-        .map_err(session_error)
+    MediaWriter::new(participant, publisher, dds_name, dds_type, history_depth)
 }
 
-/// Write one decoded media message. A frame past the codec's 16 MiB JSON bound
-/// is dropped, so a later, smaller one still gets through.
-fn write_media(
-    writer: &RawCdrWriter,
+/// Encode one decoded media message whose byte fields are spans of `blobs`. A
+/// frame past the codec's 64 MiB bound is `None`, so a later, smaller one still
+/// gets through.
+fn encode_media(
     schema: &moq_ros_rattle::CompiledSchema,
     value: &serde_json::Value,
+    blobs: &[u8],
+) -> Result<Option<Vec<u8>>, CliError> {
+    match schema.encode_with_blobs(&value.to_string(), blobs) {
+        Ok(encoded) => Ok(Some(encoded)),
+        Err(moq_ros_rattle::CdrError::PayloadTooLarge) => Ok(None),
+        Err(error) => Err(session_error(error)),
+    }
+}
+
+/// Write one media message. Only encoded video has any that isn't a `keyframe`.
+fn write_media(
+    writer: &mut MediaWriter,
+    schema: &moq_ros_rattle::CompiledSchema,
+    value: &serde_json::Value,
+    blobs: &[u8],
+    keyframe: bool,
 ) -> Result<(), CliError> {
-    let encoded = match schema.encode_base64(&value.to_string()) {
-        Ok(encoded) => encoded,
-        Err(moq_ros_rattle::CdrError::PayloadTooLarge) => {
-            static REPORTED: std::sync::Once = std::sync::Once::new();
-            REPORTED.call_once(|| eprintln!("moq-ros: dropping media frames too large to encode"));
-            return Ok(());
-        }
-        Err(error) => return Err(session_error(error)),
+    let Some(encoded) = encode_media(schema, value, blobs)? else {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| eprintln!("moq-ros: dropping media frames too large to encode"));
+        return Ok(());
     };
-    writer.write(encoded, None).map_err(session_error)
+    if !writer.write(encoded, keyframe)? {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| {
+            eprintln!(
+                "moq-ros: skipping media frames to bound what DDS retains for reliable subscribers"
+            )
+        });
+    }
+    Ok(())
+}
+
+/// The `sensor_msgs/msg/Image` of a decoded frame, with `rgba.data()` as its blobs.
+fn rgba_image_json(
+    rgba: &moq_video::convert::Rgba,
+    stamp: serde_json::Value,
+    frame_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "header": {"stamp": stamp, "frame_id": frame_id},
+        "height": rgba.height(),
+        "width": rgba.width(),
+        "encoding": "rgba8",
+        "is_bigendian": 0,
+        "step": rgba.stride(),
+        "data": {"offset": 0, "length": rgba.data().len()},
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2512,7 +2543,7 @@ async fn forward_remote_camera(
         value => value,
     }
     .to_owned();
-    let writer = create_local_media_writer(
+    let mut writer = create_local_media_writer(
         participant,
         publisher,
         &local_topic,
@@ -2554,9 +2585,9 @@ async fn forward_remote_camera(
                 "timestamp": ros_time_json(clock, frame.timestamp)?,
                 "frame_id": selected.frame_id.as_deref().unwrap_or(&camera.name),
                 "format": format,
-                "data": base64::engine::general_purpose::STANDARD.encode(frame.payload.as_ref()),
+                "data": {"offset": 0, "length": frame.payload.len()},
             });
-            write_media(&writer, schema, &value)?;
+            write_media(&mut writer, schema, &value, &frame.payload, frame.keyframe)?;
         }
     } else {
         let mut decoder = match moq_video::decode::Consumer::new(
@@ -2591,19 +2622,12 @@ async fn forward_remote_camera(
                 .surface
                 .to_rgba(&moq_video::convert::Config::default())
                 .map_err(session_error)?;
-            let value = serde_json::json!({
-                "header": {
-                    "stamp": ros_time_json(clock, frame.timestamp)?,
-                    "frame_id": selected.frame_id.as_deref().unwrap_or(&camera.name),
-                },
-                "height": rgba.height(),
-                "width": rgba.width(),
-                "encoding": "rgba8",
-                "is_bigendian": 0,
-                "step": rgba.stride(),
-                "data": base64::engine::general_purpose::STANDARD.encode(rgba.data()),
-            });
-            write_media(&writer, schema, &value)?;
+            let value = rgba_image_json(
+                &rgba,
+                ros_time_json(clock, frame.timestamp)?,
+                selected.frame_id.as_deref().unwrap_or(&camera.name),
+            );
+            write_media(&mut writer, schema, &value, rgba.data(), true)?;
         }
     }
     Ok(())
@@ -2662,7 +2686,7 @@ async fn forward_remote_audio(
         .or_else(|| snapshot.value.audio.renditions.iter().next())
         .ok_or_else(|| CliError::Session("audio catalog has no rendition".into()))?;
     let clock = snapshot.value.sync.clock;
-    let writer = create_local_media_writer(
+    let mut writer = create_local_media_writer(
         participant,
         publisher,
         &local_topic,
@@ -2702,9 +2726,9 @@ async fn forward_remote_audio(
         let value = serde_json::json!({
             "timestamp": ros_time_json(clock, frame.timestamp)?,
             "format": "opus",
-            "data": base64::engine::general_purpose::STANDARD.encode(frame.payload.as_ref()),
+            "data": {"offset": 0, "length": frame.payload.len()},
         });
-        write_media(&writer, schema, &value)?;
+        write_media(&mut writer, schema, &value, &frame.payload, true)?;
     }
     Ok(())
 }
@@ -3955,7 +3979,7 @@ mod tests {
         let schema =
             moq_ros_rattle::CompiledSchema::new("std_msgs/msg/String", "string data\n", "")
                 .expect("test schema compiles");
-        let encoded = schema.encode_base64(r#"{"data":"camera"}"#).unwrap();
+        let encoded = schema.encode(r#"{"data":"camera"}"#).unwrap();
         // Republished media goes to the writer whole. The adapter splits the
         // header off for RustDDS, and the reader side restores exactly one.
         let body = RawCdrAdapter::to_bytes(&encoded).expect("encoder output is writable");
@@ -4051,22 +4075,28 @@ mod tests {
         schemas.compiled(name).unwrap()
     }
 
+    fn media_cdr(
+        schema: &moq_ros_rattle::CompiledSchema,
+        value: &serde_json::Value,
+        blobs: &[u8],
+    ) -> Vec<u8> {
+        encode_media(schema, value, blobs)
+            .expect("media encodes")
+            .expect("media fits")
+    }
+
     fn image_cdr(schema: &moq_ros_rattle::CompiledSchema, width: u32, height: u32) -> Vec<u8> {
         let data = vec![90u8; (width * height * 3) as usize];
-        schema
-            .encode_base64(
-                &serde_json::json!({
-                    "header": {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "front"},
-                    "height": height,
-                    "width": width,
-                    "encoding": "rgb8",
-                    "is_bigendian": 0,
-                    "step": width * 3,
-                    "data": base64::engine::general_purpose::STANDARD.encode(data),
-                })
-                .to_string(),
-            )
-            .unwrap()
+        let value = serde_json::json!({
+            "header": {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "front"},
+            "height": height,
+            "width": width,
+            "encoding": "rgb8",
+            "is_bigendian": 0,
+            "step": width * 3,
+            "data": {"offset": 0, "length": data.len()},
+        });
+        media_cdr(schema, &value, &data)
     }
 
     fn depth_image_cdr(schema: &moq_ros_rattle::CompiledSchema, encoding: &str) -> Vec<u8> {
@@ -4283,17 +4313,13 @@ mod tests {
             let schema = join_schema("foxglove_msgs/msg/CompressedVideo");
             let rig = MediaRig::new(MediaKind::CompressedVideo, &schema);
             let sample = |data: &[u8]| {
-                schema
-                    .encode_base64(
-                        &serde_json::json!({
-                            "timestamp": {"sec": 1, "nanosec": 2},
-                            "frame_id": "front",
-                            "data": base64::engine::general_purpose::STANDARD.encode(data),
-                            "format": "h264",
-                        })
-                        .to_string(),
-                    )
-                    .unwrap()
+                let value = serde_json::json!({
+                    "timestamp": {"sec": 1, "nanosec": 2},
+                    "frame_id": "front",
+                    "data": {"offset": 0, "length": data.len()},
+                    "format": "h264",
+                });
+                media_cdr(&schema, &value, data)
             };
             let broadcast = rig.broadcast().await;
             let waiting = tokio::spawn(async move { open_rendition(&broadcast, None).await });
@@ -4452,16 +4478,18 @@ mod tests {
                 )
                 .unwrap();
             let pcm_schema = schemas.compiled("foxglove_msgs/msg/RawAudio").unwrap();
-            let pcm = pcm_schema.encode_base64(
+            let samples = [7u8; 320 * 2 * 2];
+            let pcm = media_cdr(
+                &pcm_schema,
                 &serde_json::json!({
                     "timestamp": {"sec": 1, "nanosec": 0},
-                    "data": base64::engine::general_purpose::STANDARD.encode(vec![7u8; 320 * 2 * 2]),
+                    "data": {"offset": 0, "length": samples.len()},
                     "format": "pcm-s16",
                     "sample_rate": 16_000,
                     "number_of_channels": 2,
-                })
-                .to_string(),
-            ).unwrap();
+                }),
+                &samples,
+            );
             let rig = MediaRig::new(MediaKind::RawAudio, &pcm_schema);
             let clock = rig.ingress.clock.clone();
             let near_now = |micros: u64| clock.now().value().abs_diff(micros) < 1_000_000;
@@ -4489,18 +4517,15 @@ mod tests {
                 .map(|(_, packet)| packet.clone())
                 .collect::<Vec<_>>();
             let received = listen(&rig, 2, 5, |index| {
-                schema.encode_base64(
-                    &serde_json::json!({
-                        "timestamp": {"sec": 1, "nanosec": 0},
-                        "format": "opus",
-                        "sample_rate": 0,
-                        "number_of_channels": 0,
-                        "data": base64::engine::general_purpose::STANDARD
-                            .encode(&sent[index % sent.len()]),
-                    })
-                    .to_string(),
-                )
-                .unwrap()
+                let packet = &sent[index % sent.len()];
+                let value = serde_json::json!({
+                    "timestamp": {"sec": 1, "nanosec": 0},
+                    "format": "opus",
+                    "sample_rate": 0,
+                    "number_of_channels": 0,
+                    "data": {"offset": 0, "length": packet.len()},
+                });
+                media_cdr(&schema, &value, packet)
             })
             .await;
             assert!(received.iter().all(|(_, packet)| sent.contains(packet)));
@@ -4785,37 +4810,120 @@ mod tests {
         let video = schemas
             .compiled("foxglove_msgs/msg/CompressedVideo")
             .expect("compressed video schema");
-        let encoded = video
-            .encode_base64(
-                &serde_json::json!({
-                    "timestamp": {"sec": 1, "nanosec": 2},
-                    "frame_id": "front",
-                    "data": "AQI=",
-                    "format": "h264"
-                })
-                .to_string(),
-            )
-            .unwrap();
-        assert!(encoded.len() > 4);
-        let image = schemas.compiled("sensor_msgs/msg/Image").unwrap();
-        assert!(
-            image
-                .encode_base64(
-                    &serde_json::json!({
-                        "header": {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "front"},
-                        "height": 2,
-                        "width": 2,
-                        "encoding": "rgba8",
-                        "is_bigendian": 0,
-                        "step": 8,
-                        "data": "AAAAAAAAAAA="
-                    })
-                    .to_string(),
-                )
-                .unwrap()
-                .len()
-                > 4
+        let blobs = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let encoded = media_cdr(
+            &video,
+            &serde_json::json!({
+                "timestamp": {"sec": 1, "nanosec": 2},
+                "frame_id": "front",
+                "data": {"offset": 0, "length": 2},
+                "format": "h264"
+            }),
+            &blobs,
         );
+        let mut expected = vec![0, 1, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+        expected.extend(b"\x06\0\0\0front\0\0\0\x02\0\0\0\x01\x02\0\0\x05\0\0\0h264\0");
+        assert_eq!(encoded, expected);
+        let image = schemas.compiled("sensor_msgs/msg/Image").unwrap();
+        let encoded = media_cdr(
+            &image,
+            &serde_json::json!({
+                "header": {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "front"},
+                "height": 2,
+                "width": 2,
+                "encoding": "rgba8",
+                "is_bigendian": 0,
+                "step": 8,
+                "data": {"offset": 0, "length": 16}
+            }),
+            &blobs,
+        );
+        assert!(encoded.ends_with(&blobs));
+    }
+
+    /// A 4K `rgb8` image is over the codec's 16 MiB JSON bound as base64. It is
+    /// decoded without a copy of its pixels, and reaches a viewer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbound_4k_images_are_not_dropped() {
+        tokio::time::timeout(MEDIA_TEST_LIMIT, async {
+            let (width, height) = (3840, 2160);
+            let schema = join_schema("sensor_msgs/msg/Image");
+            let sample = Bytes::from(image_cdr(&schema, width, height));
+            let value = media::decode_message(&schema, &sample).unwrap();
+            let image = media::decode_raw_image(&value, &sample).unwrap();
+            let pixels = (width * height * 3) as usize;
+            assert_eq!((image.width, image.height), (width, height));
+            assert_eq!(image.data.len(), pixels);
+            assert!(image.data.iter().all(|byte| *byte == 90));
+            assert_eq!(
+                image.data.as_ptr(),
+                sample[sample.len() - pixels..].as_ptr()
+            );
+
+            let rig = MediaRig::new(MediaKind::RawImage, &schema);
+            let broadcast = rig.broadcast().await;
+            let waiting =
+                tokio::spawn(
+                    async move { open_rendition(&broadcast, Some((width, height))).await },
+                );
+            until(|| rig.ingress.wanted()).await;
+            rig.ingress.send(&sample);
+            let mut reader = waiting.await.unwrap();
+            assert!(next_container_frame(&mut reader).await.is_some());
+        })
+        .await
+        .expect("a 4K image flowed in time");
+    }
+
+    /// What `join --decode-image` writes for a decoded surface holds its exact
+    /// pixels at sizes whose base64 is over the codec's 16 MiB JSON bound.
+    #[test]
+    fn inbound_decoded_images_are_not_dropped() {
+        let schema = join_schema("sensor_msgs/msg/Image");
+        for (width, height) in [(2560, 1440), (3840, 2160)] {
+            let luma = (width * height) as usize;
+            let planes = (0..luma * 3 / 2).map(|at| (at % 251) as u8).collect();
+            let size = moq_video::Size::new(width, height);
+            let surface = moq_video::Surface::I420(moq_video::I420::new(size, planes).unwrap());
+            let rgba = surface
+                .to_rgba(&moq_video::convert::Config::default())
+                .unwrap();
+            let stamp = serde_json::json!({"sec": 1, "nanosec": 2_000});
+            let value = rgba_image_json(&rgba, stamp, "front");
+            let encoded = Bytes::from(media_cdr(&schema, &value, rgba.data()));
+            let value = media::decode_message(&schema, &encoded).unwrap();
+            assert_eq!(media::frame_id(&value), Some("front"));
+            let image = media::decode_raw_image(&value, &encoded).unwrap();
+            assert_eq!(image.timestamp_micros, 1_000_002);
+            assert_eq!((image.width, image.height), (width, height));
+            assert_eq!((image.encoding.as_str(), image.step), ("rgba8", width * 4));
+            assert!(image.data == rgba.data());
+        }
+    }
+
+    #[test]
+    fn oversized_media_is_dropped_and_malformed_media_is_an_error() {
+        let schema = moq_ros_rattle::CompiledSchema::new(
+            "example/msg/Pair",
+            "uint8[] first\nuint8[] second\n",
+            "",
+        )
+        .unwrap();
+        let blobs = vec![0; 32 * 1024 * 1024];
+        let pair = |second: usize| {
+            serde_json::json!({
+                "first": {"offset": 0, "length": blobs.len()},
+                "second": {"offset": 0, "length": second},
+            })
+        };
+        let fits = encode_media(&schema, &pair(1), &blobs).unwrap();
+        assert_eq!(fits.unwrap().len(), 4 + 4 + blobs.len() + 4 + 1);
+        assert!(
+            encode_media(&schema, &pair(blobs.len()), &blobs)
+                .unwrap()
+                .is_none()
+        );
+        assert!(encode_media(&schema, &pair(blobs.len() + 1), &blobs).is_err());
     }
 
     #[test]

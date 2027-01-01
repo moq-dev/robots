@@ -137,4 +137,42 @@ fn cdr_binding_formats_byte_sequences() {
     }
     assert_eq!(schema.encode(r#"{"data":[1,2,3]}"#).unwrap(), frame);
     assert_eq!(schema.encode_base64(r#"{"data":"AQID"}"#).unwrap(), frame);
+    for (json, blobs) in [
+        (r#"{"data":{"offset":8,"length":3}}"#, &frame[..]),
+        (r#"{"data":{"length":3,"offset":1}}"#, &[0, 1, 2, 3, 4]),
+    ] {
+        assert_eq!(schema.encode_with_blobs(json, blobs).unwrap(), frame);
+    }
+    for json in [
+        r#"{"data":{"offset":1,"length":3}}"#,
+        r#"{"data":"AQID"}"#,
+        r#"{"data":[1,2,3]}"#,
+    ] {
+        assert_eq!(
+            schema.encode_with_blobs(json, &[1, 2, 3]),
+            Err(CdrError::InvalidJson)
+        );
+    }
+}
+
+#[test]
+fn cdr_binding_carries_bulk_bytes() {
+    let schema = CompiledSchema::new("example/msg/Bytes", "uint8[] data\n", "").unwrap();
+    let blobs = vec![7; 64 * 1024 * 1024];
+    let json = |length: usize| format!(r#"{{"data":{{"offset":0,"length":{length}}}}}"#);
+    let frame = schema
+        .encode_with_blobs(&json(blobs.len() - 8), &blobs)
+        .unwrap();
+    assert_eq!(frame.len(), blobs.len());
+    let spans = schema.decode_metadata(&frame).unwrap();
+    assert_eq!(
+        spans,
+        format!(r#"{{"data":{{"offset":8,"length":{}}}}}"#, blobs.len() - 8)
+    );
+    assert!(schema.encode_with_blobs(&spans, &frame).unwrap() == frame);
+    assert_eq!(schema.decode_base64(&frame), Err(CdrError::PayloadTooLarge));
+    assert_eq!(
+        schema.encode_with_blobs(&json(blobs.len() - 7), &blobs),
+        Err(CdrError::PayloadTooLarge)
+    );
 }
