@@ -100,23 +100,11 @@ pub struct CatalogAction {
 pub struct CatalogCamera {
     pub name: String,
     pub track: String,
-    pub codec: String,
-    /// Negotiated dimensions, omitted until a source has been probed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub width: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
     /// `topic` for a ROS image source or `device` for a direct camera.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Transform frame of a topic source, omitted until its first sample.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frame_id: Option<String>,
-    /// Names of additional simulcast renditions, in ascending resolution order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub renditions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -124,10 +112,6 @@ pub struct CatalogCamera {
 pub struct CatalogAudio {
     pub name: String,
     pub track: String,
-    pub codec: String,
-    pub sample_rate: u32,
-    pub channels: u8,
-    pub priority: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,24 +248,8 @@ impl CatalogDocument {
         for value in &self.cameras {
             validate_name(&value.name)?;
             validate_name(&value.track)?;
-            validate_name(&value.codec)?;
-            if value.width.is_some_and(|width| width == 0)
-                || value.height.is_some_and(|height| height == 0)
-                || value.width.is_some() != value.height.is_some()
-            {
-                return Err(CatalogError::InvalidValue("camera dimensions are invalid"));
-            }
-            if value.renditions.len() > MAX_CATALOG_ENTRIES {
-                return Err(CatalogError::TooManyEntries);
-            }
-            for rendition in &value.renditions {
-                validate_name(rendition)?;
-            }
             if let Some(source_kind) = &value.source_kind {
                 validate_name(source_kind)?;
-            }
-            if let Some(frame_id) = &value.frame_id {
-                validate_text(frame_id)?;
             }
             if let Some(source) = &value.source {
                 validate_text(source)?;
@@ -290,12 +258,6 @@ impl CatalogDocument {
         for value in &self.audio {
             validate_name(&value.name)?;
             validate_name(&value.track)?;
-            validate_name(&value.codec)?;
-            if value.sample_rate == 0 || !matches!(value.channels, 1 | 2) {
-                return Err(CatalogError::InvalidValue(
-                    "audio sample rate and channels are invalid",
-                ));
-            }
             if let Some(source_kind) = &value.source_kind {
                 validate_name(source_kind)?;
             }
@@ -375,15 +337,30 @@ mod tests {
     }
 
     #[test]
-    fn camera_dimensions_come_in_pairs() {
+    fn media_entries_are_routing_descriptors() {
         let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/valid.json");
-        let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-        document["cameras"][0]
-            .as_object_mut()
+        let document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for entry in document["cameras"]
+            .as_array()
             .unwrap()
-            .remove("height");
-        let bytes = serde_json::to_vec(&document).unwrap();
-        assert!(CatalogDocument::from_json_bytes(&bytes).is_err());
+            .iter()
+            .chain(document["audio"].as_array().unwrap())
+        {
+            assert!(entry.get("name").is_some());
+            assert!(entry.get("track").is_some());
+            for field in [
+                "codec",
+                "width",
+                "height",
+                "frame_id",
+                "renditions",
+                "sample_rate",
+                "channels",
+                "priority",
+            ] {
+                assert!(entry.get(field).is_none(), "unexpected {field} in {entry}");
+            }
+        }
     }
 
     #[test]

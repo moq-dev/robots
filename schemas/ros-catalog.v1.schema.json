@@ -178,8 +178,7 @@
 		"camera": {
 			"type": "object",
 			"additionalProperties": false,
-			"required": ["name", "track", "codec"],
-			"dependentRequired": { "width": ["height"], "height": ["width"] },
+			"required": ["name", "track"],
 			"properties": {
 				"name": {
 					"$ref": "#/$defs/name"
@@ -187,50 +186,22 @@
 				"track": {
 					"$ref": "#/$defs/name"
 				},
-				"codec": {
-					"$ref": "#/$defs/name"
-				},
-				"width": {
-					"type": "integer",
-					"minimum": 1,
-					"maximum": 4294967295
-				},
-				"height": {
-					"type": "integer",
-					"minimum": 1,
-					"maximum": 4294967295
-				},
 				"source_kind": {
 					"$ref": "#/$defs/name"
 				},
 				"source": {
 					"type": "string",
 					"maxLength": 4096
-				},
-				"frame_id": {
-					"type": "string",
-					"maxLength": 4096
-				},
-				"renditions": {
-					"type": "array",
-					"maxItems": 4096,
-					"items": {
-						"$ref": "#/$defs/name"
-					}
 				}
 			}
 		},
 		"audio": {
 			"type": "object",
 			"additionalProperties": false,
-			"required": ["name", "track", "codec", "sample_rate", "channels", "priority"],
+			"required": ["name", "track"],
 			"properties": {
 				"name": { "$ref": "#/$defs/name" },
 				"track": { "$ref": "#/$defs/name" },
-				"codec": { "$ref": "#/$defs/name" },
-				"sample_rate": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
-				"channels": { "type": "integer", "enum": [1, 2] },
-				"priority": { "type": "integer", "minimum": 0, "maximum": 255 },
 				"source_kind": { "$ref": "#/$defs/name" },
 				"source": { "type": "string", "maxLength": 4096 }
 			}

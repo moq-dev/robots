@@ -154,8 +154,8 @@ impl fmt::Debug for EncodedVideoPublisher {
 }
 
 impl EncodedVideoPublisher {
-    pub fn new(
-        catalog: &moq_mux::catalog::Producer,
+    pub(crate) fn new(
+        catalog: &moq_mux::catalog::Producer<crate::RosCatalogExt>,
         track: moq_net::track::Producer,
         codec: VideoCodec,
         codec_data: Option<&[u8]>,
@@ -393,6 +393,11 @@ pub fn decode_jpeg_image(value: &serde_json::Value) -> Result<RawImageFrame, Med
             .get("data")
             .ok_or(MediaError::InvalidImage("missing JPEG data"))?,
     )?;
+    if !data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Err(MediaError::Unsupported(
+            "compressed image is not a supported JPEG payload".into(),
+        ));
+    }
     RawImageFrame::from_jpeg(header_timestamp(value).unwrap_or_default(), &data)
 }
 
@@ -1081,7 +1086,7 @@ pub fn decode_audio_pcm(value: &serde_json::Value) -> Result<AudioPcmFrame, Medi
 pub struct RawVideoProducer {
     inner: moq_video::encode::Producer,
     broadcast: moq_net::broadcast::Producer,
-    catalog: moq_mux::catalog::Producer,
+    catalog: moq_mux::catalog::Producer<crate::RosCatalogExt>,
     allocator: moq_net::bandwidth::Allocator,
     track: String,
     codec: moq_video::encode::Codec,
@@ -1102,9 +1107,9 @@ impl fmt::Debug for RawVideoProducer {
 }
 
 impl RawVideoProducer {
-    pub async fn new(
+    pub(crate) async fn new(
         broadcast: &moq_net::broadcast::Producer,
-        catalog: moq_mux::catalog::Producer,
+        catalog: moq_mux::catalog::Producer<crate::RosCatalogExt>,
         track: impl Into<String>,
         size: Size,
         framerate: FrameRate,
@@ -1202,7 +1207,7 @@ impl RawVideoProducer {
 
 struct VideoGenerationOptions<'a> {
     broadcast: &'a moq_net::broadcast::Producer,
-    catalog: &'a moq_mux::catalog::Producer,
+    catalog: &'a moq_mux::catalog::Producer<crate::RosCatalogExt>,
     track: &'a str,
     size: Size,
     framerate: FrameRate,
@@ -1253,9 +1258,9 @@ impl fmt::Debug for OpusAudioProducer {
 }
 
 impl OpusAudioProducer {
-    pub fn new(
+    pub(crate) fn new(
         broadcast: &moq_net::broadcast::Producer,
-        catalog: moq_mux::catalog::Producer,
+        catalog: moq_mux::catalog::Producer<crate::RosCatalogExt>,
         track: impl Into<String>,
         config: &AudioTrackConfig,
         allocator: moq_net::bandwidth::Allocator,

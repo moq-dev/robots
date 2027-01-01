@@ -56,23 +56,14 @@
 		{
 			"name": "front",
 			"track": "/camera.hang",
-			"codec": "h264",
-			"width": 1920,
-			"height": 1080,
 			"source_kind": "device",
-			"source": "/dev/video0",
-			"frame_id": "camera_optical_frame",
-			"renditions": ["sd", "hd"]
+			"source": "/dev/video0"
 		}
 	],
 	"audio": [
 		{
 			"name": "/mic",
 			"track": "cam/%2Fmic.hang",
-			"codec": "opus",
-			"sample_rate": 48000,
-			"channels": 2,
-			"priority": 100,
 			"source_kind": "topic",
 			"source": "/mic"
 		}
