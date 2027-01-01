@@ -4,17 +4,4 @@ from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_pow
 from Rattle.std.specs.Lemmas.Streams use bytes
 from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
 from native.Numerals use order
-from Rattle.ros_cdr.crate.needs use cdr-json_ws-returns-goal, cdr-append_binary_decimal-loop-left-init-goal, cdr-append_binary_decimal-loop-left-preserved-goal, cdr-append_binary_decimal-loop-left-2-preserved-goal, cdr-json_field-loop-offset-smaller-goal, cdr-append_base64-loop-index-preserved-goal
-pub cdr-json_ws-returns {𝓁} : cdr-json_ws-returns-goal {𝓁}
-cdr-json_ws-returns known = grind_qf
-pub cdr-append_binary_decimal-loop-left-init {𝓁} : cdr-append_binary_decimal-loop-left-init-goal {𝓁}
-cdr-append_binary_decimal-loop-left-init known = grind_qf
-pub cdr-append_binary_decimal-loop-left-preserved {𝓁} : cdr-append_binary_decimal-loop-left-preserved-goal {𝓁}
-cdr-append_binary_decimal-loop-left-preserved known = grind_qf
-pub cdr-append_binary_decimal-loop-left-2-preserved {𝓁} : cdr-append_binary_decimal-loop-left-2-preserved-goal {𝓁}
-cdr-append_binary_decimal-loop-left-2-preserved known = grind_qf
-pub cdr-json_field-loop-offset-smaller {𝓁} : cdr-json_field-loop-offset-smaller-goal {𝓁}
-cdr-json_field-loop-offset-smaller known = grind
-pub cdr-append_base64-loop-index-preserved {𝓁} : cdr-append_base64-loop-index-preserved-goal {𝓁}
-cdr-append_base64-loop-index-preserved known = grind
 pub ruleset default_tactic = (auto, with_elements, with_lists, with_powers, with_exact_clones, bytes, signed, order)

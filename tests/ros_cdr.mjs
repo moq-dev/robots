@@ -1,104 +1,95 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { load } from "../.tmp/crates/ros_cdr/wasm32/index.mjs";
 
 const api = await load();
-api.arena(() => {
-	const r = api.ros_cdr;
-	const encode = (value) => {
-		const bytes = new TextEncoder().encode(value);
-		const region = api.reserve(bytes.byteLength);
-		region.write(bytes);
-		return region;
-	};
-	const text = (region) => api.copyText(region);
-	assert.equal(
-		text(
-			r.cdr_to_json_text(
-				encode("std_msgs/msg/String"),
-				encode("string data\n"),
-				encode("000100000600000068656c6c6f00"),
-			),
-		),
-		'{"data":"hello"}',
-	);
-	assert.equal(
-		text(r.json_to_cdr_text(encode("std_msgs/msg/String"), encode("string data\n"), encode('{"data":"hello"}'))),
-		"000100000600000068656c6c6f00",
-	);
-	assert.equal(text(r.cdr_to_json_text(encode("std_msgs/msg/Empty"), encode(""), encode("0001000000000000"))), "{}");
-	assert.equal(text(r.json_to_cdr_text(encode("std_msgs/msg/Empty"), encode(""), encode("{}"))), "0001000000000000");
-	assert.equal(
-		text(
-			r.cdr_to_json_base64_text(
-				encode("example/msg/Bytes"),
-				encode("uint8[] data\n"),
-				encode("0001000003000000010203"),
-				encode(""),
-			),
-		),
-		'{"data":"AQID"}',
-	);
-	assert.equal(
-		text(
-			r.cdr_to_json_metadata_text(
-				encode("example/msg/Bytes"),
-				encode("uint8[] data\n"),
-				encode("0001000003000000010203"),
-				encode(""),
-			),
-		),
-		'{"data":{"offset":8,"length":3}}',
-	);
-	const bytesFrame = new Uint8Array([0, 1, 0, 0, 3, 0, 0, 0, 1, 2, 3]);
-	assert.equal(
-		text(
-			r.cdr_to_json_bytes_base64_with_references(
-				encode("example/msg/Bytes"),
-				encode("uint8[] data\n"),
-				api.copy(bytesFrame),
-				encode(""),
-			),
-		),
-		'{"data":"AQID"}',
-	);
-	assert.equal(
-		text(
-			r.cdr_to_json_bytes_metadata_with_references(
-				encode("example/msg/Bytes"),
-				encode("uint8[] data\n"),
-				api.copy(bytesFrame),
-				encode(""),
-			),
-		),
-		'{"data":{"offset":8,"length":3}}',
-	);
-	assert.equal(
-		text(
-			r.json_to_cdr_base64_text(
-				encode("example/msg/Bytes"),
-				encode("uint8[] data\n"),
-				encode('{"data":"AQID"}'),
-				encode(""),
-			),
-		),
-		"0001000003000000010203",
-	);
-	assert.deepEqual(
-		api.copyBytes(
-			r.json_to_cdr_bytes_base64_with_references(
-				encode("example/msg/Bytes"),
-				encode("uint8[] data\n"),
-				encode('{"data":"AQID"}'),
-				encode(""),
-			),
-		),
-		bytesFrame,
-	);
-	const descriptorHandle = r.compile_schema_text(encode("std_msgs/msg/String"), encode("string data\n"), encode(""));
-	const descriptor = api.copyBytes(descriptorHandle);
-	const frame = new Uint8Array([0, 1, 0, 0, 6, 0, 0, 0, 104, 101, 108, 108, 111, 0]);
-	assert.equal(text(r.cdr_to_json_compiled(api.copy(descriptor), api.copy(frame))), '{"data":"hello"}');
-	const encoded = r.json_to_cdr_compiled(api.copy(descriptor), encode('{"data":"hello"}'));
-	assert.deepEqual(api.copyBytes(encoded), frame);
-});
-console.log("ros_cdr wasm32 parity passed");
+const codec = api.ros_cdr;
+const utf8 = new TextEncoder();
+const results = {
+	compile_schema_text: "Result_Vec_u8_ros_cdr_error_CdrError",
+	cdr_to_json: "Result_String_ros_cdr_error_CdrError",
+	cdr_to_json_base64: "Result_String_ros_cdr_error_CdrError",
+	cdr_to_json_metadata: "Result_String_ros_cdr_error_CdrError",
+	json_to_cdr: "Result_Vec_u8_ros_cdr_error_CdrError",
+	json_to_cdr_base64: "Result_Vec_u8_ros_cdr_error_CdrError",
+};
+
+/** Call an export with strings or bytes. Returns the bytes of its output, or the name of its `CdrError`. */
+function call(operation, ...inputs) {
+	return api.arena(() => {
+		const regions = inputs.map((input) => {
+			const bytes = typeof input === "string" ? utf8.encode(input) : input;
+			const region = api.reserve(bytes.byteLength);
+			region.write(bytes);
+			return region;
+		});
+		const { tag, fields } = api.types[results[operation]].split(codec[operation](...regions));
+		if (tag === "Err") return codec.CdrError.split(fields._0).tag;
+		const text = results[operation].startsWith("Result_String");
+		return text ? utf8.encode(api.copyText(fields._0)) : api.copyBytes(fields._0);
+	});
+}
+
+function ok(...args) {
+	const output = call(...args);
+	assert.notEqual(typeof output, "string", `${args[0]}: ${output}`);
+	return output;
+}
+
+const text = (bytes) => new TextDecoder().decode(bytes);
+
+// Every call of the Rust tests has to have the same result here.
+const parity = readFileSync(new URL("../.tmp/crates/ros_cdr/parity.tsv", import.meta.url), "utf8");
+const lines = parity.split("\n").slice(0, -1);
+const seen = new Set();
+for (const line of lines) {
+	const [operation, ...rest] = line.split("\t");
+	const output = rest.pop();
+	const tag = rest.pop();
+	const actual = call(operation, ...rest.map((input) => Buffer.from(input, "hex")));
+	const expected = tag === "Ok" ? output : tag;
+	assert.equal(typeof actual === "string" ? actual : Buffer.from(actual).toString("hex"), expected, line);
+	seen.add(operation).add(tag);
+}
+for (const name of [
+	...Object.keys(results),
+	"Ok",
+	"InvalidSchema",
+	"UnsupportedEncoding",
+	"InvalidFrame",
+	"InvalidJson",
+	"UnknownField",
+	"DuplicateField",
+	"MissingField",
+	"PayloadTooLarge",
+]) {
+	assert(seen.has(name), `the Rust tests have no case of ${name}`);
+}
+
+// JavaScript's own parser agrees with the JSON of large arrays of random floats.
+let seed = 1;
+const random = () => {
+	seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+	return seed;
+};
+for (const [type, Floats, count] of [
+	["float64", Float64Array, 307_200],
+	["float32", Float32Array, 400_000],
+]) {
+	const schema = ok("compile_schema_text", "example/msg/Floats", `${type}[] data\n`, "");
+	const words = Uint32Array.from({ length: (count * Floats.BYTES_PER_ELEMENT) / 4 }, random);
+	const values = new Floats(words.buffer);
+	for (let index = 0; index < count; index++) {
+		if (!Number.isFinite(values[index])) values[index] = index;
+	}
+	const start = type === "float64" ? 12 : 8;
+	const frame = new Uint8Array(start + words.byteLength);
+	frame[1] = 1;
+	new DataView(frame.buffer).setUint32(4, count, true);
+	frame.set(new Uint8Array(words.buffer), start);
+	const json = ok("cdr_to_json", schema, frame);
+	const parsed = Floats.from(JSON.parse(text(json)).data);
+	assert.equal(Buffer.compare(new Uint8Array(parsed.buffer), new Uint8Array(words.buffer)), 0, type);
+	assert.equal(Buffer.compare(ok("json_to_cdr", schema, json), frame), 0, type);
+}
+console.log(`ros_cdr wasm32 parity passed (${lines.length} calls)`);

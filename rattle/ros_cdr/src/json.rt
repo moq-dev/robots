@@ -1,1 +1,264 @@
-//! JSON boundary aliases are kept in cdr.rt so Rust and WASM use one codec.
+//! Strict RFC 8259 JSON: a writer into bounded bytes, and a lexer over offsets that never allocates.
+//!
+//! The text that the lexer reads came from a `str`, so its bytes are UTF-8.
+
+use crate::error::CdrError;
+use crate::wire::{MAX_JSON_BYTES, append};
+
+/// Append JSON text, up to `MAX_JSON_BYTES` in all.
+pub(crate) fn emit(out: &mut Vec<u8>, value: &[u8]) -> Result<(), CdrError> { append(out, value, MAX_JSON_BYTES) }
+
+pub(crate) fn emit_u64(out: &mut Vec<u8>, value: u64) -> Result<(), CdrError> {
+    let mut digits = [b'0'; 20];
+    let mut start = 20usize;
+    let mut rest = value;
+    'digits: while start > 0 {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 { break; }
+    }
+    emit(out, &digits[start..])
+}
+
+pub(crate) fn emit_i64(out: &mut Vec<u8>, value: i64) -> Result<(), CdrError> {
+    if value < 0 { emit(out, b"-")?; }
+    emit_u64(out, value.unsigned_abs())
+}
+
+fn hex_digit(value: u8) -> u8
+    requires { value < 16 }
+{
+    if value < 10 { b'0' + value } else { b'a' + (value - 10) }
+}
+
+/// Append a JSON string. Runs of plain bytes are copied at once.
+pub(crate) fn emit_string(out: &mut Vec<u8>, text: &[u8]) -> Result<(), CdrError> {
+    emit(out, b"\"")?;
+    let mut start = 0usize;
+    let mut at = 0usize;
+    'text: while at < text.len() {
+        let byte = text[at];
+        if byte < 0x20 || byte == b'"' || byte == b'\\' {
+            emit(out, &text[start..at])?;
+            match byte {
+                b'"' => emit(out, b"\\\"")?,
+                b'\\' => emit(out, b"\\\\")?,
+                b'\n' => emit(out, b"\\n")?,
+                b'\r' => emit(out, b"\\r")?,
+                b'\t' => emit(out, b"\\t")?,
+                _ => emit(out, &[b'\\', b'u', b'0', b'0', hex_digit((byte >> 4) & 15), hex_digit(byte & 15)])?,
+            }
+            start = at + 1;
+        }
+        at += 1;
+    }
+    emit(out, &text[start..])?;
+    emit(out, b"\"")
+}
+
+/// The byte at an offset, or 0 at the end, which no JSON token starts with.
+pub(crate) fn peek(json: &[u8], at: usize) -> u8
+    ensures { 0 < result → at < length json.now }
+{
+    if at < json.len() { json[at] } else { 0 }
+}
+
+pub(crate) fn skip_space(json: &[u8], start: usize) -> usize
+    ensures { start ≤ result }
+    ensures within { start ≤ length json.now → result ≤ length json.now }
+{
+    let mut at = start;
+    'space: while at < json.len() && matches!(json[at], b' ' | b'\n' | b'\r' | b'\t') { at += 1; }
+    at
+}
+
+/// Step over one byte that has to be there.
+pub(crate) fn expect(json: &[u8], at: usize, byte: u8) -> Result<usize, CdrError>
+    ensures { (end : _) → result ≡ Ok end → (at < end) × (end ≤ length json.now) }
+{
+    if at < json.len() && json[at] == byte { Ok(at + 1) } else { Err(CdrError::InvalidJson) }
+}
+
+/// Step over `true`, `false` or `null` if it is there.
+pub(crate) fn literal(json: &[u8], at: usize, word: &[u8]) -> Option<usize> {
+    if at > json.len() || json.len() - at < word.len() { return None; }
+    let end = at + word.len();
+    if &json[at..end] == word { Some(end) } else { None }
+}
+
+/// Find where a string ends, without reading its escapes.
+fn string_end(json: &[u8], start: usize) -> Result<usize, CdrError>
+    ensures { (end : _) → result ≡ Ok end → (start < end) × (end ≤ length json.now) }
+{
+    let mut at = expect(json, start, b'"')?;
+    'string: while at < json.len() {
+        let byte = json[at];
+        at += 1;
+        if byte == b'"' { return Ok(at); }
+        if byte == b'\\' && at < json.len() { at += 1; }
+    }
+    Err(CdrError::InvalidJson)
+}
+
+/// Find where a value ends. This only pairs brackets by their number: whoever reads the value checks its
+/// grammar, and that it ends here.
+pub(crate) fn value_end(json: &[u8], start: usize) -> Result<usize, CdrError> {
+    let mut at = start;
+    let mut depth = 0usize;
+    'value: while at < json.len() {
+        let before = at;
+        match json[at] {
+            b'"' => { at = string_end(json, at)?; if depth == 0 { return Ok(at); } }
+            b'{' | b'[' => { at += 1; depth += 1; }
+            b'}' | b']' => {
+                if depth == 0 { return if at > start { Ok(at) } else { Err(CdrError::InvalidJson) }; }
+                at += 1;
+                depth -= 1;
+                if depth == 0 { return Ok(at); }
+            }
+            b',' | b' ' | b'\n' | b'\r' | b'\t' if depth == 0 => return if at > start { Ok(at) } else { Err(CdrError::InvalidJson) },
+            _ => at += 1,
+        }
+        if at <= before { return Err(CdrError::InvalidJson); }
+    }
+    if depth == 0 && at > start { Ok(at) } else { Err(CdrError::InvalidJson) }
+}
+
+fn hex_value(byte: u8) -> Option<u32>
+    ensures { (it : _) → result ≡ Some it → it < 16 }
+{
+    match byte {
+        b'0'..=b'9' => Some((byte - b'0') as u32),
+        b'a'..=b'f' => Some((byte - b'a') as u32 + 10),
+        b'A'..=b'F' => Some((byte - b'A') as u32 + 10),
+        _ => None,
+    }
+}
+
+fn hex_unit(json: &[u8], start: usize) -> Result<u32, CdrError>
+    ensures { (it : _) → result ≡ Ok it → it < 65536 }
+{
+    if start > json.len() || json.len() - start < 4 { return Err(CdrError::InvalidJson); }
+    match (hex_value(json[start]), hex_value(json[start + 1]), hex_value(json[start + 2]), hex_value(json[start + 3])) {
+        (Some(a), Some(b), Some(c), Some(d)) => Ok(a * 4096 + b * 256 + c * 16 + d),
+        _ => Err(CdrError::InvalidJson),
+    }
+}
+
+/// Read an escape behind its backslash. A surrogate has to be half of a pair.
+fn escape(json: &[u8], start: usize) -> Result<(char, usize), CdrError> {
+    if start >= json.len() { return Err(CdrError::InvalidJson); }
+    let plain = match json[start] {
+        b'"' => '"',
+        b'\\' => '\\',
+        b'/' => '/',
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => return unicode_escape(json, start + 1),
+        _ => return Err(CdrError::InvalidJson),
+    };
+    Ok((plain, start + 1))
+}
+
+fn unicode_escape(json: &[u8], start: usize) -> Result<(char, usize), CdrError> {
+    let unit = hex_unit(json, start)?;
+    let mut end = match start.checked_add(4) { Some(value) => value, None => return Err(CdrError::InvalidJson) };
+    let mut scalar = unit;
+    if unit >= 0xd800 && unit < 0xdc00 {
+        end = expect(json, expect(json, end, b'\\')?, b'u')?;
+        let low = hex_unit(json, end)?;
+        if low < 0xdc00 || low >= 0xe000 { return Err(CdrError::InvalidJson); }
+        end = match end.checked_add(4) { Some(value) => value, None => return Err(CdrError::InvalidJson) };
+        scalar = 0x10000 + (unit - 0xd800) * 0x400 + (low - 0xdc00);
+    }
+    match char::from_u32(scalar) { Some(value) => Ok((value, end)), None => Err(CdrError::InvalidJson) }
+}
+
+/// Append the bytes that a string stands for, and return where the string ends. NUL is refused, since no CDR
+/// string and no field name can have it.
+pub(crate) fn unescape(out: &mut Vec<u8>, json: &[u8], start: usize, limit: usize) -> Result<usize, CdrError> {
+    let mut at = expect(json, start, b'"')?;
+    let mut run = at;
+    'string: while at < json.len() {
+        let before = at;
+        let byte = json[at];
+        if byte == b'"' {
+            append(out, slice(json, run, at)?, limit)?;
+            return Ok(at + 1);
+        }
+        if byte < 0x20 { return Err(CdrError::InvalidJson); }
+        if byte == b'\\' {
+            append(out, slice(json, run, at)?, limit)?;
+            let (value, end) = escape(json, at + 1)?;
+            if value == '\0' { return Err(CdrError::InvalidJson); }
+            let mut buffer = [0u8; 4];
+            append(out, value.encode_utf8(&mut buffer).as_bytes(), limit)?;
+            at = end;
+            run = end;
+        } else {
+            at += 1;
+        }
+        if at <= before { return Err(CdrError::InvalidJson); }
+    }
+    Err(CdrError::InvalidJson)
+}
+
+fn slice<'a>(json: &'a [u8], start: usize, end: usize) -> Result<&'a [u8], CdrError> {
+    if start <= end && end <= json.len() { Ok(&json[start..end]) } else { Err(CdrError::InvalidJson) }
+}
+
+/// The next character of a string of ASCII, with its escapes read, or `None` at the closing quote.
+pub(crate) fn ascii(json: &[u8], at: usize) -> Result<(Option<u8>, usize), CdrError> {
+    if at >= json.len() { return Err(CdrError::InvalidJson); }
+    match json[at] {
+        b'"' => Ok((None, at + 1)),
+        b'\\' => {
+            let (value, end) = escape(json, at + 1)?;
+            match u8::try_from(value as u32) { Ok(byte) => Ok((Some(byte), end)), Err(_) => Err(CdrError::InvalidJson) }
+        }
+        byte => Ok((Some(byte), at + 1)),
+    }
+}
+
+/// Step over one or more digits.
+fn digits_end(json: &[u8], start: usize) -> Result<usize, CdrError>
+    ensures { (end : _) → result ≡ Ok end → (start < end) × (end ≤ length json.now) }
+{
+    let mut at = start;
+    'digits: while at < json.len() && json[at].is_ascii_digit() { at += 1; }
+    if at > start { Ok(at) } else { Err(CdrError::InvalidJson) }
+}
+
+/// Find where a number of JSON's grammar ends: no leading zeros, plus signs or bare points.
+pub(crate) fn number_end(json: &[u8], start: usize) -> Result<usize, CdrError> {
+    let mut at = start;
+    if peek(json, at) == b'-' { at += 1; }
+    if peek(json, at) == b'0' { at += 1; } else { at = digits_end(json, at)?; }
+    if peek(json, at) == b'.' { at = digits_end(json, at + 1)?; }
+    if matches!(peek(json, at), b'e' | b'E') {
+        at += 1;
+        if matches!(peek(json, at), b'+' | b'-') { at += 1; }
+        at = digits_end(json, at)?;
+    }
+    Ok(at)
+}
+
+/// Read an integer without a point or an exponent: its sign, its magnitude and where it ends.
+pub(crate) fn integer(json: &[u8], start: usize) -> Result<(bool, u64, usize), CdrError> {
+    let negative = peek(json, start) == b'-';
+    let first = if negative { expect(json, start, b'-')? } else { start };
+    if peek(json, first) == b'0' { return Ok((negative, 0, expect(json, first, b'0')?)); }
+    let end = digits_end(json, first)?;
+    let mut value = 0u64;
+    let mut at = first;
+    'digits: while at < end {
+        let digit = json[at].wrapping_sub(b'0') as u64;
+        value = match value.checked_mul(10) { Some(tens) => match tens.checked_add(digit) { Some(sum) => sum, None => return Err(CdrError::InvalidJson) }, None => return Err(CdrError::InvalidJson) };
+        at += 1;
+    }
+    Ok((negative, value, end))
+}

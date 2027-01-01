@@ -1,0 +1,24 @@
+//! The one error type of the codec, shared by Rust and WASM callers.
+
+/// Why a schema, a frame or a JSON value was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CdrError {
+    /// A definition, a reference or a compiled descriptor is malformed, unresolved, duplicated, cyclic or too deep.
+    InvalidSchema,
+    /// The type or the encapsulation has no supported encoding: `wstring`, or a parameter list.
+    UnsupportedEncoding,
+    /// The CDR frame is truncated, malformed or has trailing bytes.
+    InvalidFrame,
+    /// The text isn't strict JSON, or a value doesn't fit the type of its field.
+    InvalidJson,
+    /// An object has a member that its message lacks.
+    UnknownField,
+    /// An object has a member twice.
+    DuplicateField,
+    /// An object lacks a field of its message.
+    MissingField,
+    /// The frame, the JSON or a sequence exceeds a limit of the codec.
+    PayloadTooLarge,
+    /// The allocator had no room.
+    OutOfMemory,
+}

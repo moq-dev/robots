@@ -590,3 +590,61 @@ fn pending_queue_reclaims_resolved_callbacks_then_evicts_oldest() {
     assert_eq!(last.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(pending.0.len(), MAX_RPC_CONCURRENCY);
 }
+
+#[tokio::test]
+async fn unsupported_action_result_fails_only_its_own_calls() {
+    use crate::rpc::dispatch::Dispatch;
+    use moq_ros_dds::{CatalogAction, CatalogType, DdsConfig, open_rtps_participant};
+    let (robot, client, _server) = peers().await;
+    let dds = open_rtps_participant(&DdsConfig {
+        domain_id: 98,
+        localhost_only: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let action = CatalogAction {
+        name: "/wide".into(),
+        goal_type: "demo/action/Wide_Goal".into(),
+        result_type: "demo/action/Wide_Result".into(),
+        feedback_type: "demo/action/Wide_Feedback".into(),
+        goal_hash: HASH.into(),
+        result_hash: HASH.into(),
+        feedback_hash: HASH.into(),
+    };
+    let result = CatalogType {
+        type_name: action.result_type.clone(),
+        type_hash: HASH.into(),
+        definition: serde_json::from_str(
+            &moq_ros_dds::ros_schema::canonical_json_with_references_text(
+                &action.result_type,
+                "wstring label\n",
+                "",
+            ),
+        )
+        .unwrap(),
+    };
+    let gate = FenceGate::new(lease());
+    let dispatch = Dispatch::default();
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        gate.clone(),
+        dispatch.handler(dds, gate),
+    )
+    .unwrap();
+    let paths = dispatch
+        .replace(&[], std::slice::from_ref(&action), &[], &[result])
+        .unwrap();
+    server.update(paths).unwrap();
+    let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
+    let mut goal = frame(RpcKind::ActionGoal, 1);
+    goal.payload = vec![0, 1, 0, 0, 1];
+    let path = action_track_path("", &action.name).unwrap();
+    let call = transport.dial(&path, goal).unwrap();
+    // Without a DDS server, a goal that got past the codec would time out.
+    let refused = timeout(Duration::from_secs(10), call.single())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refused.status.unwrap().code, RpcStatusCode::Malformed);
+}

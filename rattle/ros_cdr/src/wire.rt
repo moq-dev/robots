@@ -1,0 +1,115 @@
+//! CDR encapsulation, alignment and scalars. Offsets count from the start of the frame, and alignment from
+//! the end of its four-byte encapsulation header.
+
+use crate::error::CdrError;
+use core::slice::copy_chunk_at;
+
+pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SEQUENCE: usize = 1_048_576;
+pub const MAX_NESTING: usize = 64;
+
+/// The encapsulation header is outside of the aligned body.
+pub(crate) const HEADER_BYTES: usize = 4;
+
+/// What the encapsulation header says about the body.
+#[derive(Clone, Copy)]
+pub(crate) struct Wire {
+    pub(crate) little: bool,
+    /// XCDR2 aligns 8-byte scalars to 4 bytes, and puts a DHEADER before each collection of non-primitives.
+    pub(crate) xcdr2: bool,
+    /// Delimited XCDR2 also puts a DHEADER before each struct.
+    pub(crate) delimited: bool,
+}
+
+/// Read the encapsulation header. Parameter lists and unknown representations are unsupported.
+pub(crate) fn header(bytes: &[u8]) -> Result<Wire, CdrError> {
+    if bytes.len() < HEADER_BYTES { return Err(CdrError::InvalidFrame); }
+    if bytes[0] != 0 { return Err(CdrError::UnsupportedEncoding); }
+    match bytes[1] {
+        0 => Ok(Wire { little: false, xcdr2: false, delimited: false }),
+        1 => Ok(Wire { little: true, xcdr2: false, delimited: false }),
+        6 => Ok(Wire { little: false, xcdr2: true, delimited: false }),
+        7 => Ok(Wire { little: true, xcdr2: true, delimited: false }),
+        8 => Ok(Wire { little: false, xcdr2: true, delimited: true }),
+        9 => Ok(Wire { little: true, xcdr2: true, delimited: true }),
+        _ => Err(CdrError::UnsupportedEncoding),
+    }
+}
+
+/// How many bytes bring a frame of `length` bytes to the next multiple of `alignment` in its body.
+pub(crate) fn padding(length: usize, alignment: usize) -> usize
+    requires { 0 < alignment }
+    ensures { result < alignment }
+{
+    let over = length.saturating_sub(HEADER_BYTES) % alignment;
+    if over == 0 { 0 } else { alignment - over }
+}
+
+/// Lend the next `count` bytes behind any padding, and move past them.
+pub(crate) fn take<'a>(bytes: &'a [u8], offset: &mut usize, alignment: usize, count: usize) -> Result<&'a [u8], CdrError>
+    requires { 0 < alignment }
+    ensures taken { (it : _) → result ≡ Ok it → length it.now ≡ count }
+{
+    let start = match (*offset).checked_add(padding(*offset, alignment)) { Some(value) => value, None => return Err(CdrError::InvalidFrame) };
+    let end = match start.checked_add(count) { Some(value) => value, None => return Err(CdrError::InvalidFrame) };
+    if end > bytes.len() { return Err(CdrError::InvalidFrame); }
+    *offset = end;
+    Ok(&bytes[start..end])
+}
+
+pub(crate) fn read_u8(bytes: &[u8], offset: &mut usize) -> Result<u8, CdrError> {
+    let value = take(bytes, offset, 1, 1)?;
+    Ok(value[0])
+}
+
+pub(crate) fn read_u16(bytes: &[u8], offset: &mut usize, wire: Wire) -> Result<u16, CdrError> {
+    let value: [u8; 2] = copy_chunk_at(take(bytes, offset, 2, 2)?, 0);
+    Ok(if wire.little { u16::from_le_bytes(value) } else { u16::from_be_bytes(value) })
+}
+
+pub(crate) fn read_u32(bytes: &[u8], offset: &mut usize, wire: Wire) -> Result<u32, CdrError> {
+    let value: [u8; 4] = copy_chunk_at(take(bytes, offset, 4, 4)?, 0);
+    Ok(if wire.little { u32::from_le_bytes(value) } else { u32::from_be_bytes(value) })
+}
+
+pub(crate) fn read_u64(bytes: &[u8], offset: &mut usize, wire: Wire) -> Result<u64, CdrError> {
+    let value: [u8; 8] = copy_chunk_at(take(bytes, offset, if wire.xcdr2 { 4 } else { 8 }, 8)?, 0);
+    Ok(if wire.little { u64::from_le_bytes(value) } else { u64::from_be_bytes(value) })
+}
+
+/// Read a DHEADER, and return where the object behind it ends.
+pub(crate) fn read_end(bytes: &[u8], offset: &mut usize, wire: Wire) -> Result<usize, CdrError> {
+    let length = read_u32(bytes, offset, wire)? as usize;
+    match (*offset).checked_add(length) {
+        Some(end) if end <= bytes.len() => Ok(end),
+        _ => Err(CdrError::InvalidFrame),
+    }
+}
+
+/// Append bytes unless the output would exceed `limit`. Nothing is allocated before that check.
+pub(crate) fn append(out: &mut Vec<u8>, value: &[u8], limit: usize) -> Result<(), CdrError> {
+    if out.len() > limit || value.len() > limit - out.len() { return Err(CdrError::PayloadTooLarge); }
+    match out.try_extend_from_copies(value) { Ok(()) => Ok(()), Err(_) => Err(CdrError::OutOfMemory) }
+}
+
+/// Append a scalar of little-endian CDR behind its padding. Its size is its alignment in the CDR1 that we write.
+pub(crate) fn write(out: &mut Vec<u8>, value: &[u8]) -> Result<(), CdrError> {
+    let size = value.len();
+    if size == 0 || size > 8 { return Err(CdrError::InvalidFrame); }
+    let zeros = [0u8; 8];
+    let count = padding(out.len(), size);
+    append(out, &zeros[..count], MAX_PAYLOAD_BYTES)?;
+    append(out, value, MAX_PAYLOAD_BYTES)
+}
+
+/// Fill in a length whose place `write` held.
+pub(crate) fn patch_u32(out: &mut Vec<u8>, start: usize, value: usize) -> Result<(), CdrError> {
+    let value = match u32::try_from(value) { Ok(value) => value.to_le_bytes(), Err(_) => return Err(CdrError::PayloadTooLarge) };
+    if out.len() < 4 || start > out.len() - 4 { return Err(CdrError::PayloadTooLarge); }
+    out[start] = value[0];
+    out[start + 1] = value[1];
+    out[start + 2] = value[2];
+    out[start + 3] = value[3];
+    Ok(())
+}

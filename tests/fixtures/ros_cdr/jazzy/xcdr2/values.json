@@ -1,0 +1,60 @@
+{
+	"std_msgs/msg/String": { "data": "hello" },
+	"std_msgs/msg/Empty": {},
+	"geometry_msgs/msg/Twist": {
+		"linear": { "x": 1.25, "y": -2.5, "z": 0.1 },
+		"angular": { "x": 0.0, "y": -0.0, "z": 3.75 }
+	},
+	"tf2_msgs/msg/TFMessage": {
+		"transforms": [
+			{
+				"header": { "stamp": { "sec": -7, "nanosec": 999999999 }, "frame_id": "map" },
+				"child_frame_id": "odom",
+				"transform": {
+					"translation": { "x": 1.5, "y": 2.5, "z": 3.5 },
+					"rotation": { "x": 0.0, "y": 0.0, "z": 0.6, "w": 0.8 }
+				}
+			},
+			{
+				"header": { "stamp": { "sec": 1, "nanosec": 2 }, "frame_id": "odom" },
+				"child_frame_id": "base_link",
+				"transform": {
+					"translation": { "x": 0.3, "y": 0.0, "z": -1.0 },
+					"rotation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0 }
+				}
+			}
+		]
+	},
+	"sensor_msgs/msg/PointCloud2": {
+		"header": { "stamp": { "sec": 1, "nanosec": 2 }, "frame_id": "lidar" },
+		"height": 1,
+		"width": 2,
+		"fields": [
+			{ "name": "x", "offset": 0, "datatype": 7, "count": 1 },
+			{ "name": "intensity", "offset": 4, "datatype": 2, "count": 3 }
+		],
+		"is_bigendian": false,
+		"point_step": 5,
+		"row_step": 10,
+		"data": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+		"is_dense": true
+	},
+	"example/msg/Everything": {
+		"flag": true,
+		"wide": 1e300,
+		"stamps": [{ "sec": 1, "nanosec": 2 }, { "sec": -3, "nanosec": 4 }],
+		"times": [{ "sec": 5, "nanosec": 6 }],
+		"small": 7,
+		"labels": ["a", "", "h\u00e9llo"],
+		"words": ["left", "right"],
+		"shorts": [-1, 0, 32767],
+		"numbers": [0.5, 5e-324, 1.7976931348623157e308],
+		"empties": [{}, {}, {}],
+		"none": [],
+		"data": [255, 0, 1],
+		"big": "-9223372036854775808",
+		"header": { "stamp": { "sec": 8, "nanosec": 9 }, "frame_id": "end" },
+		"narrow": 0.1,
+		"last": 200
+	}
+}

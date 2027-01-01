@@ -277,16 +277,18 @@ fn action_cancel_response(uuid: Option<&[u8; 16]>) -> Vec<u8> {
     response
 }
 
-fn action_result_response(payload: &[u8], codec: &ActionResultCodec, status: i8) -> Vec<u8> {
-    let value = if payload.len() >= 4 {
-        let decoded = codec.result.decode(payload);
-        serde_json::from_str::<serde_json::Value>(&decoded)
-            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
-    } else {
-        serde_json::Value::Object(serde_json::Map::new())
-    };
+fn action_result_response(
+    payload: &[u8],
+    codec: &ActionResultCodec,
+    status: i8,
+) -> Result<Vec<u8>, CliError> {
+    let decoded = codec.result.decode(payload).map_err(session_error)?;
+    let value: serde_json::Value = serde_json::from_str(&decoded).map_err(session_error)?;
     let response = serde_json::json!({"status": status, "result": value});
-    codec.full.encode(&response.to_string())
+    codec
+        .full
+        .encode(&response.to_string())
+        .map_err(session_error)
 }
 
 type Uuid = [u8; 16];
@@ -463,8 +465,11 @@ async fn forward_local_action_proxy(
     let mut goals = BTreeMap::<Uuid, Goal>::new();
     let mut calls = FuturesUnordered::new();
     let mut cancellations = BTreeMap::<RequestId, Cancellation>::new();
+    // Encode the fallbacks before serving, so that no goal can end without an answer.
     let default_result =
         |status| action_result_response(&result_spec.default_payload, &result_spec.codec, status);
+    let unknown_result = default_result(0)?;
+    let aborted_result = default_result(6)?;
     loop {
         let expiry = goals
             .values()
@@ -589,7 +594,7 @@ async fn forward_local_action_proxy(
                         continue;
                     }
                 }
-                reply(&proxy.get_result_writer, id, default_result(0));
+                reply(&proxy.get_result_writer, id, unknown_result.clone());
             }
             Some((uuid, call, event)) = calls.next(), if !calls.is_empty() => {
                 let Some(goal) = goals.get_mut(&uuid) else {
@@ -638,17 +643,19 @@ async fn forward_local_action_proxy(
                                 Some(_) => 6,
                                 None => 4,
                             };
-                            let value =
-                                action_result_response(&frame.payload, &result_spec.codec, code);
-                            if !value.is_empty() {
-                                terminal = Some((code as u8, value));
-                            } else {
-                                terminal = Some((6, default_result(6)));
-                            }
+                            terminal = Some(
+                                match action_result_response(&frame.payload, &result_spec.codec, code) {
+                                    Ok(value) => (code as u8, value),
+                                    Err(error) => {
+                                        eprintln!("moq-ros: invalid action result: {error}");
+                                        (6, aborted_result.clone())
+                                    }
+                                },
+                            );
                         }
-                        _ => terminal = Some((6, default_result(6))),
+                        _ => terminal = Some((6, aborted_result.clone())),
                     },
-                    Ok(None) | Err(_) => terminal = Some((6, default_result(6))),
+                    Ok(None) | Err(_) => terminal = Some((6, aborted_result.clone())),
                 }
                 if let Some((status, value)) = terminal {
                     finish_cancellation(&proxy.cancel_writer, &mut cancellations, uuid, false);

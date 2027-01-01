@@ -5,7 +5,7 @@ use moq_ros_dds::{
     CatalogDefinition, CatalogDescription, CatalogDocument, CatalogFieldType, CatalogTopic,
     CatalogType, CmdVelFrame, MAX_CATALOG_BYTES, SchemaCatalog,
 };
-use moq_ros_rattle::CompiledSchema;
+use moq_ros_rattle::{CdrError, CompiledSchema};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -455,8 +455,8 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                     // Validate the reconstructed definition before exposing a
                     // JSON Schema derived from it.  A malformed catalog must
                     // never turn into an apparently valid empty schema.
-                    catalog_schema(x, &x.definition).ok()?;
-                    let (root, refs) = catalog_schema_text(&x.definition).ok()?;
+                    // The codec need not support the type to describe it.
+                    let (root, refs) = verified_schema_text(x, &x.definition).ok()?;
                     let text = moq_ros_dds::ros_schema::json_schema_with_references_text(
                         &x.type_name,
                         &root,
@@ -626,7 +626,7 @@ fn compiled(
             .collect(),
     );
     CompiledSchema::new(name, &e.definition, &refs)
-        .ok_or_else(|| CliError::Session(format!("invalid schema {name}")))
+        .map_err(|error| CliError::Session(format!("invalid schema {name}: {error}")))
 }
 
 fn primitive_name(type_id: u16) -> Option<&'static str> {
@@ -710,10 +710,11 @@ fn description_text(description: &CatalogDescription) -> Result<String, CliError
     Ok(output)
 }
 
-fn catalog_schema(
+/// Reconstruct a catalog definition and its references, and check their RIHS01 hash.
+fn verified_schema_text(
     entry: &CatalogType,
     definition: &CatalogDefinition,
-) -> Result<CompiledSchema, CliError> {
+) -> Result<(String, String), CliError> {
     let (root, refs) = catalog_schema_text(definition)?;
     let hash =
         moq_ros_dds::ros_schema::hash_msg_with_references_text(&entry.type_name, &root, &refs);
@@ -723,8 +724,20 @@ fn catalog_schema(
             entry.type_name, entry.type_hash
         )));
     }
-    CompiledSchema::new(&entry.type_name, &root, &refs)
-        .ok_or_else(|| CliError::Session(format!("invalid catalog schema {}", entry.type_name)))
+    Ok((root, refs))
+}
+
+fn catalog_schema(
+    entry: &CatalogType,
+    definition: &CatalogDefinition,
+) -> Result<CompiledSchema, CliError> {
+    let (root, refs) = verified_schema_text(entry, definition)?;
+    CompiledSchema::new(&entry.type_name, &root, &refs).map_err(|error| {
+        CliError::Session(format!(
+            "invalid catalog schema {}: {error}",
+            entry.type_name
+        ))
+    })
 }
 
 fn catalog_schema_text(definition: &CatalogDefinition) -> Result<(String, String), CliError> {
@@ -891,12 +904,9 @@ fn format_sample(
     pretty: bool,
 ) -> Result<String, CliError> {
     let value = if let Some(schema) = schema {
-        let text = schema.decode_base64(payload);
-        if text.is_empty() {
-            return Err(CliError::Session(format!(
-                "CDR decode failed for topic {topic}"
-            )));
-        }
+        let text = schema.decode_base64(payload).map_err(|error| {
+            CliError::Session(format!("CDR decode failed for topic {topic}: {error}"))
+        })?;
         serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
             CliError::Session(format!(
                 "CDR decode produced invalid JSON for topic {topic}: {error}"
@@ -1168,14 +1178,13 @@ async fn run_pub(
     }
     // Echo emits byte sequences as base64 strings while the regular encoder
     // accepts numeric JSON arrays. Try both representations so an echoed
-    // sample can be published unchanged.
-    let mut cdr = schema.encode(&value);
-    if cdr.is_empty() {
-        cdr = schema.encode_base64(&value);
+    // sample can be published unchanged. Only a value of the wrong kind can be
+    // the other representation, so any other error is final.
+    let cdr = match schema.encode(&value) {
+        Err(CdrError::InvalidJson) => schema.encode_base64(&value),
+        result => result,
     }
-    if cdr.is_empty() {
-        return Err(CliError::Session("JSON could not be encoded as CDR".into()));
-    }
+    .map_err(|error| CliError::Session(format!("JSON could not be encoded as CDR: {error}")))?;
     if cdr.len() > 64 * 1024 {
         return Err(CliError::Session(
             "encoded CDR exceeds the 64 KiB command limit".into(),
@@ -1590,7 +1599,8 @@ mod tests {
         );
         let schema = CompiledSchema::new("geometry_msgs/msg/Twist", root, references).unwrap();
         let cdr = schema
-            .encode(r#"{"linear":{"x":0.25,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.1}}"#);
+            .encode(r#"{"linear":{"x":0.25,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.1}}"#)
+            .unwrap();
         let document = CatalogDocument {
             version: 1,
             types: vec![CatalogType {
@@ -2180,6 +2190,28 @@ mod tests {
             assert_eq!(entry.type_hash, type_hash);
             assert!(catalog_schema(&entry, &definition).is_ok(), "{type_name}");
         }
+    }
+
+    #[test]
+    fn describes_catalog_types_that_the_codec_refuses() {
+        let (name, text) = ("example/msg/Wide", "wstring label\n");
+        let entry = CatalogType {
+            type_name: name.into(),
+            type_hash: moq_ros_dds::ros_schema::hash_msg_with_references_text(name, text, ""),
+            definition: serde_json::from_str(
+                &moq_ros_dds::ros_schema::canonical_json_with_references_text(name, text, ""),
+            )
+            .unwrap(),
+        };
+        assert_eq!(
+            verified_schema_text(&entry, &entry.definition).unwrap(),
+            (text.into(), String::new())
+        );
+        let error = catalog_schema(&entry, &entry.definition).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid catalog schema example/msg/Wide: unsupported CDR encoding"
+        );
     }
 
     #[test]

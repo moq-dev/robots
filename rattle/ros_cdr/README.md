@@ -1,32 +1,44 @@
 # Proven ROS 2 CDR/XCDR codec
 
-`ros_cdr` is the bounded, sans-IO codec for ROS 2 CDR and the plain or
-delimited XCDR2 encapsulated payloads. It shares `ros_schema`'s parsed message model and emits the same
-implementation to Rust and browser WASM through `snek`. Compile a schema once with
-`compile_schema_text` and retain its bounded binary descriptor for repeated frame
-conversion. Descriptor-based entry points never parse `.msg` text on the frame path.
+`ros_cdr` converts ROS 2 CDR frames to JSON and back, with no IO. It shares `ros_schema`'s message model, and `snek` emits the same implementation as Rust and browser WASM.
 
-The text bindings accept a hexadecimal encapsulated frame and return JSON or a
-hexadecimal frame. The byte bindings are used by native Rust callers. Invalid
-headers, truncation, malformed UTF-8/JSON, unsupported types, length bombs,
-parameter-list/mutable encodings, and over-depth nesting fail closed with an
-empty result. Mutable parameter-list decoding remains intentionally disabled
-until `ros_schema` carries the DDS-XTypes member IDs needed to map reordered or
-unknown members without guessing.
-Exact float rendering consumes a proved per-frame work budget, so expensive
-subnormal expansions fail closed while ordinary large arrays remain supported.
+`compile_schema_text` parses and checks a definition and its references once, in any order, and returns a descriptor. The other exports take that descriptor, so no frame parses `.msg` text:
+
+| Export | JSON of a byte sequence |
+| --- | --- |
+| `cdr_to_json`, `json_to_cdr` | An array of numbers |
+| `cdr_to_json_base64`, `json_to_cdr_base64` | A base64 string |
+| `cdr_to_json_metadata` | `{"offset":..,"length":..}` of the bytes in the frame |
+
+Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSchema`, `UnsupportedEncoding`, `InvalidFrame`, `InvalidJson`, `UnknownField`, `DuplicateField`, `MissingField`, `PayloadTooLarge` or `OutOfMemory`. `ros_schema`'s descriptors don't say why they fail, so exhausted memory inside of them is an `InvalidSchema`.
+
+## Frames
+
+- Reads CDR1 (`0x0000`, `0x0001`), plain XCDR2 (`0x0006`, `0x0007`) and delimited XCDR2 (`0x0008`, `0x0009`) of either byte order. Parameter lists and mutable types (`0x0002`-`0x0005`, `0x000a`, `0x000b`) are `UnsupportedEncoding`, since `ros_schema` doesn't carry the member IDs that they need. So is `wstring`.
+- The header's representation covers every struct of a frame. A frame that mixes final and appendable structs doesn't match its DHEADERs, and fails.
+- Behind the last field there may be nothing, or padding to a multiple of four bytes. The header's options aren't trusted for that: Fast DDS sets them on payloads that it doesn't pad.
+- Writes little-endian CDR1, which every ROS 2 middleware reads.
+
+## JSON
+
+- Input is strict RFC 8259. Members may come in any order, but none may be unknown, missing or repeated.
+- Floats are the shortest text that reads back as the same bits, in at most 24 bytes. NaN and the infinities are `null`, and `null` is NaN.
+- 64-bit integers are strings, and may be numbers in input. Smaller integers have to be numbers.
+
+## Limits
+
+16 MiB for a frame and for its JSON, 1,048,576 elements for a sequence of anything but bytes, 512 references, and 64 levels of nesting. Sizes are checked before anything is allocated for them.
 
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
-| Every exported codec path is total and panic-free. | **Proven** by Rattle MIR once the crate proof cache is generated. |
-| Encapsulation, endian, alignment, sequence, string, and nesting bounds are checked before reads or allocations. | **Tested** by mutation/truncation and budget tests. |
-| Supported plain CDR and scalar-root delimited XCDR2 frames honor their encapsulation and delimiter bounds. | **Tested** with little-endian and delimited-string fixtures. XCDR2 collection and nested roots, plus parameter-list/mutable frames, are rejected before payload decoding. |
-| Rust and browser bindings share one codec implementation. | **Tested** through the `snek.toml` exports and the Rust/WASM parity test. |
-| Compiled schema descriptors cross the Rust/WASM ABI and can be reused for CDR frames. | **Tested** by the native `CompiledSchema` wrapper, descriptor round-trip tests, and the browser parity test. |
-| Official ROS 2 captures for the committed corpus decode successfully. | **Tested** across the Jazzy capture corpus for supported plain CDR messages. |
-| CDR and JSON round-trip preserves supported finite scalar, string, array, and nested values. | **Tested** with generated encode/decode cases for a 300-element float array and nested Twist, including UTF-8 and surrogate-pair strings. |
-| Byte sequences support numeric JSON, base64 JSON, and zero-copy metadata `{offset,length}` output. | **Tested** in native Rust and browser WASM parity cases. |
-| 64-bit integers retain exact values in the JSON representation. | **Tested** with quoted JSON representations of the full signed and unsigned ranges. |
-| NaN and infinity never produce invalid JSON. | **Tested** by IEEE NaN and infinity fixtures. JSON `null` encodes as NaN. |
+| Every export returns for all inputs, without a panic or undefined behavior. | **Proven** by the committed MIR of `ros_cdr`, on 32-bit and 64-bit targets. |
+| A float's text fits in 24 bytes, and takes bounded loops and no allocation. | **Proven** by the `ensures` of `float.rt` and the crate's `no_more` default. |
+| The digits of a float are the shortest that read back as it. | **Proven** in Rattle's `core::str::print_float`, which finds them. The layout that `float.rt` gives them is **tested** at every exponent of `f32` and `f64`, for every power of two among subnormals, and in arrays of 307,200 and more random bit patterns, against the formatters and parsers of Rust and JavaScript. |
+| Only the functions that `specs/Allows.antt` names may allocate, and each reports an allocator without room. | **Proven** by the allowances: `no_more` for all others, and nothing unrestricted. **Tested** by failing every single allocation of each export. |
+| Generated Rust and WASM agree with the source. | **Tested**: `tests/ros_cdr.mjs` replays the calls of `tests/ros_cdr.rs`, including mutated frames and JSON, and compares outputs and errors. |
+| CDR1 frames of ROS 2 decode to their exact values and encode to the same bytes, but for garbage in padding. | **Tested** with every official Jazzy capture. |
+| XCDR2 frames decode to their exact values. | **Tested** with frames that CycloneDDS and Fast DDS readers received, plain and delimited, with nested structs and with arrays and sequences of structs and strings. |
+| Malformed frames and JSON fail with the right `CdrError`. | **Tested** by tables of cases, truncation and mutation. |
+| A hostile length can't allocate much, and JSON arrays need no table of their elements. | **Tested** by the peak of allocated bytes. |
 <!-- /proven -->

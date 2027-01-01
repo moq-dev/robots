@@ -1,0 +1,143 @@
+//! The shortest decimal text that is read back as the same float, in constant time and space.
+//!
+//! `core` finds the digits: `f32_digits` and `f64_digits` are proven to give the shortest ones, by 128-bit
+//! arithmetic with a table of powers. This lays them out as a JSON number.
+
+use core::str::print_float::{ONES, f32_digits, f64_digits};
+
+/// `-1.7976931348623157e-308` has a sign, 17 digits, a point, an `e`, another sign and three digits.
+pub(crate) const FLOAT_BYTES: usize = 24;
+
+/// The most digits that a float needs, and the first number with more.
+const DIGITS: usize = 17;
+const TOO_MANY: u64 = 100_000_000_000_000_000;
+
+/// JSON text of a float in the front of a fixed buffer, with its length. NaN and the infinities are `null`.
+pub(crate) fn f32_text(value: f32) -> ([u8; FLOAT_BYTES], usize)
+    ensures { result.1 ≤ 24 }
+{
+    match f32_digits(value) {
+        Some((digits, place)) if digits < TOO_MANY => number(value.to_bits() >= 0x8000_0000, digits, place),
+        _ => null(),
+    }
+}
+
+/// JSON text of a float in the front of a fixed buffer, with its length. NaN and the infinities are `null`.
+pub(crate) fn f64_text(value: f64) -> ([u8; FLOAT_BYTES], usize)
+    ensures { result.1 ≤ 24 }
+{
+    match f64_digits(value) {
+        Some((digits, place)) if digits < TOO_MANY => number(value.to_bits() >= 0x8000_0000_0000_0000, digits, place),
+        _ => null(),
+    }
+}
+
+fn null() -> ([u8; FLOAT_BYTES], usize)
+    ensures { result.1 ≤ 24 }
+{
+    let mut text = [0u8; FLOAT_BYTES];
+    text[0] = b'n';
+    text[1] = b'u';
+    text[2] = b'l';
+    text[3] = b'l';
+    (text, 4)
+}
+
+/// Lay out `digits * 10^(ONES - place)`. It has a point or an exponent, so that it reads as a float.
+fn number(negative: bool, digits: u64, place: usize) -> ([u8; FLOAT_BYTES], usize)
+    ensures { result.1 ≤ 24 }
+{
+    let mut text = [0u8; FLOAT_BYTES];
+    let (spelled, first) = spell(digits);
+    let count = DIGITS - first;
+    let mut at = 0usize;
+    if negative { at = put(&mut text, at, b'-'); }
+
+    if place <= ONES && ONES - place <= DIGITS - count {
+        at = copy(&mut text, at, &spelled, first, DIGITS);
+        at = zeros(&mut text, at, ONES - place);
+        at = put(&mut text, at, b'.');
+        at = put(&mut text, at, b'0');
+        return (text, at);
+    }
+    if place > ONES && place - ONES < count {
+        let point = DIGITS - (place - ONES);
+        at = copy(&mut text, at, &spelled, first, point);
+        at = put(&mut text, at, b'.');
+        at = copy(&mut text, at, &spelled, point, DIGITS);
+        return (text, at);
+    }
+    if place > ONES && place - ONES <= count + 4 {
+        at = put(&mut text, at, b'0');
+        at = put(&mut text, at, b'.');
+        at = zeros(&mut text, at, place - ONES - count);
+        at = copy(&mut text, at, &spelled, first, DIGITS);
+        return (text, at);
+    }
+
+    at = copy(&mut text, at, &spelled, first, first + 1);
+    if count > 1 {
+        at = put(&mut text, at, b'.');
+        at = copy(&mut text, at, &spelled, first + 1, DIGITS);
+    }
+    at = put(&mut text, at, b'e');
+    let mut exponent = 0usize;
+    if place <= ONES {
+        exponent = ONES - place + count - 1;
+    } else {
+        at = put(&mut text, at, b'-');
+        exponent = place - ONES - count + 1;
+    }
+    if exponent >= 100 { at = put(&mut text, at, b'0' + (exponent / 100 % 10) as u8); }
+    if exponent >= 10 { at = put(&mut text, at, b'0' + (exponent / 10 % 10) as u8); }
+    at = put(&mut text, at, b'0' + (exponent % 10) as u8);
+    (text, at)
+}
+
+/// The digits of a number below `TOO_MANY` at the end of a buffer, and where they start.
+fn spell(number: u64) -> ([u8; DIGITS], usize)
+    ensures { result.1 < 17 }
+{
+    let mut digits = [b'0'; DIGITS];
+    let mut start = DIGITS;
+    let mut rest = number;
+    'digits: while start > 0 {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 { return (digits, start); }
+    }
+    (digits, 0)
+}
+
+fn put(text: &mut [u8; FLOAT_BYTES], at: usize, byte: u8) -> usize
+    requires { at < 24 }
+    ensures { result ≡ at + 1 }
+{
+    text[at] = byte;
+    at + 1
+}
+
+fn zeros(text: &mut [u8; FLOAT_BYTES], at: usize, count: usize) -> usize
+    requires { at + count ≤ 24 }
+    ensures { result ≡ at + count }
+{
+    let mut done = 0usize;
+    'zeros: while done < count {
+        text[at + done] = b'0';
+        done += 1;
+    }
+    at + count
+}
+
+fn copy(text: &mut [u8; FLOAT_BYTES], at: usize, digits: &[u8; DIGITS], from: usize, to: usize) -> usize
+    requires { (from ≤ to) × (to ≤ 17) × (at + (to - from) ≤ 24) }
+    ensures { result ≡ at + (to - from) }
+{
+    let mut index = from;
+    'digits: while index < to {
+        text[at + (index - from)] = digits[index];
+        index += 1;
+    }
+    at + (to - from)
+}

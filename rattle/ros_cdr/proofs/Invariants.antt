@@ -1,62 +1,99 @@
-from RattleGenerated.Prelude use ThisTarget, ⊤, ◌-◌, ◌≤◌, ◌<◌, ◌^◌, ℕ, ◌≡◌
-from Rattle.ros_cdr.crate.given use cdr-json_ws-given, cdr-json_string_end-given, cdr-json_value_end-given, cdr-json_string-given, cdr-json_field-given, cdr-append_u64-given, cdr-write_padding-given, cdr-encode_value-given, cdr-decimal_digits-given, cdr-decimal_mul-given, cdr-append_binary_decimal-given, cdr-append_base64-given, cdr-parse_base64-given
-from RattleGenerated.Prelude use length
-from RattleGenerated.Prelude use ThisTarget, ⊤, ◌-◌, ◌≤◌, ◌<◌, ◌^◌, ℕ, ◌≡◌
+from RattleGenerated.Prelude use ThisTarget, length, ◌-◌, ◌+◌, ◌*◌, ◌^◌, ◌≤◌, ◌<◌, ◌≡◌, ℕ
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.ros_cdr.crate.given as given
-abbrev pub cdr-append_value-size {𝓁} : given.cdr-append_value-size-type {𝓁}
-cdr-append_value-size ty root references bytes offset header out depth binary_mode work = 64 - depth
-abbrev pub cdr-append_message-size {𝓁} : given.cdr-append_message-size-type {𝓁}
-cdr-append_message-size message root references bytes offset header out depth binary_mode work = 64 - depth
-abbrev pub cdr-encode_value-size {𝓁} : given.cdr-encode_value-size-type {𝓁}
-cdr-encode_value-size ty root references value out little max_align depth binary_mode = 64 - depth
-abbrev pub cdr-encode_message-size {𝓁} : given.cdr-encode_message-size-type {𝓁}
-cdr-encode_message-size message root references value out little max_align depth binary_mode = 64 - depth
-abbrev pub cdr-append_base64 {𝓁} : cdr-append_base64-given {𝓁, _}
-cdr-append_base64 = record { loop-index = λ now. now.index ≤ length now.value.now; loop-index-measure = λ now. length now.value - now.index }
-abbrev pub cdr-parse_base64 {𝓁} : cdr-parse_base64-given {𝓁, _}
-cdr-parse_base64 = record { loop-offset = λ now. now.offset ≤ length now.bytes.now; loop-offset-measure = λ now. length now.bytes - now.offset }
-abbrev pub cdr-decimal_digits {𝓁} : cdr-decimal_digits-given {𝓁, _}
-cdr-decimal_digits = record { loop-value = λ now. (now.value < 2 ^ 64) × (now.length ≤ 20); loop-value-measure = λ now. now.value }
-abbrev pub cdr-decimal_mul {𝓁} : cdr-decimal_mul-given {𝓁, _}
-cdr-decimal_mul = record {
-  loop-index = λ now. (now.index ≤ now.length.old) × (now.carry < 5);
-  loop-index-measure = λ now. now.length - now.index;
-  loop-carry = λ now. (now.length.old ≤ 800) × (now.carry < 5);
-  loop-carry-measure = λ now. now.carry;
+
+-- A struct inside a struct takes a level, of which there are 64. Within one, each caller is above its callees.
+abbrev pub decode-decode_message-size {𝓁} : given.decode-decode_message-size-type {𝓁}
+decode-decode_message-size frame message offset out depth = 4 * (64 - depth)
+abbrev pub decode-decode_struct-size {𝓁} : given.decode-decode_struct-size-type {𝓁}
+decode-decode_struct-size frame message offset out depth = 4 * (64 - depth) + 1
+abbrev pub decode-decode_collection-size {𝓁} : given.decode-decode_collection-size-type {𝓁}
+decode-decode_collection-size frame ty item offset out depth = 4 * (64 - depth) + 2
+
+abbrev pub encode-encode_message-size {𝓁} : given.encode-encode_message-size-type {𝓁}
+encode-encode_message-size source message start out depth = 4 * (64 - depth)
+abbrev pub encode-encode_item-size {𝓁} : given.encode-encode_item-size-type {𝓁}
+encode-encode_item-size source item capacity start out depth = 4 * (64 - depth) + 1
+abbrev pub encode-encode_elements-size {𝓁} : given.encode-encode_elements-size-type {𝓁}
+encode-encode_elements-size source item capacity limit most start out depth = 4 * (64 - depth) + 2
+abbrev pub encode-encode_field-size {𝓁} : given.encode-encode_field-size-type {𝓁}
+encode-encode_field-size source ty start out depth = 4 * (64 - depth) + 3
+
+abbrev pub encode-read_members {𝓁} : given.encode-read_members-given {𝓁, _}
+encode-read_members = record {
+  members = λ now. now.found ≤ length now.message.now.fields + 1;
+  members-measure = λ now. length now.message.fields + 1 - now.found;
 }
-abbrev pub cdr-append_binary_decimal {𝓁} : cdr-append_binary_decimal-given {𝓁, _}
-cdr-append_binary_decimal = record {
-  loop-left = λ now. (now.left ≤ now.args.twos) × (now.length ≤ 800) × ((now.left ≡ 0) → (now.length ≤ 800));
-  loop-left-measure = λ now. now.left;
-  loop-left-2 = λ now. (now.left ≤ now.args.scale) × (now.length ≤ 800) × ((now.left ≡ 0) → (now.length ≤ 800));
-  loop-left-2-measure = λ now. now.left;
-  loop-scale = λ now. (now.scale ≤ now.args.scale) × (now.length ≤ 800);
-  loop-scale-measure = λ now. now.scale;
-  loop-index = λ now. now.index ≤ now.length;
-  loop-index-measure = λ now. now.index;
-  loop-index-then-length-scale = λ now. (now.scale ≤ now.index) × (now.index ≤ now.length);
-  loop-index-then-length-scale-measure = λ now. now.index;
-  loop-index-then-length-scale-2 = λ now. now.index ≤ now.scale;
-  loop-index-then-length-scale-2-measure = λ now. now.index;
-  loop-zeros = λ now. now.zeros ≤ now.scale;
-  loop-zeros-measure = λ now. now.zeros;
-  loop-index-else-length-scale = λ now. now.index ≤ now.length;
-  loop-index-else-length-scale-measure = λ now. now.index;
+abbrev pub encode-encode_elements {𝓁} : given.encode-encode_elements-given {𝓁, _}
+encode-encode_elements = record {
+  elements = λ now. now.count ≤ now.most;
+  elements-measure = λ now. now.most - now.count;
 }
-abbrev pub cdr-json_ws {𝓁} : cdr-json_ws-given {𝓁, _}
-cdr-json_ws = record { loop-offset = λ now. (now.offset ≤ length now.value.now) × (now.offset-initial ≤ now.offset); loop-offset-measure = λ now. length now.value - now.offset }
-abbrev pub cdr-json_string_end {𝓁} : cdr-json_string_end-given {𝓁, _}
-cdr-json_string_end = record { loop-offset = λ now. now.offset ≤ length now.value.now; loop-offset-measure = λ now. length now.value - now.offset }
-abbrev pub cdr-json_value_end {𝓁} : cdr-json_value_end-given {𝓁, _}
-cdr-json_value_end = record { loop-offset = λ now. now.offset ≤ length now.value.now; loop-offset-measure = λ now. length now.value - now.offset; loop-offset-else-value-eq91 = λ now. now.offset ≤ length now.value.now; loop-offset-else-value-eq91-measure = λ now. length now.value - now.offset }
-abbrev pub cdr-json_string {𝓁} : cdr-json_string-given {𝓁, _}
-cdr-json_string = record { loop-offset = λ now. now.offset < 2 ^ 64; loop-offset-measure = λ now. (2 ^ 64) - now.offset }
-abbrev pub cdr-json_field {𝓁} : cdr-json_field-given {𝓁, _}
-cdr-json_field = record { loop-offset = λ now. now.offset ≤ length now.bytes.now; loop-offset-measure = λ now. length now.bytes - now.offset }
-abbrev pub cdr-append_u64 {𝓁} : cdr-append_u64-given {𝓁, _}
-cdr-append_u64 = record { loop-value = λ now. (now.value < 2 ^ 64) × (now.count ≤ 20); loop-value-measure = λ now. now.value; loop-count = λ now. now.count ≤ 20; loop-count-measure = λ now. now.count }
-abbrev pub cdr-write_padding {𝓁} : cdr-write_padding-given {𝓁, _}
-cdr-write_padding = record { loop-left = λ now. now.left ≤ now.count; loop-left-measure = λ now. now.left }
-abbrev pub cdr-encode_value {𝓁} : cdr-encode_value-given {𝓁, _}
-cdr-encode_value = record { loop-offset = λ now. now.offset ≤ length now.bytes.now; loop-offset-measure = λ now. length now.bytes - now.offset; loop-index = λ now. now.index ≤ length now.values; loop-index-measure = λ now. length now.values - now.index }
+
+abbrev pub json-emit_u64 {𝓁} : given.json-emit_u64-given {𝓁, _}
+json-emit_u64 = record {
+  digits = λ now. (now.start ≤ 20) × (length now.digits ≡ 20);
+  digits-measure = λ now. now.start;
+}
+abbrev pub json-emit_string {𝓁} : given.json-emit_string-given {𝓁, _}
+json-emit_string = record {
+  text = λ now. (now.start ≤ now.at) × (now.at ≤ length now.args.text.now);
+  text-measure = λ now. length now.args.text - now.at;
+}
+abbrev pub json-skip_space {𝓁} : given.json-skip_space-given {𝓁, _}
+json-skip_space = record {
+  space = λ now. (now.start ≤ now.at) × (now.start ≤ length now.json.now → now.at ≤ length now.json.now);
+  space-measure = λ now. length now.json - now.at;
+}
+abbrev pub json-string_end {𝓁} : given.json-string_end-given {𝓁, _}
+json-string_end = record {
+  string = λ now. (now.start < now.at) × (now.at ≤ length now.json.now);
+  string-measure = λ now. length now.json - now.at;
+}
+abbrev pub json-value_end {𝓁} : given.json-value_end-given {𝓁, _}
+json-value_end = record {
+  value = λ now. now.depth ≤ now.at;
+  value-measure = λ now. length now.json - now.at;
+}
+abbrev pub json-unescape {𝓁} : given.json-unescape-given {𝓁, _}
+json-unescape = record {
+  string = λ now. 0 ≤ now.at;
+  string-measure = λ now. length now.json - now.at;
+}
+abbrev pub json-digits_end {𝓁} : given.json-digits_end-given {𝓁, _}
+json-digits_end = record {
+  digits = λ now. (now.start ≤ now.at) × (now.start < now.at → now.at ≤ length now.json.now);
+  digits-measure = λ now. length now.json - now.at;
+}
+abbrev pub json-integer {𝓁} : given.json-integer-given {𝓁, _}
+json-integer = record {
+  digits = λ now. now.at ≤ now.end;
+  digits-measure = λ now. now.end - now.at;
+}
+
+abbrev pub base64-emit_base64 {𝓁} : given.base64-emit_base64-given {𝓁, _}
+base64-emit_base64 = record {
+  groups = λ now. now.at ≤ length now.value.now;
+  groups-measure = λ now. length now.value - now.at;
+}
+abbrev pub base64-parse_base64 {𝓁} : given.base64-parse_base64-given {𝓁, _}
+base64-parse_base64 = record {
+  symbols = λ now. (now.bits < 2 ^ 24) × (now.held ≤ 3) × (now.padding ≤ 2);
+  symbols-measure = λ now. length now.json - now.at;
+}
+
+abbrev pub float-spell {𝓁} : given.float-spell-given {𝓁, _}
+float-spell = record {
+  digits = λ now. (now.start ≤ 17) × (length now.digits ≡ 17);
+  digits-measure = λ now. now.start;
+}
+abbrev pub float-zeros {𝓁} : given.float-zeros-given {𝓁, _}
+float-zeros = record {
+  zeros = λ now. (now.done ≤ now.count) × (length now.text.old ≡ 24);
+  zeros-measure = λ now. now.count - now.done;
+}
+abbrev pub float-copy {𝓁} : given.float-copy-given {𝓁, _}
+float-copy = record {
+  digits = λ now. (now.from ≤ now.index) × (now.index ≤ now.to) × (length now.text.old ≡ 24);
+  digits-measure = λ now. now.to - now.index;
+}

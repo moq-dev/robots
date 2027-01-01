@@ -46,6 +46,26 @@ pub mod ros_cdr {
     include!(concat!(env!("OUT_DIR"), "/ros_cdr/lib.rs"));
 }
 
+pub use ros_cdr::CdrError;
+
+impl core::fmt::Display for CdrError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidSchema => "invalid ROS schema",
+            Self::UnsupportedEncoding => "unsupported CDR encoding",
+            Self::InvalidFrame => "invalid CDR frame",
+            Self::InvalidJson => "invalid JSON value",
+            Self::UnknownField => "unknown field in JSON object",
+            Self::DuplicateField => "duplicate field in JSON object",
+            Self::MissingField => "missing field in JSON object",
+            Self::PayloadTooLarge => "CDR or JSON payload too large",
+            Self::OutOfMemory => "out of memory",
+        })
+    }
+}
+
+impl std::error::Error for CdrError {}
+
 /// A schema compiled once for repeated CDR frame conversion.
 #[derive(Clone, Debug)]
 pub struct CompiledSchema {
@@ -53,33 +73,36 @@ pub struct CompiledSchema {
 }
 
 impl CompiledSchema {
-    /// Parse the root and references once and retain the bounded descriptor.
-    pub fn new(type_name: &str, definition: &str, references: &str) -> Option<Self> {
-        let descriptor = ros_cdr::compile_schema_text(type_name, definition, references);
-        if descriptor.is_empty() {
-            None
-        } else {
-            Some(Self { descriptor })
-        }
+    /// Parse and check a root definition and the `name\ndefinition` records that it refers to.
+    ///
+    /// The records are separated by `\n===\n` lines and may come in any order.
+    pub fn new(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
+        let descriptor = ros_cdr::compile_schema_text(type_name, definition, references)?;
+        Ok(Self { descriptor })
     }
 
-    pub fn decode(&self, bytes: &[u8]) -> String {
-        ros_cdr::cdr_to_json_compiled(&self.descriptor, bytes)
+    /// Decode a frame to JSON, with each byte sequence as an array of numbers.
+    pub fn decode(&self, frame: &[u8]) -> Result<String, CdrError> {
+        ros_cdr::cdr_to_json(&self.descriptor, frame)
     }
 
-    pub fn decode_base64(&self, bytes: &[u8]) -> String {
-        ros_cdr::cdr_to_json_compiled_base64(&self.descriptor, bytes)
+    /// Decode a frame to JSON, with each byte sequence as a base64 string.
+    pub fn decode_base64(&self, frame: &[u8]) -> Result<String, CdrError> {
+        ros_cdr::cdr_to_json_base64(&self.descriptor, frame)
     }
 
-    pub fn decode_metadata(&self, bytes: &[u8]) -> String {
-        ros_cdr::cdr_to_json_compiled_metadata(&self.descriptor, bytes)
+    /// Decode a frame to JSON, with each byte sequence as its `offset` and `length` in the frame.
+    pub fn decode_metadata(&self, frame: &[u8]) -> Result<String, CdrError> {
+        ros_cdr::cdr_to_json_metadata(&self.descriptor, frame)
     }
 
-    pub fn encode(&self, value: &str) -> Vec<u8> {
-        ros_cdr::json_to_cdr_compiled(&self.descriptor, value)
+    /// Encode JSON as a CDR1 frame, with each byte sequence as an array of numbers.
+    pub fn encode(&self, json: &str) -> Result<Vec<u8>, CdrError> {
+        ros_cdr::json_to_cdr(&self.descriptor, json)
     }
 
-    pub fn encode_base64(&self, value: &str) -> Vec<u8> {
-        ros_cdr::json_to_cdr_compiled_base64(&self.descriptor, value)
+    /// Encode JSON as a CDR1 frame, with each byte sequence as a base64 string.
+    pub fn encode_base64(&self, json: &str) -> Result<Vec<u8>, CdrError> {
+        ros_cdr::json_to_cdr_base64(&self.descriptor, json)
     }
 }

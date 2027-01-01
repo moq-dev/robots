@@ -223,7 +223,10 @@ tier = "gate"
 tags = ["test"]
 paths = [
   "rattle/ros_cdr/**",
+  "rattle/ros_schema/**",
   "tests/ros_cdr.*",
+  "tests/fixtures/ros_cdr/**",
+  "tests/fixtures/ros_schema/**",
   "snek.toml",
   "quest.toml",
   "justfile",

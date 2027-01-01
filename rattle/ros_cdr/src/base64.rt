@@ -1,0 +1,85 @@
+//! Standard base64 (RFC 4648, section 4) between bytes and a JSON string, with no buffer between them.
+
+use crate::error::CdrError;
+use crate::json::{ascii, emit, expect};
+use crate::wire::{MAX_JSON_BYTES, MAX_PAYLOAD_BYTES, append};
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn symbol(value: u8) -> u8 { ALPHABET[(value & 63) as usize] }
+
+fn sextet(symbol: u8) -> Option<u32>
+    ensures { (it : _) → result ≡ Some it → it < 64 }
+{
+    match symbol {
+        b'A'..=b'Z' => Some((symbol - b'A') as u32),
+        b'a'..=b'z' => Some((symbol - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((symbol - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Append bytes as a quoted base64 string. A text over the limit is refused before anything is written.
+pub(crate) fn emit_base64(out: &mut Vec<u8>, value: &[u8]) -> Result<(), CdrError> {
+    if value.len() / 3 >= MAX_JSON_BYTES / 4 { return Err(CdrError::PayloadTooLarge); }
+    if out.len() > MAX_JSON_BYTES || (value.len() + 2) / 3 * 4 + 2 > MAX_JSON_BYTES - out.len() { return Err(CdrError::PayloadTooLarge); }
+    emit(out, b"\"")?;
+    let mut at = 0usize;
+    'groups: while value.len() - at >= 3 {
+        let (a, b, c) = (value[at], value[at + 1], value[at + 2]);
+        emit(out, &[symbol(a >> 2), symbol((a & 3) << 4 | b >> 4), symbol((b & 15) << 2 | c >> 6), symbol(c)])?;
+        at += 3;
+    }
+    if value.len() - at == 1 {
+        let a = value[at];
+        emit(out, &[symbol(a >> 2), symbol((a & 3) << 4), b'=', b'='])?;
+    } else if value.len() - at == 2 {
+        let (a, b) = (value[at], value[at + 1]);
+        emit(out, &[symbol(a >> 2), symbol((a & 3) << 4 | b >> 4), symbol((b & 15) << 2), b'='])?;
+    }
+    emit(out, b"\"")
+}
+
+/// Append the bytes of a quoted base64 string, and return where the string ends. Its padding has to be there,
+/// stand at the end and leave no bits over.
+pub(crate) fn parse_base64(out: &mut Vec<u8>, json: &[u8], start: usize) -> Result<usize, CdrError> {
+    let mut at = expect(json, start, b'"')?;
+    let mut bits = 0u32;
+    let mut held = 0u8;
+    let mut padding = 0u8;
+    'symbols: while at < json.len() {
+        let before = at;
+        let (symbol, end) = ascii(json, at)?;
+        let symbol = match symbol {
+            Some(symbol) => symbol,
+            None => {
+                match (held, padding) {
+                    (0, 0) => {}
+                    (2, 2) if bits & 15 == 0 => append(out, &[(bits >> 4 & 255) as u8], MAX_PAYLOAD_BYTES)?,
+                    (3, 1) if bits & 3 == 0 => append(out, &[(bits >> 10 & 255) as u8, (bits >> 2 & 255) as u8], MAX_PAYLOAD_BYTES)?,
+                    _ => return Err(CdrError::InvalidJson),
+                }
+                return Ok(end);
+            }
+        };
+        if symbol == b'=' {
+            if padding >= 2 { return Err(CdrError::InvalidJson); }
+            padding += 1;
+        } else {
+            let value = match sextet(symbol) { Some(value) if padding == 0 => value, _ => return Err(CdrError::InvalidJson) };
+            bits = (bits & 0x3ffff) * 64 + value;
+            if held >= 3 {
+                append(out, &[(bits >> 16 & 255) as u8, (bits >> 8 & 255) as u8, (bits & 255) as u8], MAX_PAYLOAD_BYTES)?;
+                bits = 0;
+                held = 0;
+            } else {
+                held += 1;
+            }
+        }
+        if end <= before { return Err(CdrError::InvalidJson); }
+        at = end;
+    }
+    Err(CdrError::InvalidJson)
+}

@@ -1,0 +1,16 @@
+bool flag
+float64 wide
+builtin_interfaces/Time[2] stamps
+builtin_interfaces/Time[] times
+uint8 small
+string[] labels
+string[2] words
+int16[3] shorts
+float64[] numbers
+std_msgs/Empty[] empties
+geometry_msgs/Vector3[] none
+uint8[] data
+int64 big
+std_msgs/Header header
+float32 narrow
+uint8 last

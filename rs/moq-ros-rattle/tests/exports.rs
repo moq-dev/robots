@@ -1,4 +1,4 @@
-use moq_ros_rattle::{CompiledSchema, ros_bridge, ros_schema};
+use moq_ros_rattle::{CdrError, CompiledSchema, ros_bridge, ros_schema};
 
 #[test]
 fn schema_binding_hashes_message_text() {
@@ -88,6 +88,53 @@ fn bridge_binding_stops_on_a_regressed_clock() {
 fn cdr_binding_reuses_compiled_schema() {
     let schema = CompiledSchema::new("std_msgs/msg/String", "string data\n", "").unwrap();
     let frame = [0, 1, 0, 0, 6, 0, 0, 0, b'h', b'e', b'l', b'l', b'o', 0];
-    assert_eq!(schema.decode(&frame), r#"{"data":"hello"}"#);
-    assert_eq!(schema.encode(r#"{"data":"hello"}"#), frame);
+    assert_eq!(schema.decode(&frame).unwrap(), r#"{"data":"hello"}"#);
+    assert_eq!(schema.encode(r#"{"data":"hello"}"#).unwrap(), frame);
+}
+
+#[test]
+fn cdr_binding_reports_typed_errors() {
+    let string = CompiledSchema::new("std_msgs/msg/String", "string data\n", "").unwrap();
+    let wide = CompiledSchema::new("example/msg/Wide", "wstring data\n", "").unwrap_err();
+    assert_eq!(wide, CdrError::UnsupportedEncoding);
+    assert_eq!(
+        CompiledSchema::new("example/msg/Root", "Missing value\n", "").unwrap_err(),
+        CdrError::InvalidSchema
+    );
+    for representation in [2, 3, 4, 5, 10, 11] {
+        assert_eq!(
+            string.decode(&[0, representation, 0, 0]),
+            Err(CdrError::UnsupportedEncoding)
+        );
+    }
+    assert_eq!(string.decode(&[0, 1, 0, 0]), Err(CdrError::InvalidFrame));
+    let too_large = vec![0; 16 * 1024 * 1024 + 1];
+    assert_eq!(string.decode(&too_large), Err(CdrError::PayloadTooLarge));
+    for (json, error) in [
+        (r#"{"data":1}"#, CdrError::InvalidJson),
+        (r#"{"data":"x","more":1}"#, CdrError::UnknownField),
+        (r#"{"data":"x","data":"y"}"#, CdrError::DuplicateField),
+        (r#"{}"#, CdrError::MissingField),
+    ] {
+        assert_eq!(string.encode(json), Err(error), "{json}");
+    }
+    assert_eq!(wide.to_string(), "unsupported CDR encoding");
+}
+
+#[test]
+fn cdr_binding_formats_byte_sequences() {
+    let schema = CompiledSchema::new("example/msg/Bytes", "uint8[] data\n", "").unwrap();
+    let frame = [0, 1, 0, 0, 3, 0, 0, 0, 1, 2, 3];
+    for (json, expected) in [
+        (schema.decode(&frame), r#"{"data":[1,2,3]}"#),
+        (schema.decode_base64(&frame), r#"{"data":"AQID"}"#),
+        (
+            schema.decode_metadata(&frame),
+            r#"{"data":{"offset":8,"length":3}}"#,
+        ),
+    ] {
+        assert_eq!(json.unwrap(), expected);
+    }
+    assert_eq!(schema.encode(r#"{"data":[1,2,3]}"#).unwrap(), frame);
+    assert_eq!(schema.encode_base64(r#"{"data":"AQID"}"#).unwrap(), frame);
 }

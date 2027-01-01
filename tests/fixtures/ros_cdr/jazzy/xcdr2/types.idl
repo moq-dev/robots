@@ -1,0 +1,34 @@
+// The IDL that rosidl makes of the .msg files, with the extensibility that `idlc -x` gives.
+module builtin_interfaces { module msg {
+  struct Time { long sec; unsigned long nanosec; };
+}; };
+module std_msgs { module msg {
+  struct _String { string data; };
+  struct Empty { octet structure_needs_at_least_one_member; };
+  struct Header { builtin_interfaces::msg::Time stamp; string frame_id; };
+}; };
+module geometry_msgs { module msg {
+  struct Vector3 { double x; double y; double z; };
+  struct Quaternion { double x; double y; double z; double w; };
+  struct Twist { Vector3 linear; Vector3 angular; };
+  struct Transform { Vector3 translation; Quaternion rotation; };
+  struct TransformStamped { std_msgs::msg::Header header; string child_frame_id; Transform transform; };
+}; };
+module tf2_msgs { module msg {
+  struct TFMessage { sequence<geometry_msgs::msg::TransformStamped> transforms; };
+}; };
+module sensor_msgs { module msg {
+  struct PointField { string name; unsigned long offset; octet datatype; unsigned long count; };
+  struct PointCloud2 {
+    std_msgs::msg::Header header; unsigned long height; unsigned long width; sequence<PointField> fields;
+    boolean is_bigendian; unsigned long point_step; unsigned long row_step; sequence<octet> data; boolean is_dense;
+  };
+}; };
+module example { module msg {
+  struct Everything {
+    boolean flag; double wide; builtin_interfaces::msg::Time stamps[2]; sequence<builtin_interfaces::msg::Time> times;
+    octet small; sequence<string> labels; string words[2]; short shorts[3]; sequence<double> numbers;
+    sequence<std_msgs::msg::Empty> empties; sequence<geometry_msgs::msg::Vector3> none; sequence<octet> data;
+    long long big; std_msgs::msg::Header header; float narrow; octet last;
+  };
+}; };

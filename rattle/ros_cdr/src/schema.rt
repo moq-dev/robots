@@ -1,0 +1,112 @@
+//! A schema that is parsed and checked once, and what the codecs look up in it.
+
+use crate::error::CdrError;
+use crate::wire::MAX_JSON_BYTES;
+use ros_schema::ast::{FieldType, Message, ParseError, parse_msg};
+
+pub const MAX_REFERENCES: usize = 512;
+
+/// The field that ROS puts in a message that has none, as a CDR struct can't be empty.
+const PLACEHOLDER: &str = "structure_needs_at_least_one_member";
+
+/// How a scalar without fields of its own is encoded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Primitive { Bool, Int8, Uint8, Int16, Uint16, Int32, Uint32, Int64, Uint64, Float32, Float64, Text }
+
+impl Primitive {
+    /// A byte sequence can be base64 or metadata in JSON.
+    pub(crate) fn is_byte(self) -> bool { matches!(self, Primitive::Int8 | Primitive::Uint8) }
+}
+
+/// What one field, or one element of it, is made of.
+#[derive(Clone, Copy)]
+pub(crate) enum Item<'a> { Primitive(Primitive), Struct(&'a Message) }
+
+/// A root message, and those that it refers to in the order of their names.
+#[derive(Clone, Copy)]
+pub(crate) struct Types<'a> { pub(crate) root: &'a Message, pub(crate) references: &'a [Message] }
+
+fn find<'a>(name: &str, types: Types<'a>) -> Option<&'a Message> {
+    if types.root.type_name.as_str() == name { return Some(types.root); }
+    match types.references.binary_search_by(|other| other.type_name.as_str().cmp(name)) { Ok(at) => types.references.get(at), Err(_) => None }
+}
+
+/// Resolve a type by name once, so that no element of a sequence has to.
+pub(crate) fn resolve<'a>(ty: &FieldType, types: Types<'a>) -> Result<Item<'a>, CdrError> {
+    if !ty.nested_type_name.is_empty() {
+        return match find(&ty.nested_type_name, types) { Some(message) => Ok(Item::Struct(message)), None => Err(CdrError::InvalidSchema) };
+    }
+    Ok(Item::Primitive(match ty.name.as_str() {
+        "bool" => Primitive::Bool,
+        "int8" => Primitive::Int8,
+        "uint8" | "byte" | "char" => Primitive::Uint8,
+        "int16" => Primitive::Int16,
+        "uint16" | "wchar" => Primitive::Uint16,
+        "int32" => Primitive::Int32,
+        "uint32" => Primitive::Uint32,
+        "int64" => Primitive::Int64,
+        "uint64" => Primitive::Uint64,
+        "float32" => Primitive::Float32,
+        "float64" => Primitive::Float64,
+        "string" => Primitive::Text,
+        "wstring" => return Err(CdrError::UnsupportedEncoding),
+        _ => return Err(CdrError::InvalidSchema),
+    }))
+}
+
+/// Whether a message has only the placeholder, which is one byte in CDR and not in JSON.
+pub(crate) fn is_empty(message: &Message) -> bool {
+    message.fields.len() == 1 && message.fields[0].name.as_str() == PLACEHOLDER
+}
+
+fn parse(type_name: &str, definition: &str) -> Result<Message, CdrError> {
+    match parse_msg(type_name, definition) {
+        Ok(message) => Ok(message),
+        Err(ParseError::OutOfMemory) => Err(CdrError::OutOfMemory),
+        Err(_) => Err(CdrError::InvalidSchema),
+    }
+}
+
+/// Parse `name\ndefinition` records between `\n===\n` lines, in any order, and keep them sorted by name.
+fn parse_references(text: &str) -> Result<Vec<Message>, CdrError> {
+    let mut sorted: Vec<Message> = Vec::new();
+    if text.len() > MAX_JSON_BYTES { return Err(CdrError::PayloadTooLarge); }
+    if text.is_empty() { return Ok(sorted); }
+    for record in text.split("\n===\n") {
+        if sorted.len() >= MAX_REFERENCES { return Err(CdrError::PayloadTooLarge); }
+        let (name, definition) = match record.split_once('\n') { Some(parts) => parts, None => return Err(CdrError::InvalidSchema) };
+        let message = parse(name, definition)?;
+        match sorted.binary_search_by(|other| other.type_name.as_str().cmp(message.type_name.as_str())) {
+            Ok(_) => return Err(CdrError::InvalidSchema),
+            Err(index) => if sorted.try_insert(index, message).is_err() { return Err(CdrError::OutOfMemory); },
+        }
+    }
+    Ok(sorted)
+}
+
+fn check_fields(message: &Message, types: Types<'_>) -> Result<(), CdrError> {
+    for field in message.fields.iter() { resolve(&field.ty, types)?; }
+    Ok(())
+}
+
+/// Parse a root definition and its references once, and return a descriptor for each frame's conversion.
+///
+/// The references may come in any order, such as `Header` before `Time`. Every type has to resolve to one
+/// message or a supported primitive, with no cycle.
+pub fn compile_schema_text(type_name: &str, definition: &str, references_text: &str) -> Result<Vec<u8>, CdrError> {
+    let root = parse(type_name, definition)?;
+    let references = parse_references(references_text)?;
+    let types = Types { root: &root, references: &references };
+    check_fields(&root, types)?;
+    for reference in references.iter() {
+        check_fields(reference, types)?;
+    }
+    // This refuses a cycle, and a reference with the name of the root.
+    let descriptor = ros_schema::descriptor::encode(&root, &references);
+    if descriptor.is_empty() { Err(CdrError::InvalidSchema) } else { Ok(descriptor) }
+}
+
+/// Read a descriptor of `compile_schema_text`.
+pub(crate) fn load(descriptor: &[u8]) -> Result<(Message, Vec<Message>), CdrError> {
+    match ros_schema::descriptor::decode(descriptor) { Some(messages) => Ok(messages), None => Err(CdrError::InvalidSchema) }
+}

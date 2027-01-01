@@ -1,638 +1,1352 @@
-use ros_cdr::{
-    cdr_to_json_base64_text, cdr_to_json_compiled, cdr_to_json_compiled_base64,
-    cdr_to_json_compiled_metadata, cdr_to_json_metadata_text, cdr_to_json_text,
-    cdr_to_json_with_references_text, compile_schema_text, json_to_cdr_base64_text,
-    json_to_cdr_compiled, json_to_cdr_compiled_base64, json_to_cdr_text,
-    json_to_cdr_with_references_text,
-};
+//! Tests of the Rust that `snek rs emit` writes. Every call that `Schema` makes also goes to `parity.tsv`
+//! beside the test's binary, which `ros_cdr.mjs` replays to check that WASM gives the same results.
+
+use ros_cdr::CdrError::{self, *};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::ptr;
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::sync::{LazyLock, Mutex};
 
-struct FailAlloc;
+struct TestAlloc;
 
 thread_local! {
     static FAIL_AT: Cell<usize> = const { Cell::new(usize::MAX) };
     static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
 }
 
-unsafe impl GlobalAlloc for FailAlloc {
+unsafe impl GlobalAlloc for TestAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let attempt = ATTEMPTS.with(|count| {
-            let value = count.get();
-            count.set(value.saturating_add(1));
-            value
-        });
-        if attempt == FAIL_AT.with(Cell::get) {
-            ptr::null_mut()
-        } else {
-            unsafe { System.alloc(layout) }
+        let attempt = ATTEMPTS.get();
+        ATTEMPTS.set(attempt.saturating_add(1));
+        if attempt == FAIL_AT.get() {
+            return std::ptr::null_mut();
         }
+        LIVE.set(LIVE.get() + layout.size() as isize);
+        PEAK.set(PEAK.get().max(LIVE.get()));
+        unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        LIVE.set(LIVE.get() - layout.size() as isize);
         unsafe { System.dealloc(pointer, layout) }
     }
 }
 
 #[global_allocator]
-static ALLOCATOR: FailAlloc = FailAlloc;
+static ALLOCATOR: TestAlloc = TestAlloc;
 
-fn references(records: &[(&str, &str)]) -> String {
-    records
-        .iter()
-        .map(|(name, source)| format!("{name}\n{source}"))
-        .collect::<Vec<_>>()
-        .join("\n===\n")
+/// Larger calls aren't replayed, to keep the file small.
+const MAX_REPLAYED: usize = 16 * 1024;
+
+static PARITY: LazyLock<Mutex<File>> = LazyLock::new(|| {
+    let path = std::env::current_exe().unwrap();
+    Mutex::new(File::create(path.with_file_name("parity.tsv")).unwrap())
+});
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
 }
 
-fn capture(line: &str) -> (&str, &str) {
-    let type_name = line
-        .split("\"type\": \"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    let hex = line
-        .split("\"hex\": \"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    (type_name, hex)
-}
-
-fn hex_bytes(value: &str) -> Vec<u8> {
-    value
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let digit = |byte: u8| match byte {
-                b'0'..=b'9' => byte - b'0',
-                b'a'..=b'f' => byte - b'a' + 10,
-                b'A'..=b'F' => byte - b'A' + 10,
-                _ => panic!("invalid test hex"),
-            };
-            (digit(pair[0]) << 4) | digit(pair[1])
-        })
+fn unhex(text: &str) -> Vec<u8> {
+    let digits = text.as_bytes().chunks_exact(2);
+    assert!(digits.remainder().is_empty());
+    digits
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }
 
-#[test]
-fn official_little_endian_string_and_empty() {
-    assert_eq!(
-        cdr_to_json_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            "000100000600000068656c6c6f00",
-        ),
-        r#"{"data":"hello"}"#
-    );
-    assert_eq!(
-        cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000000000"),
-        "{}"
-    );
-    assert_eq!(
-        json_to_cdr_text("std_msgs/msg/Empty", "", "{}"),
-        "0001000000000000"
-    );
-    assert_eq!(
-        cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000000000"),
-        "{}"
-    );
-    assert!(cdr_to_json_text("std_msgs/msg/Empty", "", "0001000000").is_empty());
+fn record(operation: &str, inputs: &[&[u8]], result: Result<&[u8], CdrError>) {
+    if inputs.iter().map(|input| input.len()).sum::<usize>() > MAX_REPLAYED {
+        return;
+    }
+    let inputs: Vec<String> = inputs.iter().map(|input| hex(input)).collect();
+    let (tag, output) = match result {
+        Ok(output) => ("Ok".to_string(), hex(output)),
+        Err(error) => (format!("{error:?}"), String::new()),
+    };
+    let line = format!("{operation}\t{}\t{tag}\t{output}\n", inputs.join("\t"));
+    PARITY.lock().unwrap().write_all(line.as_bytes()).unwrap();
+}
 
-    let nested_definition = "std_msgs/msg/Empty trigger\nuint8 mode\n";
-    let nested_frame = "000100000005";
-    let empty_reference = "std_msgs/msg/Empty\n";
-    assert_eq!(
-        cdr_to_json_with_references_text(
-            "example/msg/NestedEmpty",
-            nested_definition,
-            nested_frame,
-            empty_reference,
-        ),
-        r#"{"trigger":{},"mode":5}"#
-    );
-    assert_eq!(
-        json_to_cdr_with_references_text(
-            "example/msg/NestedEmpty",
-            nested_definition,
-            r#"{"trigger":{},"mode":5}"#,
-            empty_reference,
-        ),
-        nested_frame
-    );
+#[derive(Debug)]
+struct Schema(Vec<u8>);
+
+impl Schema {
+    fn new(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
+        let result = ros_cdr::compile_schema_text(type_name, definition, references);
+        let inputs = [type_name, definition, references].map(str::as_bytes);
+        record(
+            "compile_schema_text",
+            &inputs,
+            result.as_deref().map_err(|error| *error),
+        );
+        result.map(Self)
+    }
+
+    fn of(definition: &str) -> Self {
+        Self::new("example/msg/Test", definition, "").unwrap()
+    }
+
+    fn call<T: AsRef<[u8]>>(
+        &self,
+        operation: &str,
+        input: &[u8],
+        result: Result<T, CdrError>,
+    ) -> Result<T, CdrError> {
+        let output = result.as_ref().map(AsRef::as_ref).map_err(|error| *error);
+        record(operation, &[&self.0, input], output);
+        result
+    }
+
+    fn decode(&self, frame: &[u8]) -> Result<String, CdrError> {
+        self.call("cdr_to_json", frame, ros_cdr::cdr_to_json(&self.0, frame))
+    }
+
+    fn decode_base64(&self, frame: &[u8]) -> Result<String, CdrError> {
+        let result = ros_cdr::cdr_to_json_base64(&self.0, frame);
+        self.call("cdr_to_json_base64", frame, result)
+    }
+
+    fn decode_metadata(&self, frame: &[u8]) -> Result<String, CdrError> {
+        let result = ros_cdr::cdr_to_json_metadata(&self.0, frame);
+        self.call("cdr_to_json_metadata", frame, result)
+    }
+
+    fn encode(&self, json: &str) -> Result<Vec<u8>, CdrError> {
+        let result = ros_cdr::json_to_cdr(&self.0, json);
+        self.call("json_to_cdr", json.as_bytes(), result)
+    }
+
+    fn encode_base64(&self, json: &str) -> Result<Vec<u8>, CdrError> {
+        let result = ros_cdr::json_to_cdr_base64(&self.0, json);
+        self.call("json_to_cdr_base64", json.as_bytes(), result)
+    }
+
+    /// Check both directions of a value whose frame has no padding that isn't zero.
+    #[track_caller]
+    fn check(&self, json: &str, frame: &str) {
+        assert_eq!(hex(&self.encode(json).unwrap()), frame, "{json}");
+        assert_eq!(self.decode(&unhex(frame)).unwrap(), json, "{frame}");
+    }
+}
+
+/// SplitMix64, so that every run tests the same values.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for end in (1..items.len()).rev() {
+            items.swap(end, self.below(end + 1));
+        }
+    }
+}
+
+fn definition(type_name: &str) -> String {
+    let path = match type_name {
+        "example/msg/Everything" => "tests/fixtures/ros_cdr/jazzy/xcdr2/Everything.msg".to_string(),
+        _ => format!("tests/fixtures/ros_schema/jazzy/official/{type_name}.msg"),
+    };
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+/// The messages that a type refers to, each before those that it refers to itself: `Header` before `Time`.
+fn dependencies(type_name: &str, found: &mut Vec<(String, String)>) {
+    let package = type_name.split('/').next().unwrap();
+    for line in definition(type_name).lines() {
+        let field = line.split('#').next().unwrap().split_whitespace().next();
+        let Some(ty) = field.map(|ty| ty.split('[').next().unwrap()) else {
+            continue;
+        };
+        let name = match ty.split_once('/') {
+            Some((package, name)) => format!("{package}/msg/{}", name.trim_start_matches("msg/")),
+            None if ty == "Header" => "std_msgs/msg/Header".to_string(),
+            None if ty.starts_with(char::is_uppercase) => format!("{package}/msg/{ty}"),
+            None => continue,
+        };
+        if !found.iter().any(|(other, _)| *other == name) {
+            found.push((name.clone(), definition(&name)));
+            dependencies(&name, found);
+        }
+    }
+}
+
+fn join(references: &[(String, String)]) -> String {
+    let records: Vec<_> = references
+        .iter()
+        .map(|(name, text)| format!("{name}\n{text}"))
+        .collect();
+    records.join("\n===\n")
+}
+
+fn official(type_name: &str) -> Schema {
+    let mut references = Vec::new();
+    dependencies(type_name, &mut references);
+    Schema::new(type_name, &definition(type_name), &join(&references)).unwrap()
+}
+
+struct Capture {
+    type_name: String,
+    frame: Vec<u8>,
+    json: String,
+}
+
+fn captures(directory: &str) -> Vec<Capture> {
+    let path = format!("tests/fixtures/ros_cdr/jazzy/{directory}/captures.jsonl");
+    let text = fs::read_to_string(path).unwrap();
+    let parse = |line: &str| {
+        let (_, rest) = line.split_once("\"type\": \"").unwrap();
+        let (type_name, rest) = rest.split_once("\", \"hex\": \"").unwrap();
+        let (frame, rest) = rest.split_once("\", \"json\": ").unwrap();
+        let json = rest.strip_suffix('}').unwrap().to_string();
+        Capture {
+            type_name: type_name.to_string(),
+            frame: unhex(frame),
+            json,
+        }
+    };
+    text.lines().map(parse).collect()
 }
 
 #[test]
-fn delimited_xcdr2_frame_is_bounded() {
-    assert_eq!(
-        cdr_to_json_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            "000900000a0000000600000068656c6c6f00",
-        ),
-        r#"{"data":"hello"}"#
-    );
-    assert!(
-        cdr_to_json_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            "000900000b0000000600000068656c6c6f00"
-        )
-        .is_empty()
-    );
-    assert!(
-        cdr_to_json_text(
-            "example/msg/Nested",
-            "std_msgs/msg/String value\n",
-            "000900000a0000000600000068656c6c6f00",
-        )
-        .is_empty()
-    );
-    assert!(
-        cdr_to_json_text(
-            "example/msg/Points",
-            "geometry_msgs/msg/Point[2] points\n",
-            "00070000",
-        )
-        .is_empty()
-    );
-    assert!(
-        cdr_to_json_with_references_text(
-            "example/msg/Points",
-            "geometry_msgs/msg/Point[2] points\n",
-            "000700000c000000000000000000000000000000000000000000000000000000",
-            "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n",
-        )
-        .is_empty()
-    );
-}
-
-#[test]
-fn strict_scalars_unicode_and_json_boundaries() {
-    assert_eq!(
-        json_to_cdr_text(
-            "example/msg/Numbers",
-            "int64 signed\nuint64 unsigned\n",
-            r#"{"signed":"-9223372036854775808","unsigned":"18446744073709551615"}"#
-        ),
-        "000100000000000000000080ffffffffffffffff"
-    );
-    assert_eq!(
-        cdr_to_json_text(
-            "example/msg/Numbers",
-            "int64 signed\nuint64 unsigned\n",
-            "000100000000000000000080ffffffffffffffff",
-        ),
-        r#"{"signed":"-9223372036854775808","unsigned":"18446744073709551615"}"#
-    );
-    assert_eq!(
-        json_to_cdr_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            r#"{"data":"héllo 😀"}"#,
-        ),
-        "000100000c00000068c3a96c6c6f20f09f988000"
-    );
-    assert_eq!(
-        json_to_cdr_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            r#"{"data":"\uD83D\uDE00"}"#,
-        ),
-        "0001000005000000f09f988000"
-    );
-    assert!(
-        json_to_cdr_text("std_msgs/msg/String", "string data\n", r#"{"data":"x",}"#).is_empty()
-    );
-    assert!(
-        json_to_cdr_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            r#"{"data":"x"} trailing"#
-        )
-        .is_empty()
-    );
-    assert!(
-        json_to_cdr_text("std_msgs/msg/String", "string data\n", "{\"data\":\"\n\"}").is_empty()
-    );
-    assert!(json_to_cdr_text("example/msg/Wide", "wstring data\n", r#"{"data":"x"}"#).is_empty());
-}
-
-#[test]
-fn pretty_json_binary_modes_and_whole_object_validation() {
-    let pretty = "{\n  \"data\": \"hello\"\n}";
-    assert_eq!(
-        json_to_cdr_text("std_msgs/msg/String", "string data\n", pretty),
-        "000100000600000068656c6c6f00"
-    );
-    assert!(
-        json_to_cdr_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            "{\"data\":\"x\"} {\"data\":\"y\"}"
-        )
-        .is_empty()
-    );
-
-    let definition = "uint8[] data\n";
-    let frame = "0001000003000000010203";
-    assert_eq!(
-        cdr_to_json_base64_text("example/msg/Bytes", definition, frame, ""),
-        r#"{"data":"AQID"}"#
-    );
-    assert_eq!(
-        cdr_to_json_metadata_text("example/msg/Bytes", definition, frame, ""),
-        r#"{"data":{"offset":8,"length":3}}"#
-    );
-    assert_eq!(
-        json_to_cdr_base64_text("example/msg/Bytes", definition, r#"{"data":"AQID"}"#, ""),
-        frame
-    );
-    assert!(json_to_cdr_text("example/msg/Bytes", definition, r#"{"data":"AQID"}"#).is_empty());
-}
-
-#[test]
-fn special_float_json_is_valid_and_explicit() {
-    assert_eq!(
-        cdr_to_json_text("example/msg/Floats", "float32 value\n", "000100000000c07f"),
-        r#"{"value":null}"#
-    );
-    assert_eq!(
-        json_to_cdr_text("example/msg/Floats", "float32 value\n", r#"{"value":null}"#),
-        "000100000000c07f"
-    );
-    assert_eq!(
-        cdr_to_json_text(
-            "example/msg/Floats64",
-            "float64 value\n",
-            "00010000000000000000f07f"
-        ),
-        r#"{"value":null}"#
-    );
-    assert_eq!(
-        cdr_to_json_text("example/msg/Floats", "float32 value\n", "000100000000807f"),
-        r#"{"value":null}"#
-    );
-}
-
-#[test]
-fn official_nested_twist() {
-    let frame = "00010000000000000000f43f00000000000004c00000000000000e4000000000000012c000000000000015400000000000001bc0";
-    let json = cdr_to_json_with_references_text(
-        "geometry_msgs/msg/Twist",
-        "Vector3 linear\nVector3 angular\n",
+fn official_captures_round_trip() {
+    let captures = captures("official");
+    assert_eq!(captures.len(), 10);
+    for Capture {
+        type_name,
         frame,
-        "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n",
-    );
-    assert!(json.contains("\"linear\":{\"x\":1.25"));
-    assert!(json.contains("\"z\":3.75"));
-    assert!(
-        !cdr_to_json_with_references_text(
-            "geometry_msgs/msg/Twist",
-            include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Twist.msg"),
-            frame,
-            &references(&[(
-                "geometry_msgs/msg/Vector3",
-                include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Vector3.msg")
-            )]),
-        )
-        .is_empty()
-    );
-    assert_eq!(
-        json_to_cdr_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            r#"{"data":"hello"}"#
-        ),
-        "000100000600000068656c6c6f00"
-    );
-    assert_eq!(
-        json_to_cdr_with_references_text(
-            "geometry_msgs/msg/Twist",
-            "Vector3 linear\nVector3 angular\n",
-            r#"{"linear":{"x":1.25,"y":-2.5,"z":3.75},"angular":{"x":-4.5,"y":5.25,"z":-6.75}}"#,
-            "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n",
-        ),
-        frame
-    );
-}
-
-#[test]
-fn compiled_schema_descriptor_reuses_parsed_schema() {
-    let descriptor = compile_schema_text(
-        "geometry_msgs/msg/Twist",
-        "Vector3 linear\nVector3 angular\n",
-        "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n",
-    );
-    assert!(descriptor.starts_with(b"RSC\x01"));
-    let frame = "00010000000000000000f43f00000000000004c00000000000000e4000000000000012c000000000000015400000000000001bc0";
-    let json = cdr_to_json_compiled(&descriptor, &hex_bytes(frame));
-    assert!(json.contains("\"linear\":{\"x\":1.25"));
-    assert_eq!(
-        json_to_cdr_compiled(
-            &descriptor,
-            r#"{"linear":{"x":1.25,"y":-2.5,"z":3.75},"angular":{"x":-4.5,"y":5.25,"z":-6.75}}"#,
-        ),
-        hex_bytes(frame)
-    );
-
-    let bytes_descriptor = compile_schema_text("example/msg/Bytes", "uint8[] data\n", "");
-    let bytes = hex_bytes("0001000003000000010203");
-    assert_eq!(
-        cdr_to_json_compiled_base64(&bytes_descriptor, &bytes),
-        r#"{"data":"AQID"}"#
-    );
-    assert_eq!(
-        cdr_to_json_compiled_metadata(&bytes_descriptor, &bytes),
-        r#"{"data":{"offset":8,"length":3}}"#
-    );
-    assert_eq!(
-        json_to_cdr_compiled_base64(&bytes_descriptor, r#"{"data":"AQID"}"#),
-        bytes
-    );
-    assert!(cdr_to_json_compiled(&descriptor[..4], &bytes).is_empty());
-}
-
-#[test]
-fn large_float_array_round_trips_with_work_budget() {
-    let values = (0..300)
-        .map(|index| format!("{}", index as f64 + 0.5))
-        .collect::<Vec<_>>()
-        .join(",");
-    let value = format!("{{\"data\":[{values}]}}");
-    let frame = json_to_cdr_text("example/msg/Floats", "float64[] data\n", &value);
-    assert!(!frame.is_empty());
-    let decoded = cdr_to_json_text("example/msg/Floats", "float64[] data\n", &frame);
-    assert!(decoded.contains("0.5"));
-    assert_eq!(
-        json_to_cdr_text("example/msg/Floats", "float64[] data\n", &decoded),
-        frame
-    );
-
-    let ordinary_values = std::iter::repeat("0.5")
-        .take(40_000)
-        .collect::<Vec<_>>()
-        .join(",");
-    let ordinary = format!("{{\"data\":[{ordinary_values}]}}");
-    let ordinary_frame = json_to_cdr_text("example/msg/Floats", "float64[] data\n", &ordinary);
-    assert!(!ordinary_frame.is_empty());
-    assert!(
-        !cdr_to_json_text("example/msg/Floats", "float64[] data\n", &ordinary_frame).is_empty()
-    );
-
-    let subnormals = std::iter::repeat("5e-324")
-        .take(300)
-        .collect::<Vec<_>>()
-        .join(",");
-    let hostile = format!("{{\"data\":[{subnormals}]}}");
-    let hostile_frame = json_to_cdr_text("example/msg/Floats", "float64[] data\n", &hostile);
-    assert!(!hostile_frame.is_empty());
-    assert!(cdr_to_json_text("example/msg/Floats", "float64[] data\n", &hostile_frame).is_empty());
-
-    let points = std::iter::repeat("{\"x\":5e-324,\"y\":5e-324,\"z\":5e-324}")
-        .take(300)
-        .collect::<Vec<_>>()
-        .join(",");
-    let nested = format!("{{\"points\":[{points}]}}");
-    let point_definition = "geometry_msgs/msg/Point[] points\n";
-    let point_reference = "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n";
-    let nested_frame = json_to_cdr_with_references_text(
-        "example/msg/Points",
-        point_definition,
-        &nested,
-        point_reference,
-    );
-    assert!(!nested_frame.is_empty());
-    assert!(
-        cdr_to_json_with_references_text(
-            "example/msg/Points",
-            point_definition,
-            &nested_frame,
-            point_reference,
-        )
-        .is_empty()
-    );
-}
-
-#[test]
-fn malformed_frames_fail_closed() {
-    for end in 0..=16 {
-        let frame = "000100000600000068656c6c6f00";
-        let _ = cdr_to_json_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            &frame[..end.min(frame.len())],
-        );
-    }
-    assert!(cdr_to_json_text("std_msgs/msg/String", "string data\n", "000500000000").is_empty());
-    assert!(json_to_cdr_text("std_msgs/msg/String", "string data\n", "{}").is_empty());
-}
-
-#[test]
-fn official_jazzy_capture_corpus_decodes() {
-    let header = (
-        "std_msgs/msg/Header",
-        include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/Header.msg"),
-    );
-    let time = (
-        "builtin_interfaces/msg/Time",
-        include_str!("fixtures/ros_schema/jazzy/official/builtin_interfaces/msg/Time.msg"),
-    );
-    let vector3 = (
-        "geometry_msgs/msg/Vector3",
-        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Vector3.msg"),
-    );
-    let quaternion = (
-        "geometry_msgs/msg/Quaternion",
-        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Quaternion.msg"),
-    );
-    let point = (
-        "geometry_msgs/msg/Point",
-        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Point.msg"),
-    );
-    let pose = (
-        "geometry_msgs/msg/Pose",
-        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Pose.msg"),
-    );
-    let pose_covariance = (
-        "geometry_msgs/msg/PoseWithCovariance",
-        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/PoseWithCovariance.msg"),
-    );
-    let twist = (
-        "geometry_msgs/msg/Twist",
-        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Twist.msg"),
-    );
-    let twist_covariance = (
-        "geometry_msgs/msg/TwistWithCovariance",
-        include_str!(
-            "fixtures/ros_schema/jazzy/official/geometry_msgs/msg/TwistWithCovariance.msg"
-        ),
-    );
-    let transform = (
-        "geometry_msgs/msg/Transform",
-        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Transform.msg"),
-    );
-    let transform_stamped = (
-        "geometry_msgs/msg/TransformStamped",
-        include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/TransformStamped.msg"),
-    );
-    let point_field = (
-        "sensor_msgs/msg/PointField",
-        include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/PointField.msg"),
-    );
-    let map_meta = (
-        "nav_msgs/msg/MapMetaData",
-        include_str!("fixtures/ros_schema/jazzy/official/nav_msgs/msg/MapMetaData.msg"),
-    );
-    let cases = [
-        (
-            "std_msgs/msg/String",
-            include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/String.msg"),
-            String::new(),
-        ),
-        (
-            "std_msgs/msg/Empty",
-            include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/Empty.msg"),
-            String::new(),
-        ),
-        (
-            "geometry_msgs/msg/Twist",
-            include_str!("fixtures/ros_schema/jazzy/official/geometry_msgs/msg/Twist.msg"),
-            references(&[vector3]),
-        ),
-        (
-            "sensor_msgs/msg/Imu",
-            include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/Imu.msg"),
-            references(&[header, time, quaternion, vector3]),
-        ),
-        (
-            "sensor_msgs/msg/LaserScan",
-            include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/LaserScan.msg"),
-            references(&[header, time]),
-        ),
-        (
-            "nav_msgs/msg/Odometry",
-            include_str!("fixtures/ros_schema/jazzy/official/nav_msgs/msg/Odometry.msg"),
-            references(&[
-                header,
-                time,
-                pose_covariance,
-                pose,
-                point,
-                quaternion,
-                twist_covariance,
-                twist,
-                vector3,
-            ]),
-        ),
-        (
-            "tf2_msgs/msg/TFMessage",
-            include_str!("fixtures/ros_schema/jazzy/official/tf2_msgs/msg/TFMessage.msg"),
-            references(&[
-                transform_stamped,
-                header,
-                time,
-                transform,
-                vector3,
-                quaternion,
-            ]),
-        ),
-        (
-            "sensor_msgs/msg/PointCloud2",
-            include_str!("fixtures/ros_schema/jazzy/official/sensor_msgs/msg/PointCloud2.msg"),
-            references(&[header, time, point_field]),
-        ),
-        (
-            "nav_msgs/msg/OccupancyGrid",
-            include_str!("fixtures/ros_schema/jazzy/official/nav_msgs/msg/OccupancyGrid.msg"),
-            references(&[header, time, map_meta, pose, point, quaternion]),
-        ),
-        (
-            "std_msgs/msg/String",
-            include_str!("fixtures/ros_schema/jazzy/official/std_msgs/msg/String.msg"),
-            String::new(),
-        ),
-    ];
-    let lines = include_str!("fixtures/ros_cdr/jazzy/official/captures.jsonl").lines();
-    for (line, (expected_type, definition, refs)) in lines.zip(cases) {
-        let (type_name, hex) = capture(line);
-        assert_eq!(type_name, expected_type);
-        let json = cdr_to_json_with_references_text(type_name, definition, hex, &refs);
-        assert!(
-            !json.is_empty(),
-            "failed to decode official {type_name} capture refs={refs:?} hex={hex} definition={definition:?}"
-        );
-    }
-}
-
-#[test]
-fn byte_mutation_truncation_and_budget_fail_closed() {
-    let frame = "00010000000000000000f43f00000000000004c00000000000000e4000000000000012c000000000000015400000000000001bc0";
-    let references = "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n";
-    for end in 0..=frame.len() {
-        let result = cdr_to_json_with_references_text(
-            "geometry_msgs/msg/Twist",
-            "Vector3 linear\nVector3 angular\n",
-            &frame[..end],
-            references,
-        );
-        assert!(result.len() <= 16 * 1024 * 1024);
-    }
-    let bytes = frame.as_bytes();
-    for index in 0..bytes.len() {
-        for mask in [1u8, 0x80] {
-            let mut mutated = bytes.to_vec();
-            mutated[index] ^= mask;
-            if let Ok(value) = core::str::from_utf8(&mutated) {
-                let _ = cdr_to_json_with_references_text(
-                    "geometry_msgs/msg/Twist",
-                    "Vector3 linear\nVector3 angular\n",
-                    value,
-                    references,
+        json,
+    } in captures
+    {
+        let schema = official(&type_name);
+        assert_eq!(schema.decode(&frame).unwrap(), json, "{type_name}");
+        let encoded = schema.encode(&json).unwrap();
+        assert_eq!(schema.decode(&encoded).unwrap(), json, "{type_name}");
+        assert_eq!(encoded.len(), frame.len(), "{type_name}");
+        if frame[1] == 0 {
+            continue;
+        }
+        // Some writers leave garbage in the padding, where we write zeros. Nothing else may differ.
+        for index in 0..frame.len() {
+            if encoded[index] != frame[index] {
+                assert_eq!(encoded[index], 0, "{type_name} at {index}");
+                let mut cleared = frame.clone();
+                cleared[index] = 0;
+                assert_eq!(
+                    schema.decode(&cleared).unwrap(),
+                    json,
+                    "{type_name} at {index}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn xcdr2_captures_round_trip() {
+    let captures = captures("xcdr2");
+    let kinds: HashSet<_> = captures
+        .iter()
+        .map(|capture| (capture.type_name.as_str(), capture.frame[1]))
+        .collect();
+    for type_name in [
+        "std_msgs/msg/String",
+        "std_msgs/msg/Empty",
+        "geometry_msgs/msg/Twist",
+        "tf2_msgs/msg/TFMessage",
+        "sensor_msgs/msg/PointCloud2",
+        "example/msg/Everything",
+    ] {
+        assert!(
+            kinds.contains(&(type_name, 7)) && kinds.contains(&(type_name, 9)),
+            "{type_name}"
+        );
+    }
     assert!(
-        cdr_to_json_text(
-            "sensor_msgs/msg/LaserScan",
-            "float32[] ranges\n",
-            "00010000ffffffff"
-        )
-        .is_empty()
+        kinds.contains(&("example/msg/Everything", 6))
+            && kinds.contains(&("example/msg/Everything", 8))
     );
-    assert!(
-        cdr_to_json_text("std_msgs/msg/String", "string data\n", "00010000ffffffff").is_empty()
+    for Capture {
+        type_name,
+        frame,
+        json,
+    } in captures
+    {
+        let schema = official(&type_name);
+        assert_eq!(
+            schema.decode(&frame).unwrap(),
+            json,
+            "{type_name} {}",
+            hex(&frame)
+        );
+        let encoded = schema.encode(&json).unwrap();
+        assert_eq!(schema.decode(&encoded).unwrap(), json, "{type_name}");
+        // The representation has to be the one that the header names.
+        for other in [1, 7, 9] {
+            let mut changed = frame.clone();
+            changed[1] = other;
+            let same = other == frame[1]
+                || matches!(
+                    type_name.as_str(),
+                    "std_msgs/msg/String" | "std_msgs/msg/Empty"
+                ) && other + frame[1] == 8;
+            if frame[1] % 2 == 1 && !same && type_name != "geometry_msgs/msg/Twist" {
+                assert_ne!(
+                    schema.decode(&changed),
+                    Ok(json.clone()),
+                    "{type_name} {other}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn metadata_of_a_capture_points_at_its_bytes() {
+    for Capture {
+        type_name, frame, ..
+    } in captures("xcdr2")
+    {
+        if type_name != "sensor_msgs/msg/PointCloud2" {
+            continue;
+        }
+        let json = official(&type_name).decode_metadata(&frame).unwrap();
+        let (_, rest) = json.split_once("\"data\":{\"offset\":").unwrap();
+        let (offset, rest) = rest.split_once(",\"length\":").unwrap();
+        let length: usize = rest.split_once('}').unwrap().0.parse().unwrap();
+        let offset: usize = offset.parse().unwrap();
+        assert_eq!(
+            frame[offset..offset + length],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        );
+    }
+}
+
+#[test]
+fn empty_messages_are_one_byte() {
+    let schema = Schema::new("std_msgs/msg/Empty", "", "").unwrap();
+    schema.check("{}", "0001000000000000");
+    for (frame, expected) in [
+        ("0001000000", Ok("{}")),
+        ("0001000300", Ok("{}")),
+        ("000100000000", Err(InvalidFrame)),
+        ("00010000000000", Err(InvalidFrame)),
+        ("000100000000000000", Err(InvalidFrame)),
+        ("00010000", Err(InvalidFrame)),
+        ("0007000000", Ok("{}")),
+        ("00090000010000000", Err(InvalidFrame)),
+    ] {
+        let frame = unhex(&frame[..frame.len() / 2 * 2]);
+        assert_eq!(
+            schema.decode(&frame).as_deref(),
+            expected.as_ref().map(|json| *json),
+            "{}",
+            hex(&frame)
+        );
+    }
+    assert_eq!(
+        schema.encode("{\"structure_needs_at_least_one_member\":0}"),
+        Err(UnknownField)
+    );
+    let nested = Schema::new(
+        "example/msg/Nested",
+        "std_msgs/Empty trigger\nuint8 mode\n",
+        "std_msgs/msg/Empty\n",
+    );
+    nested
+        .unwrap()
+        .check(r#"{"trigger":{},"mode":5}"#, "000100000005");
+}
+
+#[test]
+fn scalars_have_exact_ranges() {
+    let cases: &[(&str, &[(&str, &str)], &[&str])] = &[
+        (
+            "bool",
+            &[("true", "01"), ("false", "00")],
+            &["1", "0", "\"true\"", "True", "null", "tru", "truee"],
+        ),
+        (
+            "int8",
+            &[("-128", "80"), ("127", "7f")],
+            &["-129", "128", "\"1\""],
+        ),
+        (
+            "uint8",
+            &[("0", "00"), ("255", "ff")],
+            &["-1", "256", "\"1\""],
+        ),
+        ("byte", &[("255", "ff")], &["256"]),
+        ("char", &[("255", "ff")], &["256", "\"a\""]),
+        (
+            "int16",
+            &[("-32768", "0080"), ("32767", "ff7f")],
+            &["-32769", "32768", "\"1\""],
+        ),
+        ("uint16", &[("65535", "ffff")], &["-1", "65536", "\"1\""]),
+        (
+            "wchar",
+            &[("4660", "3412"), ("65535", "ffff")],
+            &["65536", "\"a\""],
+        ),
+        (
+            "int32",
+            &[("-2147483648", "00000080"), ("2147483647", "ffffff7f")],
+            &["-2147483649", "2147483648", "\"1\""],
+        ),
+        (
+            "uint32",
+            &[("4294967295", "ffffffff")],
+            &[
+                "-1",
+                "4294967296",
+                "\"7\"",
+                "007",
+                "1.0",
+                "1e2",
+                "+1",
+                "0x1",
+                "-",
+                "",
+            ],
+        ),
+        (
+            "int64",
+            &[
+                ("\"-9223372036854775808\"", "0000000000000080"),
+                ("\"9223372036854775807\"", "ffffffffffffff7f"),
+            ],
+            &[
+                "\"-9223372036854775809\"",
+                "9223372036854775808",
+                "\"1",
+                "\" 1\"",
+                "\"1 \"",
+                "\"\"",
+                "\"01\"",
+                "\"1.0\"",
+            ],
+        ),
+        (
+            "uint64",
+            &[("\"18446744073709551615\"", "ffffffffffffffff")],
+            &[
+                "\"18446744073709551616\"",
+                "-1",
+                "\"-1\"",
+                "99999999999999999999999999",
+            ],
+        ),
+        (
+            "float32",
+            &[("1.25", "0000a03f"), ("-0.0", "00000080")],
+            &[
+                "\"1\"", "1e39", "-1e39", "NaN", "Infinity", "+1.0", ".5", "1.", "01.5", "1e",
+                "1e+", "-", "--1", "1.5.5", "0x1p3",
+            ],
+        ),
+        (
+            "float64",
+            &[("1.25", "000000000000f43f")],
+            &["\"1\"", "1e309", "nul", "inf", "1_0", "+1.0", ".5", "1."],
+        ),
+        (
+            "string",
+            &[
+                ("\"\"", "0100000000"),
+                ("\"hello\"", "0600000068656c6c6f00"),
+            ],
+            &["hello", "1", "null", "\"a", "[]"],
+        ),
+    ];
+    for (ty, valid, invalid) in cases {
+        let schema = Schema::of(&format!("{ty} value\n"));
+        for (json, body) in *valid {
+            schema.check(&format!("{{\"value\":{json}}}"), &format!("00010000{body}"));
+        }
+        for json in *invalid {
+            let json = format!("{{\"value\":{json}}}");
+            assert_eq!(schema.encode(&json), Err(InvalidJson), "{ty} {json}");
+        }
+    }
+    // A 64-bit integer may also be a number.
+    let schema = Schema::of("int64 signed\nuint64 unsigned\n");
+    let frame = schema.encode(r#"{"signed":-9223372036854775808,"unsigned":18446744073709551615}"#);
+    assert_eq!(
+        hex(&frame.unwrap()),
+        "000100000000000000000080ffffffffffffffff"
+    );
+    assert_eq!(
+        Schema::of("bool value\n").decode(&[0, 1, 0, 0, 2]),
+        Err(InvalidFrame)
     );
 }
 
 #[test]
-fn allocation_failures_fail_closed() {
-    FAIL_AT.with(|value| value.set(usize::MAX));
-    ATTEMPTS.with(|value| value.set(0));
-    let baseline = cdr_to_json_text(
-        "std_msgs/msg/String",
-        "string data\n",
-        "000100000600000068656c6c6f00",
-    );
-    let attempts = ATTEMPTS.with(Cell::get);
-    assert!(!baseline.is_empty());
-    assert!(attempts > 0);
-
-    for fail_at in 0..attempts {
-        FAIL_AT.with(|value| value.set(fail_at));
-        ATTEMPTS.with(|value| value.set(0));
-        let result = cdr_to_json_text(
-            "std_msgs/msg/String",
-            "string data\n",
-            "000100000600000068656c6c6f00",
-        );
-        FAIL_AT.with(|value| value.set(usize::MAX));
-        assert!(result.is_empty());
+fn objects_are_strict_and_may_be_in_any_order() {
+    let schema = Schema::of("float64 linear\nfloat64 angular\n");
+    let frame = "00010000000000000000f43f00000000000004c0";
+    schema.check(r#"{"linear":1.25,"angular":-2.5}"#, frame);
+    for json in [
+        r#"{"angular":-2.5,"linear":1.25}"#,
+        "\r\n\t { \"angular\" : -2.5 , \"linear\" : 125e-2 } \n",
+        r#"{"\u0061ngular":-25E-1,"line\u0061r":1.25}"#,
+    ] {
+        assert_eq!(hex(&schema.encode(json).unwrap()), frame, "{json}");
     }
+    for (json, error) in [
+        (r#"{"linear":1.25,"angular":-2.5,"extra":0}"#, UnknownField),
+        (r#"{"extra":0,"linear":1.25,"angular":-2.5}"#, UnknownField),
+        (r#"{"linear ":1.25,"angular":-2.5}"#, UnknownField),
+        (
+            r#"{"linear":1.25,"linear":1.25,"angular":-2.5}"#,
+            DuplicateField,
+        ),
+        (
+            r#"{"linear":1.25,"angular":-2.5,"linear":1.25}"#,
+            DuplicateField,
+        ),
+        (r#"{"angular":1.25,"\u0061ngular":-2.5}"#, DuplicateField),
+        (r#"{"linear":1.25}"#, MissingField),
+        (r#"{"angular":1.25}"#, MissingField),
+        ("{}", MissingField),
+        (r#"{"linear":1.25,"angular":-2.5,}"#, InvalidJson),
+        (r#"{,"linear":1.25,"angular":-2.5}"#, InvalidJson),
+        (r#"{"linear":1.25 "angular":-2.5}"#, InvalidJson),
+        (r#"{"linear" 1.25,"angular":-2.5}"#, InvalidJson),
+        (r#"{"linear":1.25,"angular":-2.5"#, InvalidJson),
+        (r#"{"linear":1.25,"angular":-2.5]"#, InvalidJson),
+        (r#"{"linear":1.25,"angular":-2.5} x"#, InvalidJson),
+        (r#"{"linear":1.25,"angular":-2.5}{}"#, InvalidJson),
+        (r#"{"linear":[1.25},"angular":-2.5}"#, InvalidJson),
+        (r#"{"linear":{"a":1],"angular":-2.5}"#, InvalidJson),
+        (r#"{"linear":,"angular":-2.5}"#, InvalidJson),
+        (r#"{linear:1.25,"angular":-2.5}"#, InvalidJson),
+        (r#"[1.25,-2.5]"#, InvalidJson),
+        ("", InvalidJson),
+        ("null", InvalidJson),
+        ("{", InvalidJson),
+    ] {
+        assert_eq!(schema.encode(json), Err(error), "{json}");
+    }
+}
+
+#[test]
+fn shuffled_objects_encode_as_ordered_ones() {
+    let mut random = Random(1);
+    let definition: String = (0..200)
+        .map(|index| format!("uint32 field_{index}\n"))
+        .collect();
+    let schema = Schema::of(&definition);
+    let mut members: Vec<_> = (0..200)
+        .map(|index| format!("\"field_{index}\":{index}"))
+        .collect();
+    let frame = schema
+        .encode(&format!("{{{}}}", members.join(",")))
+        .unwrap();
+    let expected: Vec<u8> = (0..200u32).flat_map(u32::to_le_bytes).collect();
+    assert_eq!(frame[4..], expected);
+    for _ in 0..20 {
+        random.shuffle(&mut members);
+        assert_eq!(
+            schema
+                .encode(&format!("{{{}}}", members.join(",")))
+                .unwrap(),
+            frame
+        );
+        let doubled = format!("{{{},{}}}", members.join(","), members[random.below(200)]);
+        assert_eq!(schema.encode(&doubled), Err(DuplicateField));
+        assert_eq!(
+            schema.encode(&format!("{{{}}}", members[1..].join(","))),
+            Err(MissingField)
+        );
+    }
+    // Reordering has to work at every level.
+    let twist = official("geometry_msgs/msg/Twist");
+    assert_eq!(
+        twist.encode(r#"{"angular":{"z":6,"x":4,"y":5},"linear":{"y":2,"z":3,"x":1}}"#),
+        twist.encode(r#"{"linear":{"x":1,"y":2,"z":3},"angular":{"x":4,"y":5,"z":6}}"#)
+    );
+}
+
+#[test]
+fn strings_are_bounded_unicode_without_nul() {
+    let schema = Schema::of("string data\n");
+    schema.check(
+        "{\"data\":\"h\u{e9}llo \u{1f600}\"}",
+        "000100000c00000068c3a96c6c6f20f09f988000",
+    );
+    schema.check(
+        r#"{"data":"\"\\\u0008\u000c\n\r\t\u0001/"}"#,
+        "000100000a000000225c080c0a0d09012f00",
+    );
+    for (json, text) in [
+        (r#""\uD83D\uDE00""#, "\u{1f600}"),
+        (r#""\ud83d\ude00\u00e9\/""#, "\u{1f600}\u{e9}/"),
+        (r#""\uffff""#, "\u{ffff}"),
+        (r#""\b\f""#, "\u{8}\u{c}"),
+    ] {
+        let frame = schema.encode(&format!("{{\"data\":{json}}}")).unwrap();
+        assert_eq!(&frame[8..frame.len() - 1], text.as_bytes());
+    }
+    for json in [
+        r"\uD83D",
+        r"\uD83Dx",
+        r"\uD83D\u0041",
+        r"\uDE00",
+        r"\u12",
+        r"\u12g4",
+        r"\x41",
+        r"\",
+        r"\u0000",
+        "a\nb",
+        "a\u{0}b",
+        "a\u{1f}",
+    ] {
+        let json = format!("{{\"data\":\"{json}\"}}");
+        assert_eq!(schema.encode(&json), Err(InvalidJson), "{json:?}");
+    }
+    for (body, why) in [
+        ("00000000", "no terminator"),
+        ("0200000061", "truncated"),
+        ("020000006162", "unterminated"),
+        ("0400000061006200", "interior NUL"),
+        ("0200000000 00", "only NULs"),
+        ("03000000c32800", "invalid UTF-8"),
+        ("04000000eda08000", "surrogate"),
+        ("ffffffff", "huge"),
+    ] {
+        let frame = unhex(&format!("00010000{}", body.replace(' ', "")));
+        assert_eq!(schema.decode(&frame), Err(InvalidFrame), "{why}");
+    }
+
+    let bounded = Schema::of("string<=3 value\n");
+    bounded.check(r#"{"value":"abc"}"#, "000100000400000061626300");
+    assert_eq!(bounded.encode(r#"{"value":"four"}"#), Err(InvalidJson));
+    assert_eq!(
+        bounded.encode("{\"value\":\"\u{e9}\u{e9}\"}"),
+        Err(InvalidJson)
+    );
+    assert_eq!(bounded.encode(r#"{"value":"a\u0000b"}"#), Err(InvalidJson));
+    assert_eq!(
+        bounded.decode(&unhex("0001000005000000666f757200")),
+        Err(InvalidFrame)
+    );
+    let elements = Schema::of("string<=1[] values\n");
+    assert_eq!(
+        elements.encode(r#"{"values":["a","ab"]}"#),
+        Err(InvalidJson)
+    );
+}
+
+#[test]
+fn arrays_and_sequences_are_bounded() {
+    let schema = Schema::of("uint8 first\nuint16[2] fixed\nuint32[<=2] bounded\nfloat64[] free\n");
+    schema.check(
+        r#"{"first":1,"fixed":[2,3],"bounded":[4],"free":[5.0]}"#,
+        "000100000100020003000000010000000400000001000000000000000000000000001440",
+    );
+    for json in [
+        r#"{"first":1,"fixed":[2],"bounded":[],"free":[]}"#,
+        r#"{"first":1,"fixed":[2,3,4],"bounded":[],"free":[]}"#,
+        r#"{"first":1,"fixed":[],"bounded":[],"free":[]}"#,
+        r#"{"first":1,"fixed":[2,3],"bounded":[1,2,3],"free":[]}"#,
+        r#"{"first":1,"fixed":[2,3],"bounded":[1,],"free":[]}"#,
+        r#"{"first":1,"fixed":[2,3],"bounded":[,1],"free":[]}"#,
+        r#"{"first":1,"fixed":[2,3],"bounded":[1 2],"free":[]}"#,
+        r#"{"first":1,"fixed":[2,3],"bounded":[1},"free":[]}"#,
+        r#"{"first":1,"fixed":[2,3],"bounded":1,"free":[]}"#,
+        r#"{"first":1,"fixed":[2,3],"bounded":{},"free":[]}"#,
+    ] {
+        assert_eq!(schema.encode(json), Err(InvalidJson), "{json}");
+    }
+    let bounded = Schema::of("uint8[<=2] value\n");
+    assert_eq!(
+        bounded.decode(&unhex("0001000003000000010203")),
+        Err(InvalidFrame)
+    );
+    let free = Schema::of("uint32[] value\n");
+    assert_eq!(
+        free.decode(&unhex("00010000ffffffff")),
+        Err(PayloadTooLarge)
+    );
+    assert_eq!(
+        free.decode(&unhex("0001000001001000")),
+        Err(PayloadTooLarge)
+    );
+    assert_eq!(free.decode(&unhex("0001000000001000")), Err(InvalidFrame));
+}
+
+#[test]
+fn base64_is_strict() {
+    let schema = Schema::of("uint8[] data\n");
+    for (text, body) in [
+        ("", ""),
+        ("AQ==", "01"),
+        ("AQI=", "0102"),
+        ("AQID", "010203"),
+        ("/+8A", "ffef00"),
+    ] {
+        let json = format!("{{\"data\":\"{text}\"}}");
+        let frame = format!("00010000{:02x}000000{body}", body.len() / 2);
+        assert_eq!(hex(&schema.encode_base64(&json).unwrap()), frame);
+        assert_eq!(schema.decode_base64(&unhex(&frame)).unwrap(), json);
+    }
+    for text in [
+        "A", "AQ", "AQI", "AQ=", "AQ===", "====", "A===", "AQ==AQ==", "AQ=D", "A=ID", "AR==",
+        "AQJ=", "AQ I", "AQ\\nID", "AQ-_", "AQID=", "=",
+    ] {
+        let json = format!("{{\"data\":\"{text}\"}}");
+        assert_eq!(schema.encode_base64(&json), Err(InvalidJson), "{text}");
+    }
+    // Escapes may spell any character of a JSON string.
+    let escaped = schema.encode_base64(r#"{"data":"\/+8\u0041"}"#).unwrap();
+    assert_eq!(hex(&escaped), "0001000003000000ffef00");
+    assert_eq!(schema.encode_base64(r#"{"data":"AQID}"#), Err(InvalidJson));
+    assert_eq!(
+        schema.encode_base64(r#"{"data":[1,2,3]}"#),
+        Err(InvalidJson)
+    );
+    assert_eq!(schema.encode(r#"{"data":"AQID"}"#), Err(InvalidJson));
+    let fixed = Schema::of("uint8[2] data\n");
+    assert_eq!(
+        hex(&fixed.encode_base64(r#"{"data":"AQI="}"#).unwrap()),
+        "000100000102"
+    );
+    assert_eq!(fixed.encode_base64(r#"{"data":"AQID"}"#), Err(InvalidJson));
+    let bounded = Schema::of("uint8[<=2] data\n");
+    assert_eq!(
+        bounded.encode_base64(r#"{"data":"AQID"}"#),
+        Err(InvalidJson)
+    );
+
+    let mut random = Random(2);
+    let bytes: Vec<u8> = (0..1_500_000).map(|_| random.next() as u8).collect();
+    let mut frame = vec![0, 1, 0, 0];
+    frame.extend((bytes.len() as u32).to_le_bytes());
+    frame.extend(&bytes);
+    let json = schema.decode_base64(&frame).unwrap();
+    assert_eq!(json.len(), bytes.len() / 3 * 4 + r#"{"data":""}"#.len());
+    assert!(schema.encode_base64(&json).unwrap() == frame);
+    let numbers = schema.decode(&frame).unwrap();
+    assert!(schema.encode(&numbers).unwrap() == frame);
+}
+
+#[test]
+fn unsupported_and_malformed_frames_fail() {
+    let schema = Schema::of("string data\n");
+    for representation in 0..=255u8 {
+        let expected = match representation {
+            0 | 1 | 6..=9 => InvalidFrame,
+            _ => UnsupportedEncoding,
+        };
+        assert_eq!(
+            schema.decode(&[0, representation, 0, 0]),
+            Err(expected),
+            "{representation}"
+        );
+        if representation != 0 {
+            assert_eq!(
+                schema.decode(&[representation, 1, 0, 0]),
+                Err(UnsupportedEncoding)
+            );
+        }
+    }
+    assert_eq!(schema.decode(&[]), Err(InvalidFrame));
+    assert_eq!(
+        schema.decode(&vec![0; 16 * 1024 * 1024 + 1]),
+        Err(PayloadTooLarge)
+    );
+    for (frame, expected) in [
+        (
+            "000900000a0000000600000068656c6c6f00",
+            Ok(r#"{"data":"hello"}"#),
+        ),
+        ("000900000b0000000600000068656c6c6f00", Err(InvalidFrame)),
+        ("00090000090000000600000068656c6c6f00", Err(InvalidFrame)),
+        (
+            "000900000a0000000600000068656c6c6f000000",
+            Ok(r#"{"data":"hello"}"#),
+        ),
+        (
+            "000900000a0000000600000068656c6c6f00deadbeef",
+            Err(InvalidFrame),
+        ),
+        ("000100000600000068656c6c6f0000", Err(InvalidFrame)),
+        ("000100000600000068656c6c6f0000000000", Err(InvalidFrame)),
+        ("0009000004000000", Err(InvalidFrame)),
+    ] {
+        let decoded = schema.decode(&unhex(frame));
+        assert_eq!(
+            decoded.as_deref(),
+            expected.as_ref().map(|json| *json),
+            "{frame}"
+        );
+    }
+    // A collection's DHEADER has to match what is in it too.
+    let strings = Schema::of("string[] data\n");
+    let plain = "000700000a00000001000000020000006100";
+    assert_eq!(strings.decode(&unhex(plain)).unwrap(), r#"{"data":["a"]}"#);
+    for length in ["09", "0b", "00"] {
+        let frame = unhex(&plain.replacen("0a", length, 1));
+        assert_eq!(strings.decode(&frame), Err(InvalidFrame));
+    }
+}
+
+#[test]
+fn schemas_are_checked_once() {
+    let mut references = Vec::new();
+    dependencies("nav_msgs/msg/Odometry", &mut references);
+    let names: Vec<_> = references.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names[..2],
+        ["std_msgs/msg/Header", "builtin_interfaces/msg/Time"]
+    );
+    let compile = |references: &[(String, String)]| {
+        Schema::new(
+            "nav_msgs/msg/Odometry",
+            &definition("nav_msgs/msg/Odometry"),
+            &join(references),
+        )
+    };
+    let expected = compile(&references).unwrap().0;
+    let mut random = Random(3);
+    for _ in 0..10 {
+        random.shuffle(&mut references);
+        assert_eq!(compile(&references).unwrap().0, expected);
+    }
+    assert_eq!(compile(&references[1..]).unwrap_err(), InvalidSchema);
+    references.push(references[0].clone());
+    assert_eq!(compile(&references).unwrap_err(), InvalidSchema);
+
+    let compile = |definition: &str, references: &str| {
+        Schema::new("example/msg/Root", definition, references).map(|_| ())
+    };
+    for (definition, references, expected) in [
+        ("Missing value\n", "", Err(InvalidSchema)),
+        ("Child value\n", "example/msg/Child\nuint32 value\n", Ok(())),
+        (
+            "Child value\n",
+            "example/msg/Child\nMissing value\n",
+            Err(InvalidSchema),
+        ),
+        (
+            "Child value\n",
+            "example/msg/Child\nRoot value\n",
+            Err(InvalidSchema),
+        ),
+        (
+            "Child value\n",
+            "example/msg/Child\nChild value\n",
+            Err(InvalidSchema),
+        ),
+        ("Root value\n", "", Err(InvalidSchema)),
+        (
+            "uint32 value\n",
+            "example/msg/Root\nuint32 value\n",
+            Err(InvalidSchema),
+        ),
+        ("uint32 value\n", "example/msg/Child", Err(InvalidSchema)),
+        ("wstring value\n", "", Err(UnsupportedEncoding)),
+        ("wstring[] value\n", "", Err(UnsupportedEncoding)),
+        (
+            "Child value\n",
+            "example/msg/Child\nwstring<=4 value\n",
+            Err(UnsupportedEncoding),
+        ),
+        ("string wstring\n", "", Ok(())),
+        ("uint32\n", "", Err(InvalidSchema)),
+    ] {
+        assert_eq!(
+            compile(definition, references),
+            expected,
+            "{definition:?} {references:?}"
+        );
+    }
+    let many = |count| {
+        let record = |index| {
+            (
+                format!("example/msg/Child{index}"),
+                "uint32 value\n".to_string(),
+            )
+        };
+        join(&(0..count).map(record).collect::<Vec<_>>())
+    };
+    assert_eq!(compile("Child511 value\n", &many(512)), Ok(()));
+    assert_eq!(
+        compile("Child512 value\n", &many(513)),
+        Err(PayloadTooLarge)
+    );
+
+    // A descriptor that isn't one, or that is cut short, fails too.
+    for end in 0..expected.len() {
+        assert_eq!(
+            Schema(expected[..end].to_vec()).decode(&[0, 1, 0, 0]),
+            Err(InvalidSchema)
+        );
+    }
+}
+
+/// The digits and the exponent of the shortest decimal that std's independent formatter finds.
+fn shortest(scientific: String) -> (String, i32) {
+    let (digits, exponent) = scientific.split_once('e').unwrap();
+    (digits.replace('.', ""), exponent.parse().unwrap())
+}
+
+/// The same of the text that the codec wrote.
+fn written(text: &str) -> (String, i32) {
+    let (number, exponent) = text.split_once('e').unwrap_or((text, "0"));
+    let (sign, number) = number
+        .strip_prefix('-')
+        .map_or(("", number), |number| ("-", number));
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    let leading = (digits.len() - significant.len()) as i32;
+    let exponent = exponent.parse::<i32>().unwrap() + whole.len() as i32 - 1 - leading;
+    let significant = significant.trim_end_matches('0');
+    if significant.is_empty() {
+        (format!("{sign}0"), 0)
+    } else {
+        (format!("{sign}{significant}"), exponent)
+    }
+}
+
+fn frame_of(body: Vec<u8>, count: usize, padding: usize) -> Vec<u8> {
+    let mut frame = vec![0, 1, 0, 0];
+    frame.extend((count as u32).to_le_bytes());
+    frame.extend(vec![0; padding]);
+    frame.extend(body);
+    frame
+}
+
+/// Decode the values, check each number, and encode the JSON back to the same bits.
+fn check_f64(schema: &Schema, bits: &[u64]) {
+    let frame = frame_of(
+        bits.iter().flat_map(|bits| bits.to_le_bytes()).collect(),
+        bits.len(),
+        4,
+    );
+    let json = schema.decode(&frame).unwrap();
+    let numbers = json
+        .strip_prefix("{\"data\":[")
+        .unwrap()
+        .strip_suffix("]}")
+        .unwrap();
+    let mut count = 0;
+    for (text, bits) in numbers.split(',').zip(bits) {
+        let value = f64::from_bits(*bits);
+        assert!(text.len() <= 24, "{text}");
+        assert_eq!(text.parse::<f64>().unwrap().to_bits(), *bits, "{text}");
+        assert_eq!(written(text), shortest(format!("{value:e}")), "{text}");
+        count += 1;
+    }
+    assert_eq!(count, bits.len());
+    assert!(schema.encode(&json).unwrap() == frame);
+}
+
+fn check_f32(schema: &Schema, bits: &[u32]) {
+    let frame = frame_of(
+        bits.iter().flat_map(|bits| bits.to_le_bytes()).collect(),
+        bits.len(),
+        0,
+    );
+    let json = schema.decode(&frame).unwrap();
+    let numbers = json
+        .strip_prefix("{\"data\":[")
+        .unwrap()
+        .strip_suffix("]}")
+        .unwrap();
+    let mut count = 0;
+    for (text, bits) in numbers.split(',').zip(bits) {
+        let value = f32::from_bits(*bits);
+        assert!(text.len() <= 24, "{text}");
+        assert_eq!(text.parse::<f32>().unwrap().to_bits(), *bits, "{text}");
+        assert_eq!(written(text), shortest(format!("{value:e}")), "{text}");
+        count += 1;
+    }
+    assert_eq!(count, bits.len());
+    assert!(schema.encode(&json).unwrap() == frame);
+}
+
+#[test]
+fn f64_round_trips_at_every_exponent() {
+    let schema = Schema::of("float64[] data\n");
+    let mut random = Random(4);
+    let mut bits = Vec::new();
+    for exponent in 0..2047u64 {
+        for mantissa in [
+            0,
+            1,
+            (1 << 52) - 1,
+            1 << 51,
+            random.next() >> 12,
+            random.next() >> 12,
+        ] {
+            bits.push((random.next() & (1 << 63)) | (exponent << 52) | mantissa);
+        }
+    }
+    bits.extend((0..52).map(|shift| 1u64 << shift));
+    check_f64(&schema, &bits);
+}
+
+#[test]
+fn f32_round_trips_at_every_exponent() {
+    let schema = Schema::of("float32[] data\n");
+    let mut random = Random(5);
+    let mut bits = Vec::new();
+    for exponent in 0..255u32 {
+        for mantissa in [0, 1, (1 << 23) - 1, 1 << 22] {
+            bits.push((exponent << 23) | mantissa);
+        }
+        for _ in 0..40 {
+            bits.push((random.next() as u32 & 0x807f_ffff) | (exponent << 23));
+        }
+    }
+    bits.extend((0..23).map(|shift| 1u32 << shift));
+    check_f32(&schema, &bits);
+}
+
+/// As many floats as a 640x480 depth image has, of random bits.
+#[test]
+fn large_f64_arrays_round_trip() {
+    let mut random = Random(6);
+    let finite =
+        std::iter::repeat_with(|| random.next()).filter(|bits| f64::from_bits(*bits).is_finite());
+    check_f64(
+        &Schema::of("float64[] data\n"),
+        &finite.take(307_200).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn large_f32_arrays_round_trip() {
+    let mut random = Random(7);
+    let finite = std::iter::repeat_with(|| random.next() as u32)
+        .filter(|bits| f32::from_bits(*bits).is_finite());
+    check_f32(
+        &Schema::of("float32[] data\n"),
+        &finite.take(400_000).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn large_subnormal_arrays_round_trip() {
+    let mut random = Random(8);
+    let bits: Vec<u64> = (0..307_200).map(|_| random.next() >> 12 | 1).collect();
+    check_f64(&Schema::of("float64[] data\n"), &bits);
+}
+
+#[test]
+fn floats_have_the_shortest_text() {
+    let schema = Schema::of("float64 value\n");
+    for (value, text) in [
+        (0.0, "0.0"),
+        (-0.0, "-0.0"),
+        (1.0, "1.0"),
+        (1.25, "1.25"),
+        (0.1, "0.1"),
+        (0.3, "0.3"),
+        (9.8, "9.8"),
+        (100.0, "100.0"),
+        (1e-5, "0.00001"),
+        (1e16, "10000000000000000.0"),
+        (1e17, "1e17"),
+        (1e300, "1e300"),
+        (123456789012345680.0, "1.2345678901234568e17"),
+        (5e-324, "5e-324"),
+        (f64::MIN_POSITIVE, "2.2250738585072014e-308"),
+        (f64::MAX, "1.7976931348623157e308"),
+        (-f64::MAX, "-1.7976931348623157e308"),
+        (f64::NAN, "null"),
+        (f64::INFINITY, "null"),
+        (f64::NEG_INFINITY, "null"),
+    ] {
+        let mut frame = vec![0, 1, 0, 0];
+        frame.extend(value.to_le_bytes());
+        assert_eq!(
+            schema.decode(&frame).unwrap(),
+            format!("{{\"value\":{text}}}")
+        );
+    }
+    assert_eq!(
+        hex(&schema.encode("{\"value\":null}").unwrap()),
+        "00010000000000000000f87f"
+    );
+    let single = Schema::of("float32 value\n");
+    for (value, text) in [
+        (0.1, "0.1"),
+        (16777216.0, "16777216.0"),
+        (1e-45, "1e-45"),
+        (f32::MAX, "3.4028235e38"),
+        (f32::NAN, "null"),
+    ] {
+        let mut frame = vec![0, 1, 0, 0];
+        frame.extend(value.to_le_bytes());
+        assert_eq!(
+            single.decode(&frame).unwrap(),
+            format!("{{\"value\":{text}}}")
+        );
+    }
+    assert_eq!(
+        hex(&single.encode("{\"value\":null}").unwrap()),
+        "000100000000c07f"
+    );
+}
+
+/// What a call allocates at most, on top of what was there.
+fn peak<T>(call: impl FnOnce() -> T) -> (T, usize) {
+    let before = LIVE.get();
+    PEAK.set(before);
+    let result = call();
+    (result, (PEAK.get() - before) as usize)
+}
+
+#[test]
+fn hostile_sizes_are_bounded_before_they_allocate() {
+    let schema = Schema::of("uint32[] data\n");
+    let most = 1_048_576;
+    let json = |count: usize| format!("{{\"data\":[{}0]}}", "0,".repeat(count - 1));
+    let text = json(most);
+    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&schema.0, &text));
+    let frame = frame.unwrap();
+    assert_eq!(frame.len(), 8 + 4 * most);
+    // Only an output that doubles as it grows. A table of spans would take 16 MiB more.
+    assert!(used < 3 * frame.len() + 4096, "{used}");
+    assert_eq!(schema.encode(&json(most + 1)), Err(PayloadTooLarge));
+
+    let structs = Schema::new(
+        "example/msg/Root",
+        "Child[] data\n",
+        "example/msg/Child\nuint8 a\n",
+    )
+    .unwrap();
+    let elements = |count: usize| {
+        format!(
+            "{{\"data\":[{}{{\"a\":1}}]}}",
+            "{\"a\":1},".repeat(count - 1)
+        )
+    };
+    let text = elements(300_000);
+    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&structs.0, &text));
+    assert_eq!(frame.unwrap().len(), 8 + 300_000);
+    assert!(used < 1024 * 1024, "{used}");
+
+    let bytes = Schema::of("uint8[] data\n");
+    let claim = unhex("0001000000000001");
+    let (result, used) = peak(|| ros_cdr::cdr_to_json(&bytes.0, &claim));
+    assert!(result.is_err() && used < 4096, "{used}");
+    let mut large = vec![0u8; 16 * 1024 * 1024];
+    large[1] = 1;
+    large[4..8].copy_from_slice(&(16 * 1024 * 1024 - 8u32).to_le_bytes());
+    // Its JSON would be over 32 MiB as numbers, and over 21 MiB as base64.
+    for (result, used) in [
+        peak(|| ros_cdr::cdr_to_json(&bytes.0, &large)),
+        peak(|| ros_cdr::cdr_to_json_base64(&bytes.0, &large)),
+    ] {
+        assert_eq!(result, Err(PayloadTooLarge));
+        assert!(used <= 48 * 1024 * 1024, "{used}");
+    }
+    assert!(bytes.decode_metadata(&large).is_ok());
+    let long = " ".repeat(16 * 1024 * 1024 + 1);
+    assert_eq!(bytes.encode(&long), Err(PayloadTooLarge));
+
+    // Values nested deeper than any schema can be fail, however long they are.
+    for value in ["[", "{\"a\":", "[{\"a\":"] {
+        let json = format!("{{\"data\":{}", value.repeat(100_000));
+        assert_eq!(schema.encode(&json), Err(InvalidJson));
+    }
+}
+
+#[test]
+fn nesting_is_bounded() {
+    let chain = |depth: usize| {
+        let record = |index: usize| {
+            let text = if index + 1 == depth {
+                "uint8 a\n".to_string()
+            } else {
+                format!("Link{} a\n", index + 1)
+            };
+            (format!("example/msg/Link{index}"), text)
+        };
+        let references: Vec<_> = (0..depth).map(record).collect();
+        let json = format!("{}7{}", "{\"a\":".repeat(depth + 1), "}".repeat(depth + 1));
+        (
+            Schema::new("example/msg/Root", "Link0 a\n", &join(&references)),
+            json,
+        )
+    };
+    let (schema, json) = chain(30);
+    schema.unwrap().check(&json, "0001000007");
+    let (schema, json) = chain(80);
+    if let Ok(schema) = schema {
+        assert_eq!(schema.encode(&json), Err(InvalidSchema));
+        assert_eq!(schema.decode(&[0, 1, 0, 0, 7]), Err(InvalidSchema));
+    }
+}
+
+#[test]
+fn mutated_frames_never_panic_and_stay_consistent() {
+    let mut random = Random(9);
+    let mut captures = captures("xcdr2");
+    captures.extend(self::captures("official"));
+    for Capture {
+        type_name, frame, ..
+    } in captures
+    {
+        let schema = official(&type_name);
+        let check = |frame: &[u8]| {
+            if let Ok(json) = schema.decode(frame) {
+                let encoded = schema.encode(&json).unwrap();
+                assert_eq!(
+                    schema.decode(&encoded).unwrap(),
+                    json,
+                    "{type_name} {}",
+                    hex(frame)
+                );
+            }
+        };
+        for end in (0..frame.len()).step_by(1 + frame.len() / 64) {
+            assert!(
+                schema.decode(&frame[..end]).is_err() || frame.len() - end < 4,
+                "{type_name} {end}"
+            );
+        }
+        for _ in 0..150 {
+            let mut mutated = frame.clone();
+            for _ in 0..=random.below(2) {
+                let index = random.below(frame.len());
+                mutated[index] = if random.below(2) == 0 {
+                    random.next() as u8
+                } else {
+                    mutated[index] ^ (1 << random.below(8))
+                };
+            }
+            check(&mutated);
+        }
+    }
+}
+
+#[test]
+fn mutated_json_never_panics_and_stays_strict() {
+    let mut random = Random(10);
+    let alphabet = b"{}[]:,\"\\0123456789-+.eEutfn \n";
+    for Capture {
+        type_name, json, ..
+    } in captures("xcdr2").into_iter().take(6)
+    {
+        let schema = official(&type_name);
+        for end in (0..json.len()).step_by(1 + json.len() / 64) {
+            if json.is_char_boundary(end) {
+                assert_eq!(
+                    schema.encode(&json[..end]),
+                    Err(InvalidJson),
+                    "{}",
+                    &json[..end]
+                );
+            }
+        }
+        for _ in 0..300 {
+            let mut mutated = json.clone().into_bytes();
+            let index = random.below(mutated.len());
+            let byte = alphabet[random.below(alphabet.len())];
+            match random.below(3) {
+                0 => mutated[index] = byte,
+                1 => mutated.insert(index, byte),
+                _ => drop(mutated.remove(index)),
+            }
+            let Ok(mutated) = String::from_utf8(mutated) else {
+                continue;
+            };
+            if let Ok(frame) = schema.encode(&mutated) {
+                let decoded = schema.decode(&frame).unwrap();
+                assert_eq!(schema.encode(&decoded).unwrap(), frame, "{mutated}");
+            }
+        }
+    }
+}
+
+/// Fail each allocation of a call in turn. None may panic, abort or give a wrong result.
+fn sweep<T: PartialEq + std::fmt::Debug>(name: &str, call: impl Fn() -> Result<T, CdrError>) {
+    ATTEMPTS.set(0);
+    let expected = call();
+    let attempts = ATTEMPTS.get();
+    assert!(expected.is_ok() && attempts > 0, "{name}");
+    let mut typed = 0;
+    for fail_at in 0..attempts {
+        ATTEMPTS.set(0);
+        FAIL_AT.set(fail_at);
+        let result = call();
+        FAIL_AT.set(usize::MAX);
+        // ros_schema's descriptors don't tell exhausted memory from a malformed schema.
+        assert!(
+            matches!(result, Err(OutOfMemory | InvalidSchema)),
+            "{name} {fail_at}: {result:?}"
+        );
+        typed += (result == Err(OutOfMemory)) as usize;
+    }
+    assert!(typed > 0, "{name}");
+}
+
+#[test]
+fn exhausted_memory_is_an_error_at_every_allocation() {
+    let live = LIVE.get();
+    for type_name in [
+        "example/msg/Everything",
+        "sensor_msgs/msg/PointCloud2",
+        "std_msgs/msg/String",
+    ] {
+        let mut references = Vec::new();
+        dependencies(type_name, &mut references);
+        let (text, references) = (definition(type_name), join(&references));
+        let schema = ros_cdr::compile_schema_text(type_name, &text, &references).unwrap();
+        sweep("compile", || {
+            ros_cdr::compile_schema_text(type_name, &text, &references)
+        });
+        let captures = captures("xcdr2");
+        let Capture { frame, json, .. } = captures
+            .iter()
+            .find(|capture| capture.type_name == type_name)
+            .unwrap();
+        let base64 = ros_cdr::cdr_to_json_base64(&schema, frame).unwrap();
+        // Members out of order also sort the names.
+        let (first, rest) =
+            json[1..json.len() - 1].split_at(json.find(",\"").unwrap_or(json.len() - 1) - 1);
+        let reordered = match rest.strip_prefix(',') {
+            Some(rest) if type_name == "example/msg/Everything" => format!("{{{rest},{first}}}"),
+            _ => json.clone(),
+        };
+        sweep("decode", || ros_cdr::cdr_to_json(&schema, frame));
+        sweep("decode_base64", || {
+            ros_cdr::cdr_to_json_base64(&schema, frame)
+        });
+        sweep("decode_metadata", || {
+            ros_cdr::cdr_to_json_metadata(&schema, frame)
+        });
+        sweep("encode", || ros_cdr::json_to_cdr(&schema, &reordered));
+        sweep("encode_base64", || {
+            ros_cdr::json_to_cdr_base64(&schema, &base64)
+        });
+    }
+    assert_eq!(LIVE.get(), live, "a failed call leaked");
 }

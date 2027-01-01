@@ -38,7 +38,9 @@ pub(super) fn action_result_codec(
         .ok_or_else(|| CliError::Session("action result references are invalid".into()))?
         .join("\n===\n");
     let result = CompiledSchema::new(&definition.result_type, &result_definition, &references)
-        .ok_or_else(|| CliError::Session("could not compile action result schema".into()))?;
+        .map_err(|error| {
+            CliError::Session(format!("could not compile action result schema: {error}"))
+        })?;
     let full_definition = format!("int8 status\n{} result\n", definition.result_type);
     let full = CompiledSchema::new(
         &format!("{}__GetResult_Response", definition.result_type),
@@ -54,7 +56,11 @@ pub(super) fn action_result_codec(
             }
         ),
     )
-    .ok_or_else(|| CliError::Session("could not compile action result response schema".into()))?;
+    .map_err(|error| {
+        CliError::Session(format!(
+            "could not compile action result response schema: {error}"
+        ))
+    })?;
     Ok(ActionResultCodec { full, result })
 }
 
@@ -94,6 +100,9 @@ fn catalog_field_type(field: &moq_ros_dds::CatalogFieldType) -> Option<String> {
     Some(value)
 }
 
+/// The field that ROS puts in a message that has none. It has no JSON.
+const PLACEHOLDER: &str = "structure_needs_at_least_one_member";
+
 // Charge every expanded field (including its key) against the catalog
 // budget before cloning fixed arrays. Empty sequences need no element.
 fn default_catalog_value(
@@ -111,7 +120,11 @@ fn default_catalog_value(
             .find(|d| d.type_name == type_name)
     })?;
     let mut object = serde_json::Map::new();
-    for field in &description.fields {
+    let fields = match description.fields.as_slice() {
+        [field] if field.name == PLACEHOLDER => &[],
+        fields => fields,
+    };
+    for field in fields {
         let ty = &field.field_type;
         *budget =
             budget.checked_sub(field.name.len() + std::mem::size_of::<serde_json::Value>())?;
@@ -159,13 +172,9 @@ pub(super) fn action_result_default_payload(
     )
     .ok_or_else(|| session_error("unsupported or oversized action result default"))?;
     let json = serde_json::to_string(&value).map_err(session_error)?;
-    let payload = codec.result.encode(&json);
-    if payload.is_empty() {
-        return Err(CliError::Session(
-            "could not encode default action result".into(),
-        ));
-    }
-    Ok(payload)
+    codec.result.encode(&json).map_err(|error| {
+        CliError::Session(format!("could not encode default action result: {error}"))
+    })
 }
 
 fn catalog_description_text(description: &moq_ros_dds::CatalogDescription) -> Option<String> {
@@ -204,6 +213,9 @@ pub(super) fn catalog_compiled_schema(
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| CliError::Session("remote catalog has an invalid referenced type".into()))?
         .join("\n===\n");
-    CompiledSchema::new(type_name, &definition, &references)
-        .ok_or_else(|| CliError::Session(format!("could not compile remote schema {type_name}")))
+    CompiledSchema::new(type_name, &definition, &references).map_err(|error| {
+        CliError::Session(format!(
+            "could not compile remote schema {type_name}: {error}"
+        ))
+    })
 }

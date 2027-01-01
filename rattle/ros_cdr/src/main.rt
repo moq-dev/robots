@@ -1,18 +1,17 @@
 #![total]
 #![never_panics]
-pub mod cdr;
+pub mod base64;
+pub mod decode;
+pub mod encode;
+pub mod error;
+pub mod float;
 pub mod json;
+pub mod schema;
+pub mod wire;
 
-pub use cdr::{cdr_to_json, cdr_to_json_bytes, cdr_to_json_bytes_base64, cdr_to_json_bytes_metadata,
-    cdr_to_json_text, cdr_to_json_with_references_text, cdr_to_json_base64_text,
-    cdr_to_json_metadata_text, cdr_to_json_bytes_base64_with_references_text,
-    cdr_to_json_bytes_metadata_with_references_text, cdr_to_json_bytes_with_references_text, json_to_cdr,
-    cdr_to_json_bytes_base64_with_references, cdr_to_json_bytes_metadata_with_references,
-    json_to_cdr_bytes, json_to_cdr_bytes_base64, json_to_cdr_text, json_to_cdr_base64_text,
-    json_to_cdr_with_references_text, json_to_cdr_bytes_with_references_text,
-    json_to_cdr_bytes_base64_with_references_text, json_to_cdr_bytes_base64_with_references,
-    compile_schema_text,
-    cdr_to_json_compiled, cdr_to_json_compiled_base64, cdr_to_json_compiled_metadata,
-    json_to_cdr_compiled, json_to_cdr_compiled_base64};
+pub use decode::{cdr_to_json, cdr_to_json_base64, cdr_to_json_metadata};
+pub use encode::{json_to_cdr, json_to_cdr_base64};
+pub use error::CdrError;
+pub use schema::compile_schema_text;
 
 fn main() {}

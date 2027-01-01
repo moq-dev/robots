@@ -75,12 +75,17 @@ fn action_result_response_round_trips_through_full_schema() {
         )
         .unwrap(),
     };
-    let payload = codec.result.encode("{\"value\":7}");
-    let response = action_result_response(&payload, &codec, 4);
+    let payload = codec.result.encode("{\"value\":7}").unwrap();
+    let response = action_result_response(&payload, &codec, 4).unwrap();
     assert_eq!(
-        codec.full.decode(&response),
+        codec.full.decode(&response).unwrap(),
         "{\"status\":4,\"result\":{\"value\":7}}"
     );
+    // A malformed result must not be forwarded as an empty one.
+    for malformed in [&[][..], &[0, 1, 0, 0]] {
+        let error = action_result_response(malformed, &codec, 4).unwrap_err();
+        assert_eq!(error.to_string(), "invalid CDR frame");
+    }
 }
 
 #[test]
@@ -90,5 +95,50 @@ fn joining_mid_goal_only_changes_election_for_new_requests() {
         assert!(RequestRoute::New.yield_to_peer(true, lower));
         assert!(!RequestRoute::Goal { owned: true }.yield_to_peer(false, lower));
         assert!(RequestRoute::Goal { owned: false }.yield_to_peer(false, lower));
+    }
+}
+
+#[test]
+fn empty_action_results_have_a_default() {
+    const EMPTY: &str = "std_msgs/msg/Empty\n";
+    for (definition, references, frame, json) in [
+        (
+            "",
+            "",
+            &[0, 1, 0, 0, 0, 0, 0, 0][..],
+            r#"{"status":6,"result":{}}"#,
+        ),
+        (
+            "std_msgs/msg/Empty result\n",
+            EMPTY,
+            &[0, 1, 0, 0, 0],
+            r#"{"status":6,"result":{"result":{}}}"#,
+        ),
+    ] {
+        let name = "demo/action/Test_Result";
+        let types = [moq_ros_dds::CatalogType {
+            type_name: name.into(),
+            type_hash: String::new(),
+            definition: serde_json::from_str(
+                &moq_ros_dds::ros_schema::canonical_json_with_references_text(
+                    name, definition, references,
+                ),
+            )
+            .unwrap(),
+        }];
+        let action = moq_ros_dds::CatalogAction {
+            name: "/test".into(),
+            goal_type: "demo/action/Test_Goal".into(),
+            result_type: name.into(),
+            feedback_type: "demo/action/Test_Feedback".into(),
+            goal_hash: String::new(),
+            result_hash: String::new(),
+            feedback_hash: String::new(),
+        };
+        let codec = action_result_codec(&types, &action).unwrap();
+        let payload = action_result_default_payload(&types, &action, &codec).unwrap();
+        assert_eq!(payload, frame);
+        let response = action_result_response(&payload, &codec, 6).unwrap();
+        assert_eq!(codec.full.decode(&response).unwrap(), json);
     }
 }

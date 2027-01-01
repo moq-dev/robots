@@ -1,0 +1,169 @@
+//! CDR to JSON: CDR1, and plain or delimited XCDR2, of either byte order.
+
+use crate::base64::emit_base64;
+use crate::error::CdrError;
+use crate::float::{f32_text, f64_text};
+use crate::json::{emit, emit_i64, emit_string, emit_u64};
+use crate::schema::{Item, Primitive, Types, is_empty, load, resolve};
+use crate::wire::{HEADER_BYTES, MAX_NESTING, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, Wire, header, padding, read_end, read_u8, read_u16, read_u32, read_u64, take};
+use ros_schema::ast::{FieldType, Message, Shape};
+
+/// How a sequence or an array of bytes appears in JSON.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ByteFormat { Numbers, Base64, Metadata }
+
+/// What stays the same for a whole frame.
+#[derive(Clone, Copy)]
+struct Frame<'a> { bytes: &'a [u8], wire: Wire, types: Types<'a>, format: ByteFormat }
+
+fn decode_text(frame: Frame<'_>, capacity: usize, offset: &mut usize, out: &mut Vec<u8>) -> Result<(), CdrError> {
+    let length = read_u32(frame.bytes, offset, frame.wire)? as usize;
+    if length == 0 { return Err(CdrError::InvalidFrame); }
+    let value = take(frame.bytes, offset, 1, length)?;
+    let text = &value[..length - 1];
+    if value[length - 1] != 0 || (capacity != 0 && text.len() > capacity) { return Err(CdrError::InvalidFrame); }
+    for byte in text { if *byte == 0 { return Err(CdrError::InvalidFrame); } }
+    if core::str::from_utf8(text).is_err() { return Err(CdrError::InvalidFrame); }
+    emit_string(out, text)
+}
+
+fn decode_primitive(frame: Frame<'_>, primitive: Primitive, capacity: usize, offset: &mut usize, out: &mut Vec<u8>) -> Result<(), CdrError> {
+    let (bytes, wire) = (frame.bytes, frame.wire);
+    match primitive {
+        Primitive::Bool => return match read_u8(bytes, offset)? { 0 => emit(out, b"false"), 1 => emit(out, b"true"), _ => Err(CdrError::InvalidFrame) },
+        Primitive::Int8 => return emit_i64(out, read_u8(bytes, offset)?.cast_signed() as i64),
+        Primitive::Uint8 => return emit_u64(out, read_u8(bytes, offset)? as u64),
+        Primitive::Int16 => return emit_i64(out, read_u16(bytes, offset, wire)?.cast_signed() as i64),
+        Primitive::Uint16 => return emit_u64(out, read_u16(bytes, offset, wire)? as u64),
+        Primitive::Int32 => return emit_i64(out, read_u32(bytes, offset, wire)?.cast_signed() as i64),
+        Primitive::Uint32 => return emit_u64(out, read_u32(bytes, offset, wire)? as u64),
+        Primitive::Int64 => {
+            emit(out, b"\"")?;
+            emit_i64(out, read_u64(bytes, offset, wire)?.cast_signed())?;
+            return emit(out, b"\"");
+        }
+        Primitive::Uint64 => {
+            emit(out, b"\"")?;
+            emit_u64(out, read_u64(bytes, offset, wire)?)?;
+            return emit(out, b"\"");
+        }
+        Primitive::Float32 => {
+            let (text, length) = f32_text(f32::from_bits(read_u32(bytes, offset, wire)?));
+            return emit(out, &text[..length]);
+        }
+        Primitive::Float64 => {
+            let (text, length) = f64_text(f64::from_bits(read_u64(bytes, offset, wire)?));
+            return emit(out, &text[..length]);
+        }
+        Primitive::Text => return decode_text(frame, capacity, offset, out),
+    }
+}
+
+/// Decode a struct that another one holds, behind its DHEADER if the encapsulation is delimited.
+fn decode_struct(frame: Frame<'_>, message: &Message, offset: &mut usize, out: &mut Vec<u8>, depth: usize) -> Result<(), CdrError> {
+    if !frame.wire.delimited { return decode_message(frame, message, offset, out, depth); }
+    let end = read_end(frame.bytes, offset, frame.wire)?;
+    decode_message(frame, message, offset, out, depth)?;
+    if *offset == end { Ok(()) } else { Err(CdrError::InvalidFrame) }
+}
+
+/// How many elements a collection has, after its bounds and the limits are checked.
+fn count_of(frame: Frame<'_>, shape: &Shape, limit: usize, offset: &mut usize) -> Result<usize, CdrError>
+    ensures { (count : _) → result ≡ Ok count → count ≤ limit }
+{
+    let count = match shape {
+        Shape::Array(length) => *length,
+        Shape::BoundedSequence(_) | Shape::Sequence => read_u32(frame.bytes, offset, frame.wire)? as usize,
+        Shape::Scalar => return Err(CdrError::InvalidSchema),
+    };
+    if let Shape::BoundedSequence(bound) = shape { if count > *bound { return Err(CdrError::InvalidFrame); } }
+    if count > limit { return Err(CdrError::PayloadTooLarge); }
+    Ok(count)
+}
+
+/// Decode an array or a sequence of bytes in one piece.
+fn decode_bytes(frame: Frame<'_>, count: usize, offset: &mut usize, out: &mut Vec<u8>) -> Result<(), CdrError> {
+    let start = *offset;
+    let value = take(frame.bytes, offset, 1, count)?;
+    if frame.format == ByteFormat::Base64 { return emit_base64(out, value); }
+    emit(out, b"{\"offset\":")?;
+    emit_u64(out, start as u64)?;
+    emit(out, b",\"length\":")?;
+    emit_u64(out, count as u64)?;
+    emit(out, b"}")
+}
+
+fn decode_collection(frame: Frame<'_>, ty: &FieldType, item: Item<'_>, offset: &mut usize, out: &mut Vec<u8>, depth: usize) -> Result<(), CdrError> {
+    let (is_byte, is_plain) = match item {
+        Item::Primitive(primitive) => (primitive.is_byte(), primitive != Primitive::Text),
+        Item::Struct(_) => (false, false),
+    };
+    let end = if frame.wire.xcdr2 && !is_plain { Some(read_end(frame.bytes, offset, frame.wire)?) } else { None };
+    let count = count_of(frame, &ty.shape, if is_byte { MAX_PAYLOAD_BYTES } else { MAX_SEQUENCE }, offset)?;
+    if is_byte && frame.format != ByteFormat::Numbers { return decode_bytes(frame, count, offset, out); }
+    emit(out, b"[")?;
+    'elements: for index in 0..count {
+        if index != 0 { emit(out, b",")?; }
+        match item {
+            Item::Primitive(primitive) => decode_primitive(frame, primitive, ty.string_capacity, offset, out)?,
+            Item::Struct(message) => decode_struct(frame, message, offset, out, depth)?,
+        }
+    }
+    if let Some(end) = end { if *offset != end { return Err(CdrError::InvalidFrame); } }
+    emit(out, b"]")
+}
+
+fn decode_message(frame: Frame<'_>, message: &Message, offset: &mut usize, out: &mut Vec<u8>, depth: usize) -> Result<(), CdrError> {
+    if depth >= MAX_NESTING { return Err(CdrError::InvalidSchema); }
+    if is_empty(message) {
+        read_u8(frame.bytes, offset)?;
+        return emit(out, b"{}");
+    }
+    emit(out, b"{")?;
+    let mut first = true;
+    for field in message.fields.iter() {
+        if !first { emit(out, b",")?; }
+        first = false;
+        emit_string(out, field.name.as_bytes())?;
+        emit(out, b":")?;
+        let item = resolve(&field.ty, frame.types)?;
+        if field.ty.shape == Shape::Scalar {
+            match item {
+                Item::Primitive(primitive) => decode_primitive(frame, primitive, field.ty.string_capacity, offset, out)?,
+                Item::Struct(inner) => decode_struct(frame, inner, offset, out, depth + 1)?,
+            }
+        } else {
+            decode_collection(frame, &field.ty, item, offset, out, depth + 1)?;
+        }
+    }
+    emit(out, b"}")
+}
+
+/// Whether what is behind the body is nothing, or padding up to a multiple of four. The header's options say
+/// how much padding there should be, but Fast DDS sets them on payloads that it doesn't pad.
+fn is_padding(length: usize, end: usize) -> bool {
+    if end > length { return false; }
+    let rest = length - end;
+    rest == 0 || rest == padding(end, 4)
+}
+
+fn decode(schema: &[u8], bytes: &[u8], format: ByteFormat) -> Result<String, CdrError> {
+    if bytes.len() > MAX_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    let wire = header(bytes)?;
+    let (root, references) = load(schema)?;
+    let frame = Frame { bytes, wire, types: Types { root: &root, references: &references }, format };
+    let mut offset = HEADER_BYTES;
+    let mut out = Vec::new();
+    decode_struct(frame, &root, &mut offset, &mut out, 0)?;
+    if !is_padding(bytes.len(), offset) { return Err(CdrError::InvalidFrame); }
+    match String::from_utf8(out) { Ok(text) => Ok(text), Err(_) => Err(CdrError::InvalidFrame) }
+}
+
+/// Decode a frame to JSON, with each byte sequence as an array of numbers.
+pub fn cdr_to_json(schema: &[u8], frame: &[u8]) -> Result<String, CdrError> { decode(schema, frame, ByteFormat::Numbers) }
+
+/// Decode a frame to JSON, with each byte sequence as a base64 string.
+pub fn cdr_to_json_base64(schema: &[u8], frame: &[u8]) -> Result<String, CdrError> { decode(schema, frame, ByteFormat::Base64) }
+
+/// Decode a frame to JSON, with each byte sequence as `{"offset":..,"length":..}` of its bytes in the frame.
+pub fn cdr_to_json_metadata(schema: &[u8], frame: &[u8]) -> Result<String, CdrError> { decode(schema, frame, ByteFormat::Metadata) }

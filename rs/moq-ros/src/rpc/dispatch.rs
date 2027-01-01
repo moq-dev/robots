@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 enum Endpoint {
     Service(CatalogService),
-    Action(CatalogAction, ActionResultCodec),
+    // One unsupported result type must not stop the other endpoints.
+    Action(CatalogAction, Result<ActionResultCodec, CliError>),
     Topic(CatalogTopic, Mutex<Option<Box<Publication>>>),
 }
 
@@ -91,7 +92,7 @@ impl Dispatch {
                 action_track_path("", &action.name).map_err(session_error)?,
                 Arc::new(Endpoint::Action(
                     action.clone(),
-                    action_result_codec(types, action)?,
+                    action_result_codec(types, action),
                 )),
             );
         }
@@ -381,6 +382,8 @@ impl Call<'_> {
                 if frame.type_hash != action.goal_hash {
                     return Err(Code::TypeMismatch);
                 }
+                // Refuse before the robot acts on a goal whose result can't be read.
+                let codec = codec.as_ref().map_err(dds_error)?;
                 let (id, cancelled) = self
                     .gate
                     .check_and_register_action(&self.request.operator_id, Some(&frame.fence))
@@ -527,17 +530,18 @@ impl Call<'_> {
             }
         };
         let value: serde_json::Value =
-            serde_json::from_str(&codec.full.decode(&data)).map_err(dds_error)?;
+            serde_json::from_str(&codec.full.decode(&data).map_err(dds_error)?)
+                .map_err(dds_error)?;
         let outcome = match value["status"].as_i64() {
             Some(4) => None,
             Some(5) => Some(Code::Cancelled),
             Some(6) => Some(Code::Aborted),
             _ => return Err(Code::Malformed),
         };
-        let payload = codec.result.encode(&value["result"].to_string());
-        if payload.is_empty() {
-            return Err(Code::Malformed);
-        }
+        let payload = codec
+            .result
+            .encode(&value["result"].to_string())
+            .map_err(dds_error)?;
         let mut frame = self.frame(RpcKind::ActionResult, &action.result_hash, payload)?;
         frame.status = outcome
             .map(|code| RpcStatus::error(code, status_message(code), Some(self.gate.snapshot())));

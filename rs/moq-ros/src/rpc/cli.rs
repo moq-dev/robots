@@ -123,12 +123,9 @@ pub(crate) async fn run_service_call(
         .ok_or_else(|| CliError::Session(format!("unknown service {service}")))?;
     let schema = catalog_compiled_schema(&catalog, &definition.request_type)?;
     let request_json = json.unwrap_or_else(|| "{}".into());
-    let payload = schema.encode(&request_json);
-    if payload.is_empty() {
-        return Err(CliError::Session(
-            "service request JSON does not match its schema".into(),
-        ));
-    }
+    let payload = schema
+        .encode(&request_json)
+        .map_err(|error| CliError::Session(format!("could not encode service request: {error}")))?;
     let fence = rpc::CausalFence::new(
         lease.broadcast_identity.clone(),
         lease_epoch.unwrap_or(lease.lease_epoch),
@@ -157,12 +154,9 @@ pub(crate) async fn run_service_call(
         return Err(session_error("service response RIHS01 mismatch"));
     }
     let schema = catalog_compiled_schema(&catalog, &definition.response_type)?;
-    let value = schema.decode(&response.payload);
-    if value.is_empty() {
-        return Err(CliError::Session(
-            "remote service returned invalid CDR".into(),
-        ));
-    }
+    let value = schema.decode(&response.payload).map_err(|error| {
+        CliError::Session(format!("could not decode service response: {error}"))
+    })?;
     println!("{value}");
     Ok(())
 }
@@ -182,12 +176,9 @@ pub(crate) async fn run_action_send_goal(
         .find(|entry| entry.name == action)
         .ok_or_else(|| CliError::Session(format!("unknown action {action}")))?;
     let schema = catalog_compiled_schema(&catalog, &definition.goal_type)?;
-    let payload = schema.encode(&json);
-    if payload.is_empty() {
-        return Err(CliError::Session(
-            "action goal JSON does not match its schema".into(),
-        ));
-    }
+    let payload = schema
+        .encode(&json)
+        .map_err(|error| CliError::Session(format!("could not encode action goal: {error}")))?;
     let fence = rpc::CausalFence::new(
         lease.broadcast_identity.clone(),
         lease_epoch.unwrap_or(lease.lease_epoch),
@@ -254,10 +245,10 @@ pub(crate) async fn run_action_send_goal(
                         result_schema.decode(&frame.payload)
                     }
                     _ => return Err(session_error("action response RIHS01 mismatch")),
-                };
-                if json.is_empty() {
-                    return Err(session_error("invalid action CDR"));
                 }
+                .map_err(|error| {
+                    CliError::Session(format!("could not decode action response: {error}"))
+                })?;
                 println!("{json}");
                 if let Some(status) = frame.status {
                     return Err(session_error(

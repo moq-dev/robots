@@ -1,0 +1,267 @@
+//! JSON to little-endian CDR1, which every ROS 2 middleware reads.
+//!
+//! An object is read once to find where the value of each field is, and then its fields are encoded in the
+//! order of the schema. Arrays go straight to the output, whose length is filled in behind them.
+
+use crate::base64::parse_base64;
+use crate::error::CdrError;
+use crate::json::{expect, integer, literal, number_end, peek, skip_space, unescape, value_end};
+use crate::schema::{Item, Primitive, Types, is_empty, load, resolve};
+use crate::wire::{HEADER_BYTES, MAX_JSON_BYTES, MAX_NESTING, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, append, patch_u32, write};
+use ros_schema::ast::{FieldType, Message, Shape};
+
+/// Where the value of a field starts and ends. No value starts at 0, so that stands for none.
+#[derive(Clone, Copy)]
+struct Span { start: usize, end: usize }
+
+/// What stays the same for a whole value.
+#[derive(Clone, Copy)]
+struct Source<'a> { text: &'a str, types: Types<'a>, base64: bool }
+
+/// The frame, and scratch that every object shares. `spans` has those of each object that is open, so it
+/// never exceeds `MAX_NESTING * MAX_FIELDS`.
+#[derive(Drop)]
+struct Output { frame: Vec<u8>, key: Vec<u8>, spans: Vec<Span> }
+
+/// The field of a key that isn't the next one of the schema: a binary search in the names of the message.
+fn find_field(names: &[(&[u8], usize)], key: &[u8]) -> Option<usize> {
+    match names.binary_search_by_key(&key, |entry| entry.0) {
+        Ok(at) => match names.get(at) { Some(entry) => Some(entry.1), None => None },
+        Err(_) => None,
+    }
+}
+
+fn sort_names<'a>(message: &'a Message, names: &mut Vec<(&'a [u8], usize)>) -> Result<(), CdrError> {
+    let mut index = 0usize;
+    for field in message.fields.iter() {
+        if names.try_push((field.name.as_bytes(), index)).is_err() { return Err(CdrError::OutOfMemory); }
+        index = index.saturating_add(1);
+    }
+    names.sort_unstable();
+    Ok(())
+}
+
+/// Read the members of an object once, and put the span of each field's value into `out.spans` from `base` on.
+/// Keys in the order of the schema take one comparison each. The first other one sorts the names.
+fn read_members(source: Source<'_>, message: &Message, start: usize, base: usize, out: &mut Output) -> Result<usize, CdrError> {
+    let json = source.text.as_bytes();
+    let mut names: Vec<(&[u8], usize)> = Vec::new();
+    let mut at = skip_space(json, expect(json, start, b'{')?);
+    let mut found = 0usize;
+    if peek(json, at) == b'}' {
+        return if message.fields.len() == 0 { expect(json, at, b'}') } else { Err(CdrError::MissingField) };
+    }
+    'members: while found <= message.fields.len() {
+        out.key.clear();
+        at = unescape(&mut out.key, json, at, MAX_JSON_BYTES)?;
+        let index = match message.fields.get(found) {
+            Some(field) if field.name.as_bytes() == out.key.as_slice() => found,
+            _ => {
+                if names.is_empty() { sort_names(message, &mut names)?; }
+                match find_field(&names, &out.key) { Some(index) => index, None => return Err(CdrError::UnknownField) }
+            }
+        };
+        let value = skip_space(json, expect(json, skip_space(json, at), b':')?);
+        let end = value_end(json, value)?;
+        match base.checked_add(index).and_then(|slot| out.spans.get_mut(slot)) {
+            Some(span) if span.start == 0 => *span = Span { start: value, end },
+            _ => return Err(CdrError::DuplicateField),
+        }
+        found += 1;
+        at = skip_space(json, end);
+        if peek(json, at) == b'}' {
+            return if found == message.fields.len() { expect(json, at, b'}') } else { Err(CdrError::MissingField) };
+        }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    Err(CdrError::DuplicateField)
+}
+
+fn encode_message(source: Source<'_>, message: &Message, start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
+    if depth >= MAX_NESTING { return Err(CdrError::InvalidSchema); }
+    let json = source.text.as_bytes();
+    if is_empty(message) {
+        let at = skip_space(json, expect(json, start, b'{')?);
+        if peek(json, at) == b'"' { return Err(CdrError::UnknownField); }
+        append(&mut out.frame, &[0], MAX_PAYLOAD_BYTES)?;
+        return expect(json, at, b'}');
+    }
+    let base = out.spans.len();
+    if base > MAX_PAYLOAD_BYTES || message.fields.len() > MAX_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    if out.spans.try_resize(base + message.fields.len(), Span { start: 0, end: 0 }).is_err() { return Err(CdrError::OutOfMemory); }
+    let end = read_members(source, message, start, base, out)?;
+    let mut slot = base;
+    for field in message.fields.iter() {
+        let span = match out.spans.get(slot) { Some(span) => *span, None => return Err(CdrError::MissingField) };
+        slot = slot.saturating_add(1);
+        if encode_field(source, &field.ty, span.start, out, depth + 1)? != span.end { return Err(CdrError::InvalidJson); }
+    }
+    out.spans.truncate(base);
+    Ok(end)
+}
+
+fn encode_field(source: Source<'_>, ty: &FieldType, start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
+    let item = resolve(ty, source.types)?;
+    let limit = match &ty.shape {
+        Shape::Scalar => return encode_item(source, item, ty.string_capacity, start, out, depth),
+        Shape::Array(length) => *length,
+        Shape::BoundedSequence(bound) => *bound,
+        Shape::Sequence => u32::MAX as usize,
+    };
+    let is_byte = match item { Item::Primitive(primitive) => primitive.is_byte(), Item::Struct(_) => false };
+    let is_array = matches!(ty.shape, Shape::Array(_));
+    let mut length_at = 0usize;
+    if !is_array {
+        write(&mut out.frame, &[0; 4])?;
+        length_at = out.frame.len().saturating_sub(4);
+    }
+    let (count, end) = if source.base64 && is_byte {
+        let before = out.frame.len();
+        let end = parse_base64(&mut out.frame, source.text.as_bytes(), start)?;
+        (out.frame.len().saturating_sub(before), end)
+    } else {
+        encode_elements(source, item, ty.string_capacity, limit, if is_byte { MAX_PAYLOAD_BYTES } else { MAX_SEQUENCE }, start, out, depth)?
+    };
+    if count > limit || (is_array && count != limit) { return Err(CdrError::InvalidJson); }
+    if !is_array { patch_u32(&mut out.frame, length_at, count)?; }
+    Ok(end)
+}
+
+/// Encode the elements of a JSON array as they are read, and return how many there were and where it ends.
+/// `limit` is that of the schema, and `most` that of the codec.
+fn encode_elements(source: Source<'_>, item: Item<'_>, capacity: usize, limit: usize, most: usize, start: usize, out: &mut Output, depth: usize) -> Result<(usize, usize), CdrError> {
+    let json = source.text.as_bytes();
+    let mut at = skip_space(json, expect(json, start, b'[')?);
+    if peek(json, at) == b']' { return Ok((0, expect(json, at, b']')?)); }
+    let mut count = 0usize;
+    'elements: while count < most {
+        if count >= limit { return Err(CdrError::InvalidJson); }
+        at = skip_space(json, encode_item(source, item, capacity, at, out, depth)?);
+        count += 1;
+        if peek(json, at) == b']' { return Ok((count, expect(json, at, b']')?)); }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    Err(CdrError::PayloadTooLarge)
+}
+
+fn encode_item(source: Source<'_>, item: Item<'_>, capacity: usize, start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
+    match item {
+        Item::Primitive(primitive) => return encode_primitive(source.text, primitive, capacity, start, &mut out.frame),
+        Item::Struct(message) => return encode_message(source, message, start, out, depth),
+    }
+}
+
+/// Read an integer in a range. A 64-bit one may be a string, since JSON readers often round larger numbers.
+fn encode_signed(json: &[u8], start: usize, least: i64, most: i64) -> Result<(i64, usize), CdrError> {
+    let (negative, magnitude, end) = integer(json, start)?;
+    let value = if negative && magnitude == 1u64 << 63 { i64::MIN } else {
+        match i64::try_from(magnitude) { Ok(value) => if negative { value.wrapping_neg() } else { value }, Err(_) => return Err(CdrError::InvalidJson) }
+    };
+    if value < least || value > most { Err(CdrError::InvalidJson) } else { Ok((value, end)) }
+}
+
+fn encode_unsigned(json: &[u8], start: usize, most: u64) -> Result<(u64, usize), CdrError>
+    ensures { (it : _) → result ≡ Ok it → it.0 ≤ most }
+{
+    let (negative, value, end) = integer(json, start)?;
+    if negative || value > most { Err(CdrError::InvalidJson) } else { Ok((value, end)) }
+}
+
+fn encode_primitive(text: &str, primitive: Primitive, capacity: usize, start: usize, out: &mut Vec<u8>) -> Result<usize, CdrError> {
+    let json = text.as_bytes();
+    let quoted = peek(json, start) == b'"';
+    let digits = if quoted { expect(json, start, b'"')? } else { start };
+    match primitive {
+        Primitive::Bool => {
+            if let Some(end) = literal(json, start, b"true") { write(out, &[1])?; return Ok(end); }
+            if let Some(end) = literal(json, start, b"false") { write(out, &[0])?; return Ok(end); }
+            return Err(CdrError::InvalidJson);
+        }
+        Primitive::Int8 => {
+            let (value, end) = encode_signed(json, start, -128, 127)?;
+            match i8::try_from(value) { Ok(value) => write(out, &value.to_le_bytes())?, Err(_) => return Err(CdrError::InvalidJson) }
+            return Ok(end);
+        }
+        Primitive::Uint8 => {
+            let (value, end) = encode_unsigned(json, start, 0xff)?;
+            write(out, &[value as u8])?;
+            return Ok(end);
+        }
+        Primitive::Int16 => {
+            let (value, end) = encode_signed(json, start, -0x8000, 0x7fff)?;
+            match i16::try_from(value) { Ok(value) => write(out, &value.to_le_bytes())?, Err(_) => return Err(CdrError::InvalidJson) }
+            return Ok(end);
+        }
+        Primitive::Uint16 => {
+            let (value, end) = encode_unsigned(json, start, 0xffff)?;
+            write(out, &(value as u16).to_le_bytes())?;
+            return Ok(end);
+        }
+        Primitive::Int32 => {
+            let (value, end) = encode_signed(json, start, -0x8000_0000, 0x7fff_ffff)?;
+            match i32::try_from(value) { Ok(value) => write(out, &value.to_le_bytes())?, Err(_) => return Err(CdrError::InvalidJson) }
+            return Ok(end);
+        }
+        Primitive::Uint32 => {
+            let (value, end) = encode_unsigned(json, start, 0xffff_ffff)?;
+            write(out, &(value as u32).to_le_bytes())?;
+            return Ok(end);
+        }
+        Primitive::Int64 => {
+            let (value, end) = encode_signed(json, digits, i64::MIN, i64::MAX)?;
+            write(out, &value.to_le_bytes())?;
+            return if quoted { expect(json, end, b'"') } else { Ok(end) };
+        }
+        Primitive::Uint64 => {
+            let (value, end) = encode_unsigned(json, digits, u64::MAX)?;
+            write(out, &value.to_le_bytes())?;
+            return if quoted { expect(json, end, b'"') } else { Ok(end) };
+        }
+        Primitive::Float32 => {
+            if let Some(end) = literal(json, start, b"null") { write(out, &0x7fc0_0000u32.to_le_bytes())?; return Ok(end); }
+            let end = number_end(json, start)?;
+            let bits = match text.get(start..end) { Some(number) => match number.parse::<f32>() { Ok(value) => value.to_bits(), Err(_) => return Err(CdrError::InvalidJson) }, None => return Err(CdrError::InvalidJson) };
+            if bits & 0x7f80_0000 == 0x7f80_0000 { return Err(CdrError::InvalidJson); }
+            write(out, &bits.to_le_bytes())?;
+            return Ok(end);
+        }
+        Primitive::Float64 => {
+            if let Some(end) = literal(json, start, b"null") { write(out, &0x7ff8_0000_0000_0000u64.to_le_bytes())?; return Ok(end); }
+            let end = number_end(json, start)?;
+            let bits = match text.get(start..end) { Some(number) => match number.parse::<f64>() { Ok(value) => value.to_bits(), Err(_) => return Err(CdrError::InvalidJson) }, None => return Err(CdrError::InvalidJson) };
+            if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 { return Err(CdrError::InvalidJson); }
+            write(out, &bits.to_le_bytes())?;
+            return Ok(end);
+        }
+        Primitive::Text => {
+            write(out, &[0; 4])?;
+            let first = out.len();
+            let end = unescape(out, json, start, MAX_PAYLOAD_BYTES)?;
+            let length = out.len().saturating_sub(first);
+            if capacity != 0 && length > capacity { return Err(CdrError::InvalidJson); }
+            append(out, &[0], MAX_PAYLOAD_BYTES)?;
+            patch_u32(out, first.saturating_sub(4), length.saturating_add(1))?;
+            return Ok(end);
+        }
+    }
+}
+
+fn encode(schema: &[u8], text: &str, base64: bool) -> Result<Vec<u8>, CdrError> {
+    if text.len() > MAX_JSON_BYTES { return Err(CdrError::PayloadTooLarge); }
+    let (root, references) = load(schema)?;
+    let source = Source { text, types: Types { root: &root, references: &references }, base64 };
+    let json = text.as_bytes();
+    let mut out = Output { frame: Vec::new(), key: Vec::new(), spans: Vec::new() };
+    append(&mut out.frame, &[0, 1, 0, 0], MAX_PAYLOAD_BYTES)?;
+    let end = encode_message(source, &root, skip_space(json, 0), &mut out, 0)?;
+    if skip_space(json, end) != json.len() { return Err(CdrError::InvalidJson); }
+    // An empty root is padded to four bytes, as Fast DDS writes it. All other frames end with their last field.
+    if out.frame.len() == HEADER_BYTES + 1 && is_empty(&root) { append(&mut out.frame, &[0, 0, 0], MAX_PAYLOAD_BYTES)?; }
+    Ok(out.frame)
+}
+
+/// Encode JSON as a CDR1 frame, with each byte sequence as an array of numbers.
+pub fn json_to_cdr(schema: &[u8], json: &str) -> Result<Vec<u8>, CdrError> { encode(schema, json, false) }
+
+/// Encode JSON as a CDR1 frame, with each byte sequence as a base64 string.
+pub fn json_to_cdr_base64(schema: &[u8], json: &str) -> Result<Vec<u8>, CdrError> { encode(schema, json, true) }
