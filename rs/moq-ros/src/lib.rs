@@ -4060,8 +4060,9 @@ async fn run_up(
         _ = &mut shutdown => Ok(()),
         result = serve => result,
     };
-    // The session and RPC server outlive this, so remote operators can still learn of the stop.
-    motion.shutdown().await;
+    // Revoke the fence before closing sockets. Keep Tokio alive for the
+    // detached ROS cancellation exchanges, even with no /cmd_vel reader.
+    tokio::join!(biased; motion.shutdown(), rpc_server.shutdown());
     result
 }
 

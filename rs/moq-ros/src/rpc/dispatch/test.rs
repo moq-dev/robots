@@ -1,6 +1,25 @@
 use super::*;
 use crate::rpc::proxy::test::{action, move_schemas};
 
+#[tokio::test(start_paused = true)]
+async fn reply_released_by_another_reader_needs_no_second_notification() {
+    // The sample becomes readable after this task parks, but only the
+    // sibling reader receives the GAP notification.
+    let parked = Instant::now();
+    let mut reader = futures_util::stream::poll_fn(|_| {
+        if Instant::now() == parked {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(Some(42))
+        }
+    });
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep(MAX_DDS_RPC_WAIT) => panic!("reply stalled until the RPC deadline"),
+        reply = next_dds_reply(&mut reader) => assert_eq!(reply, Some(42)),
+    }
+}
+
 fn sample(id: u8, value: u8) -> Vec<u8> {
     action_payload_with_uuid(&[0, 1, 0, 0, value], &[id; 16]).unwrap()
 }

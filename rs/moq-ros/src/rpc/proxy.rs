@@ -62,9 +62,15 @@ impl RpcTransport for ProxyTransport {
     }
 }
 
+#[derive(Clone)]
+enum ProxyGraph {
+    Dds(Discovery, Option<Marker>),
+    Zenoh(z::Graph),
+}
+
 pub(crate) struct Proxies {
     tasks: tokio::task::JoinSet<()>,
-    graph: RpcGraph,
+    graph: ProxyGraph,
     local_services: Vec<moq_ros_dds::CatalogService>,
     local_actions: Vec<moq_ros_dds::CatalogAction>,
     transport: ProxyTransport,
@@ -81,8 +87,17 @@ impl Proxies {
         prefix: String,
         schemas: &SchemaCatalog,
     ) -> Self {
+        let mut tasks = tokio::task::JoinSet::new();
+        let graph = match graph {
+            RpcGraph::Dds(participant, marker) => {
+                let (discovery, monitor) = Discovery::new(participant);
+                tasks.spawn(monitor);
+                ProxyGraph::Dds(discovery, marker)
+            }
+            RpcGraph::Zenoh(g) => ProxyGraph::Zenoh(g),
+        };
         Self {
-            tasks: tokio::task::JoinSet::new(),
+            tasks,
             graph,
             local_services: schemas.services(),
             local_actions: schemas.actions(),
@@ -140,7 +155,7 @@ impl Proxies {
             let prefix = self.prefix.clone();
             let lease = self.lease.clone();
             let def = service.clone();
-            if matches!(graph, RpcGraph::Zenoh(_))
+            if matches!(graph, ProxyGraph::Zenoh(_))
                 && !self.local_services.iter().any(|s| {
                     s.request_type == def.request_type
                         && s.response_type == def.response_type
@@ -152,11 +167,11 @@ impl Proxies {
             }
             let task = spawn_proxy(&mut self.tasks, name, async move {
                 match graph {
-                    RpcGraph::Dds(p, Some(marker)) => {
+                    ProxyGraph::Dds(p, Some(marker)) => {
                         forward_local_service_proxy(p, transport, prefix, def, lease, marker).await
                     }
-                    RpcGraph::Dds(_, None) => Err(session_error("missing bridge marker")),
-                    RpcGraph::Zenoh(g) => zenoh_service(&g, transport, &prefix, def, lease).await,
+                    ProxyGraph::Dds(_, None) => Err(session_error("missing bridge marker")),
+                    ProxyGraph::Zenoh(g) => zenoh_service(&g, transport, &prefix, def, lease).await,
                 }
             });
             self.services.insert(
@@ -192,7 +207,7 @@ impl Proxies {
             let prefix = self.prefix.clone();
             let lease = self.lease.clone();
             let def = action.clone();
-            if matches!(graph, RpcGraph::Zenoh(_))
+            if matches!(graph, ProxyGraph::Zenoh(_))
                 && !self.local_actions.iter().any(|a| {
                     a.goal_type == def.goal_type
                         && a.feedback_type == def.feedback_type
@@ -206,12 +221,12 @@ impl Proxies {
             }
             let task = spawn_proxy(&mut self.tasks, name, async move {
                 match graph {
-                    RpcGraph::Dds(p, Some(marker)) => {
+                    ProxyGraph::Dds(p, Some(marker)) => {
                         forward_local_action_proxy(p, transport, prefix, def, spec, lease, marker)
                             .await
                     }
-                    RpcGraph::Dds(_, None) => Err(session_error("missing bridge marker")),
-                    RpcGraph::Zenoh(g) => {
+                    ProxyGraph::Dds(_, None) => Err(session_error("missing bridge marker")),
+                    ProxyGraph::Zenoh(g) => {
                         zenoh_action(&g, &transport, &prefix, &def, &spec, &lease).await
                     }
                 }
@@ -381,22 +396,34 @@ fn create_action_proxy(
     })
 }
 
-fn action_accepted_response() -> Vec<u8> {
-    vec![0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+fn encode_control(
+    codec: &super::CompiledSchema,
+    value: &impl serde::Serialize,
+) -> Result<Vec<u8>, CliError> {
+    codec
+        .encode(&serde_json::to_string(value).map_err(session_error)?)
+        .map_err(session_error)
 }
 
-fn action_rejected_response() -> Vec<u8> {
-    vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+fn send_goal_response(accepted: bool) -> Result<Vec<u8>, CliError> {
+    encode_control(
+        super::SEND_GOAL.as_ref().map_err(session_error)?,
+        &super::SendGoalResponse {
+            accepted,
+            sec: 0,
+            nanosec: 0,
+        },
+    )
 }
 
-fn action_cancel_response(code: u8, goals: &[Uuid]) -> Vec<u8> {
-    let mut response = vec![0, 1, 0, 0, code, 0, 0, 0];
-    response.extend_from_slice(&(goals.len() as u32).to_le_bytes());
-    for uuid in goals {
-        response.extend_from_slice(uuid);
-        response.extend_from_slice(&[0; 8]);
-    }
-    response
+fn action_cancel_response(code: i8, goals: &[Uuid]) -> Result<Vec<u8>, CliError> {
+    encode_control(
+        super::CANCEL_GOAL.as_ref().map_err(session_error)?,
+        &super::CancelGoalResponse {
+            return_code: code,
+            goals_canceling: goals.iter().copied().map(super::GoalInfo::new).collect(),
+        },
+    )
 }
 
 fn action_result_response(
@@ -420,6 +447,12 @@ enum Ticket {
     Zenoh(z::Request),
 }
 impl Ticket {
+    fn cancel_response(self, code: i8, goals: &[Uuid]) {
+        match action_cancel_response(code, goals) {
+            Ok(data) => self.respond(data),
+            Err(e) => eprintln!("moq-ros: invalid cancellation reply: {e}"),
+        }
+    }
     fn respond(self, data: Vec<u8>) {
         match self {
             Self::Dds(id, writer) => reply(&writer, id, data),
@@ -432,7 +465,7 @@ impl Ticket {
     }
 }
 enum Output {
-    Dds(Box<RpcWriter>),
+    Dds(Arc<RpcWriter>),
     Zenoh(Box<z::Publisher>),
 }
 impl Output {
@@ -457,22 +490,18 @@ struct Cancellation {
     accepted: Vec<Uuid>,
 }
 
-fn publish_status(writer: &Output, goals: &BTreeMap<Uuid, Goal>) {
-    let mut data = vec![0, 1, 0, 0, 0, 0, 0, 0];
-    let mut count = 0u32;
-    for (uuid, goal) in goals {
-        if goal.status == 0 {
-            continue;
-        }
-        // The UUID starts with an octet array (alignment 1). Only its
-        // following Time is 4-byte aligned, including after a prior status.
-        data.extend_from_slice(uuid);
-        data.resize(data.len().next_multiple_of(4) + 8, 0);
-        data.push(goal.status);
-        count += 1;
-    }
-    data[4..8].copy_from_slice(&count.to_le_bytes());
-    if let Err(error) = writer.write(data) {
+fn publish_status(writer: &Output, codec: &super::CompiledSchema, goals: &BTreeMap<Uuid, Goal>) {
+    let status_list = goals
+        .iter()
+        .filter(|(_, goal)| goal.status != 0)
+        .map(|(&uuid, goal)| GoalStatus {
+            info: super::GoalInfo::new(uuid),
+            status: goal.status,
+        })
+        .collect();
+    if let Err(error) =
+        encode_control(codec, &GoalStatusArray { status_list }).and_then(|data| writer.write(data))
+    {
         eprintln!("moq-ros: status publish failed: {error}");
     }
 }
@@ -499,10 +528,7 @@ fn finish_cancellation(requests: &mut Vec<(Ticket, Cancellation)>, uuid: Uuid, a
         }
         if request.pending.is_empty() {
             let (ticket, request) = requests.swap_remove(i);
-            ticket.respond(action_cancel_response(
-                u8::from(request.accepted.is_empty()),
-                &request.accepted,
-            ));
+            ticket.cancel_response(i8::from(request.accepted.is_empty()), &request.accepted);
         } else {
             i += 1
         }
@@ -539,6 +565,7 @@ async fn advance(
 // Allow SEDP to deliver the marker separately from the reply writer. Sample
 // discovery twice per confirmation window, including during startup.
 const MARKER_WINDOW: Duration = Duration::from_millis(200);
+const REPLY_FLUSH: Duration = Duration::from_secs(2);
 const DISCOVERY_POLL: Duration = MARKER_WINDOW.checked_div(2).unwrap();
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -608,27 +635,119 @@ impl Ownership {
     }
 }
 
-// RustDDS exposes GUID but keeps the GuidPrefix type private. Compare the
-// participant GUIDs (same entity id), never the individual writer ids.
-struct Endpoint<'a> {
-    participant: &'a DomainParticipant,
+// Compare participant GUIDs (the same entity id), never individual
+// writer ids. One scan indexes all replies and markers for the generation.
+struct Writers {
+    scanned: Instant,
+    replies: BTreeMap<String, BTreeSet<GUID>>,
+    bridges: BTreeSet<GUID>,
+}
+
+impl Writers {
+    fn scan(participant: &DomainParticipant) -> Self {
+        let local = participant.guid();
+        let mut snapshot = Self {
+            scanned: Instant::now(),
+            replies: BTreeMap::new(),
+            bridges: BTreeSet::new(),
+        };
+        for writer in participant.discovered_writers() {
+            let topic = writer.publication_topic_data;
+            let peer = topic.key.from_prefix(local.entity_id);
+            if topic.topic_name == BRIDGE_MARKER_DDS_TOPIC {
+                snapshot.bridges.insert(peer);
+            } else if peer != local
+                && topic.topic_name.starts_with("rr")
+                && topic.topic_name.ends_with("Reply")
+            {
+                snapshot
+                    .replies
+                    .entry(topic.topic_name)
+                    .or_default()
+                    .insert(peer);
+            }
+        }
+        snapshot
+    }
+}
+
+#[derive(Clone)]
+struct Discovery {
+    participant: DomainParticipant,
+    writers: tokio::sync::watch::Receiver<Writers>,
+    refresh: Arc<tokio::sync::Notify>,
+    completed: tokio::sync::watch::Receiver<Instant>,
+}
+
+impl Discovery {
+    fn new(participant: DomainParticipant) -> (Self, impl Future<Output = ()> + Send + 'static) {
+        let (tx, writers) = tokio::sync::watch::channel(Writers::scan(&participant));
+        let (done, completed) = tokio::sync::watch::channel(writers.borrow().scanned);
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let discovery = Self {
+            participant: participant.clone(),
+            writers,
+            refresh: refresh.clone(),
+            completed,
+        };
+        (discovery, async move {
+            let mut poll =
+                tokio::time::interval_at(Instant::now() + DISCOVERY_POLL, DISCOVERY_POLL);
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let periodic = tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = poll.tick() => true,
+                    _ = refresh.notified() => false,
+                };
+                let snapshot = Writers::scan(&participant);
+                let scanned = snapshot.scanned;
+                // Traffic on one endpoint must not wake all idle endpoints.
+                // Periodic snapshots still advance marker confirmation.
+                tx.send_if_modified(|current| {
+                    if periodic
+                        || current.replies != snapshot.replies
+                        || current.bridges != snapshot.bridges
+                    {
+                        *current = snapshot;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                done.send_replace(scanned);
+            }
+        })
+    }
+
+    // Concurrent requests share a scan. Never dispatch using a snapshot
+    // taken before the request (a native server may just have appeared).
+    async fn fresh(&mut self) -> Result<(), CliError> {
+        let at = Instant::now();
+        self.refresh.notify_one();
+        self.completed
+            .wait_for(|&scanned| scanned >= at)
+            .await
+            .map_err(session_error)?;
+        Ok(())
+    }
+}
+
+struct Endpoint {
+    discovery: Discovery,
     reply: String,
     owner: Ownership,
-    poll: tokio::time::Interval,
     held: VecDeque<(RequestId, Vec<u8>)>,
     #[cfg(test)]
     probe: Option<test::Probe>,
 }
 
-impl<'a> Endpoint<'a> {
-    fn new(participant: &'a DomainParticipant, reply: String) -> Self {
-        let mut poll = tokio::time::interval_at(Instant::now() + MARKER_WINDOW, DISCOVERY_POLL);
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+impl Endpoint {
+    fn new(discovery: Discovery, reply: String) -> Self {
         Self {
-            participant,
+            discovery,
             reply,
             owner: Ownership::default(),
-            poll,
             held: VecDeque::new(),
             #[cfg(test)]
             probe: None,
@@ -646,20 +765,16 @@ impl<'a> Endpoint<'a> {
     // Take one consistent discovery snapshot for both election and filtering
     // requests originating from an up/join participant in any namespace.
     fn refresh(&mut self, request: Option<RequestId>) -> bool {
-        let local = self.participant.guid();
-        let mut bridges = BTreeSet::new();
-        let mut peers = BTreeSet::new();
-        for writer in self.participant.discovered_writers() {
-            let topic = writer.publication_topic_data;
-            let peer = topic.key.from_prefix(local.entity_id);
-            if topic.topic_name == BRIDGE_MARKER_DDS_TOPIC {
-                bridges.insert(peer);
-            } else if topic.topic_name == self.reply && peer != local {
-                peers.insert(peer);
-            }
-        }
+        let local = self.discovery.participant.guid();
         let now = self.now();
-        self.owner.observe(&self.reply, now, local, peers, &bridges);
+        let snapshot = self.discovery.writers.borrow_and_update();
+        let peers = snapshot
+            .replies
+            .get(&self.reply)
+            .cloned()
+            .unwrap_or_default();
+        let bridges = &snapshot.bridges;
+        self.owner.observe(&self.reply, now, local, peers, bridges);
         if self.owner.phase == Phase::Draining {
             self.held.clear();
         }
@@ -673,45 +788,64 @@ impl<'a> Endpoint<'a> {
         })
     }
 
-    async fn promote(&mut self) {
+    async fn promote(&mut self) -> Result<(), CliError> {
         self.owner.phase = Phase::Passive;
+        self.held.clear();
+        let ready = Instant::now() + MARKER_WINDOW;
+        self.discovery
+            .writers
+            .wait_for(|s| s.scanned >= ready)
+            .await
+            .map_err(session_error)?;
         loop {
-            self.poll.tick().await;
             self.refresh(None);
             if self.owner.phase == Phase::Active {
-                return;
+                return Ok(());
             }
+            self.discovery
+                .writers
+                .changed()
+                .await
+                .map_err(session_error)?;
         }
     }
 
-    // Also drive discovery while idle or at capacity. Never reuse an election
-    // from a previous tick, even when replaying work held for confirmation.
+    // Keep dequeued requests in the endpoint across cancellation by a
+    // concurrent response/control branch of the caller's select.
     async fn next(
         &mut self,
         requests: &mut rustdds::no_key::DataReaderStream<Vec<u8>, RpcCdr>,
         capacity: bool,
-    ) -> Option<(RequestId, Vec<u8>)> {
-        let (id, data) = if capacity && self.owner.serving() && !self.held.is_empty() {
-            self.held.pop_front()?
-        } else {
+    ) -> Result<Option<(RequestId, Vec<u8>)>, CliError> {
+        if !capacity || !self.owner.serving() || self.held.is_empty() {
             tokio::select! {
-                _ = self.poll.tick() => {
+                changed = self.discovery.writers.changed() => {
+                    changed.map_err(session_error)?;
                     self.refresh(None);
-                    return None;
+                    return Ok(None);
                 }
                 Some(sample) = requests.next(), if capacity && self.held.len() < rpc::MAX_RPC_CONCURRENCY => {
-                    decode_request(sample)?
+                    let Some(request) = decode_request(sample) else { return Ok(None) };
+                    self.held.push_back(request);
                 }
             }
+        }
+        self.discovery.fresh().await?;
+        let Some((id, data)) = self.held.pop_front() else {
+            return Ok(None);
         };
         if !self.refresh(Some(id)) || self.owner.phase == Phase::Draining {
-            return None;
+            return Ok(None);
         }
         if !self.owner.serving() {
-            self.held.push_back((id, data));
-            return None;
+            self.held.push_front((id, data));
+            #[cfg(test)]
+            if let Some(probe) = &self.probe {
+                probe.record(&self.owner, self.held.len());
+            }
+            return Ok(None);
         }
-        Some((id, data))
+        Ok(Some((id, data)))
     }
 }
 
@@ -737,22 +871,20 @@ impl Control {
     fn unowned(self, ticket: Ticket, unknown: &[u8]) {
         match self {
             Self::Result(_) => ticket.respond(unknown.to_vec()),
-            Self::Cancel(uuid) => ticket.respond(action_cancel_response(
-                if uuid == [0; 16] { 0 } else { 2 },
-                &[],
-            )),
+            Self::Cancel(uuid) => ticket.cancel_response(if uuid == [0; 16] { 0 } else { 2 }, &[]),
         }
     }
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 struct GoalStatusArray {
     status_list: Vec<GoalStatus>,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 struct GoalStatus {
-    uuid: Uuid,
+    #[serde(flatten)]
+    info: super::GoalInfo,
     status: u8,
 }
 
@@ -837,7 +969,7 @@ impl GoalStatusArray {
     fn owns(&self, request: Control) -> bool {
         self.status_list.iter().any(|goal| match request {
             Control::Cancel(uuid) if uuid == [0; 16] => matches!(goal.status, 1..=3),
-            Control::Result(uuid) | Control::Cancel(uuid) => goal.uuid == uuid,
+            Control::Result(uuid) | Control::Cancel(uuid) => goal.info.uuid == uuid,
         })
     }
 }
@@ -863,7 +995,7 @@ fn cancel_goals(
                 request.pending.insert(*uuid);
             }
             4..=6 if !all => {
-                id.respond(action_cancel_response(3, &[]));
+                id.cancel_response(3, &[]);
                 return None;
             }
             _ => {}
@@ -872,11 +1004,11 @@ fn cancel_goals(
     if !request.pending.is_empty() {
         cancellations.push((id, request));
     } else if !request.accepted.is_empty() {
-        id.respond(action_cancel_response(0, &request.accepted));
+        id.cancel_response(0, &request.accepted);
     } else if (!all && goals.contains_key(&target))
         || (all && goals.values().any(|g| g.status == 2))
     {
-        id.respond(action_cancel_response(1, &[]));
+        id.cancel_response(1, &[]);
     } else {
         return Some(id);
     }
@@ -884,7 +1016,7 @@ fn cancel_goals(
 }
 
 async fn forward_local_action_proxy<F: Future<Output = ()>>(
-    participant: rustdds::DomainParticipant,
+    discovery: Discovery,
     transport: impl RpcTransport,
     prefix: String,
     definition: moq_ros_dds::CatalogAction,
@@ -894,7 +1026,7 @@ async fn forward_local_action_proxy<F: Future<Output = ()>>(
 ) -> Result<(), CliError> {
     let local = local_topic_name(&prefix, &definition.name)
         .ok_or_else(|| CliError::Session("remote action has an invalid local name".into()))?;
-    let mut endpoint = Endpoint::new(&participant, format!("rr{local}/_action/send_goalReply"));
+    let mut endpoint = Endpoint::new(discovery, format!("rr{local}/_action/send_goalReply"));
     run_action(
         &mut endpoint,
         &local,
@@ -908,7 +1040,7 @@ async fn forward_local_action_proxy<F: Future<Output = ()>>(
 }
 
 async fn run_action<F: Future<Output = ()>>(
-    endpoint: &mut Endpoint<'_>,
+    endpoint: &mut Endpoint,
     local: &str,
     transport: &impl RpcTransport,
     definition: &moq_ros_dds::CatalogAction,
@@ -917,8 +1049,8 @@ async fn run_action<F: Future<Output = ()>>(
     marker: &Marker,
 ) -> Result<(), CliError> {
     loop {
-        endpoint.promote().await;
-        let proxy = create_action_proxy(endpoint.participant, definition, local)?;
+        endpoint.promote().await?;
+        let proxy = create_action_proxy(&endpoint.discovery.participant, definition, local)?;
         serve_action(
             endpoint,
             proxy,
@@ -933,7 +1065,7 @@ async fn run_action<F: Future<Output = ()>>(
 }
 
 async fn serve_action<F: Future<Output = ()>>(
-    endpoint: &mut Endpoint<'_>,
+    endpoint: &mut Endpoint,
     proxy: LocalActionProxy,
     transport: &impl RpcTransport,
     definition: &moq_ros_dds::CatalogAction,
@@ -957,6 +1089,15 @@ async fn serve_action<F: Future<Output = ()>>(
     let goal = Arc::new(proxy.send_goal_writer);
     let cancel = Arc::new(proxy.cancel_writer);
     let result = Arc::new(proxy.get_result_writer);
+    let status = Arc::new(proxy.status_writer);
+    let feedback = Arc::new(proxy.feedback_writer);
+    let writers = [
+        goal.clone(),
+        cancel.clone(),
+        result.clone(),
+        status.clone(),
+        feedback.clone(),
+    ];
     let controls = futures_util::stream::select(
         proxy
             .cancel_reader
@@ -986,13 +1127,14 @@ async fn serve_action<F: Future<Output = ()>>(
     let mut inputs = ActionInputs::Dds {
         endpoint,
         reader: proxy.send_goal_reader.async_sample_stream(),
-        writer: goal,
+        goal,
+        writers,
     };
     drive_action(
         &mut inputs,
         controls,
-        Output::Dds(Box::new(proxy.status_writer)),
-        Output::Dds(Box::new(proxy.feedback_writer)),
+        Output::Dds(status),
+        Output::Dds(feedback),
         transport,
         definition,
         result_spec,
@@ -1001,29 +1143,97 @@ async fn serve_action<F: Future<Output = ()>>(
     .await
 }
 
-enum ActionInputs<'a, 'b> {
+type ActionWriters = [Arc<RpcWriter>; 5];
+type ActionControl = (fn(Uuid) -> Control, Ticket, Vec<u8>);
+
+// A result may win the select against an already queued GetResult. Keep
+// consuming controls for completed goals until the last reply is flushed.
+// One absolute deadline covers all writers and every subsequent reply.
+async fn drain_action(
+    endpoint: &mut Endpoint,
+    writers: &ActionWriters,
+    mut controls: std::pin::Pin<&mut impl futures_util::Stream<Item = ActionControl>>,
+    goals: &BTreeMap<Uuid, Goal>,
+) -> Result<(), CliError> {
+    let flush = async {
+        loop {
+            let mut snapshots = endpoint.discovery.writers.clone();
+            let acks = async {
+                let results = futures_util::future::join_all(
+                    writers.iter().map(|w| w.async_wait_for_acknowledgments()),
+                )
+                .await;
+                // As for services, wait for a discovery observation after
+                // the ACK before SEDP disposal resets the reader cursor.
+                let settle = Instant::now() + DISCOVERY_POLL;
+                snapshots
+                    .wait_for(|snapshot| snapshot.scanned >= settle)
+                    .await
+                    .map_err(session_error)?;
+                Ok::<_, CliError>(results.iter().all(|ack| matches!(ack, Ok(true))))
+            };
+            tokio::pin!(acks);
+            loop {
+                tokio::select! {
+                    biased;
+                    Some((kind, ticket, data)) = controls.next() => {
+                        tokio::task::consume_budget().await;
+                        let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else { continue };
+                        let Some(result) = goals.get(&uuid).and_then(|goal| goal.result.as_ref()) else { continue };
+                        let Ticket::Dds(id, _) = &ticket else { continue };
+                        endpoint.discovery.fresh().await?;
+                        if !endpoint.refresh(Some(*id)) { continue; }
+                        match kind(uuid) {
+                            Control::Result(_) => ticket.respond(result.clone()),
+                            Control::Cancel(_) => ticket.cancel_response(3, &[]),
+                        }
+                        // Include this write in the next ACK target.
+                        break;
+                    }
+                    result = &mut acks => return result,
+                }
+            }
+        }
+    };
+    if !tokio::time::timeout(REPLY_FLUSH, flush)
+        .await
+        .unwrap_or(Ok(false))?
+    {
+        eprintln!(
+            "moq-ros: incomplete DDS action flush for {}",
+            endpoint.reply
+        );
+    }
+    Ok(())
+}
+
+enum ActionInputs<'a> {
     Dds {
-        endpoint: &'a mut Endpoint<'b>,
+        endpoint: &'a mut Endpoint,
         reader: rustdds::no_key::DataReaderStream<Vec<u8>, RpcCdr>,
-        writer: Arc<RpcWriter>,
+        goal: Arc<RpcWriter>,
+        writers: ActionWriters,
     },
     Zenoh(z::Server),
 }
-impl ActionInputs<'_, '_> {
-    async fn next(&mut self) -> Option<(Ticket, Vec<u8>)> {
+impl ActionInputs<'_> {
+    async fn next(&mut self) -> Result<Option<(Ticket, Vec<u8>)>, CliError> {
         match self {
             Self::Dds {
                 endpoint,
                 reader,
-                writer,
-            } => endpoint
+                goal,
+                ..
+            } => Ok(endpoint
                 .next(reader, true)
-                .await
-                .map(|(id, data)| (Ticket::Dds(id, writer.clone()), data)),
+                .await?
+                .map(|(id, data)| (Ticket::Dds(id, goal.clone()), data))),
             Self::Zenoh(server) => {
-                let q = server.next().await?;
-                let data = q.data().ok()?;
-                Some((Ticket::Zenoh(q), data))
+                let q = server
+                    .next()
+                    .await
+                    .ok_or_else(|| session_error("Zenoh server stopped"))?;
+                Ok(q.data().ok().map(|data| (Ticket::Zenoh(q), data)))
             }
         }
     }
@@ -1031,8 +1241,8 @@ impl ActionInputs<'_, '_> {
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_action<F: Future<Output = ()>>(
-    inputs: &mut ActionInputs<'_, '_>,
-    controls: impl futures_util::Stream<Item = (fn(Uuid) -> Control, Ticket, Vec<u8>)>,
+    inputs: &mut ActionInputs<'_>,
+    controls: impl futures_util::Stream<Item = ActionControl>,
     status_writer: Output,
     feedback_writer: Output,
     transport: &impl RpcTransport,
@@ -1044,6 +1254,8 @@ async fn drive_action<F: Future<Output = ()>>(
     tokio::pin!(controls);
     let mut overlap: Option<Overlap> = None;
     let status_codec = GoalStatusArray::codec()?;
+    let accepted_response = send_goal_response(true)?;
+    let rejected_response = send_goal_response(false)?;
     let mut fallbacks = FuturesUnordered::new();
     let mut unowned = None;
     let mut goals = BTreeMap::<Uuid, Goal>::new();
@@ -1057,22 +1269,27 @@ async fn drive_action<F: Future<Output = ()>>(
     let unknown_result = default_result(0)?;
     let aborted_result = default_result(6)?;
     loop {
-        if let ActionInputs::Dds { endpoint, .. } = inputs
+        if let ActionInputs::Dds {
+            endpoint, writers, ..
+        } = inputs
             && let Output::Dds(status) = &status_writer
         {
             if endpoint.owner.phase == Phase::Draining {
                 overlap = None;
-                if calls.is_empty() && goals.is_empty() {
-                    return Ok(());
+                if calls.is_empty() {
+                    return drain_action(endpoint, writers, controls.as_mut(), &goals).await;
                 }
             }
             let peers = &endpoint.owner.peers;
             let collision = endpoint.owner.phase == Phase::Active && !peers.is_empty();
             if collision && overlap.is_none() {
-                overlap = Some(Overlap::new(endpoint.participant, status.topic())?);
+                overlap = Some(Overlap::new(
+                    &endpoint.discovery.participant,
+                    status.topic(),
+                )?);
             }
             if let Some(state) = &mut overlap {
-                state.observe(endpoint.participant.guid(), peers);
+                state.observe(endpoint.discovery.participant.guid(), peers);
                 state.statuses.retain(|peer, _| peers.contains(peer));
                 if let Some((id, request)) = unowned.take() {
                     state.hold(id, request);
@@ -1093,7 +1310,7 @@ async fn drive_action<F: Future<Output = ()>>(
         }
         tokio::select! {
             request = inputs.next() => {
-                let Some((id, data)) = request else { continue };
+                let Some((id, data)) = request? else { continue };
                 let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else {
                     continue;
                 };
@@ -1102,19 +1319,19 @@ async fn drive_action<F: Future<Output = ()>>(
                         lease,
                         rpc::RpcKind::ActionGoal,
                         &definition.goal_hash,
-                        super::strip_action_goal_id(&data),
+                        super::strip_action_goal_id(&data).map_err(session_error)?,
                     )?;
                     transport.dial(&path, frame).map_err(session_error)
                 };
                 if goals.contains_key(&uuid) || goals.len() >= rpc::MAX_RPC_CONCURRENCY {
-                    id.respond(action_rejected_response());
+                    id.respond(rejected_response.clone());
                     continue;
                 }
                 let call = match dial() {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("moq-ros: could not send goal: {e}");
-                        id.respond(action_rejected_response());
+                        id.respond(rejected_response.clone());
                         continue;
                     }
                 };
@@ -1134,8 +1351,9 @@ async fn drive_action<F: Future<Output = ()>>(
             // queues. Once dequeued, a request must be answered or owned by a peer.
             Some((kind,id,data)) = controls.next(), if fallbacks.len() < rpc::MAX_RPC_CONCURRENCY => {
                 let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else { continue };
-                if let ActionInputs::Dds{endpoint,..}=inputs && let Ticket::Dds(key,_)=&id && !endpoint.refresh(Some(*key)) {
-                    continue;
+                if let ActionInputs::Dds{endpoint,..}=inputs && let Ticket::Dds(key,_)=&id {
+                    endpoint.discovery.fresh().await?;
+                    if !endpoint.refresh(Some(*key)) { continue; }
                 }
                 let request = kind(uuid);
                 let id=if let Control::Cancel(_) = request {
@@ -1235,7 +1453,7 @@ async fn drive_action<F: Future<Output = ()>>(
                 if let Some((status, value)) = terminal {
                     finish_cancellation( &mut cancellations, uuid, false);
                     if goal.status == 0 {
-                        if let Some(ticket)=goal.request.take(){ticket.respond(action_rejected_response())}
+                        if let Some(ticket)=goal.request.take(){ticket.respond(rejected_response.clone())}
                         goals.remove(&uuid);
                     } else {
                         goal.status = status;
@@ -1254,21 +1472,21 @@ async fn drive_action<F: Future<Output = ()>>(
                 }
                 // Make ownership visible to peer cache queries before a
                 // client can request the accepted goal's result.
-                publish_status(&status_writer, &goals);
+                publish_status(&status_writer, &status_codec, &goals);
                 if let Some(ticket) = accepted {
-                    ticket.respond(action_accepted_response());
+                    ticket.respond(accepted_response.clone());
                 }
             }
             Some(uuid) = retained.next(), if !retained.is_empty() => {
                 goals.remove(&uuid);
-                publish_status(&status_writer, &goals);
+                publish_status(&status_writer, &status_codec, &goals);
             }
         }
     }
 }
 
 async fn forward_local_service_proxy(
-    participant: rustdds::DomainParticipant,
+    discovery: Discovery,
     transport: impl RpcTransport,
     prefix: String,
     definition: moq_ros_dds::CatalogService,
@@ -1277,7 +1495,7 @@ async fn forward_local_service_proxy(
 ) -> Result<(), CliError> {
     let local = local_topic_name(&prefix, &definition.name)
         .ok_or_else(|| CliError::Session("remote service has an invalid local name".into()))?;
-    let mut endpoint = Endpoint::new(&participant, format!("rr{local}Reply"));
+    let mut endpoint = Endpoint::new(discovery, format!("rr{local}Reply"));
     run_service(
         &mut endpoint,
         &local,
@@ -1290,7 +1508,7 @@ async fn forward_local_service_proxy(
 }
 
 async fn run_service(
-    endpoint: &mut Endpoint<'_>,
+    endpoint: &mut Endpoint,
     local: &str,
     transport: &impl RpcTransport,
     definition: &moq_ros_dds::CatalogService,
@@ -1298,20 +1516,20 @@ async fn run_service(
     marker: &Marker,
 ) -> Result<(), CliError> {
     loop {
-        endpoint.promote().await;
+        endpoint.promote().await?;
         serve_service(endpoint, local, transport, definition, lease, marker).await?;
     }
 }
 
 async fn serve_service(
-    endpoint: &mut Endpoint<'_>,
+    endpoint: &mut Endpoint,
     local: &str,
     transport: &impl RpcTransport,
     definition: &moq_ros_dds::CatalogService,
     lease: &Lease,
     marker: &Marker,
 ) -> Result<(), CliError> {
-    let participant = endpoint.participant;
+    let participant = &endpoint.discovery.participant;
     let request_name = format!("rq{}Request", local);
     let response_name = format!("rr{}Reply", local);
     let request_type = dds_service_type_name(&definition.request_type, "_Request")
@@ -1353,10 +1571,8 @@ async fn serve_service(
         if endpoint.owner.phase == Phase::Draining && calls.is_empty() {
             if replied {
                 // Use the same bounded RTPS flush as the bridge marker.
-                let flush = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    writer.async_wait_for_acknowledgments(),
-                );
+                let flush =
+                    tokio::time::timeout(REPLY_FLUSH, writer.async_wait_for_acknowledgments());
                 tokio::pin!(flush);
                 let mut flushed = false;
                 while endpoint.owner.phase == Phase::Draining {
@@ -1370,7 +1586,8 @@ async fn serve_service(
                             }
                             flushed = true;
                         }
-                        _ = endpoint.poll.tick() => {
+                        changed = endpoint.discovery.writers.changed() => {
+                            changed.map_err(session_error)?;
                             endpoint.refresh(None);
                             // An ACK only means the sample reached the reader cache.
                             // RustDDS forgets its reliable cursor on SEDP disposal,
@@ -1389,7 +1606,7 @@ async fn serve_service(
         }
         tokio::select! {
             request = endpoint.next(&mut requests, calls.len() < rpc::MAX_RPC_CONCURRENCY) => {
-                let Some((id, data)) = request else { continue };
+                let Some((id, data)) = request? else { continue };
                 let frame = request_frame(
                     lease,
                     rpc::RpcKind::ServiceRequest,

@@ -241,15 +241,18 @@ impl Rig {
             self.origin.consume(),
             rpc::FenceGate::new(snapshot),
             std::sync::Arc::new(move |request, reply, _| {
-                sent.try_send(request.frame.fence.clone())
-                    .map_err(|_| rpc::RpcError::Busy)?;
-                reply
-                    .try_send(rpc::RpcFrame {
-                        kind: rpc::RpcKind::ServiceResponse,
-                        payload: vec![0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0],
-                        ..request.frame
-                    })
-                    .map_err(|_| rpc::RpcError::Closed)
+                let sent = sent.clone();
+                Box::pin(async move {
+                    sent.try_send(request.frame.fence.clone())
+                        .map_err(|_| rpc::RpcError::Busy)?;
+                    reply
+                        .try_send(rpc::RpcFrame {
+                            kind: rpc::RpcKind::ServiceResponse,
+                            payload: vec![0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+                            ..request.frame
+                        })
+                        .map_err(|_| rpc::RpcError::Closed)
+                })
             }),
         )
         .unwrap();

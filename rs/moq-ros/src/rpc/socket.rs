@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 const ACCEPTOR: &str = "robot";
 const DIAL_AGE: u64 = 60; // socket draft's lower clock skew + queueing allowance
@@ -382,9 +383,16 @@ pub type RpcResponseSender = mpsc::Sender<RpcFrame>;
 pub struct RpcControl {
     pub disconnected: AtomicBool,
     pub cancel: AtomicBool,
+    pub wake: Arc<tokio::sync::Notify>,
+    pub(crate) shutdown: CancellationToken,
 }
-pub type Handler =
-    dyn Fn(RpcRequest, RpcResponseSender, Arc<RpcControl>) -> Result<(), RpcError> + Send + Sync;
+pub type Handler = dyn Fn(
+        RpcRequest,
+        RpcResponseSender,
+        Arc<RpcControl>,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), RpcError>>
+    + Send
+    + Sync;
 
 struct Listener {
     _route: origin::Route,
@@ -423,6 +431,7 @@ struct ServerState {
     handler: Arc<Handler>,
     gate: FenceGate,
     permits: Arc<Semaphore>,
+    shutdown: CancellationToken,
     unverified: Mutex<PendingDials>,
     handshakes: Arc<Semaphore>,
     pending: Mutex<BTreeMap<String, std::sync::Weak<Semaphore>>>,
@@ -444,6 +453,7 @@ impl RpcServer {
                 handler,
                 gate,
                 permits: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
+                shutdown: CancellationToken::new(),
                 admissions: Default::default(),
                 unverified: Default::default(),
                 handshakes: Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY)),
@@ -452,6 +462,17 @@ impl RpcServer {
             }),
             listeners: BTreeMap::new(),
         })
+    }
+
+    /// End socket demand before waiting on the detached workers. Acquiring
+    /// all permits also covers operators that disconnected before shutdown.
+    pub(crate) async fn shutdown(mut self) {
+        self.listeners.clear();
+        self.shared.shutdown.cancel();
+        let idle = self.shared.permits.acquire_many(MAX_RPC_CONCURRENCY as u32);
+        if timeout(super::super::MAX_DDS_RPC_WAIT, idle).await.is_err() {
+            eprintln!("moq-ros: ROS calls still pending at shutdown");
+        }
     }
 
     pub fn update(&mut self, paths: BTreeSet<String>) -> Result<(), RpcError> {
@@ -493,6 +514,7 @@ struct Disconnect(Arc<RpcControl>);
 impl Drop for Disconnect {
     fn drop(&mut self) {
         self.0.disconnected.store(true, Ordering::Release);
+        self.0.wake.notify_one();
     }
 }
 
@@ -522,7 +544,12 @@ impl ServerState {
         let state = self.clone();
         let path = path.to_owned();
         tokio::spawn(async move {
-            if let Err(error) = state.serve(path, dialer, request, evicted).await {
+            let result = tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => return,
+                result = state.serve(path, dialer, request, evicted) => result,
+            };
+            if let Err(error) = result {
                 eprintln!("moq-ros: RPC failed: {error}");
             }
         });
@@ -650,10 +677,15 @@ impl ServerState {
         }
         let action = frame.kind == RpcKind::ActionGoal;
         let (sender, mut receiver) = mpsc::channel(1);
-        let disconnected = Disconnect(Arc::default());
+        let disconnected = Disconnect(Arc::new(RpcControl {
+            shutdown: self.shutdown.clone(),
+            ..Default::default()
+        }));
         let flag = disconnected.0.clone();
         let handler = self.handler.clone();
-        let worker = tokio::task::spawn_blocking(move || {
+        // Losing demand drops the JoinHandle, detaching this task. The
+        // worker owns its permit through the final ROS cancellation exchange.
+        let worker = tokio::spawn(async move {
             let _permit = permit;
             handler(
                 RpcRequest {
@@ -664,6 +696,7 @@ impl ServerState {
                 sender,
                 flag,
             )
+            .await
         });
         let responses = async {
             while let Some(response) = receiver.recv().await {
@@ -680,6 +713,7 @@ impl ServerState {
                         return Err(RpcError::InvalidFrame("expected action cancel"));
                     }
                     disconnected.0.cancel.store(true, Ordering::Release);
+                    disconnected.0.wake.notify_one();
                 }
             }
             std::future::pending::<()>().await;

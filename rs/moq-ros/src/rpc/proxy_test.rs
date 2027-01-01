@@ -1,5 +1,25 @@
 use super::*;
 use moq_ros_rattle::CompiledSchema;
+
+// Independent CDR fixtures for ROS client and server assertions.
+fn action_accepted_response() -> Vec<u8> {
+    vec![0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn action_rejected_response() -> Vec<u8> {
+    vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn action_cancel_response(code: u8, goals: &[Uuid]) -> Vec<u8> {
+    let mut response = vec![0, 1, 0, 0, code, 0, 0, 0];
+    response.extend_from_slice(&(goals.len() as u32).to_le_bytes());
+    for uuid in goals {
+        response.extend_from_slice(uuid);
+        response.extend_from_slice(&[0; 8]);
+    }
+    response
+}
+
 // A ROS-compatible node in a second participant. Observe each cancellation
 // by UUID on the actual DDS CancelGoal request reader before answering it.
 pub(in crate::rpc) async fn accept_and_check_cancellation(
@@ -318,6 +338,12 @@ fn result_spec<R>(retain: R) -> ActionResultSpec<R> {
     }
 }
 
+fn discovery(node: &DomainParticipant) -> Discovery {
+    let (discovery, monitor) = Discovery::new(node.clone());
+    tokio::spawn(monitor);
+    discovery
+}
+
 fn join(node: &DomainParticipant, robot: &Robot) -> tokio::task::JoinHandle<Result<(), CliError>> {
     join_retaining(node, robot, || tokio::time::sleep(MAX_DDS_RPC_WAIT))
 }
@@ -328,7 +354,7 @@ fn join_retaining<F: Future<Output = ()> + Send + 'static>(
     retain: impl Fn() -> F + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<Result<(), CliError>> {
     tokio::spawn(forward_local_action_proxy(
-        node.clone(),
+        discovery(node),
         robot.clone(),
         String::new(),
         action(),
@@ -591,12 +617,16 @@ impl ActionClient {
         self.cancel(owner, [0; 16], 0).await;
     }
 
-    async fn finish(&mut self, owner: GUID, uuid: Uuid, robot: &Robot) {
+    async fn finish_draining(&mut self, owner: GUID, uuid: Uuid, robot: &Robot) {
         let id = self.result.send(rpc::action_uuid_request(&uuid));
         self.cancel(owner, uuid, 0).await;
         self.cancel(owner, uuid, 0).await;
         robot.finish.notify_one();
         self.result.expect(id, owner, &[0, 1, 0, 0, 5, 42]).await;
+    }
+
+    async fn finish(&mut self, owner: GUID, uuid: Uuid, robot: &Robot) {
+        self.finish_draining(owner, uuid, robot).await;
         self.cancel(owner, uuid, 3).await;
     }
 }
@@ -646,13 +676,14 @@ async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
     let status = format!("rt{}/_action/status", action.name);
     // Both pass the vacant-topic check before either binds. Stall the lower
     // participant between check and bind until the other accepts its goal.
-    let mut endpoint = Endpoint::new(&low, reply.clone());
+    let mut endpoint = Endpoint::new(discovery(&low), reply.clone());
     let low_marker = marker(&low);
-    timeout(MAX_DDS_RPC_WAIT, endpoint.promote()).await.unwrap();
-    // The loser retains its finished goal until told otherwise.
-    let expire = Arc::new(tokio::sync::Notify::new());
-    let retention = expire.clone();
-    let high_task = join_retaining(&high, &robot, move || retention.clone().notified_owned());
+    timeout(MAX_DDS_RPC_WAIT, endpoint.promote())
+        .await
+        .unwrap()
+        .unwrap();
+    // Draining must finish even if retention never elapses.
+    let high_task = join_retaining(&high, &robot, std::future::pending);
     client.matched(1).await;
     client.start(high.guid(), [1; 16]).await;
     let proxy = create_action_proxy(&low, &action, &action.name).unwrap();
@@ -695,9 +726,7 @@ async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
             .goal
             .expect(id, low.guid(), &action_rejected_response())
             .await;
-        client.finish(high.guid(), [1; 16], &robot).await;
-        assert!(writers(&node, &reply).contains(&high.guid()));
-        expire.notify_one();
+        client.finish_draining(high.guid(), [1; 16], &robot).await;
         // Any delayed UNKNOWN from the winner would be the next sample.
         until(|| writers(&node, &reply) == [low.guid()] && writers(&low, &reply).is_empty()).await;
         client.finish(low.guid(), [2; 16], &robot).await;
@@ -713,8 +742,7 @@ async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
 }
 
 #[tokio::test]
-async fn draining_proxy_withdraws_once_retention_elapses() {
-    const RETENTION: Duration = Duration::from_millis(20);
+async fn draining_proxy_flushes_terminal_reply_without_waiting_for_retention() {
     let node = participant(95);
     let mut pair = [participant(95), participant(95)];
     pair.sort_by_key(|p| p.guid());
@@ -723,16 +751,14 @@ async fn draining_proxy_withdraws_once_retention_elapses() {
     let reply = format!("rr{}/_action/send_goalReply", action.name);
     let robot = Robot::default();
     let mut client = ActionClient::new(&node);
-    let mut endpoint = Endpoint::new(&bridge, reply.clone());
+    let mut endpoint = Endpoint::new(discovery(&bridge), reply.clone());
     let bridge_marker = marker(&bridge);
-    endpoint.promote().await;
+    endpoint.promote().await.unwrap();
     let proxy = create_action_proxy(&bridge, &action, &action.name).unwrap();
-    // Start the timer once the client has its result, which a withdrawn writer
-    // could no longer repair.
-    let received = Arc::new(tokio::sync::Notify::new());
-    let spec = result_spec(|| async {
-        received.notified().await;
-        tokio::time::sleep(RETENTION).await;
+    let terminal = tokio::sync::Notify::new();
+    let spec = result_spec(|| {
+        terminal.notify_one();
+        std::future::pending()
     });
     let fence = lease();
     let serve = async {
@@ -759,20 +785,25 @@ async fn draining_proxy_withdraws_once_retention_elapses() {
         );
         until(|| writers(&bridge, &reply) == [peer.guid()]).await;
         // Each request refreshes ownership, so this cancellation starts the drain.
-        let result = client.result.send(rpc::action_uuid_request(&[1; 16]));
         client.cancel(bridge.guid(), [1; 16], 0).await;
+        let started = Instant::now();
         robot.finish.notify_one();
+        // GetResult reaches the reader after the last remote call has
+        // completed. The draining proxy still owns this UUID.
+        terminal.notified().await;
+        let result = client.result.send(rpc::action_uuid_request(&[1; 16]));
         client
             .result
             .expect(result, bridge.guid(), &[0, 1, 0, 0, 5, 42])
             .await;
-        let started = Instant::now();
-        received.notify_one();
         until(|| writers(&node, &reply) == [peer.guid()]).await;
         (started, other)
     };
     let (withdrew, (started, _other)) = tokio::join!(serve, exercise);
-    assert!(withdrew - started >= RETENTION);
+    assert!(
+        withdrew - started < REPLY_FLUSH,
+        "acknowledged responses should not hit the flush timeout"
+    );
 }
 
 #[tokio::test]
@@ -792,7 +823,7 @@ async fn native_action_preempts_then_leaves_during_drain() {
         let (bridge, robot, probe) = (bridge.clone(), robot.clone(), probe.clone());
         let (reply, action) = (reply_topic.clone(), action.clone());
         async move {
-            let mut endpoint = Endpoint::new(&bridge, reply);
+            let mut endpoint = Endpoint::new(discovery(&bridge), reply);
             endpoint.probe = Some(probe);
             run_action(
                 &mut endpoint,
@@ -860,7 +891,7 @@ async fn service_holds_for_marker_and_flushes_accepted_call_before_withdrawal() 
         let (bridge, robot, probe) = (bridge.clone(), robot.clone(), probe.clone());
         let reply = reply_topic.clone();
         async move {
-            let mut endpoint = Endpoint::new(&bridge, reply);
+            let mut endpoint = Endpoint::new(discovery(&bridge), reply);
             endpoint.probe = Some(probe);
             run_service(
                 &mut endpoint,
@@ -1155,4 +1186,165 @@ pub(in crate::rpc) async fn immediate_feedback(
     assert!(server.cancel_reader.take_next_sample().unwrap().is_none());
     reply(&server.get_result_writer, id, vec![0, 1, 0, 0, 4, 42]);
     server.get_result_writer
+}
+
+#[tokio::test]
+async fn joined_services_share_discovery_until_generation_shutdown() {
+    let bridge = participant(104);
+    let node = participant(104);
+    let origin = moq_tokio::origin::spawn();
+    let transport =
+        rpc::MoqSocketTransport::new(origin.clone(), origin.consume(), "operator").unwrap();
+    let mut proxies = Proxies::new(
+        RpcGraph::Dds(bridge.clone(), Some(marker(&bridge))),
+        transport,
+        String::new(),
+        &move_schemas(),
+    );
+    let mut catalog = CatalogDocument {
+        version: 1,
+        clock: None,
+        topics: vec![],
+        types: vec![],
+        actions: vec![],
+        cameras: vec![],
+        audio: vec![],
+        qos_profiles: vec![],
+        services: ["/first", "/second"]
+            .into_iter()
+            .map(|name| moq_ros_dds::CatalogService {
+                name: name.into(),
+                request_type: "demo/srv/Set_Request".into(),
+                response_type: "demo/srv/Set_Response".into(),
+                request_hash: HASH.into(),
+                response_hash: HASH.into(),
+            })
+            .collect(),
+    };
+    proxies.update(&catalog).unwrap();
+    let ProxyGraph::Dds(discovery, _) = &proxies.graph else {
+        unreachable!()
+    };
+    let mut snapshots = discovery.writers.clone();
+    until(|| {
+        writers(&node, "rr/firstReply") == [bridge.guid()]
+            && writers(&node, "rr/secondReply") == [bridge.guid()]
+    })
+    .await;
+    assert_eq!(proxies.tasks.len(), 3); // one monitor plus both endpoints
+    catalog.services.clear();
+    proxies.update(&catalog).unwrap();
+    until(|| {
+        writers(&node, "rr/firstReply").is_empty() && writers(&node, "rr/secondReply").is_empty()
+    })
+    .await;
+    proxies.shutdown().await;
+    snapshots.borrow_and_update();
+    assert!(snapshots.changed().await.is_err());
+}
+
+pub(in crate::rpc) async fn observe_disconnect_cancel(
+    node: &DomainParticipant,
+    permits: &tokio::sync::Semaphore,
+) {
+    let mut requests = reader(
+        node,
+        "rq/during_goalRequest".into(),
+        "demo::srv::dds_::Set_Request_",
+    );
+    let responses = writer(
+        node,
+        "rr/during_goalReply".into(),
+        "demo::srv::dds_::Set_Response_",
+    );
+    let def = action();
+    let mut proxy = create_action_proxy(node, &def, &def.name).unwrap();
+    let (id, goal) = RequestId::from_request(receive(&mut proxy.send_goal_reader).await).unwrap();
+    let uuid = goal[4..20].try_into().unwrap();
+    reply(&proxy.send_goal_writer, id, action_accepted_response());
+    let (result_id, _) =
+        RequestId::from_request(receive(&mut proxy.get_result_reader).await).unwrap();
+    let (service_id, data) = RequestId::from_request(receive(&mut requests).await).unwrap();
+    assert_eq!(permits.available_permits(), rpc::MAX_RPC_CONCURRENCY - 2);
+    reply(&responses, service_id, data);
+    let (id, data) = RequestId::from_request(receive(&mut proxy.cancel_reader).await).unwrap();
+    assert_eq!(data, rpc::action_cancel_request(&uuid));
+    // The socket has already gone away, but the ROS exchange is in flight.
+    assert_eq!(permits.available_permits(), rpc::MAX_RPC_CONCURRENCY - 1);
+    reply(&proxy.cancel_writer, id, action_cancel_response(0, &[uuid]));
+    reply(&proxy.get_result_writer, result_id, vec![0, 1, 0, 0, 5, 42]);
+    until(|| permits.available_permits() == rpc::MAX_RPC_CONCURRENCY).await;
+}
+
+#[test]
+fn control_schemas_preserve_ros_layout_and_bound_cancel_lists() {
+    assert_eq!(
+        send_goal_response(true).unwrap(),
+        action_accepted_response()
+    );
+    assert_eq!(
+        send_goal_response(false).unwrap(),
+        action_rejected_response()
+    );
+    let ids = [[1; 16], [2; 16]];
+    let cancel = action_cancel_response(0, &ids);
+    assert_eq!(super::action_cancel_response(0, &ids).unwrap(), cancel);
+    let codec = rpc::CANCEL_GOAL.as_ref().unwrap();
+    assert!(codec.decode(&cancel[..cancel.len() - 1]).is_err());
+    assert!(
+        codec
+            .decode(&action_cancel_response(
+                0,
+                &[[0; 16]; rpc::MAX_RPC_CONCURRENCY + 1]
+            ))
+            .is_err()
+    );
+
+    let status = GoalStatusArray {
+        status_list: ids
+            .into_iter()
+            .map(|uuid| GoalStatus {
+                info: rpc::GoalInfo::new(uuid),
+                status: 2,
+            })
+            .collect(),
+    };
+    // The second UUID follows status without alignment. Only its stamp pads.
+    let expected = [
+        &[0, 1, 0, 0, 2, 0, 0, 0][..],
+        &ids[0],
+        &[0; 8],
+        &[2],
+        &ids[1],
+        &[0; 11],
+        &[2],
+    ]
+    .concat();
+    assert_eq!(
+        encode_control(&GoalStatusArray::codec().unwrap(), &status).unwrap(),
+        expected
+    );
+}
+
+pub(in crate::rpc) async fn accept_during_shutdown(
+    node: &DomainParticipant,
+    received: tokio::sync::oneshot::Sender<()>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> impl Sized {
+    let def = action();
+    let mut proxy = create_action_proxy(node, &def, &def.name).unwrap();
+    let (id, goal) = RequestId::from_request(receive(&mut proxy.send_goal_reader).await).unwrap();
+    let uuid = goal[4..20].try_into().unwrap();
+    received.send(()).unwrap();
+    shutdown.cancelled().await;
+    reply(&proxy.send_goal_writer, id, action_accepted_response());
+    let (cancel, data) = RequestId::from_request(receive(&mut proxy.cancel_reader).await).unwrap();
+    assert_eq!(data, rpc::action_cancel_request(&uuid));
+    reply(
+        &proxy.cancel_writer,
+        cancel,
+        action_cancel_response(0, &[uuid]),
+    );
+    // Keep writers alive for delivery, but deliberately withhold GetResult.
+    proxy
 }

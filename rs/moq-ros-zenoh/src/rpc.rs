@@ -10,7 +10,7 @@ use zenoh::query::{ConsolidationMode, Query, QueryTarget};
 pub struct Client {
     declaration: Declaration,
     session: Session,
-    response: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    response: Option<mpsc::Receiver<Vec<u8>>>,
 }
 impl Discovery {
     // Native clients address all complete queryables. Elect one server
@@ -131,7 +131,7 @@ impl Client {
         }
         let (seq, header) = self.declaration.next()?;
         let gid = self.declaration.gid;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel(1);
         self.session
             .get(&self.declaration.key)
             .target(QueryTarget::AllComplete)
@@ -153,12 +153,13 @@ impl Client {
         self.response = Some(rx);
         Ok(())
     }
-    pub fn take(&self) -> Result<Option<Vec<u8>>> {
-        match self.response.as_ref().ok_or("missing query")?.try_recv() {
-            Ok(data) => Ok(Some(data)),
-            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-            Err(_) => Err("Zenoh query ended without a matching reply".into()),
-        }
+    pub async fn response(&mut self) -> Result<Vec<u8>> {
+        self.response
+            .as_mut()
+            .ok_or("missing query")?
+            .recv()
+            .await
+            .ok_or_else(|| "Zenoh query ended without a matching reply".into())
     }
 }
 

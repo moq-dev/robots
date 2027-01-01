@@ -565,6 +565,21 @@ impl Reader {
         self.known.clone_from(writers);
         Ok(())
     }
+    /// Register the consumer's waker atomically with checking the inbox.
+    pub fn poll_take(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<(Gid, i64, Vec<u8>)>> {
+        // A synchronous terminal flush must see the entire queued prefix
+        // even after the Tokio task has spent its cooperative budget.
+        if let Some(sample) = self.take() {
+            return std::task::Poll::Ready(Some(sample));
+        }
+        self.rx
+            .poll_recv(cx)
+            .map(|sample| sample.map(|s| (s.gid, s.seq, s.data.to_bytes().into_owned())))
+    }
+
     pub fn take(&mut self) -> Option<(Gid, i64, Vec<u8>)> {
         let s = self.rx.try_recv().ok()?;
         Some((s.gid, s.seq, s.data.to_bytes().into_owned()))

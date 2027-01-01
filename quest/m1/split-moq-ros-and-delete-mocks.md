@@ -4,7 +4,7 @@
 
 Eliminate ~1,600 lines of dead mock bridge/DDS/relay code in `rs/moq-ros-dds`, break up the 5,485-line `rs/moq-ros/src/lib.rs` god-file and 4 fragmented CLI parsers, extract a single shared `rs/moq-ros-client` crate (removing 7× duplicated client plumbing and the unverified `rpc/codec.rs` schema parser), and Cargo-feature-gate operator/cloud subcommands (`archive`/`cloud-store` for `dump`/`record`/`replay`/`export`, `foxglove`, `mcp`) while keeping robot-side `up --ring` and `join` playback working under `--no-default-features` and keeping the default `moq-ros` CLI a single binary.
 
-Non-goals: splitting `moq-ros` into multiple published binaries or refactoring `rpc/proxy.rs`/`rpc/dispatch.rs` internals (tracked in `/quest/m1/rpc-async-dispatch-and-proxy-scaling.md`).
+Non-goals: splitting `moq-ros` into multiple published binaries or refactoring `rpc/proxy.rs`/`rpc/dispatch.rs` internals.
 
 ## Plan
 

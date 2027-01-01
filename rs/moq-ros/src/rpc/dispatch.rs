@@ -10,6 +10,7 @@ use crate::{
     session_error, topic_qos,
 };
 use RpcStatusCode as Code;
+use futures_util::StreamExt;
 use moq_ros_dds::{
     CatalogAction, CatalogService, CatalogTopic, CatalogType,
     rpc::{Reader, RequestId, RpcCdr, Writer, in_band_header},
@@ -20,12 +21,13 @@ use rustdds::dds::statusevents::{DataReaderStatus, DataWriterStatus, StatusEvent
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::task::{Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 enum Endpoint {
     Service(CatalogService),
     Action(Box<Action>),
-    Topic(CatalogTopic, Mutex<Option<Box<Publication>>>),
+    Topic(CatalogTopic, tokio::sync::Mutex<Option<Box<Publication>>>),
 }
 
 struct Action {
@@ -48,8 +50,15 @@ struct Publication {
 }
 
 impl Publication {
-    fn connected(&mut self, participant: &rustdds::DomainParticipant) -> bool {
-        while let Some(event) = self.writer.try_recv_status() {
+    fn connected(
+        &mut self,
+        participant: &rustdds::DomainParticipant,
+        first: Option<DataWriterStatus>,
+    ) -> bool {
+        for event in first
+            .into_iter()
+            .chain(std::iter::from_fn(|| self.writer.try_recv_status()))
+        {
             if let DataWriterStatus::PublicationMatched {
                 reader, current, ..
             } = event
@@ -103,7 +112,7 @@ impl Dispatch {
         for topic in topics {
             next.insert(
                 publish_track_path("", &topic.name).map_err(session_error)?,
-                Arc::new(Endpoint::Topic(topic.clone(), Mutex::new(None))),
+                Arc::new(Endpoint::Topic(topic.clone(), Default::default())),
             );
         }
         let mut current = self.endpoints.lock().map_err(session_error)?;
@@ -147,30 +156,32 @@ impl Dispatch {
     pub(crate) fn handler(&self, gate: FenceGate) -> Arc<Handler> {
         let endpoints = self.clone();
         Arc::new(move |request, tx, control| {
-            let endpoint = endpoints
-                .endpoints
-                .lock()
-                .map_err(|_| RpcError::Closed)?
-                .get(&request.path)
-                .cloned();
-            let call = Call {
-                graph: &endpoints.graph,
-                request,
-                gate: &gate,
-                tx,
-                control,
-            };
-            let response = match call.dispatch(endpoint.as_deref()) {
-                Ok(response) => response,
-                Err(code) => call.status(RpcStatus::error(
-                    code,
-                    status_message(code),
-                    Some(gate.snapshot()),
-                )),
-            };
-            call.tx
-                .blocking_send(response)
-                .map_err(|_| RpcError::Closed)
+            let endpoints = endpoints.clone();
+            let gate = gate.clone();
+            Box::pin(async move {
+                let endpoint = endpoints
+                    .endpoints
+                    .lock()
+                    .map_err(|_| RpcError::Closed)?
+                    .get(&request.path)
+                    .cloned();
+                let call = Call {
+                    graph: &endpoints.graph,
+                    request,
+                    gate: &gate,
+                    tx,
+                    control,
+                };
+                let response = match call.dispatch(endpoint.as_deref()).await {
+                    Ok(response) => response,
+                    Err(code) => call.status(RpcStatus::error(
+                        code,
+                        status_message(code),
+                        Some(gate.snapshot()),
+                    )),
+                };
+                call.tx.send(response).await.map_err(|_| RpcError::Closed)
+            })
         })
     }
 }
@@ -188,29 +199,25 @@ fn dds_error(e: impl fmt::Display) -> Code {
     Code::Malformed
 }
 
-fn wait_match(writer: &Writer, deadline: Instant) -> Result<(), Code> {
-    while Instant::now() < deadline {
-        if let Some(DataWriterStatus::PublicationMatched { current, .. }) = writer.try_recv_status()
-            && current.count() > 0
-        {
-            return Ok(());
-        }
-        std::thread::park_timeout(Duration::from_millis(2));
-    }
-    Err(Code::Timeout)
-}
-
 enum Service {
     Dds(Box<DdsService>),
     Zenoh(z::Client),
 }
-impl Service {
-    fn ready(&mut self, deadline: Instant) -> Result<(), Code> {
-        if let Self::Dds(s) = self {
-            s.ready(deadline)?
+
+// RustDDS 0.15.1 shares a reliable topic cache across per-call readers.
+// A GAP or HEARTBEAT can release replies for all of them but wakes only
+// the reader that advanced the marker (rtps/reader.rs). Keep the stream's
+// immediate wake path and recheck at the writer's HEARTBEAT_PERIOD_FAST
+// (rtps/constant.rs) in case a sibling received the only notification.
+async fn next_dds_reply<S: futures_util::Stream + Unpin>(reader: &mut S) -> Option<S::Item> {
+    loop {
+        if let Ok(sample) = tokio::time::timeout(Duration::from_millis(100), reader.next()).await {
+            return sample;
         }
-        Ok(())
     }
+}
+
+impl Service {
     fn send(&mut self, data: Vec<u8>, timeout: Duration) -> Result<(), Code> {
         match self {
             Self::Dds(s) => {
@@ -220,30 +227,42 @@ impl Service {
             Self::Zenoh(s) => s.send(data, timeout).map_err(dds_error),
         }
     }
-    fn take(&mut self) -> Result<Option<Vec<u8>>, Code> {
-        match self {
-            Self::Dds(s) => Ok(s
-                .reader
-                .take_next_sample()
-                .map_err(dds_error)?
-                .and_then(|sample| s.pending.response(sample))),
-            Self::Zenoh(s) => s.take().map_err(|_| Code::Timeout),
-        }
-    }
-    fn response(&mut self, deadline: Instant) -> Result<Vec<u8>, Code> {
-        while Instant::now() < deadline {
-            if let Some(data) = self.take()? {
-                return Ok(data);
+    async fn response(&mut self, deadline: Instant) -> Result<Vec<u8>, Code> {
+        timeout_at(deadline, async {
+            match self {
+                Self::Dds(s) => {
+                    while let Some(sample) = next_dds_reply(&mut s.reader).await {
+                        if let Some(data) = s.pending.response(sample.map_err(dds_error)?) {
+                            return Ok(data);
+                        }
+                        // A busy shared reply topic must not starve cancellation.
+                        tokio::task::consume_budget().await;
+                    }
+                    Err(Code::Timeout)
+                }
+                Self::Zenoh(s) => s.response().await.map_err(|_| Code::Timeout),
             }
-            std::thread::park_timeout(Duration::from_millis(2));
-        }
-        Err(Code::Timeout)
+        })
+        .await
+        .map_err(|_| Code::Timeout)?
+    }
+    async fn cancel_goal(&mut self, uuid: &[u8; 16]) -> Result<bool, Code> {
+        self.send(action_cancel_request(uuid), MAX_DDS_RPC_WAIT)?;
+        let reply = self.response(Instant::now() + MAX_DDS_RPC_WAIT).await?;
+        let codec = CANCEL_GOAL.as_ref().map_err(dds_error)?;
+        let response: CancelGoalResponse =
+            serde_json::from_str(&codec.decode(&reply).map_err(dds_error)?).map_err(dds_error)?;
+        Ok(response.return_code == 0
+            && response
+                .goals_canceling
+                .iter()
+                .any(|goal| &goal.uuid == uuid))
     }
 }
 struct DdsService {
     pending: RequestId,
     writer: Writer,
-    reader: Reader,
+    reader: rustdds::no_key::DataReaderStream<Vec<u8>, RpcCdr>,
     in_band: bool,
 }
 
@@ -268,22 +287,6 @@ impl DdsService {
             .write_with_options(data, rustdds::WriteOptions::default())
             .map_err(dds_error)?;
         Ok(id)
-    }
-
-    fn ready(&mut self, deadline: Instant) -> Result<(), Code> {
-        wait_match(&self.writer, deadline)?;
-        while Instant::now() < deadline {
-            if let Some(DataReaderStatus::SubscriptionMatched {
-                current, writer, ..
-            }) = self.reader.try_recv_status()
-                && current.count() > 0
-            {
-                self.in_band = in_band_header(writer);
-                return Ok(());
-            }
-            std::thread::park_timeout(Duration::from_millis(2));
-        }
-        Err(Code::Timeout)
     }
 }
 
@@ -333,7 +336,13 @@ impl Call<'_> {
             .map_err(dds_error)
     }
 
-    fn service(&self, name: &str, request: String, reply: String) -> Result<Service, Code> {
+    async fn service(
+        &self,
+        deadline: Instant,
+        name: &str,
+        request: String,
+        reply: String,
+    ) -> Result<Service, Code> {
         if let RpcGraph::Zenoh(graph) = self.graph {
             let ty = request
                 .strip_suffix("_Request_")
@@ -348,11 +357,34 @@ impl Call<'_> {
         // Install the reply reader first to catch even an immediate response.
         let reader = self.reader(format!("rr{name}Reply"), reply)?;
         let writer = self.writer(format!("rq{name}Request"), request)?;
+        let in_band = timeout_at(deadline, async {
+            let mut publications = writer.as_async_status_stream();
+            loop {
+                if let DataWriterStatus::PublicationMatched { current, .. } =
+                    publications.next().await.ok_or(Code::Timeout)?
+                    && current.count() > 0
+                {
+                    break;
+                }
+            }
+            let mut subscriptions = reader.as_async_status_stream();
+            loop {
+                if let DataReaderStatus::SubscriptionMatched {
+                    current, writer, ..
+                } = subscriptions.next().await.ok_or(Code::Timeout)?
+                    && current.count() > 0
+                {
+                    return Ok(in_band_header(writer));
+                }
+            }
+        })
+        .await
+        .map_err(|_| Code::Timeout)??;
         Ok(Service::Dds(Box::new(DdsService {
             pending: RequestId::default(),
             writer,
-            reader,
-            in_band: false,
+            reader: reader.async_sample_stream(),
+            in_band,
         })))
     }
 
@@ -369,7 +401,7 @@ impl Call<'_> {
             .map_err(|rejection| rejection.code)?
     }
 
-    fn dispatch(&self, endpoint: Option<&Endpoint>) -> Result<RpcFrame, Code> {
+    async fn dispatch(&self, endpoint: Option<&Endpoint>) -> Result<RpcFrame, Code> {
         let frame = &self.request.frame;
         let deadline = Instant::now() + MAX_DDS_RPC_WAIT;
         match (frame.kind, endpoint) {
@@ -377,18 +409,21 @@ impl Call<'_> {
                 if frame.type_hash != s.request_hash {
                     return Err(Code::TypeMismatch);
                 }
-                let mut service = self.service(
-                    &s.name,
-                    dds_service_type_name(&s.request_type, "_Request").ok_or(Code::TypeMismatch)?,
-                    dds_service_type_name(&s.response_type, "_Response")
-                        .ok_or(Code::TypeMismatch)?,
-                )?;
-                service.ready(deadline)?;
+                let mut service = self
+                    .service(
+                        deadline,
+                        &s.name,
+                        dds_service_type_name(&s.request_type, "_Request")
+                            .ok_or(Code::TypeMismatch)?,
+                        dds_service_type_name(&s.response_type, "_Response")
+                            .ok_or(Code::TypeMismatch)?,
+                    )
+                    .await?;
                 self.fenced(|| service.send(frame.payload.clone(), MAX_DDS_RPC_WAIT))?;
                 self.frame(
                     RpcKind::ServiceResponse,
                     &s.response_hash,
-                    service.response(deadline)?,
+                    service.response(deadline).await?,
                 )
             }
             (RpcKind::TopicPublish, Some(Endpoint::Topic(t, slot))) if t.publishable => {
@@ -425,7 +460,8 @@ impl Call<'_> {
                         .map_err(dds_error)?;
                     if let RpcGraph::Dds(_, Some(marker)) = self.graph {
                         marker
-                            .blocking_lock()
+                            .lock()
+                            .await
                             .write(crate::writer_guid_bytes(writer.guid()), None)
                             .map_err(dds_error)?;
                     }
@@ -437,14 +473,17 @@ impl Call<'_> {
                 let Some(publication) = slot.as_deref_mut() else {
                     return Err(Code::TypeMismatch);
                 };
-                while !publication.connected(self.participant()?) {
-                    if Instant::now() >= deadline {
-                        // A lost match event is recovered by discovery on a
-                        // fresh writer on the next call. Never repeat a write.
+                let mut event = None;
+                while !publication.connected(self.participant()?, event) {
+                    let next =
+                        timeout_at(deadline, publication.writer.as_async_status_stream().next())
+                            .await;
+                    let Ok(Some(status)) = next else {
+                        // Recover lost status events with a new publisher next call.
                         *slot = None;
                         return Err(Code::Timeout);
-                    }
-                    std::thread::park_timeout(Duration::from_millis(2));
+                    };
+                    event = Some(status);
                 }
                 self.fenced(|| {
                     publication
@@ -453,11 +492,12 @@ impl Call<'_> {
                         .map(|_| ())
                         .map_err(dds_error)
                 })?;
-                if !publication
-                    .writer
-                    .wait_for_acknowledgments(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(dds_error)?
-                    || !publication.connected(self.participant()?)
+                let ack = timeout_at(
+                    deadline,
+                    publication.writer.async_wait_for_acknowledgments(),
+                )
+                .await;
+                if !matches!(ack, Ok(Ok(true))) || !publication.connected(self.participant()?, None)
                 {
                     *slot = None;
                     return Err(Code::Timeout);
@@ -472,9 +512,13 @@ impl Call<'_> {
                 let codec = endpoint.codec.as_ref().map_err(dds_error)?;
                 let (id, cancelled) = self
                     .gate
-                    .check_and_register_action(&self.request.operator_id, Some(&frame.fence))
+                    .register_action(
+                        &self.request.operator_id,
+                        Some(&frame.fence),
+                        self.control.wake.clone(),
+                    )
                     .map_err(|r| r.code)?;
-                let result = self.action(endpoint, codec, &cancelled, deadline);
+                let result = self.action(endpoint, codec, &cancelled, deadline).await;
                 self.gate.finish_action(id);
                 result
             }
@@ -485,7 +529,7 @@ impl Call<'_> {
         }
     }
 
-    fn action(
+    async fn action(
         &self,
         endpoint: &Action,
         codec: &ActionResultCodec,
@@ -496,26 +540,33 @@ impl Call<'_> {
         let demux = endpoint.feedback.as_ref().map_err(dds_error)?;
         let base = format!("{}/_action", action.name);
         let ty = |suffix| dds_action_type_name(&action.goal_type, suffix).ok_or(Code::TypeMismatch);
-        let mut send = self.service(
-            &format!("{base}/send_goal"),
-            ty("_SendGoal_Request")?,
-            ty("_SendGoal_Response")?,
+        let send_name = format!("{base}/send_goal");
+        let result_name = format!("{base}/get_result");
+        let cancel_name = format!("{base}/cancel_goal");
+        let (mut send, mut result, mut cancel) = tokio::try_join!(
+            self.service(
+                deadline,
+                &send_name,
+                ty("_SendGoal_Request")?,
+                ty("_SendGoal_Response")?
+            ),
+            self.service(
+                deadline,
+                &result_name,
+                ty("_GetResult_Request")?,
+                ty("_GetResult_Response")?
+            ),
+            self.service(
+                deadline,
+                &cancel_name,
+                "action_msgs::srv::dds_::CancelGoal_Request_".into(),
+                "action_msgs::srv::dds_::CancelGoal_Response_".into()
+            )
         )?;
-        let mut result = self.service(
-            &format!("{base}/get_result"),
-            ty("_GetResult_Request")?,
-            ty("_GetResult_Response")?,
-        )?;
-        let mut cancel = self.service(
-            &format!("{base}/cancel_goal"),
-            "action_msgs::srv::dds_::CancelGoal_Request_".into(),
-            "action_msgs::srv::dds_::CancelGoal_Response_".into(),
-        )?;
-        for service in [&mut send, &mut result, &mut cancel] {
-            service.ready(deadline)?;
-        }
         let stopped = || {
-            cancelled.load(Ordering::Acquire) || self.control.disconnected.load(Ordering::Acquire)
+            cancelled.load(Ordering::Acquire)
+                || self.control.disconnected.load(Ordering::Acquire)
+                || self.control.shutdown.is_cancelled()
         };
         if stopped() {
             return Err(Code::Cancelled);
@@ -528,40 +579,23 @@ impl Call<'_> {
         self.fenced(|| send.send(goal, MAX_DDS_RPC_WAIT))?;
         // An early reset must not race ahead of SendGoal on the other DDS
         // writer. Await acceptance first, then cancel even if the socket is gone.
-        let cancel_goal = |service: &mut Service| -> Result<bool, Code> {
-            service.send(action_cancel_request(&uuid), MAX_DDS_RPC_WAIT)?;
-            let reply = service.response(Instant::now() + MAX_DDS_RPC_WAIT)?;
-            // CancelGoal_Response is int8 return_code, alignment, then
-            // sequence<GoalInfo>. A zero code alone need not cancel our UUID.
-            let count = u32::from_le_bytes(
-                reply
-                    .get(8..12)
-                    .ok_or(Code::Malformed)?
-                    .try_into()
-                    .map_err(dds_error)?,
-            ) as usize;
-            let list = reply.get(12..).ok_or(Code::Malformed)?;
-            if count != list.len() / 24 || !list.len().is_multiple_of(24) {
-                return Err(Code::Malformed);
-            }
-            Ok(reply[4] == 0
-                && list
-                    .as_chunks::<24>()
-                    .0
-                    .iter()
-                    .any(|goal| goal[..16] == uuid))
-        };
         let mut cancellation_accepted = false;
-        let mut next_safety_cancel = Instant::now();
-        let mut run = || -> Result<Vec<u8>, Code> {
-            let answer = send.response(Instant::now() + MAX_DDS_RPC_WAIT)?;
-            if answer.get(4) != Some(&1) {
+        let run = async {
+            let answer = send.response(Instant::now() + MAX_DDS_RPC_WAIT).await?;
+            let schema = SEND_GOAL.as_ref().map_err(dds_error)?;
+            let response: SendGoalResponse =
+                serde_json::from_str(&schema.decode(&answer).map_err(dds_error)?)
+                    .map_err(dds_error)?;
+            if !response.accepted {
                 return Err(Code::Rejected);
             }
             let accepted = self.frame(RpcKind::ActionAccepted, &action.result_hash, vec![])?;
-            let _ = self.tx.blocking_send(accepted);
+            let _ = self.tx.send(accepted).await;
             result.send(action_uuid_request(&uuid), MAX_DDS_ACTION_WAIT)?;
             let deadline = Instant::now() + MAX_DDS_ACTION_WAIT;
+            let terminal = result.response(deadline);
+            tokio::pin!(terminal);
+            let mut next_safety_cancel = Instant::now();
             while Instant::now() < deadline {
                 let client = self.control.cancel.swap(false, Ordering::AcqRel);
                 let forced = stopped() || self.tx.is_closed();
@@ -574,7 +608,7 @@ impl Call<'_> {
                     if forced {
                         next_safety_cancel = Instant::now() + MAX_DDS_RPC_WAIT;
                     }
-                    let code = match cancel_goal(&mut cancel) {
+                    let code = match cancel.cancel_goal(&uuid).await {
                         Ok(true) => Code::Ok,
                         Ok(false) => Code::Rejected,
                         Err(e) => e,
@@ -586,43 +620,46 @@ impl Call<'_> {
                         self.request.frame.fence.clone(),
                         RpcStatus::error(code, status_message(code), Some(self.gate.snapshot())),
                     );
-                    let _ = self.tx.blocking_send(ack);
+                    let _ = self.tx.send(ack).await;
                     // DDS acceptance of cancellation is not a terminal status.
                     // Preserve the actual outcome even on a lost cancellation race.
                 }
-                let terminal = result.take()?;
-                if terminal.is_some() {
-                    // A result can become readable in the same turn as a burst
-                    // of feedback. Pick up that burst before retiring the UUID.
-                    feedback.flush();
-                }
-                // Recheck cancellation between live updates. Once terminal,
-                // drain at most one queue even if the publisher keeps writing.
-                let limit = if terminal.is_some() {
-                    FEEDBACK_DEPTH
-                } else {
-                    1
+                // A stored notification covers changes between checking the
+                // cancellation flags and parking the task. Keep the response
+                // future alive across feedback and explicit cancellation.
+                let data = tokio::select! {
+                    biased;
+                    // During process shutdown, wait for ROS to accept the
+                    // stop, not for the robot to finish executing it.
+                    _ = self.control.shutdown.cancelled(), if cancellation_accepted => return Err(Code::Cancelled),
+                    data = &mut terminal => data?,
+                    _ = self.control.wake.notified(), if !cancellation_accepted => continue,
+                    _ = tokio::time::sleep_until(next_safety_cancel), if forced && !cancellation_accepted => continue,
+                    update = feedback.next() => {
+                        let f = self.frame(RpcKind::ActionFeedback, &action.feedback_hash, update)?;
+                        let _ = self.tx.send(f).await;
+                        continue;
+                    }
                 };
-                for _ in 0..limit {
+                // Flush at most one queue, even under continuous publication.
+                feedback.flush();
+                for _ in 0..FEEDBACK_DEPTH {
                     let Some(data) = feedback.take() else { break };
                     let f = self.frame(RpcKind::ActionFeedback, &action.feedback_hash, data)?;
-                    if self.tx.blocking_send(f).is_err() {
+                    if self.tx.send(f).await.is_err() {
                         break;
                     }
                 }
-                if let Some(data) = terminal {
-                    return Ok(data);
-                }
-                std::thread::park_timeout(Duration::from_millis(2));
+                return Ok(data);
             }
             Err(Code::Timeout)
         };
-        let data = match run() {
+        let data = match run.await {
             Ok(data) => data,
             Err(Code::Rejected) => return Err(Code::Rejected),
             Err(reason) => {
                 if !cancellation_accepted {
-                    cancel_goal(&mut cancel)?;
+                    cancel.cancel_goal(&uuid).await?;
                 }
                 return Err(reason);
             }
@@ -679,7 +716,7 @@ struct FeedbackState {
 }
 
 struct GoalQueue {
-    waiter: std::thread::Thread,
+    waiter: Arc<tokio::sync::Notify>,
     frames: VecDeque<(u64, Vec<u8>)>,
     bytes: usize,
 }
@@ -725,35 +762,32 @@ impl FeedbackState {
             queue.bytes += frame.len();
             queue.frames.push_back((self.sequence, frame));
             self.sequence = self.sequence.wrapping_add(1);
-            queue.waiter.unpark();
+            queue.waiter.notify_one();
         }
     }
 
     // Both backends expose a non-blocking take. Serialize take + route so a
     // terminal flush cannot overtake a sample in the pump. Release the lock
     // between samples and never hold it across a send to the remote caller.
-    fn drain(state: &Mutex<Option<Self>>, limit: usize) {
+    fn drain(state: &Mutex<Option<Self>>, limit: usize) -> bool {
         for _ in 0..limit {
-            let Ok(mut slot) = state.lock() else { return };
-            let Some(live) = slot.as_mut() else { return };
+            let Ok(mut slot) = state.lock() else {
+                return false;
+            };
+            let Some(live) = slot.as_mut() else {
+                return false;
+            };
             match (live.read)(&live.waker) {
                 Ok(Some(sample)) => live.route(&sample),
-                Ok(None) => return,
+                Ok(None) => return false,
                 Err(error) => {
                     eprintln!("moq-ros: action feedback stopped: {error}");
                     *slot = None;
-                    return;
+                    return false;
                 }
             }
         }
-    }
-}
-
-impl Drop for FeedbackState {
-    fn drop(&mut self) {
-        for queue in self.goals.values() {
-            queue.waiter.unpark();
-        }
+        true
     }
 }
 
@@ -792,7 +826,16 @@ impl FeedbackDemuxer {
                         },
                     )
                     .map_err(session_error)?;
-                Box::new(move |_| Ok(reader.take().map(|(_, _, data)| data)))
+                Box::new(move |waker| {
+                    let mut cx = std::task::Context::from_waker(waker);
+                    match reader.poll_take(&mut cx) {
+                        std::task::Poll::Ready(Some((_, _, data))) => Ok(Some(data)),
+                        std::task::Poll::Ready(None) => {
+                            Err(session_error("Zenoh feedback inbox closed"))
+                        }
+                        std::task::Poll::Pending => Ok(None),
+                    }
+                })
             }
             RpcGraph::Dds(participant, _) => {
                 let ty = dds_action_type_name(&action.feedback_type, "_FeedbackMessage")
@@ -840,19 +883,12 @@ impl FeedbackDemuxer {
         let ready = wake.clone();
         let pump = tokio::spawn(async move {
             loop {
-                FeedbackState::drain(&shared, FEEDBACK_DEPTH);
-                let Ok(Some(idle)) = shared
-                    .lock()
-                    .map(|s| s.as_ref().map(|live| live.goals.is_empty()))
-                else {
+                if FeedbackState::drain(&shared, FEEDBACK_DEPTH) {
+                    tokio::task::yield_now().await;
+                } else if shared.lock().is_ok_and(|s| s.is_some()) {
+                    ready.notified().await;
+                } else {
                     break;
-                };
-                // DDS wakes on data. For the polling backend use the graph
-                // cadence when idle and the service cadence during a call.
-                let interval = Duration::from_millis(if idle { 20 } else { 2 });
-                tokio::select! {
-                    _ = ready.notified() => {}
-                    _ = tokio::time::sleep(interval) => {}
                 }
             }
         });
@@ -872,15 +908,20 @@ impl FeedbackDemuxer {
         if live.goals.is_empty() {
             self.wake.notify_one();
         }
+        let waiter = Arc::new(tokio::sync::Notify::new());
         live.goals.insert(
             uuid,
             GoalQueue {
-                waiter: std::thread::current(),
+                waiter: waiter.clone(),
                 frames: VecDeque::new(),
                 bytes: 0,
             },
         );
-        Ok(Registration { demux: self, uuid })
+        Ok(Registration {
+            demux: self,
+            uuid,
+            waiter,
+        })
     }
 
     fn close(&self) {
@@ -899,6 +940,7 @@ impl Drop for FeedbackDemuxer {
 
 struct Registration<'a> {
     demux: &'a FeedbackDemuxer,
+    waiter: Arc<tokio::sync::Notify>,
     uuid: [u8; 16],
 }
 
@@ -907,7 +949,18 @@ impl Registration<'_> {
         // Zenoh's inbox holds MAX_CATALOG_ENTRIES samples across all
         // publishers, independent of KeepLast. One inbox worth of takes
         // covers the pending prefix even if more arrive during the flush.
-        FeedbackState::drain(&self.demux.state, moq_ros_dds::MAX_CATALOG_ENTRIES);
+        if FeedbackState::drain(&self.demux.state, moq_ros_dds::MAX_CATALOG_ENTRIES) {
+            self.demux.wake.notify_one();
+        }
+    }
+
+    async fn next(&self) -> Vec<u8> {
+        loop {
+            if let Some(data) = self.take() {
+                return data;
+            }
+            self.waiter.notified().await;
+        }
     }
 
     fn take(&self) -> Option<Vec<u8>> {

@@ -449,9 +449,15 @@ pub struct FenceGate {
     state: Arc<Mutex<GateState>>,
 }
 #[derive(Clone, Debug)]
+struct ActiveAction {
+    operator: String,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+}
+#[derive(Clone, Debug)]
 struct GateState {
     snapshot: LeaseSnapshot,
-    active_actions: BTreeMap<u64, (String, Arc<std::sync::atomic::AtomicBool>)>,
+    active_actions: BTreeMap<u64, ActiveAction>,
     next_action: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -557,9 +563,14 @@ impl FenceGate {
     pub(crate) fn transition<T>(&self, apply: impl FnOnce() -> (T, LeaseSnapshot)) -> T {
         let mut state = self.state.lock().expect("fence gate lock");
         let (out, snapshot) = apply();
-        for (operator, cancelled) in state.active_actions.values() {
-            if snapshot.estop || (snapshot.owner != 0 && !owner_matches(snapshot.owner, operator)) {
-                cancelled.store(true, std::sync::atomic::Ordering::Release);
+        for action in state.active_actions.values() {
+            if snapshot.estop
+                || (snapshot.owner != 0 && !owner_matches(snapshot.owner, &action.operator))
+            {
+                action
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                action.wake.notify_one();
             }
         }
         state.snapshot = snapshot;
@@ -586,6 +597,14 @@ impl FenceGate {
         operator: &str,
         fence: Option<&CausalFence>,
     ) -> Result<(u64, Arc<std::sync::atomic::AtomicBool>), FenceRejection> {
+        self.register_action(operator, fence, Arc::default())
+    }
+    fn register_action(
+        &self,
+        operator: &str,
+        fence: Option<&CausalFence>,
+        wake: Arc<tokio::sync::Notify>,
+    ) -> Result<(u64, Arc<std::sync::atomic::AtomicBool>), FenceRejection> {
         let mut state = self.state.lock().expect("fence gate lock");
         let snapshot = state.snapshot.clone();
         fence_check(&snapshot, operator, fence)?;
@@ -598,9 +617,14 @@ impl FenceGate {
         let id = state.next_action;
         state.next_action = state.next_action.saturating_add(1);
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        state
-            .active_actions
-            .insert(id, (operator.to_owned(), cancelled.clone()));
+        state.active_actions.insert(
+            id,
+            ActiveAction {
+                operator: operator.to_owned(),
+                cancelled: cancelled.clone(),
+                wake,
+            },
+        );
         Ok((id, cancelled))
     }
     pub fn finish_action(&self, id: u64) {
@@ -636,13 +660,21 @@ pub(super) fn dds_action_type_name(type_name: &str, suffix: &str) -> Option<Stri
     Some(format!("{package}::action::dds_::{name}{suffix}_"))
 }
 
+// The UUID adds exactly 16 octets, preserving every CDR1 alignment.
+// Leave the payload opaque, including non-finite floats and NaN payloads.
+fn check_action_cdr(payload: &[u8]) -> Result<(), RpcError> {
+    match payload.get(..4) {
+        Some([0, 1, _, _]) => Ok(()),
+        Some(_) => Err(RpcError::InvalidFrame("action payload requires CDR_LE")),
+        None => Err(RpcError::Truncated),
+    }
+}
+
 pub(super) fn action_payload_with_uuid(
     payload: &[u8],
     uuid: &[u8; 16],
 ) -> Result<Vec<u8>, RpcError> {
-    if payload.len() < 4 {
-        return Err(RpcError::Truncated);
-    }
+    check_action_cdr(payload)?;
     let mut result = Vec::with_capacity(payload.len() + uuid.len());
     result.extend_from_slice(&payload[..4]);
     result.extend_from_slice(uuid);
@@ -663,14 +695,15 @@ pub(super) fn action_cancel_request(uuid: &[u8; 16]) -> Vec<u8> {
     result
 }
 
-pub(super) fn strip_action_goal_id(payload: &[u8]) -> Vec<u8> {
+pub(super) fn strip_action_goal_id(payload: &[u8]) -> Result<Vec<u8>, RpcError> {
+    check_action_cdr(payload)?;
     if payload.len() < 20 {
-        return Vec::new();
+        return Err(RpcError::Truncated);
     }
     let mut result = Vec::with_capacity(payload.len() - 16);
     result.extend_from_slice(&payload[..4]);
     result.extend_from_slice(&payload[20..]);
-    result
+    Ok(result)
 }
 
 pub(super) fn parse_action_feedback(payload: &[u8]) -> Option<([u8; 16], Vec<u8>)> {
@@ -678,5 +711,54 @@ pub(super) fn parse_action_feedback(payload: &[u8]) -> Option<([u8; 16], Vec<u8>
         return None;
     }
     let uuid = payload.get(4..20)?.try_into().ok()?;
-    Some((uuid, strip_action_goal_id(payload)))
+    Some((uuid, strip_action_goal_id(payload).ok()?))
+}
+
+// These control messages have fixed layouts across all action types. Flatten
+// the fixed UUID and Time members and bound lists to one proxy's goal table.
+use moq_ros_rattle::{CdrError, CompiledSchema};
+use std::sync::LazyLock;
+
+static SEND_GOAL: LazyLock<Result<CompiledSchema, CdrError>> = LazyLock::new(|| {
+    CompiledSchema::new(
+        "action_msgs/msg/SendGoal_Response",
+        "bool accepted\nint32 sec\nuint32 nanosec\n",
+        "",
+    )
+});
+static CANCEL_GOAL: LazyLock<Result<CompiledSchema, CdrError>> = LazyLock::new(|| {
+    CompiledSchema::new(
+        "action_msgs/msg/CancelGoal_Response",
+        &format!(
+            "int8 return_code\naction_msgs/GoalInfo[<={MAX_RPC_CONCURRENCY}] goals_canceling\n"
+        ),
+        "action_msgs/msg/GoalInfo\nuint8[16] uuid\nint32 sec\nuint32 nanosec\n",
+    )
+});
+
+#[derive(Serialize, Deserialize)]
+struct SendGoalResponse {
+    accepted: bool,
+    sec: i32,
+    nanosec: u32,
+}
+#[derive(Serialize, Deserialize)]
+struct GoalInfo {
+    uuid: [u8; 16],
+    sec: i32,
+    nanosec: u32,
+}
+impl GoalInfo {
+    fn new(uuid: [u8; 16]) -> Self {
+        Self {
+            uuid,
+            sec: 0,
+            nanosec: 0,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct CancelGoalResponse {
+    return_code: i8,
+    goals_canceling: Vec<GoalInfo>,
 }

@@ -162,19 +162,22 @@ async fn relay_service_and_action_round_trip() {
         robot.remote,
         FenceGate::new(lease()),
         Arc::new(|req, tx, _| {
-            assert_eq!(req.operator_id, "team/operator");
-            let send = |kind, value| {
-                tx.blocking_send(frame(kind, value))
-                    .map_err(|_| RpcError::Closed)
-            };
-            if req.frame.kind == RpcKind::ServiceRequest {
-                return send(RpcKind::ServiceResponse, req.frame.payload[0]);
-            }
-            send(RpcKind::ActionAccepted, 0)?;
-            for sequence in 0..4100 {
-                send(RpcKind::ActionFeedback, sequence as u8)?;
-            }
-            send(RpcKind::ActionResult, 3)
+            Box::pin(async move {
+                assert_eq!(req.operator_id, "team/operator");
+                let send = async |kind, value| {
+                    tx.send(frame(kind, value))
+                        .await
+                        .map_err(|_| RpcError::Closed)
+                };
+                if req.frame.kind == RpcKind::ServiceRequest {
+                    return send(RpcKind::ServiceResponse, req.frame.payload[0]).await;
+                }
+                send(RpcKind::ActionAccepted, 0).await?;
+                for sequence in 0..4100 {
+                    send(RpcKind::ActionFeedback, sequence as u8).await?;
+                }
+                send(RpcKind::ActionResult, 3).await
+            })
         }),
     )
     .unwrap();
@@ -880,4 +883,157 @@ async fn relay_zenoh_feedback_after_restart() {
     )
     .await
     .unwrap();
+}
+
+#[test]
+fn action_splicing_requires_cdr_le_and_preserves_float_bits() {
+    let uuid = [0x3f; 16];
+    let mut payload = vec![0, 1, 0, 3];
+    for value in [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(0x7ff8000000000001),
+    ] {
+        payload.extend(value.to_le_bytes());
+    }
+    let mut full = action_payload_with_uuid(&payload, &uuid).unwrap();
+    assert_eq!(strip_action_goal_id(&full).unwrap(), payload);
+    for header in [[0, 0], [0, 3], [0, 7], [1, 1]] {
+        payload[..2].copy_from_slice(&header);
+        full[..2].copy_from_slice(&header);
+        let error = RpcError::InvalidFrame("action payload requires CDR_LE");
+        assert_eq!(
+            action_payload_with_uuid(&payload, &uuid),
+            Err(error.clone())
+        );
+        assert_eq!(strip_action_goal_id(&full), Err(error));
+        assert_eq!(parse_action_feedback(&full), None);
+    }
+}
+
+#[tokio::test]
+async fn abrupt_connection_loss_cancels_accepted_goal_before_releasing_permit() {
+    use crate::rpc::{
+        dispatch::Dispatch,
+        proxy::test::{action, move_schemas, observe_disconnect_cancel},
+    };
+    let (robot, client, _relay) = peers().await;
+    let config = moq_ros_dds::DdsConfig {
+        domain_id: 105,
+        localhost_only: true,
+        ..Default::default()
+    };
+    let node = moq_ros_dds::open_rtps_participant(&config).unwrap();
+    let dispatch = Dispatch::new(moq_ros_dds::open_rtps_participant(&config).unwrap());
+    let gate = FenceGate::new(lease());
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        gate.clone(),
+        dispatch.handler(gate),
+    )
+    .unwrap();
+    let action = action();
+    let types = move_schemas()
+        .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
+        .unwrap();
+    let path = action_track_path("", &action.name).unwrap();
+    let service = moq_ros_dds::CatalogService {
+        name: "/during_goal".into(),
+        request_type: "demo/srv/Set_Request".into(),
+        response_type: "demo/srv/Set_Response".into(),
+        request_hash: HASH.into(),
+        response_hash: HASH.into(),
+    };
+    let service_path = service_track_path("", &service.name).unwrap();
+    server
+        .update(
+            dispatch
+                .replace(&[service], &[action], &[], &types)
+                .unwrap(),
+        )
+        .unwrap();
+    let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
+    let run = async {
+        let mut goal = frame(RpcKind::ActionGoal, 0);
+        goal.payload = vec![0, 1, 0, 0, 7];
+        let mut call = transport.dial(&path, goal).unwrap();
+        assert_eq!(
+            call.next().await.unwrap().unwrap().kind,
+            RpcKind::ActionAccepted
+        );
+        // The single-thread runtime must still dispatch a service while
+        // GetResult is pending on this connection.
+        let mut request = frame(RpcKind::ServiceRequest, 0);
+        request.payload = vec![0, 1, 0, 0, 42, 0, 0, 0];
+        let response = transport
+            .dial(&service_path, request.clone())
+            .unwrap()
+            .single()
+            .await
+            .unwrap();
+        assert_eq!(response.kind, RpcKind::ServiceResponse);
+        assert_eq!(response.payload, request.payload);
+        // Abort the transport with the action handle still alive. No
+        // ActionCancel frame or clean half-close can reach the server.
+        client
+            ._connection
+            .abort(moq_net::Error::Stream(StreamError::Cancel));
+        call
+    };
+    let (_call, ()) = timeout(HANDSHAKE, async {
+        tokio::join!(
+            run,
+            observe_disconnect_cancel(&node, &server.shared.permits)
+        )
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_cancellation_even_before_acceptance() {
+    use crate::rpc::{
+        dispatch::Dispatch,
+        proxy::test::{accept_during_shutdown, action, move_schemas},
+    };
+    let (robot, client, _relay) = peers().await;
+    let config = moq_ros_dds::DdsConfig {
+        domain_id: 106,
+        localhost_only: true,
+        ..Default::default()
+    };
+    let node = moq_ros_dds::open_rtps_participant(&config).unwrap();
+    let dispatch = Dispatch::new(moq_ros_dds::open_rtps_participant(&config).unwrap());
+    let gate = FenceGate::new(lease());
+    let mut server = RpcServer::new(
+        robot.local,
+        robot.remote,
+        gate.clone(),
+        dispatch.handler(gate),
+    )
+    .unwrap();
+    let action = action();
+    let types = move_schemas()
+        .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
+        .unwrap();
+    let path = action_track_path("", &action.name).unwrap();
+    server
+        .update(dispatch.replace(&[], &[action], &[], &types).unwrap())
+        .unwrap();
+    let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
+    let (received, wait) = oneshot::channel();
+    let ros = accept_during_shutdown(&node, received, server.shared.shutdown.clone());
+    let permits = server.shared.permits.clone();
+    let run = async {
+        let mut goal = frame(RpcKind::ActionGoal, 0);
+        goal.payload = vec![0, 1, 0, 0, 7];
+        let _call = transport.dial(&path, goal).unwrap();
+        wait.await.unwrap();
+        server.shutdown().await;
+        assert_eq!(permits.available_permits(), MAX_RPC_CONCURRENCY);
+    };
+    timeout(HANDSHAKE, async { tokio::join!(ros, run) })
+        .await
+        .unwrap();
 }

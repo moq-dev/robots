@@ -145,7 +145,16 @@ impl Relay {
     /// Wait until an operator holds the lease.
     async fn leased(&self) {
         let path = moq_ros_dds::ros_bridge::broadcast_path(b"");
-        let ros = self.origin.consume().request(path, None).await.unwrap();
+        // The child's connection log can precede the relay receiving its announcement.
+        let ros = self
+            .origin
+            .consume()
+            .follow(path, None)
+            .unwrap()
+            .available()
+            .await
+            .unwrap()
+            .unwrap();
         let track = ros.track("lease").unwrap();
         let mut leases =
             moq_json::snapshot::Consumer::<serde_json::Value>::new(track, Default::default());
