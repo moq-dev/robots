@@ -10,7 +10,7 @@ Non-goals: changing RIHS01 hashing semantics, altering `ros_schema`'s exported A
 
 Decided 2026-12-31 with the maintainer (`/quest-import`):
 
-- **Split the `[external.sha256]` migration out of `/quest/m0/snek-v0-3-0-upgrade.md` into this upstream-gated quest owning `Closes #32`.** ✅ Lets `snek-v0.3.0` adoption land immediately while waiting on upstream `kixel-ai/snek#877` to land a zero-alloc borrowed SHA-256 entry point and `no_more` `Allows.antt` so `ros_schema` preserves its zero-allocation hashing contract (rejected: single quest blocked on `kixel-ai/snek#877`; switching to an allocating upstream `sha256` API).
+- Keep the `[external.sha256]` migration separate from the `snek-v0.3.0` upgrade. Wait for `kixel-ai/snek#877` to provide a borrowed SHA-256 entry point and a `no_more` default in `Allows.antt` so `ros_schema` preserves its zero-allocation hashing contract.
 
 Implementation guidance:
 
@@ -32,10 +32,6 @@ Implementation guidance:
 ## Waiting
 
 - kixel-ai/snek: https://github.com/kixel-ai/snek/issues/877 lands zero-alloc `sha256_borrowed(&[u8]) -> [u8; 32]` (or equivalent borrowed API) and `specs/Allows.antt` `no_more` in upstream `rattle/sha256`, verifiable by checking `gh issue view 877 -R kixel-ai/snek` and inspecting `rattle/sha256/src/lib.rt` + `rattle/sha256/specs/Allows.antt` at the pinned 40-char commit SHA.
-
-## Required
-
-- [Upgrade snek pin to snek-v0.3.0](/quest/m0/snek-v0-3-0-upgrade.md) - upgrades toolchain to `snek-v0.3.0` with `[external.*]` blob-verified commit pinning and `rpkg` v3
 
 ## Hosts
 

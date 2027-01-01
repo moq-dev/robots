@@ -10,7 +10,7 @@
     nixpkgs.follows = "quest/nixpkgs";
     quest.url = "github:kixel-ai/quest";
     snek = {
-      url = "github:kixel-ai/snek";
+      url = "github:kixel-ai/snek/snek-v0.3.0";
       inputs.quest.follows = "quest";
     };
   };
