@@ -1,0 +1,13 @@
+{
+	"version": 1,
+	"types": [],
+	"topics": [],
+	"services": [],
+	"actions": [],
+	"cameras": [],
+	"qos_profiles": [],
+	"clock": {
+		"unix_origin_us": 0,
+		"extra": true
+	}
+}

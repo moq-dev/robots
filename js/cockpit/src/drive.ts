@@ -91,21 +91,25 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		},
 		"primary",
 	);
-	const release = button("Release", async () => {
+	const release = button("Release", giveBack);
+	async function giveBack() {
 		if (releasing || stopping) return;
 		reset();
 		const handle = session.peek();
 		if (!handle) return;
 		releasing = true;
 		try {
-			await handle.close();
+			// Let close observe a pending claim so it waits for the release echo.
+			const closing = handle.close();
+			claim?.abort();
+			await closing;
 		} catch (error) {
 			fail(error);
 		} finally {
 			releasing = false;
 			update();
 		}
-	});
+	}
 	const emergency = button("■  E-stop  ·  Space", stop, "stop");
 	const help = node("small", "Hold WASD / arrows or RT + left stick");
 	bar.replaceChildren(status, latency, take, release, help, emergency, note);
@@ -149,13 +153,27 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 	scope.event(window, "gamepaddisconnected", (event) => {
 		if (event.gamepad.index === padIndex) lost();
 	});
+	function editing(target: EventTarget | undefined) {
+		return (
+			(target instanceof HTMLInputElement &&
+				!["range", "checkbox", "radio", "button", "submit", "reset"].includes(target.type)) ||
+			target instanceof HTMLTextAreaElement ||
+			target instanceof HTMLSelectElement ||
+			(target instanceof HTMLElement && target.isContentEditable)
+		);
+	}
+	function clearKeys() {
+		if (!held.size) return;
+		held.clear();
+		send();
+	}
 	scope.event(window, "keydown", (event) => {
 		const target = event.composedPath()[0];
 		const local = target instanceof Node && target.getRootNode() === bar.getRootNode();
-		if (event.metaKey || event.key === "Meta") held.clear();
+		if (event.metaKey || event.key === "Meta") clearKeys();
 		if (event.code === "Space" && (active() || claim || releasing || stopping)) {
 			event.preventDefault();
-			if (!event.repeat) stop();
+			stop();
 			return;
 		}
 		if (
@@ -166,22 +184,31 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 			event.metaKey ||
 			event.altKey ||
 			target instanceof HTMLInputElement ||
-			target instanceof HTMLTextAreaElement ||
-			target instanceof HTMLSelectElement
+			editing(target)
 		)
 			return;
 		event.preventDefault();
-		if (!event.repeat) held.add(event.code);
+		if (!event.repeat && !held.has(event.code)) {
+			held.add(event.code);
+			send();
+		}
 	});
 	scope.event(window, "keyup", (event) => {
-		if (event.metaKey || event.key === "Meta") held.clear();
-		held.delete(event.code);
+		if (event.metaKey || event.key === "Meta") clearKeys();
+		if (held.delete(event.code)) send();
+	});
+	// Focus moves within the shadow tree never reach window when both targets retarget to the host.
+	const root = bar.getRootNode();
+	scope.event(root, "focusin", (event) => {
+		if (editing(event.composedPath()[0]) && (active() || claim)) void giveBack();
 	});
 	scope.event(window, "focusin", (event) => {
 		const target = event.composedPath()[0];
-		if (target instanceof Node && target.getRootNode() !== bar.getRootNode()) lost();
+		if (!(target instanceof Node) || target.getRootNode() === root) return;
+		if (editing(target) && (active() || claim)) void giveBack();
+		else lost();
 	});
-	scope.interval(() => {
+	function send() {
 		const handle = session.peek();
 		if (handle?.status.peek() !== "active") return;
 		try {
@@ -206,5 +233,6 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 			fail(error);
 			stop();
 		}
-	}, Duration.millis(100));
+	}
+	scope.interval(send, Duration.millis(100));
 }

@@ -84,6 +84,48 @@ test("samples carry the robot's stamp, and the raw frame only when asked for", a
 	expect(raw.seen[1].raw).toEqual(frame(2));
 });
 
+test("frames in one microsecond all arrive, including identical samples", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	const { seen } = collect(robot.subscribe("/odom"));
+	await settle();
+	const timestamp = Time.Timestamp.fromMicros(1);
+	const group = track.appendGroup({ timestamp, payload: frame(1) });
+	for (const value of [1, 2]) group.writeFrame({ timestamp, payload: frame(value) });
+	group.finish();
+	await settle();
+	expect(seen.map(x)).toEqual([1, 1, 2]);
+});
+
+test("a frame over the bulk bound fails on its header alone", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	const { done } = collect(robot.subscribe("/odom"));
+	await settle();
+	const pending = track.appendFrame({ timestamp: Time.Timestamp.fromMicros(1), size: 64 * 1024 * 1024 + 1 });
+	await expect(clock.drive(done)).rejects.toThrow("topic frame");
+	pending.abort();
+});
+
+test("a later iterator cannot clear the latest reader's failure", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	const subscription = robot.subscribe("/odom");
+	void subscription.latest;
+	await settle();
+	track.writeFrame({ timestamp: Time.Timestamp.fromMicros(1), payload: new Uint8Array() });
+	await settle();
+	const failure = subscription.error.peek();
+	expect(failure).toBeInstanceOf(Error);
+	write(track, 2, 3);
+	const { seen } = collect(subscription);
+	await settle();
+	expect(seen.map(x)).toEqual([3]);
+	track.close();
+	await settle();
+	expect(subscription.error.peek()).toBe(failure);
+});
+
 test("a topic can appear later, and follows the robot through a restart", async () => {
 	const { table, fake, robot, settle } = await setup();
 	fake.publishCatalog(catalogOf());
@@ -147,6 +189,42 @@ test("a reader that skips nothing also gets what an outage held back", async () 
 	await clock.advance(Duration.secs(2));
 	expect(all.seen.map(x)).toEqual([1, 2, 3, 4]);
 	expect(newest.seen.map(x)).toEqual([1, 4]);
+});
+
+test("maxDelay applies while a frame is only partly received", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom");
+	const all = collect(robot.subscribe("/odom"));
+	const newest = collect(robot.subscribe("/odom", { maxDelay: 0 }));
+	await settle();
+	const first = frame(1);
+	const pending = track.appendFrame({ timestamp: Time.Timestamp.fromMicros(1000), size: first.length });
+	pending.write(first.subarray(0, 4));
+	await settle();
+	write(track, 2000, 2);
+	await settle();
+	expect(newest.seen.map(x)).toEqual([2]);
+	expect(all.seen).toBeEmpty();
+	pending.write(first.subarray(4));
+	const group = pending.finish();
+	group.writeFrame({ timestamp: Time.Timestamp.fromMicros(1001), payload: frame(1.5) });
+	group.finish();
+	await settle();
+	expect(all.seen.map(x)).toEqual([1, 1.5, 2]);
+	expect(newest.seen.map(x)).toEqual([2]);
+});
+
+test("a publisher's max age also expires a partial frame without a reader limit", async () => {
+	const { fake, robot, settle } = await setup();
+	const track = fake.topic(core, "/odom", { maxAge: Duration.ZERO });
+	const { seen } = collect(robot.subscribe("/odom"));
+	await settle();
+	const pending = track.appendFrame({ timestamp: Time.Timestamp.fromMicros(1000), size: frame(1).length });
+	await settle();
+	write(track, 2000, 2);
+	await settle();
+	expect(seen.map(x)).toEqual([2]);
+	pending.abort();
 });
 
 test("maxDelay zero skips to the newest sample, and by default none is skipped", async () => {

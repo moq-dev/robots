@@ -69,9 +69,14 @@ test-crate crate:
     snek js --out "$out/wasm32" "$crate"
     node "tests/$crate.mjs"
 
+# Quest shares this dependency across both suites. A standalone just invocation builds it here.
+build-js-sdk:
+    bun install --frozen-lockfile
+    bun run --cwd js/ros build
+
 # The `@moq/ros` SDK against the Rust codecs, and against a live relay, bridge, and ROS 2 node. Every intermediate goes
 # to its own directory, so this can run beside the other suites.
-test-js-ros:
+test-js-ros: build-js-sdk
     #!/usr/bin/env bash
     set -euo pipefail
     out=$(mktemp -d)
@@ -88,7 +93,6 @@ test-js-ros:
     parity=$!
     cargo build --locked -p moq-ros -p moq-ros-dds --bin moq-ros --example ros_peer &
     cargo=$!
-    bun run --cwd js/ros build
     tsc -p js/ros
     wait "$parity"
     wait "$cargo"
@@ -118,30 +122,36 @@ ci *args:
     quest check
     quest test --tier gate "$@"
 
-# Build a private workspace so the SDK's generated core is never swapped under another suite.
-test-js-cockpit:
+# Both JS suites read the SDK built once by quest's setup step.
+test-js-cockpit: build-js-sdk
     #!/usr/bin/env bash
     set -euo pipefail
     out=$(mktemp -d)
     trap 'rm -rf "$out"' EXIT
-    mkdir -p "$out/js/"{ros/test,cockpit}
-    cp package.json tsconfig.json bun.lock snek.toml "$out"
-    # snek enumerates sources through git ls-files, including untracked files.
-    git init -q "$out"
-    git ls-files -coz --exclude-standard -- rattle | tar --null -T - -cf - | tar -C "$out" -xf -
-    ln -s "$PWD"/{schemas,tests} "$out"
-    cp -R js/ros/{src,scripts,*.json} "$out/js/ros"
-    cp js/ros/test/rig.ts "$out/js/ros/test"
-    cp -R js/cockpit/{src,test,*.json,index.html} "$out/js/cockpit"
     cargo build --locked -p moq-ros -p moq-ros-dds --bin moq-ros --example ros_peer
     target=$(cargo metadata --locked --no-deps --format-version 1 | bun -e 'console.log((await Bun.stdin.json()).target_directory)')
     RIG_RELAY=$(command -v moq-relay)
     export RIG_BRIDGE="$target/debug/moq-ros" RIG_PEER="$target/debug/examples/ros_peer"
     RIG_CHROME=$(nix shell --inputs-from . nixpkgs#chromium --command which chromium)
     export RIG_RELAY RIG_CHROME
-    cd "$out"
-    bun install --frozen-lockfile
-    bun run --cwd js/ros build
     bun run --cwd js/cockpit build
+    bun run --cwd js/cockpit build:page
     tsc -p js/cockpit
     bun test js/cockpit
+    just test-tarballs "$out"
+
+# Exercise the same built libraries in CI and in the release dry run.
+[positional-arguments]
+test-tarballs out:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$(mkdir -p "$1" && cd "$1" && pwd)
+    for package in ros cockpit; do
+        # npm would leave `workspace:^` in the manifest.
+        (cd "js/$package" && bun pm pack --ignore-scripts --quiet --destination "$out")
+    done
+    if [[ "$(uname -s)" == Linux && -z "${RIG_CHROME:-}" ]]; then
+        RIG_CHROME=$(nix shell --inputs-from . nixpkgs#chromium --command which chromium)
+        export RIG_CHROME
+    fi
+    bun js/cockpit/scripts/tarballs.ts "$1"

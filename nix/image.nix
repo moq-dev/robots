@@ -10,6 +10,8 @@ in
 dockerTools.buildLayeredImage {
   # Nix tags it with its own hash, so loading it never takes the name of a published image. The release names it.
   name = "localhost/moq-ros";
+  contents = [ dockerTools.fakeNss ];
+  extraCommands = "mkdir -m 1777 tmp";
   config = {
     Entrypoint = [ "${image}/bin/moq-ros" ];
     Cmd = [ "--help" ];

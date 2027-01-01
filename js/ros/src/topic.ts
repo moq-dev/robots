@@ -1,10 +1,10 @@
 import { Duration, timeoutSignal } from "@moq/clock";
-import type { Track } from "@moq/net";
+import type { Frame, Track } from "@moq/net";
 import { Effect, type Getter, Signal } from "@moq/signals";
 import type { Core } from "./core.js";
 import { RETRY, type Session } from "./live.js";
 import type { MessageType } from "./message.js";
-import { MessageTypeError } from "./message.js";
+import { MAX_BULK_PAYLOAD_BYTES, MessageTypeError } from "./message.js";
 import { abortable, asError, until } from "./wait.js";
 
 /** The most retained samples a robot resends in one group of a `transient_local` topic. */
@@ -31,7 +31,7 @@ export interface Sample<T = unknown> {
 	/** The robot clock time in microseconds when the bridge took the message from DDS. */
 	stamp: bigint;
 	/**
-	 * The message. Each `uint8`, `int8`, `byte`, or `char` sequence is a zero-copy `Uint8Array` view of the received frame.
+	 * The message. Byte sequences are zero-copy views of the frame, `Int8Array` for `int8` and `Uint8Array` for `uint8`, `byte` and `char`.
 	 * 64-bit integers are decimal strings, and a NaN or infinite float is `null`.
 	 */
 	value: T;
@@ -43,6 +43,7 @@ export interface Sample<T = unknown> {
 interface Cursor {
 	identity: unknown;
 	stamp: bigint;
+	count: number;
 }
 
 /**
@@ -86,7 +87,7 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 			this.#following = effect;
 			effect.spawn(async () => {
 				try {
-					for await (const sample of this) this.#latest.set(sample);
+					for await (const sample of this.#read(true)) this.#latest.set(sample);
 				} catch (error) {
 					this.#error.set(asError(error));
 				}
@@ -95,7 +96,7 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 		return this.#latest;
 	}
 
-	/** Why samples stopped, such as a refused track or, for {@link latest}, a frame that isn't its type. A sample clears it. */
+	/** Why samples stopped. Once {@link latest} starts, only its reader reports and clears this error. */
 	get error(): Getter<Error | undefined> {
 		return this.#error;
 	}
@@ -110,10 +111,15 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 	 * Every sample from here on, oldest first. It waits while the robot is offline or doesn't have the topic, ends on
 	 * {@link close} or where a recording does, and throws on a frame that isn't its type.
 	 */
-	async *[Symbol.asyncIterator](): AsyncGenerator<Sample<T>, void, undefined> {
+	[Symbol.asyncIterator](): AsyncGenerator<Sample<T>, void, undefined> {
+		return this.#read(false);
+	}
+
+	async *#read(latest: boolean): AsyncGenerator<Sample<T>, void, undefined> {
 		const closed = this.#close.signal;
 		let cursor: Cursor | undefined;
 		let hash: string | undefined;
+		let problem: Error | undefined;
 		while (!closed.aborted) {
 			const found = await until(this.#session, (session) => this.#find(session), closed).catch((error) => {
 				if (closed.aborted) return undefined;
@@ -126,6 +132,8 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 
 			const { broadcast } = session;
 			if (cursor && cursor.identity !== broadcast.identity) cursor = undefined;
+			// On reconnect the first group can replay the last microsecond, including multiple frames.
+			let replay = cursor?.count ?? 0;
 			const track = broadcast
 				.track(this.#track)
 				.subscribe({ ranges: [this.#range(session, cursor)] })
@@ -144,13 +152,20 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 				close();
 			});
 			try {
-				for await (const { stamp, payload } of frames(track, stop.signal, retained ? new SnapshotDiff() : undefined)) {
-					if (cursor && stamp <= cursor.stamp) continue;
-					cursor = { identity: broadcast.identity, stamp };
-					this.#error.set(undefined);
+				const diff = retained ? new SnapshotDiff() : undefined;
+				for await (const { stamp, payload } of frames(track, stop.signal, diff, this.#options)) {
+					if (cursor && stamp < cursor.stamp) continue;
+					if (cursor?.stamp === stamp && replay > 0) {
+						replay--;
+						continue;
+					}
+					replay = 0;
+					cursor = { identity: broadcast.identity, stamp, count: cursor?.stamp === stamp ? cursor.count + 1 : 1 };
+					const value = type.decode(payload) as T;
+					if (latest || (!this.#following && problem && this.#error.peek() === problem)) this.#error.set(undefined);
 					yield {
 						stamp,
-						value: type.decode(payload) as T,
+						value,
 						...(this.#options.rawBytes ? { raw: payload } : {}),
 					};
 				}
@@ -159,7 +174,10 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 				return;
 			} catch (error) {
 				if (!(error instanceof TrackLost)) throw error;
-				if (!closed.aborted) this.#error.set(asError(error.cause));
+				if (!closed.aborted && (latest || !this.#following)) {
+					problem = asError(error.cause);
+					this.#error.set(problem);
+				}
 			} finally {
 				unsubscribe();
 				closed.removeEventListener("abort", close);
@@ -188,7 +206,7 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 		const { fromTime, maxDelay } = this.#options;
 		// A reader that is to skip nothing also gets what the robot still has of an outage.
 		if (cursor && (fromTime !== undefined || maxDelay === undefined)) {
-			return { start: cursor.stamp + 1n, order: "ascending" };
+			return { start: cursor.stamp, order: "ascending" };
 		}
 		if (fromTime !== undefined) {
 			if (typeof fromTime === "bigint") return { start: fromTime, order: "ascending" };
@@ -209,6 +227,27 @@ interface Received {
 /** The track broke off, unlike a frame that could not be decoded. */
 class TrackLost extends Error {}
 
+// A frame can outlive a reader when other subscribers still want it. Stop collecting at
+// cancellation, even if the producer keeps writing. Grow with actual bytes, not the header.
+async function payloadOf(frame: Frame.Consumer, signal: AbortSignal): Promise<Uint8Array> {
+	if (frame.created !== undefined) return frame.readAll();
+	let buffer = new Uint8Array();
+	let used = 0;
+	for (;;) {
+		signal.throwIfAborted();
+		const chunk = await abortable(frame.readChunk(), signal);
+		if (!chunk) return buffer;
+		const size = used + chunk.length;
+		if (size > buffer.length) {
+			const grown = new Uint8Array(Math.min(frame.size, Math.max(size, buffer.length * 2)));
+			grown.set(buffer);
+			buffer = grown;
+		}
+		buffer.set(chunk, used);
+		used = size;
+	}
+}
+
 /**
  * Each new frame of a track, in order, until its declared end or `stop`. Throws {@link TrackLost} if it breaks off
  * before.
@@ -217,29 +256,51 @@ async function* frames(
 	track: Track.Ordered,
 	stop: AbortSignal,
 	diff: SnapshotDiff | undefined,
+	options: SubscribeOptions,
 ): AsyncGenerator<Received, void, undefined> {
+	let expires = options.fromTime === undefined && options.maxDelay !== undefined ? true : undefined;
 	const next = () =>
 		track.nextGroup().catch((cause) => {
 			if (stop.aborted) return undefined;
 			throw new TrackLost("topic track lost", { cause });
 		});
-	for (let group = await next(); group; group = await next()) {
+	for (;;) {
+		const group = await next();
+		if (!group) return;
 		try {
-			for (;;) {
-				let cut = false;
-				// Closing the track leaves this group open.
-				const frame = await abortable(group.readFrame(), stop).catch(() => {
-					// The group went stale or its stream broke. The next group has whatever is still worth reading.
-					cut = true;
+			const cut = new AbortController();
+			const header = () =>
+				group.nextFrame().catch(() => {
+					cut.abort();
 					return undefined;
 				});
+			let pending: ReturnType<typeof header> | undefined;
+			for (;;) {
+				// Closing the track leaves this group open.
+				const frame = await abortable(pending ?? header(), stop).catch(() => undefined);
 				if (stop.aborted) return;
 				if (!frame) {
-					const repeated = cut ? diff?.abandon() : diff?.finish();
+					const repeated = cut.signal.aborted ? diff?.abandon() : diff?.finish();
 					if (repeated) yield repeated;
 					break;
 				}
-				const received = { stamp: BigInt(Math.floor(frame.timestamp.asMicros())), payload: frame.payload };
+				if (frame.size > MAX_BULK_PAYLOAD_BYTES) throw new RangeError(`topic frame is ${frame.size} bytes`);
+				// Only the group observes maxDelay. While a frame is incomplete, waiting for its
+				// successor makes expiry interrupt the payload read. Keep that header for the next turn.
+				// A lossless group should keep reading its original route until the payload finishes.
+				pending = undefined;
+				if (frame.created === undefined) {
+					expires ??= (await track.info()).maxAge !== null;
+					if (expires) pending = header();
+				}
+				const signal = pending ? AbortSignal.any([stop, cut.signal]) : stop;
+				const payload = await payloadOf(frame, signal).catch(() => undefined);
+				if (stop.aborted) return;
+				if (!payload) {
+					diff?.abandon();
+					break;
+				}
+				const received = { stamp: BigInt(Math.floor(frame.timestamp.asMicros())), payload };
 				if (!diff || diff.push(received)) yield received;
 			}
 		} finally {

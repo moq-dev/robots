@@ -158,6 +158,8 @@ export class Core {
 	parseCommandPath(path: string): CommandPath {
 		const marker = ".ros/cmd/";
 		const at = path.startsWith(marker) ? 0 : path.indexOf(`/${marker}`);
+		const prefix = path.slice(0, at);
+		this.broadcastPath(prefix);
 		const suffix = path.slice(at + marker.length + (at === 0 ? 0 : 1));
 		const api = this.#crates.ros_bridge;
 		return api.arena(() => {
@@ -165,7 +167,7 @@ export class Core {
 			const segment = suffix.slice(suffix.lastIndexOf("/") + 1);
 			const operator = at < 0 ? "" : api.copyText(api.ros_bridge.unescape_topic(lend(api, segment)));
 			if (!fields.valid || operator === "") throw new TypeError(`invalid command path ${JSON.stringify(path)}`);
-			return { prefix: path.slice(0, at), rank: fields.rank, operator };
+			return { prefix, rank: fields.rank, operator };
 		});
 	}
 

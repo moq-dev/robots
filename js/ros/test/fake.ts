@@ -6,9 +6,10 @@ import { Effect, Signal } from "@moq/signals";
 import { ros_bridge } from "#core";
 import type { Catalog } from "../src/catalog.js";
 import type { Core } from "../src/core.js";
-import { type Lease, operatorKey } from "../src/lease.js";
+import { type Lease, operatorKey, wideIntegerReviver } from "../src/lease.js";
 
 const api = await ros_bridge();
+const reviveCommand = wideIntegerReviver("expected_lease_epoch", "grant_id");
 
 type KernelLease = {
 	lease_epoch: bigint;
@@ -25,6 +26,7 @@ type KernelLease = {
 
 export interface Command {
 	kind: string;
+	expected_broadcast_identity?: string;
 	expected_lease_epoch?: bigint | null;
 	grant_id?: bigint | null;
 }
@@ -238,14 +240,13 @@ export class FakeRobot {
 				});
 				effect.spawn(async () => {
 					for (let frame = await lease.readFrame(); frame; frame = await lease.readFrame()) {
-						const command = JSON.parse(
-							new TextDecoder().decode(frame.payload),
-							(key, value, context?: { source: string }) =>
-								(key === "expected_lease_epoch" || key === "grant_id") && value !== null
-									? BigInt(context?.source ?? value)
-									: value,
-						);
+						const command = JSON.parse(new TextDecoder().decode(frame.payload), reviveCommand);
 						this.commands.push({ ...command, operator, rank });
+						if (
+							command.expected_broadcast_identity !== undefined &&
+							command.expected_broadcast_identity !== this.identity
+						)
+							continue;
 						if (this.kernel.apply(command, operator, rank, this.#now())) this.publishLease();
 					}
 				});

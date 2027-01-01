@@ -157,6 +157,7 @@ fn group_lost(error: &Error) -> bool {
         Error::Lagged
             | Error::Stream(
                 StreamError::Old
+                    | StreamError::Skip
                     | StreamError::Evicted
                     | StreamError::DeliveryTimeout
                     | StreamError::TooFarBehind

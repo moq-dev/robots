@@ -2,6 +2,8 @@
 
 Discover, subscribe to, and drive ROS 2 robots over [Media over QUIC](https://moq.dev) from browsers, Node, Bun, and Deno. The robot runs `moq-ros up <url>`. It sends compact CDR, and only what someone reads.
 
+Exact 64-bit lease values require `JSON.parse` reviver `context.source`. Use Chrome or Edge 114+, Firefox 135+, Safari 18.4+ on macOS or iOS, Node 21+, or another runtime that supports this feature. Without it, `Robot.connect` rejects before connecting and `parseLease` throws on a lease.
+
 ```ts
 import { Robot } from "@moq/ros";
 
@@ -18,7 +20,7 @@ for await (const { stamp, value } of robot.subscribe("/scan")) {
 
 `robot.subscribe(topic, { maxDelay, rawBytes, fromTime })` is an async iterable, and its `latest` signal holds the newest sample.
 
-- Each `uint8`, `int8`, `byte`, or `char` sequence is a `Uint8Array` view of the received frame, never a copy. Its memory is shared with other readers, so treat it as read-only.
+- Signed `int8` arrays and sequences decode to `Int8Array`. The `uint8`, `byte`, and `char` equivalents decode to `Uint8Array`. These views share the received frame with other readers, so treat them as read-only.
 - 64-bit integers are decimal strings, and a NaN or infinite float is `null`.
 - `maxDelay: 0` skips to the newest sample whenever the link or the reader falls behind. By default nothing is skipped that the robot still has.
 - `fromTime` rewinds into the robot's RAM buffer, or into the archive behind the URL.
@@ -37,7 +39,7 @@ The command path is relative to the connection's URL, like `prefix`. The token g
 - Opening a session takes nothing. `claim()` takes control, and it resolves once the robot echoes the grant.
 - Heartbeats run while in control. If they stop, because the page froze or the link died, the robot stops and latches its E-stop. Browsers slow the timers of background tabs, so close the session when the page is hidden.
 - Control that ends is never taken back by itself. `teleop.status` and `teleop.reason` say what happened.
-- `estop()` needs no lease and no rank, and it repeats until the robot echoes it. `clearEstop()` takes a rank at least as high as the one it was latched at.
+- `estop()` needs no lease and no rank, and it repeats until the robot echoes it. Aborting its signal ends only your wait. `clearEstop()` takes a rank at least as high as the one it was latched at.
 
 ## Services and actions
 

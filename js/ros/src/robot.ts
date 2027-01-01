@@ -3,7 +3,7 @@ import { Derived, type Getter, Signal } from "@moq/signals";
 import { type Camera, Cameras } from "./camera.js";
 import type { Catalog } from "./catalog.js";
 import { Core } from "./core.js";
-import type { Lease } from "./lease.js";
+import { type Lease, requireLeaseSupport } from "./lease.js";
 import { Live } from "./live.js";
 import { type CallOptions, type GoalOptions, RpcClient } from "./rpc.js";
 import { commandPaths, grantOf, Teleop, type TeleopOptions } from "./teleop.js";
@@ -100,6 +100,7 @@ export class Robot {
 		if (connection !== undefined && token !== undefined) {
 			throw new TypeError("a token can't be added to a borrowed connection: give it to the connection itself");
 		}
+		requireLeaseSupport();
 		return new Robot(await Core.load(), options);
 	}
 

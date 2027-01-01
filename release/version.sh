@@ -9,7 +9,7 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 for package in js/ros js/cockpit; do
-    found=$(sed -n 's/^[[:blank:]]*"version": "\(.*\)",$/\1/p' "$package/package.json")
+    found=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])' <"$package/package.json")
     if [[ "$found" != "$version" ]]; then
         echo "version.sh: $package is $found, but Cargo.toml has $version" >&2
         exit 1

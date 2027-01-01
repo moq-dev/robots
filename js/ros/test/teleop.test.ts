@@ -76,6 +76,7 @@ test("opening a session takes nothing, and a claim is active only once the robot
 	expect(fake.commands[0]).toEqual({
 		kind: "claim",
 		grant_id: fake.kernel.state.grant_id,
+		expected_broadcast_identity: fake.identity,
 		expected_lease_epoch: 0n,
 		operator: "alice",
 		rank: 5,
@@ -190,6 +191,15 @@ test("one operator's sessions at two ranks never take or end each other's grant"
 	expect(high.status.peek()).toBe("active");
 });
 
+test("an epoch reset rejects an outstanding claim even before the new identity arrives", () => {
+	const lease = { ...new Kernel(300n).snapshot("r"), lease_epoch: 7n };
+	const idle: TeleopState = { owner: operatorKey("bob"), rank: 3, status: "idle", lease };
+	const pending = teleopStep(idle, { kind: "claim", expected: 7n, grant: 42n });
+	const reset = teleopStep(pending.state, { kind: "lease", lease: { ...lease, lease_epoch: 0n } });
+	expect(reset.state).toMatchObject({ status: "idle", reason: "ROBOT_RESTARTED" });
+	expect(reset.send).toEqual({ kind: "release", grant: 42n });
+});
+
 test("a claim that another session of the operator won is not released", () => {
 	const lease: Lease = { ...new Kernel(300n).snapshot("r"), owner: 0n };
 	const idle: TeleopState = { owner: operatorKey("bob"), rank: 3, status: "idle", lease };
@@ -286,9 +296,9 @@ test("an expected epoch fences the claim against a lease that moved on", async (
 	expect(kinds(fake)).toEqual([]);
 	// The option only fences the first claim.
 	expect(await clock.drive(alice.claim())).toBe(3n);
-	// A future epoch can't be claimed from yet.
+	// An epoch from before a reset must fail without waiting for the robot to catch up.
 	const carol = robot.teleop({ commandPath: CAROL });
-	expect(await refusal(carol.claim({ expectedLeaseEpoch: 9n }))).toBe("TIMEOUT");
+	expect(await refusal(carol.claim({ expectedLeaseEpoch: 9n }))).toBe("STALE_FENCE");
 });
 
 test("an E-stop works without the lease, ends every session, and takes the rank to clear", async () => {
@@ -307,6 +317,10 @@ test("an E-stop works without the lease, ends every session, and takes the rank 
 	expect(kinds(fake, "carol")).toEqual(["estop", "heartbeat"]);
 
 	await clock.drive(alice.clearEstop());
+	for (const command of fake.commands) {
+		if (command.kind === "estop") expect(command).not.toHaveProperty("expected_broadcast_identity");
+		else expect(command.expected_broadcast_identity).toBe(fake.identity);
+	}
 	expect(robot.lease.peek()).toMatchObject({ estop: false, owner: 0n });
 	expect(alice.status.peek()).toBe("idle");
 	await clock.drive(alice.claim());
@@ -320,13 +334,18 @@ test("an E-stop is repeated until a robot echoes it, even one that was offline",
 	fake.stop();
 	await settle();
 	expect(robot.lease.peek()).toBeUndefined();
-	const stopped = teleop.estop();
+	const caller = new AbortController();
+	const wait = teleop.estop({ signal: caller.signal });
+	caller.abort();
+	await expect(wait).rejects.toBe(caller.signal.reason);
 	await clock.advance(Duration.secs(10));
 	expect(teleop.status.peek()).toBe("stopping");
 
 	const next = new FakeRobot(core, table, { identity: "robot-2", commands: [ALICE], ttl: BigInt(TTL) });
 	cleanup.push(() => next.stop());
-	await clock.drive(stopped);
+	await clock.advance(Duration.secs(1));
+	expect(teleop.status.peek()).toBe("idle");
+	expect(next.commands[0]).not.toHaveProperty("expected_broadcast_identity");
 	expect(next.kernel.state.estop).toBe(true);
 	expect(origin.peek()).toBe(table);
 });
@@ -342,6 +361,7 @@ test("close releases once, waits for the echo, and leaves the caller's origin op
 	expect(fake.kernel.state).toMatchObject({ owner: 0n, estop: false });
 	expect(fake.kernel.stops).toBe(stops + 1);
 	expect(fake.commands.map((command) => command.grant_id)).toEqual(Array(3).fill(fake.commands[0].grant_id));
+	expect(fake.commands.every((command) => command.expected_broadcast_identity === fake.identity)).toBe(true);
 	expect(fake.commands[2].expected_lease_epoch).toBe(1n);
 	expect(kinds(fake)).toEqual(["claim", "heartbeat", "release"]);
 	expect(teleop.status.peek()).toBe("closed");

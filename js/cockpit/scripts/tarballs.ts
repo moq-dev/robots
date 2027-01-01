@@ -16,7 +16,13 @@ import { build } from "vite";
 const folder = process.argv[2];
 if (!folder) throw new Error("usage: tarballs.ts <folder>");
 const tarballs = readdirSync(folder).filter((file) => file.endsWith(".tgz"));
-if (tarballs.length !== 2) throw new Error(`expected two tarballs in ${folder}, found ${tarballs.join(" ")}`);
+const { version } = await Bun.file(new URL("../package.json", import.meta.url)).json();
+const cockpit = `moq-ros-cockpit-${version}.tgz`;
+expect("tarballs", tarballs.sort().join(" "), [`moq-ros-${version}.tgz`, cockpit].sort().join(" "));
+const files = execFileSync("tar", ["-tzf", resolve(folder, cockpit)], { encoding: "utf8" });
+for (const file of files.split("\n")) {
+	if (/\.wasm$|\.html$|\/(page|assets)([./]|$)/.test(file)) throw new Error(`unexpected cockpit bundle file ${file}`);
+}
 
 // Loads the WASM, and has every crate of it run: a robot's paths, ranks, and catalog are all parsed there.
 const use = `import { Origin } from "@moq/net";
@@ -89,28 +95,31 @@ try {
 	expect("Node", run("node", "node.ts").trim(), `${robot} undefined`);
 
 	await build({ root: project, configFile: false, logLevel: "warn", build: { target: "esnext" } });
-	using server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		fetch(request) {
-			const { pathname } = new URL(request.url);
-			if (pathname === "/favicon.ico") return new Response(null, { status: 404 });
-			return new Response(Bun.file(join(project, "dist", pathname === "/" ? "index.html" : pathname)));
-		},
-	});
-	const chrome = await chromium.launch({ executablePath: process.env.RIG_CHROME });
-	try {
-		const page = await chrome.newPage();
-		const errors: string[] = [];
-		page.on("pageerror", (error) => errors.push(error.message));
-		await page.goto(server.url.href);
-		// A page that throws sets no title.
-		await page.waitForFunction(() => document.title !== "", undefined, { timeout: 15_000 }).catch(() => {});
-		expect("Chromium", [await page.title(), ...errors].join("\n"), `${robot} true true`);
-	} finally {
-		await chrome.close();
+	console.log(`${tarballs.join(" and ")} work in Node, TypeScript, and Vite`);
+	if (process.platform === "linux" || process.env.RIG_CHROME) {
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				const { pathname } = new URL(request.url);
+				if (pathname === "/favicon.ico") return new Response(null, { status: 404 });
+				return new Response(Bun.file(join(project, "dist", pathname === "/" ? "index.html" : pathname)));
+			},
+		});
+		const chrome = await chromium.launch({ executablePath: process.env.RIG_CHROME });
+		try {
+			const page = await chrome.newPage();
+			const errors: string[] = [];
+			page.on("pageerror", (error) => errors.push(error.message));
+			await page.goto(server.url.href);
+			// A page that throws sets no title.
+			await page.waitForFunction(() => document.title !== "", undefined, { timeout: 15_000 }).catch(() => {});
+			expect("Chromium", [await page.title(), ...errors].join("\n"), `${robot} true true`);
+		} finally {
+			await chrome.close();
+		}
+		console.log("Chromium passed");
 	}
-	console.log(`${tarballs.join(" and ")} work in Node, TypeScript, and Chromium`);
 } finally {
 	rmSync(project, { recursive: true, force: true });
 }

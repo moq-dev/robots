@@ -9,7 +9,11 @@
 		"directory": "js/cockpit"
 	},
 	"type": "module",
+	"engines": {
+		"node": ">=21"
+	},
 	"sideEffects": [
+		"./src/element.ts",
 		"./dist/element.js"
 	],
 	"exports": {
@@ -26,7 +30,8 @@
 		"dist"
 	],
 	"scripts": {
-		"build": "tsc -p tsconfig.build.json && vite build --base ./ --outDir dist/page",
+		"build": "rm -rf dist && tsc -p tsconfig.build.json",
+		"build:page": "vite build --base ./ --outDir page",
 		"prepack": "bun run build"
 	},
 	"dependencies": {

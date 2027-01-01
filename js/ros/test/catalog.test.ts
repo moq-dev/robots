@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { compile } from "../src/catalog.js";
 import { CatalogError, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, parseCatalog } from "../src/index.js";
 import { random } from "./random.js";
 
@@ -12,8 +13,16 @@ const document = (): Loose => JSON.parse(new TextDecoder().decode(valid));
 
 test("reads the fixtures as the Rust reader does", async () => {
 	expect(parseCatalog(valid)).toEqual(document());
-	const malformed = await fixture("malformed");
-	expect(() => parseCatalog(malformed)).toThrow(CatalogError);
+	for (const name of ["malformed", "unknown-clock-field", "unknown-root-field"]) {
+		const malformed = await fixture(name);
+		expect(() => parseCatalog(malformed)).toThrow(CatalogError);
+	}
+});
+
+test("a closed object without properties accepts only the empty object", () => {
+	const check = compile({ type: "object", additionalProperties: false });
+	check({}, "");
+	expect(() => check({ extra: true }, "")).toThrow(CatalogError);
 });
 
 test("the byte bound holds before anything is parsed", () => {

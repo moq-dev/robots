@@ -83,7 +83,7 @@ async function camera(page: Page, connection: Connection, origin: number) {
 
 test("the packaged cockpit against moq-relay, moq-ros up and a ROS node", async () => {
 	await using cleanup = new AsyncDisposableStack();
-	const root = join(import.meta.dir, "../dist/page");
+	const root = join(import.meta.dir, "../page");
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -237,7 +237,21 @@ test("the packaged cockpit against moq-relay, moq-ros up and a ROS node", async 
 		);
 		await page.keyboard.up("w");
 		await page.keyboard.up("Meta");
+		await time.focus();
 		await page.keyboard.press("Space");
+		await host.getByText(/E-stop acknowledged/).waitFor();
+		await button("Clear E-stop").click();
+		await button("Take control").click();
+		await button("Release").waitFor();
+		await host.locator("nav input[type=number]").focus();
+		await until(witness.lease, (lease) => lease?.owner === 0n && !lease.estop);
+		await host.locator("footer button.primary:enabled").waitFor();
+		await page.keyboard.press("Space");
+		// Dispatch Space in the same turn as the click, before the claim can resolve.
+		await button("Take control").evaluate((take) => {
+			(take as HTMLButtonElement).click();
+			take.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+		});
 		await host.getByText(/E-stop acknowledged/).waitFor();
 		await button("Clear E-stop").click();
 		await button("Take control").click();

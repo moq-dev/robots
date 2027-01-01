@@ -16,13 +16,18 @@ interface Field {
 	maxLength?: number;
 }
 
+function typeName(ref: string) {
+	return ref.slice("#/$defs/".length).replaceAll("~1", "/").replaceAll("~0", "~");
+}
+
 export function fields(form: HTMLElement, schema: unknown) {
 	const root = schema as Field;
 	let remaining = FIELD_LIMIT;
+	let defaults = FIELD_LIMIT;
 	function field(parent: HTMLElement, name: string, spec: Field, depth: number): () => unknown {
 		if (depth > DEPTH_LIMIT || remaining-- <= 0) throw new Error("Request exceeds the form field limit");
 		if (spec.$ref) {
-			const key = spec.$ref.slice("#/$defs/".length).replaceAll("~1", "/").replaceAll("~0", "~");
+			const key = typeName(spec.$ref);
 			const target = root.$defs?.[key];
 			if (!target) throw new Error("Unknown request type");
 			spec = target;
@@ -40,9 +45,17 @@ export function fields(form: HTMLElement, schema: unknown) {
 		parent.append(label);
 		if (spec.type === "array") {
 			const area = node("textarea");
-			area.value = "[]";
-			area.placeholder = "JSON array";
-			label.append(` · ${spec.items?.type ?? spec.items?.$ref}[]`, area);
+			const size = spec.minItems ?? 0;
+			const item = spec.items?.$ref ? typeName(spec.items.$ref) : spec.items?.type;
+			// Never allocate from an untrusted array bound. Large or nested fields get a size hint.
+			const zero = item === "boolean" ? false : item === "number" || item === "integer" ? 0 : undefined;
+			if (!size) area.value = "[]";
+			else if (zero !== undefined && size <= defaults) {
+				area.value = JSON.stringify(Array(size).fill(zero));
+				defaults -= size;
+			}
+			area.placeholder = size ? `JSON array of ${size} items` : "JSON array";
+			label.append(` · ${item}[${size || ""}]`, area);
 			return () => {
 				const value: unknown = JSON.parse(area.value);
 				if (

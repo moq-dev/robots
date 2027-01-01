@@ -388,8 +388,13 @@ mod tests {
 
     #[test]
     fn rejects_malformed_catalog_before_use() {
-        let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/malformed.json");
-        assert!(CatalogDocument::from_json_bytes(bytes).is_err());
+        for bytes in [
+            include_bytes!("../../../tests/fixtures/ros_catalog/malformed.json").as_slice(),
+            include_bytes!("../../../tests/fixtures/ros_catalog/unknown-clock-field.json"),
+            include_bytes!("../../../tests/fixtures/ros_catalog/unknown-root-field.json"),
+        ] {
+            assert!(CatalogDocument::from_json_bytes(bytes).is_err());
+        }
         assert!(matches!(
             CatalogDocument::from_json_bytes(&vec![b' '; MAX_CATALOG_BYTES + 1]),
             Err(CatalogError::TooLarge)

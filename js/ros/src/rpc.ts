@@ -284,10 +284,10 @@ export class RpcClient {
 				.subscribe({ ranges: [{ order: "ascending" }] })
 				.ordered();
 			cleanup.push(() => input.close());
-			const answer = abortable(firstGroup(input), AbortSignal.any([handshake, limit]));
+			const answer = firstGroup(input, done.signal);
 			// The robot either reads the callback, which ends this turn, or answers without doing so, which ends the call.
 			until(output.subscription, (subscription) => subscription, done.signal).then(release, () => {});
-			const frames = await answer;
+			const frames = await abortable(answer, AbortSignal.any([handshake, limit]));
 			answered = true;
 			release();
 
@@ -354,9 +354,12 @@ async function discover(origin: Origin.Table, root: Path.Valid, signal: AbortSig
 
 type Group = NonNullable<Awaited<ReturnType<Track.Ordered["nextGroup"]>>>;
 
-async function firstGroup(input: Track.Ordered): Promise<Group> {
+async function firstGroup(input: Track.Ordered, done: AbortSignal): Promise<Group> {
 	const group = await input.nextGroup();
 	if (!group) throw new RpcError("DISCONNECTED", "the robot ended the call without an answer");
+	// Closing the track leaves the group open. A late answer can even outlive the aborted handshake.
+	if (done.aborted) group.close();
+	else done.addEventListener("abort", () => group.close(), { once: true });
 	return group;
 }
 
@@ -371,9 +374,12 @@ async function readFrame(group: Group): Promise<RpcFrame> {
 /** The robot closes its half with an empty frame, and nothing may follow it. */
 async function readEnd(group: Group, input: Track.Ordered): Promise<void> {
 	const frame = await group.nextFrame();
-	if (frame?.size !== 0 || (await group.nextFrame()) || (await input.nextGroup())) {
-		throw new MrpcError("the call went on after its last frame");
+	if (frame?.size === 0 && !(await group.nextFrame())) {
+		const extra = await input.nextGroup();
+		if (!extra) return;
+		extra.close();
 	}
+	throw new MrpcError("the call went on after its last frame");
 }
 
 /** Check a frame against the call it answers, and return whether it ends the call. Throws the robot's refusal. */

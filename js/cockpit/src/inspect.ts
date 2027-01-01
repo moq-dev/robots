@@ -14,7 +14,7 @@ export function preview(value: unknown) {
 		if (typeof item === "string" && item.length > TEXT_LIMIT) return `${item.slice(0, TEXT_LIMIT)}…`;
 		if (!item || typeof item !== "object") return item;
 		if (depth >= DEPTH_LIMIT) return "…";
-		if (item instanceof Uint8Array)
+		if (item instanceof Uint8Array || item instanceof Int8Array)
 			return { bytes: item.length, data: Array.from(item.subarray(0, Math.min(remaining, 16))) };
 		const result: Record<string, unknown> | unknown[] = Array.isArray(item) ? [] : Object.create(null);
 		// for-in can materialize every array key before the first iteration.
@@ -40,35 +40,48 @@ export function inspector(parent: HTMLElement) {
 	const tree = node("pre");
 	const charts = node("div", undefined, "charts");
 	parent.replaceChildren(tree, charts);
-	const series = new Map<string, number[]>();
+	function plot(name: string) {
+		const row = node("div");
+		const canvas = node("canvas");
+		canvas.width = 160;
+		canvas.height = 32;
+		const label = node("b");
+		row.append(node("span", name), canvas, label);
+		return { row, canvas, label, history: [] as number[] };
+	}
+	const series = new Map<string, ReturnType<typeof plot>>();
 	return (value: unknown) => {
 		const { json, numbers } = preview(value);
 		tree.textContent = json;
-		for (const name of series.keys()) if (!numbers.has(name)) series.delete(name);
-		const plots = [];
-		for (const [name, current] of numbers) {
-			// One row per visible scalar, up to a dozen rows before scrolling the inspector.
-			if (plots.length === 12) break;
-			const history = series.get(name) ?? [];
-			series.set(name, history);
-			const row = node("div");
-			const canvas = node("canvas");
-			canvas.width = 160;
-			canvas.height = 32;
+		// One row per visible scalar, up to a dozen rows before scrolling the inspector.
+		const visible = new Map(Array.from(numbers).slice(0, 12));
+		for (const [name, { row }] of series) {
+			if (visible.has(name)) continue;
+			row.remove();
+			series.delete(name);
+		}
+		const accent = getComputedStyle(parent).getPropertyValue("--_accent");
+		let index = 0;
+		for (const [name, current] of visible) {
+			const chart = series.get(name) ?? plot(name);
+			series.set(name, chart);
+			const { row, canvas, label, history } = chart;
+			const before = charts.children.item(index++);
+			if (before !== row) charts.insertBefore(row, before);
+			label.textContent = String(current);
 			history.push(current);
 			if (history.length > canvas.width) history.shift();
 			const ctx = canvas.getContext("2d");
 			if (ctx) {
 				const min = Math.min(...history);
 				const span = Math.max(...history) - min;
-				ctx.strokeStyle = getComputedStyle(parent).getPropertyValue("--_accent");
+				ctx.clearRect(0, 0, canvas.width, canvas.height);
+				ctx.beginPath();
+				ctx.strokeStyle = accent;
 				ctx.lineWidth = 2;
 				history.forEach((v, i) => void ctx.lineTo(i, span ? 30 - (28 * (v - min)) / span : 16));
 				ctx.stroke();
 			}
-			row.append(node("span", name), canvas, node("b", String(current)));
-			plots.push(row);
 		}
-		charts.replaceChildren(...plots);
 	};
 }

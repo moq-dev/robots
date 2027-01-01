@@ -1,5 +1,5 @@
 import type { Catalog, CatalogDescription, CatalogType } from "./catalog.js";
-import { type Core, toJson } from "./core.js";
+import { CdrError, type Core, toJson } from "./core.js";
 
 /** A catalog type cannot be used: it is missing, or doesn't hash to what the catalog claims. */
 export class MessageTypeError extends Error {
@@ -7,8 +7,13 @@ export class MessageTypeError extends Error {
 }
 
 type Field = CatalogDescription["fields"][number];
-/** Replaces some fields of a message's JSON form, at any depth. `frame` is the one it was decoded from. */
-type Project = (value: unknown, frame: Uint8Array) => unknown;
+/** Replaces some fields of a message's JSON form, at any depth. */
+type Bytes = (value: unknown, base: number, field: string) => unknown;
+type Project = (value: unknown, bytes: Bytes) => unknown;
+
+// ros_cdr/src/wire.rt bounds the entire metadata-mode CDR frame, including its header.
+/** @internal */
+export const MAX_BULK_PAYLOAD_BYTES = 64 * 1024 * 1024;
 
 /** `rcl_interfaces` type IDs are a shape times 48 plus a base: a scalar, a fixed, a bounded, or an unbounded sequence. */
 const SHAPE = 48;
@@ -48,11 +53,10 @@ function fieldText({ name, type }: Field): string {
 
 const definitionText = (description: CatalogDescription) => description.fields.map(fieldText).join("");
 
-/** Apply what `leaf` returns for the base of a sequence field to every such field. Messages are copied, not changed. */
+/** Project every byte sequence in a message. Messages are copied, not changed. */
 function projector(
 	name: string,
 	types: Map<string, CatalogDescription>,
-	leaf: (base: number, field: string) => Project | undefined,
 	// One entry per type, or a hostile definition could make this exponential. `null` marks a type under construction.
 	known = new Map<string, Project | undefined | null>(),
 ): Project | undefined {
@@ -68,26 +72,26 @@ function projector(
 		const base = type.type_id % SHAPE;
 		const sequence = type.type_id >= SHAPE;
 		if (base === NESTED) {
-			const nested = projector(type.nested_type_name, types, leaf, known);
+			const nested = projector(type.nested_type_name, types, known);
 			if (!nested) continue;
 			fields.push([
 				field,
-				sequence ? (value, frame) => (Array.isArray(value) ? value.map((item) => nested(item, frame)) : value) : nested,
+				sequence ? (value, bytes) => (Array.isArray(value) ? value.map((item) => nested(item, bytes)) : value) : nested,
 			]);
-		} else if (sequence) {
-			const project = leaf(base, `${name}.${field}`);
-			if (project) fields.push([field, project]);
+		} else if (sequence && BYTES.has(base)) {
+			const path = `${name}.${field}`;
+			fields.push([field, (value, bytes) => bytes(value, base, path)]);
 		}
 	}
 	const project: Project | undefined =
 		fields.length === 0
 			? undefined
-			: (value, frame) => {
+			: (value, bytes) => {
 					// A caller's value can be anything, which the codec then refuses.
 					if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
 					const message: Record<string, unknown> = { ...value };
 					for (const [field, project] of fields) {
-						if (Object.hasOwn(message, field)) message[field] = project(message[field], frame);
+						if (Object.hasOwn(message, field)) message[field] = project(message[field], bytes);
 					}
 					return message;
 				};
@@ -95,19 +99,55 @@ function projector(
 	return project;
 }
 
-function view(value: unknown, frame: Uint8Array, field: string): Uint8Array {
+function view(value: unknown, frame: Uint8Array, base: number, field: string) {
 	const { offset, length } = value as { offset: number; length: number };
 	if (!(offset >= 0 && length >= 0 && offset + length <= frame.byteLength)) {
 		throw new RangeError(`${field} lies outside its frame`);
 	}
-	return frame.subarray(offset, offset + length);
+	return base === INT8
+		? new Int8Array(frame.buffer, frame.byteOffset + offset, length)
+		: frame.subarray(offset, offset + length);
 }
 
-/** An `int8` sequence decodes to the bytes of the frame, whose elements are signed again on the way back. */
-const signed = (value: unknown) =>
-	value instanceof Uint8Array ? new Int8Array(value.buffer, value.byteOffset, value.byteLength) : value;
+/** The blob codec needs a span for every byte sequence, including plain arrays mixed with views. */
+class Blobs {
+	#parts: Uint8Array[] = [];
+	#size = 0;
 
-const NO_FRAME = new Uint8Array();
+	add(value: unknown, base: number, field: string) {
+		const offset = this.#size;
+		let bytes: Uint8Array;
+		if (value instanceof ArrayBuffer) bytes = new Uint8Array(value);
+		else if (value instanceof Uint8Array || value instanceof Int8Array)
+			bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+		else {
+			if (!Array.isArray(value) && !(ArrayBuffer.isView(value) && !(value instanceof DataView)))
+				throw new CdrError("InvalidJson", field);
+			const items = value as ArrayLike<number>;
+			if (items.length > MAX_BULK_PAYLOAD_BYTES - offset) throw new CdrError("PayloadTooLarge", field);
+			const min = base === INT8 ? -128 : 0;
+			bytes = Uint8Array.from(items, (item) => {
+				if (!Number.isInteger(item) || item < min || item > min + 255) throw new CdrError("InvalidJson", field);
+				return item;
+			});
+		}
+		this.#size += bytes.length;
+		if (this.#size > MAX_BULK_PAYLOAD_BYTES) throw new CdrError("PayloadTooLarge", field);
+		this.#parts.push(bytes);
+		return { offset, length: bytes.length };
+	}
+
+	join() {
+		if (this.#parts.length === 1) return this.#parts[0];
+		const bytes = new Uint8Array(this.#size);
+		let at = 0;
+		for (const part of this.#parts) {
+			bytes.set(part, at);
+			at += part.length;
+		}
+		return bytes;
+	}
+}
 
 /**
  * A ROS message type whose definition hashes to its RIHS01 hash, compiled once for repeated conversion.
@@ -120,7 +160,6 @@ export class MessageType {
 	readonly #core: Core;
 	readonly #schema: Uint8Array;
 	readonly #views: Project | undefined;
-	readonly #signed: Project | undefined;
 	readonly #definition: string;
 	readonly #references: string;
 
@@ -129,8 +168,7 @@ export class MessageType {
 		this.#core = core;
 		this.name = type.type_name;
 		this.#definition = definitionText(root);
-		this.#references = references
-			.filter((reference) => reference.type_name.includes("/msg/"))
+		this.#references = [...references]
 			.sort((a, b) => (a.type_name < b.type_name ? -1 : a.type_name > b.type_name ? 1 : 0))
 			.map((reference) => `${reference.type_name}\n${definitionText(reference)}`)
 			.join("\n===\n");
@@ -140,21 +178,21 @@ export class MessageType {
 		}
 		this.#schema = core.compile(this.name, this.#definition, this.#references);
 		const types = new Map([...references, { ...root, type_name: this.name }].map((entry) => [entry.type_name, entry]));
-		this.#views = projector(this.name, types, (base, field) =>
-			BYTES.has(base) ? (value, frame) => view(value, frame, field) : undefined,
-		);
-		this.#signed = projector(this.name, types, (base) => (base === INT8 ? signed : undefined));
+		this.#views = projector(this.name, types);
 	}
 
-	/** Decode a CDR frame. Each one-byte sequence is a `Uint8Array` view of `frame`, never a copy. */
+	/** Signed and unsigned byte sequences are zero-copy views of the CDR frame. */
 	decode(frame: Uint8Array): unknown {
 		const value: unknown = JSON.parse(this.#core.decode(this.#schema, frame, "metadata"));
-		return this.#views ? this.#views(value, frame) : value;
+		return this.#views ? this.#views(value, (item, base, field) => view(item, frame, base, field)) : value;
 	}
 
 	/** Encode a value as CDR, such as one from {@link decode}. */
 	encode(value: unknown): Uint8Array {
-		return this.#core.encode(this.#schema, toJson(this.#signed ? this.#signed(value, NO_FRAME) : value));
+		if (!this.#views) return this.#core.encode(this.#schema, toJson(value));
+		const blobs = new Blobs();
+		const projected = this.#views(value, (item, base, field) => blobs.add(item, base, field));
+		return this.#core.encodeWithBlobs(this.#schema, toJson(projected), blobs.join());
 	}
 
 	/** The JSON Schema of this type's JSON form. */

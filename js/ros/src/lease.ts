@@ -32,14 +32,11 @@ export class LeaseError extends Error {
 }
 
 const INTEGERS = ["lease_epoch", "owner", "changed_at", "ttl_ms"] as const;
-// JSON escapes a quote inside a string, so this only ever matches a real key. Without it `JSON.parse` rounds an owner.
-const WIDE = new RegExp(`("(?:${INTEGERS.join("|")})"\\s*:\\s*)(\\d+)(?=\\s*[,}])`, "g");
-
 const isRank = (value: unknown): value is number =>
 	Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 255;
 
 /**
- * Check a lease inside a document that {@link parseWide} read.
+ * Check a lease inside a document that {@link reviveLease} read.
  *
  * @internal
  */
@@ -48,11 +45,10 @@ export function checkLease(value: unknown): Lease {
 	if (typeof value !== "object" || value === null) throw new LeaseError("lease is not an object");
 	const wide = {} as Record<(typeof INTEGERS)[number], bigint>;
 	for (const name of INTEGERS) {
-		const text = fields[name];
-		if (typeof text !== "string" || !/^\d{1,20}$/.test(text) || BigInt(text) > U64) {
+		const integer = fields[name];
+		if (typeof integer !== "bigint" || integer < 0n || integer > U64)
 			throw new LeaseError(`lease.${name} is not a u64`);
-		}
-		wide[name] = BigInt(text);
+		wide[name] = integer;
 	}
 	const { broadcast_identity, rank, estop, estop_rank } = fields;
 	if (typeof broadcast_identity !== "string" || !isIdentity(broadcast_identity)) {
@@ -63,13 +59,28 @@ export function checkLease(value: unknown): Lease {
 	return { broadcast_identity, rank, estop, estop_rank, ...wide };
 }
 
-/**
- * Parse JSON text that may hold a lease, keeping its 64-bit fields exact as decimal strings.
- *
- * @internal
- */
-export function parseWide(text: string): unknown {
-	return JSON.parse(text.replace(WIDE, '$1"$2"'));
+const NO_SOURCE = "Exact lease integers require JSON.parse reviver context.source";
+
+/** @internal */
+export function wideIntegerReviver(...fields: string[]) {
+	return (key: string, value: unknown, context?: { source?: string }) => {
+		if (typeof value !== "number" || !fields.includes(key)) return value;
+		const token = context?.source;
+		if (typeof token !== "string") throw new LeaseError(NO_SOURCE);
+		// Only decimal u64 candidates become bigints. Let checkLease reject other forms
+		// on the lease itself, since an unknown extension can reuse any of these names.
+		return /^\d{1,20}$/.test(token) ? BigInt(token) : value;
+	};
+}
+
+/** @internal */
+export const reviveLease = wideIntegerReviver(...INTEGERS);
+
+/** Check before connecting, even if the robot is offline. @internal */
+export function requireLeaseSupport(): void {
+	if (JSON.parse('{"owner":9007199254740993}', reviveLease).owner !== 9007199254740993n) {
+		throw new LeaseError(NO_SOURCE);
+	}
 }
 
 /** Whether the causal fence can carry this broadcast identity. */
@@ -83,8 +94,9 @@ export function parseLease(bytes: Uint8Array): Lease {
 	if (bytes.byteLength > MAX_LEASE_BYTES) throw new LeaseError(`lease is ${bytes.byteLength} bytes`);
 	let value: unknown;
 	try {
-		value = parseWide(utf8(bytes));
+		value = JSON.parse(utf8(bytes), reviveLease);
 	} catch (cause) {
+		if (cause instanceof LeaseError) throw cause;
 		throw new LeaseError("lease is not JSON", { cause });
 	}
 	return checkLease(value);

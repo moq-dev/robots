@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { Connection } from "@moq/net";
-import { Cockpit } from "@moq/ros-cockpit/embed";
+import { Cockpit, type View } from "@moq/ros-cockpit/embed";
 import fc from "fast-check";
+import { chromium } from "playwright-core";
 import { motion } from "../src/drive.js";
 import { FIELD_LIMIT, preview } from "../src/inspect.js";
 import { SILENCE, Timeline } from "../src/timeline.js";
@@ -210,4 +211,82 @@ test("a silent camera that resumes before replay moves on blocks telemetry again
 	time.advance(SILENCE + 16);
 	time.sample(25_000_000n);
 	expect(time.now()).toBe(10_000_000n);
+});
+
+test("fixed arrays, persistent charts and cancelled scrubs in Chromium", async () => {
+	const bundle = await Bun.build({ entrypoints: [`${import.meta.dir}/widgets.ts`], target: "browser" });
+	const url = `data:text/javascript;base64,${Buffer.from(await bundle.outputs[0].arrayBuffer()).toString("base64")}`;
+	const browser = await chromium.launch({ executablePath: process.env.RIG_CHROME });
+	try {
+		const page = await browser.newPage();
+		const result = await page.evaluate(async (url) => {
+			const { fields, inspector, scrubber, Timeline, Effect } = (await import(url)) as typeof import("./widgets.js");
+			const form = document.createElement("form");
+			const read = fields(form, {
+				type: "object",
+				properties: {
+					data: { type: "array", minItems: 3, maxItems: 3, items: { type: "integer" } },
+					points: { type: "array", items: { $ref: "#/$defs/geometry_msgs~1msg~1Point" } },
+				},
+			});
+			const strings = document.createElement("form");
+			fields(strings, { type: "array", minItems: 2, maxItems: 2, items: { type: "string" } });
+			const huge = document.createElement("form");
+			fields(huge, { type: "array", minItems: 1e9, items: { type: "number" } });
+			const output = document.createElement("div");
+			const draw = inspector(output);
+			draw({ a: 1, b: 2 });
+			const canvas = output.querySelector("canvas");
+			draw({ a: 3, bytes: Int8Array.of(-1) });
+			const scope = new Effect();
+			let tick = () => {};
+			scope.interval = (run) => {
+				tick = run;
+			};
+			scope.animate = () => {
+				throw new Error("live mode requested an animation frame");
+			};
+			const origin = Date.now() * 1000 - 10_000_000;
+			const view = { robot: { catalog: { peek: () => ({ clock: { unix_origin_us: origin } }) } } } as View;
+			const nav = scrubber(scope, view, new Timeline(undefined), () => {
+				throw new Error("unexpected seek");
+			});
+			document.body.append(nav);
+			const slider = nav.querySelector<HTMLInputElement>("input[type=range]");
+			if (!slider) throw new Error("no scrubber");
+			const values = [];
+			for (const event of ["pointerup", "pointercancel", "blur"]) {
+				slider.value = "1";
+				slider.dispatchEvent(new Event("input"));
+				tick();
+				values.push(slider.valueAsNumber);
+				slider.dispatchEvent(new Event(event, { bubbles: true }));
+				tick();
+				values.push(slider.valueAsNumber);
+			}
+			scope.close();
+			return {
+				value: read(),
+				labels: form.textContent,
+				strings: strings.querySelector("textarea")?.value,
+				stringHint: strings.querySelector("textarea")?.placeholder,
+				hint: huge.querySelector("textarea")?.placeholder,
+				reused: canvas !== null && output.querySelector("canvas") === canvas,
+				count: output.querySelectorAll("canvas").length,
+				signed: output.querySelector("pre")?.textContent,
+				values,
+			};
+		}, url);
+		expect(result.value).toEqual({ data: [0, 0, 0], points: [] });
+		expect(result.labels).toContain("geometry_msgs/msg/Point[]");
+		expect(result.strings).toBe("");
+		expect(result.stringHint).toContain("2 items");
+		expect(result.hint).toContain("1000000000");
+		expect(result.reused).toBe(true);
+		expect(result.count).toBe(1);
+		expect(result.signed).toContain("-1");
+		expect(result.values.map((v) => v === 1)).toEqual([true, false, true, false, true, false]);
+	} finally {
+		await browser.close();
+	}
 });

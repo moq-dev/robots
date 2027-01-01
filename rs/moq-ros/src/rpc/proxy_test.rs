@@ -1106,27 +1106,25 @@ async fn zenoh_controls_wait_for_a_peer_check_slot_instead_of_being_dropped() {
         zenoh_action(&graph, &Offline, "", &action(), &spec, &lease()).await
     });
 
-    // The feedback publisher is the last endpoint that the proxy declares.
+    // The proxy declares feedback last, but historical liveliness samples can arrive in any order.
     let tokens = router
         .liveliness()
         .declare_subscriber("@ros2_lv/0/**")
         .history(true)
         .await
         .unwrap();
-    let mut servers = BTreeMap::new();
-    loop {
+    let required = ["send_goal", "get_result", "feedback"];
+    let mut endpoints = BTreeMap::new();
+    while endpoints.len() < required.len() {
         let token = tokens.recv_async().await.unwrap();
         let token = token.key_expr().to_string();
-        if token.contains("%_action%feedback/") {
-            break;
-        }
-        for op in ["send_goal", "get_result"] {
+        for op in required {
             if token.contains(&format!("%_action%{op}/")) {
-                servers.insert(op, token.clone());
+                endpoints.insert(op, token.clone());
             }
         }
     }
-    let result = &servers["get_result"];
+    let result = &endpoints["get_result"];
     let zid = result.split('/').nth(2).unwrap();
     // The lowest session ID is elected, so the highest is always a standby.
     let _standby = router
@@ -1134,7 +1132,7 @@ async fn zenoh_controls_wait_for_a_peer_check_slot_instead_of_being_dropped() {
         .declare_token(result.replace(zid, &"f".repeat(32)))
         .await
         .unwrap();
-    let goals = NativeClient::new(&router, &servers["send_goal"]).await;
+    let goals = NativeClient::new(&router, &endpoints["send_goal"]).await;
     let results = NativeClient::new(&router, result).await;
 
     let mut replies = Vec::new();

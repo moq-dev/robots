@@ -95,13 +95,22 @@ platforms = ["linux/x86_64", "linux/aarch64"]
 paths = [".gitattributes", "snek.toml", "rattle/**"]
 run = "just prove"
 
-[setup.install]
-inputs = ["package.json", "bun.lock", "js/*/package.json"]
-run = "bun install --frozen-lockfile"
+[setup.sdk]
+inputs = [
+  "package.json",
+  "bun.lock",
+  "js/*/package.json",
+  "js/ros/**",
+  "tsconfig.json",
+  "schemas/**",
+  "snek.toml",
+  "rattle/**",
+]
+run = "just build-js-sdk"
 
 # Holds the SDK to the Rust codecs, and drives a real relay, bridge, and ROS 2 node with it.
 [tests.js_ros]
-after = ["install"]
+after = ["sdk"]
 dev_shell = "default"
 tier = "gate"
 tags = ["test"]
@@ -121,7 +130,7 @@ paths = [
   "flake.nix",
   "flake.lock",
 ]
-run = "just test-js-ros"
+run = "just --no-deps test-js-ros"
 
 [tests.ros_bridge]
 tier = "gate"
@@ -198,7 +207,7 @@ paths = [
 run = "just test-crate ros_cdr"
 
 [tests.js_cockpit]
-after = ["install"]
+after = ["sdk"]
 dev_shell = "default"
 tier = "gate"
 tags = ["test"]
@@ -219,4 +228,4 @@ paths = [
   "flake.nix",
   "flake.lock",
 ]
-run = "just test-js-cockpit"
+run = "just --no-deps test-js-cockpit"

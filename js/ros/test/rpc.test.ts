@@ -88,7 +88,23 @@ function serve(table: Origin.Producer, answer: (write: Write, track: Track.Produ
 			const track = route.broadcast.createTrack(name, { timescale: null, maxAge: null });
 			if (!track) throw new Error("dialed twice");
 			void accept(track, name);
-			return route.broadcast.track(name);
+			// The producer deliberately leaves the answer open. Every consumer must be done before teardown.
+			const response = route.broadcast.track(name);
+			return {
+				subscribe(options: Track.Subscription) {
+					const input = response.subscribe(options).ordered();
+					return {
+						ordered: () => ({
+							close: () => input.close(),
+							async nextGroup() {
+								const group = await input.nextGroup();
+								if (group) cleanup.push(() => expect(group.done).toBe(true));
+								return group;
+							},
+						}),
+					};
+				},
+			};
 		},
 	};
 	return new Proxy(table, {
@@ -129,6 +145,13 @@ test("a refusal long after the handshake keeps its own code", async () => {
 		write({ kind: "Status", status: { code: "MALFORMED", message: "lost the action server" } });
 	});
 	expect(await code(robot.sendAction("/move", { value: 1 }))).toBe("MALFORMED");
+});
+
+test("the answer group closes even when the robot stalls after accepting a goal", async () => {
+	const robot = await setup(async (write) => {
+		write({ kind: "ActionAccepted" });
+	});
+	expect(await code(robot.sendAction("/move", { value: 1 }))).toBe("TIMEOUT");
 });
 
 test("a robot that never takes the call times out with the handshake", async () => {

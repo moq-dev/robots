@@ -161,9 +161,9 @@ test("byte sequences decode to views of the frame's own memory, at any depth", (
 		one: 5,
 	});
 	// What was decoded can be sent back, and so can a Node buffer.
-	const decoded = type.decode(encoded) as { data: Uint8Array; fixed: Uint8Array };
+	const decoded = type.decode(encoded) as { data: Uint8Array; fixed: Int8Array };
 	expect(type.encode(decoded)).toEqual(encoded);
-	expect(decoded.fixed).toEqual(Uint8Array.of(255, 0, 1));
+	expect(decoded.fixed).toEqual(Int8Array.of(-1, 0, 1));
 	expect(type.encode({ ...decoded, data: Buffer.from(decoded.data), fixed: Buffer.from(decoded.fixed) })).toEqual(
 		encoded,
 	);
@@ -174,12 +174,12 @@ test("byte sequences decode to views of the frame's own memory, at any depth", (
 	const frame = buffer.subarray(13, 13 + encoded.length);
 	const value = type.decode(frame) as {
 		data: Uint8Array;
-		fixed: Uint8Array;
+		fixed: Int8Array;
 		parts: { name: string; body: Uint8Array }[];
 	};
 	expect(value as unknown).toEqual({
 		data: Uint8Array.of(1, 2, 3, 255),
-		fixed: Uint8Array.of(255, 0, 1),
+		fixed: Int8Array.of(255, 0, 1),
 		parts: [
 			{ name: "a", body: Uint8Array.of(9, 8) },
 			{ name: "b", body: new Uint8Array() },
@@ -190,6 +190,38 @@ test("byte sequences decode to views of the frame's own memory, at any depth", (
 	for (const view of [value.data, value.fixed, value.parts[0].body]) expect(view.buffer).toBe(buffer.buffer);
 	buffer[value.data.byteOffset] = 42;
 	expect(value.data[0]).toBe(42);
+});
+
+test("a full bulk frame preserves signed occupancy values and rejects overflow", () => {
+	const type = new MessageType(core, typeOf("int8[] data\n", [field("data", 146)], []));
+	const data = new Int8Array(64 * 1024 * 1024 - 8);
+	data[0] = -1;
+	data[data.length - 1] = -128;
+	const encoded = type.encode({ data });
+	expect(encoded.length).toBe(64 * 1024 * 1024);
+	const decoded = type.decode(encoded) as { data: Int8Array };
+	expect(decoded.data).toBeInstanceOf(Int8Array);
+	expect(decoded.data.buffer).toBe(encoded.buffer);
+	expect(decoded.data[0]).toBe(-1);
+	expect(decoded.data.at(-1)).toBe(-128);
+	expect(type.encode({ data: Uint8Array.of(255).buffer })).toEqual(type.encode({ data: [-1] }));
+	for (const invalid of [[128], [-129], [0.5], { offset: 0, length: 0 }, new Uint8Array(data.length + 1)])
+		expect(() => type.encode({ data: invalid })).toThrow(CdrError);
+});
+
+test("a reference can be a service or action message", () => {
+	for (const name of ["example/srv/Part_Request", "example/action/Part_Goal"]) {
+		const type = new MessageType(
+			core,
+			typeOf(
+				`${name} part\n`,
+				[field("part", 1, { nested_type_name: name })],
+				[[name, "int8[] data\n", [field("data", 146)]]],
+			),
+		);
+		const value = { part: { data: Int8Array.of(-1) } };
+		expect(type.decode(type.encode(value))).toEqual(value);
+	}
 });
 
 test("a definition has to hash to what the catalog says", () => {
@@ -224,5 +256,7 @@ test("paths come from the proven namespace", () => {
 		operator: "alice",
 	});
 	expect(core.commandPath({ prefix: "fleet/r1", rank: 0, operator: "alice" })).toBe("fleet/r1/.ros/cmd/alice");
+	for (const prefix of ["..", "a/../b", "a%2fb", "a//b"])
+		expect(() => core.parseCommandPath(`${prefix}/.ros/cmd/bob`)).toThrow(TypeError);
 	expect(() => core.escape("")).toThrow(TypeError);
 });

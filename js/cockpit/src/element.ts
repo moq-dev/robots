@@ -4,6 +4,7 @@ import { Effect, Signal } from "@moq/signals";
 import { button, message, node } from "./dom.js";
 import { drive } from "./drive.js";
 import { Cockpit, type View } from "./embed.js";
+import { scrubber } from "./scrubber.js";
 import { style } from "./style.js";
 import { Timeline } from "./timeline.js";
 
@@ -247,50 +248,6 @@ function explorer(
 				if (!effect.abort.aborted) output.textContent = message(error);
 			});
 	});
-}
-
-function scrubber(scope: Effect, view: View, timeline: Timeline, seek: (time?: bigint) => void) {
-	const nav = node("nav");
-	const slider = node("input");
-	slider.type = "range";
-	slider.min = "0";
-	slider.step = "0.001";
-	slider.setAttribute("aria-label", "Robot time in seconds");
-	const live = button("● Live", () => seek());
-	const readout = node("input");
-	readout.type = "number";
-	readout.min = "0";
-	readout.max = String(Math.floor(Number.MAX_SAFE_INTEGER / 1e6));
-	readout.step = "any";
-	readout.placeholder = "Time";
-	readout.setAttribute("aria-label", "Seek to robot time in seconds");
-	scope.event(readout, "change", () => {
-		if (readout.value && readout.reportValidity()) seek(BigInt(Math.round(readout.valueAsNumber * 1e6)));
-	});
-	nav.append(readout, "s", slider, live);
-	let editing = false;
-	scope.event(slider, "input", () => {
-		editing = true;
-		readout.value = slider.value;
-	});
-	scope.event(slider, "change", () => seek(BigInt(Math.round(slider.valueAsNumber * 1e6))));
-	const update = (now: number) => {
-		timeline.advance(now);
-		if (!editing) {
-			const origin = view.robot.catalog.peek()?.clock?.unix_origin_us;
-			const edge = origin === undefined ? 0 : Math.max(0, (Date.now() * 1000 - origin) / 1e6);
-			const cursor = timeline.now();
-			const value = cursor === undefined ? edge : Number(cursor) / 1e6;
-			slider.max = String(Math.max(value, edge));
-			slider.disabled = !edge;
-			slider.value = String(value);
-			if (!readout.matches(":focus")) readout.value = edge || cursor !== undefined ? value.toFixed(1) : "";
-			live.disabled = cursor === undefined;
-		}
-		scope.animate(update);
-	};
-	update(performance.now());
-	return nav;
 }
 
 declare global {

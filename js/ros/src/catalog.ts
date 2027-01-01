@@ -108,8 +108,9 @@ const encoder = new TextEncoder();
 /**
  * Compile the keywords that the catalog schema uses, so the schema file stays the one source of truth. An unknown
  * keyword throws: a later schema cannot add a rule that this silently skips.
+ * @internal
  */
-function compile(root: Node): Check {
+export function compile(root: Node): Check {
 	const definitions = new Map<string, Check>();
 
 	const reference = (ref: string): Check => {
@@ -149,7 +150,9 @@ function compile(root: Node): Check {
 				case "$schema":
 				case "$id":
 				case "$defs":
-				case "additionalProperties":
+					break;
+				case "properties":
+					if (node.additionalProperties !== false) throw new Error("catalog schema: open objects are unsupported");
 					break;
 				case "$ref":
 					checks.push(reference(argument as string));
@@ -191,9 +194,11 @@ function compile(root: Node): Check {
 						rule((value: Node) => Object.hasOwn(value, name), `has no ${name}`);
 					}
 					break;
-				case "properties": {
-					if (node.additionalProperties !== false) throw new Error("catalog schema: open objects are unsupported");
-					const properties = new Map(Object.entries(argument as Record<string, Node>).map(([k, v]) => [k, visit(v)]));
+				case "additionalProperties": {
+					if (argument !== false) throw new Error("catalog schema: open objects are unsupported");
+					const properties = new Map(
+						Object.entries((node.properties ?? {}) as Record<string, Node>).map(([k, v]) => [k, visit(v)]),
+					);
 					checks.push((value, at) => {
 						for (const [name, item] of Object.entries(value as Node)) {
 							const check = properties.get(name);

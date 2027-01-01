@@ -126,6 +126,19 @@ async fn expired_middle_and_consecutive_groups_keep_order_without_duplicates() {
 }
 
 #[kio::test]
+async fn a_declared_skip_does_not_end_a_joined_topic() {
+    for delivery in [Delivery::Complete, Delivery::Fresh] {
+        let (rig, mut track) = Rig::publishing(delivery, info()).await;
+        let group = open(&track, 0, "before");
+        settle().await;
+        group.skip();
+        track.write_frame(frame(1, "after")).unwrap();
+        settle().await;
+        assert_eq!(rig.payloads(), ["before", "after"], "{delivery:?}");
+    }
+}
+
+#[kio::test]
 async fn evicted_groups_cost_only_themselves() {
     for delivery in [Delivery::Complete, Delivery::Fresh] {
         let (rig, mut track) = Rig::publishing(delivery, info()).await;
@@ -332,7 +345,7 @@ async fn terminal_errors_stop_at_the_first_attempt() {
 #[test]
 fn errors_are_classified_by_what_they_cost() {
     use StreamError::*;
-    for error in [Old, Evicted, DeliveryTimeout, TooFarBehind] {
+    for error in [Old, Skip, Evicted, DeliveryTimeout, TooFarBehind] {
         assert!(group_lost(&Error::Stream(error)));
     }
     assert!(group_lost(&Error::Lagged));

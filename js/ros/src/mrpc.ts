@@ -5,7 +5,7 @@
  * @internal
  */
 import { utf8 } from "./core.js";
-import { checkLease, isIdentity, type Lease, parseWide } from "./lease.js";
+import { checkLease, isIdentity, type Lease, LeaseError, reviveLease } from "./lease.js";
 
 /** The largest frame body. Its four byte length comes on top. */
 export const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024;
@@ -141,8 +141,9 @@ export function encodeFrame(frame: RpcFrame): Uint8Array {
 function decodeStatus(bytes: Uint8Array): RpcStatus | undefined {
 	let value: unknown;
 	try {
-		value = parseWide(utf8(bytes));
+		value = JSON.parse(utf8(bytes), reviveLease);
 	} catch (cause) {
+		if (cause instanceof LeaseError) throw cause;
 		throw new MrpcError("RPC status is not JSON", { cause });
 	}
 	if (value === null) return undefined;

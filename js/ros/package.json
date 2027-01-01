@@ -9,6 +9,9 @@
 		"directory": "js/ros"
 	},
 	"type": "module",
+	"engines": {
+		"node": ">=21"
+	},
 	"sideEffects": false,
 	"exports": {
 		".": {
@@ -17,7 +20,10 @@
 		}
 	},
 	"imports": {
-		"#core": "./dist/core/index.mjs"
+		"#core": {
+			"types": "./dist/core/index.d.mts",
+			"default": "./dist/core/index.mjs"
+		}
 	},
 	"files": [
 		"dist"

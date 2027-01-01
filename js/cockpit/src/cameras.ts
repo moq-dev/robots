@@ -23,9 +23,10 @@ export function cameras(scope: Effect, grid: HTMLElement, view: View, timeline: 
 				active.delete(tile);
 			} else if (!active.has(tile)) {
 				const effect = new Effect();
-				active.set(tile, effect);
+				tile.querySelector("small")?.remove();
 				try {
 					mount(effect, tile, view, timeline);
+					active.set(tile, effect);
 				} catch (error) {
 					effect.close();
 					tile.append(node("small", message(error)));
@@ -107,6 +108,7 @@ function mount(scope: Effect, tile: HTMLElement, { connection, robot, fromTime }
 	let bitrate = "— kb/s";
 	scope.interval(() => {
 		const now = performance.now();
+		if (now <= last) return;
 		const next = video.out.stats.peek()?.bytes ?? 0;
 		bitrate = `${Math.round((Math.max(0, next - bytes) * 8) / (now - last))} kb/s`;
 		last = now;

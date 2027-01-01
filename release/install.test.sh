@@ -18,7 +18,14 @@ release() {
     printf '#!/bin/sh\n%s\n' "$1" >"$tmp/$name/moq-ros"
     chmod +x "$tmp/$name/moq-ros"
     tar -czf "$tmp/release/$name.tar.gz" -C "$tmp" "$name"
-    (cd "$tmp/release" && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256")
+    (
+        cd "$tmp/release"
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name.tar.gz"
+        else
+            shasum -a 256 "$name.tar.gz"
+        fi >"$name.tar.gz.sha256"
+    )
 }
 
 install() {

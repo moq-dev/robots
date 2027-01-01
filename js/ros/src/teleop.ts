@@ -39,7 +39,7 @@ export type TeleopErrorCode =
 	| "ROBOT_RESTARTED"
 	/** The E-stop is latched. An operator of high enough rank has to clear it. */
 	| "ESTOP_ACTIVE"
-	/** The lease moved past the epoch that the claim expected. */
+	/** The lease epoch differs from the one the claim expected. */
 	| "STALE_FENCE"
 	/** An operator of the same or a higher rank is in control, or this one is from a session of a higher rank. */
 	| "LEASE_HELD"
@@ -237,7 +237,8 @@ function echoed(state: TeleopState, lease: Lease | undefined): TeleopState {
 	if (status === "stopping") return lease?.estop && moved(base, lease) ? next("idle") : keep;
 	if (!lease) return next("idle", { reason: "OFFLINE" });
 	if (lease.broadcast_identity !== base?.identity) return next("idle", { reason: "ROBOT_RESTARTED" });
-	if (lease.lease_epoch <= base.epoch && status !== "active") return keep;
+	if (lease.lease_epoch < base.epoch) return next("idle", { reason: "ROBOT_RESTARTED" });
+	if (lease.lease_epoch === base.epoch && status !== "active") return keep;
 	if (status === "clearing") return next("idle", lease.estop ? { reason: "ESTOP_ACTIVE" } : {});
 	if (lease.estop) return next("idle", { reason: "ESTOP_ACTIVE" });
 	// The same operator at another rank is another session, whose grant this isn't.
@@ -401,14 +402,6 @@ export class Teleop {
 	async claim(options: ClaimOptions = {}): Promise<bigint> {
 		const expected = options.expectedLeaseEpoch ?? this.#expected;
 		return this.#request(options.signal, async (signal, send) => {
-			// A claim sent before the robot reads the track could be overtaken by a later command, and a grant before it reads
-			// motion would be wasted.
-			await until(this.#ready, (ready) => ready || undefined, signal);
-			await until(
-				this.#lease,
-				(lease) => (lease && (expected === undefined || lease.lease_epoch >= expected) ? true : undefined),
-				signal,
-			);
 			let grant = 0n;
 			while (grant === 0n) grant = crypto.getRandomValues(new BigUint64Array(1))[0];
 			send({ kind: "claim", expected, grant });
@@ -440,7 +433,7 @@ export class Teleop {
 
 	/**
 	 * Stop the robot and latch its E-stop, whoever is in control and whatever this operator's rank. It is sent until the
-	 * robot echoes it, through reconnects too. Resolves on that echo.
+	 * robot echoes it, through reconnects too. Aborting `signal` ends only the wait for that echo.
 	 */
 	async estop(options: { signal?: AbortSignal } = {}): Promise<void> {
 		if (this.#closing) throw new TeleopError("CLOSED");
@@ -462,8 +455,6 @@ export class Teleop {
 	 */
 	async clearEstop(options: { signal?: AbortSignal } = {}): Promise<void> {
 		await this.#request(options.signal, async (signal, send) => {
-			await until(this.#ready, (ready) => ready || undefined, signal);
-			await until(this.#lease, (lease) => lease, signal);
 			send({ kind: "clear" });
 			await until(
 				this.#state,
@@ -520,10 +511,17 @@ export class Teleop {
 		// catch handler cannot activate an already cancelled claim.
 		const expire = () => this.#dispatch({ kind: "expire" });
 		try {
+			// A queued claim or clear belongs to the robot the operator saw when they asked.
+			const identity = this.#lease.peek()?.broadcast_identity;
+			await until(this.#ready, (ready) => ready || undefined, signal);
+			await until(this.#lease, (lease) => lease, signal);
 			return await run(signal, (event) => {
 				// Another request may have gone first while this one waited for the robot.
 				this.#idle();
 				signal.throwIfAborted();
+				this.#sync();
+				if (identity !== undefined && this.#lease.peek()?.broadcast_identity !== identity)
+					throw new TeleopError("ROBOT_RESTARTED");
 				signal.addEventListener("abort", expire);
 				this.#dispatch(event);
 			});
@@ -551,10 +549,13 @@ export class Teleop {
 	}
 
 	#dispatch(event: TeleopEvent): void {
-		const { state, send } = teleopStep(this.#state.peek(), event);
+		const previous = this.#state.peek();
+		const { state, send } = teleopStep(previous, event);
 		if (send) {
 			// Without a track there is no robot to miss it: a grant is already lost, and an E-stop is sent again.
-			this.#tracks.peek()?.lease.writeFrame({ timestamp: this.#now(), payload: commandFrame(send) });
+			// A release after a restart still belongs to the original grant.
+			const identity = previous.base?.identity ?? previous.lease?.broadcast_identity ?? state.lease?.broadcast_identity;
+			this.#tracks.peek()?.lease.writeFrame({ timestamp: this.#now(), payload: commandFrame(send, identity) });
 		}
 		this.#state.set(state);
 		this.#status.set(state.status);
@@ -585,10 +586,13 @@ export class Teleop {
 }
 
 /** A `lease` frame. */
-function commandFrame({ kind, epoch, grant }: LeaseCommand): Uint8Array {
+function commandFrame({ kind, epoch, grant }: LeaseCommand, identity: string | undefined): Uint8Array {
+	// E-stop must reach even a new robot that has never echoed a lease to us.
+	if (kind !== "estop" && !identity) throw new Error("missing command identity");
+	const fence = kind === "estop" ? "" : `,"expected_broadcast_identity":${JSON.stringify(identity)}`;
 	// By hand, since JSON.stringify can't write a u64.
 	return new TextEncoder().encode(
-		`{"kind":"${kind}","expected_lease_epoch":${epoch ?? null},"grant_id":${grant ?? null}}`,
+		`{"kind":"${kind}","expected_lease_epoch":${epoch ?? null},"grant_id":${grant ?? null}${fence}}`,
 	);
 }
 
