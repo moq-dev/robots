@@ -1,6 +1,8 @@
 //! A ROS 2 node over real RTPS for the live `@moq/ros` test, so that test needs no ROS installation.
 //!
 //! It publishes `/chatter`, `/cloud`, and the latched `/state`, serves `/arm` and `/count`, and reads `/cmd_vel`.
+//! The maximum i32 goal sends malformed feedback, refuses its first cancellation, then
+//! waits for disarm before completing cancellation so tests can exercise a pending result.
 //! Everything a robot would act on is printed as one JSON line, which is what the test asserts on.
 //!
 //! `ros_peer <schema dir>...` joins `ROS_DOMAIN_ID` on loopback and runs until stdin closes.
@@ -25,6 +27,8 @@ struct Service {
 struct Goal {
     target: i32,
     current: i32,
+    reject_next_cancel: bool,
+    waiting_for_disarm: bool,
     next: Instant,
     /// A `GoalStatus` of 4 (succeeded), 5 (canceled), or 6 (aborted) once it ended.
     status: Option<u8>,
@@ -229,6 +233,12 @@ fn main() {
         while let Some((id, data)) = arm.request() {
             let armed = data[4] != 0;
             println!("{}", serde_json::json!({ "arm": armed }));
+            if !armed {
+                for goal in goals.values_mut().filter(|g| g.waiting_for_disarm) {
+                    goal.status = Some(5);
+                    goal.waiting_for_disarm = false;
+                }
+            }
             let message: &[u8] = if armed { b"armed\0" } else { b"safe\0" };
             let length = u32::try_from(message.len()).expect("length").to_le_bytes();
             arm.reply(id, &[&[1, 0, 0, 0], &length, message].concat());
@@ -244,6 +254,8 @@ fn main() {
                     Goal {
                         target,
                         current: 0,
+                        reject_next_cancel: target == i32::MAX,
+                        waiting_for_disarm: false,
                         next: Instant::now(),
                         status: None,
                         waiting: Vec::new(),
@@ -269,7 +281,15 @@ fn main() {
                 continue;
             };
             println!("{}", serde_json::json!({ "cancel": goal.target }));
-            goal.status = Some(5);
+            if std::mem::take(&mut goal.reject_next_cancel) {
+                cancel_goal.reply(id, &[1, 0, 0, 0, 0, 0, 0, 0]);
+                continue;
+            }
+            if goal.target == i32::MAX {
+                goal.waiting_for_disarm = true;
+            } else {
+                goal.status = Some(5);
+            }
             cancel_goal.reply(id, &[&[0, 0, 0, 0, 1, 0, 0, 0][..], uuid, &[0; 8]].concat());
         }
         // The bridge opens a feedback reader for each goal, and what is written before this writer finds it is lost.
@@ -282,7 +302,10 @@ fn main() {
             if goal.status.is_none() && listeners > 0 && Instant::now() >= goal.next {
                 goal.next += Duration::from_millis(20);
                 goal.current += 1;
-                let message = [&HEADER, &uuid[..], &goal.current.to_le_bytes()].concat();
+                let mut message = [&HEADER, &uuid[..], &goal.current.to_le_bytes()].concat();
+                if goal.target == i32::MAX {
+                    message.truncate(HEADER.len() + uuid.len());
+                }
                 feedback.write(message, None).expect("feedback");
                 if goal.target < 0 {
                     goal.status = Some(6);

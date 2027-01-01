@@ -224,7 +224,7 @@ fn command_fences_reject_a_retained_group_from_another_robot() {
     let validator = jsonschema::draft202012::new(&schema).unwrap();
     for kind in ["publish", "claim", "heartbeat", "release"] {
         let mut wire = serde_json::json!({
-            "kind":kind, "expected_broadcast_identity":crate::broadcast_identity(),
+            "kind":kind, "expected_broadcast_identity":"test",
             "expected_lease_epoch":0,
         });
         if kind == "publish" {
@@ -234,7 +234,7 @@ fn command_fences_reject_a_retained_group_from_another_robot() {
             wire["payload_base64"] = "AQI=".into();
         }
         let decode = |wire: &serde_json::Value| {
-            crate::decode_command(wire.to_string().as_bytes(), ".ros/cmd/operator")
+            crate::decode_command(wire.to_string().as_bytes(), ".ros/cmd/operator", "test")
         };
         assert!(validator.is_valid(&wire));
         assert!(decode(&wire).is_ok());
@@ -293,7 +293,7 @@ impl Robot {
 
     fn echo(&mut self) {
         let lease = self.kernel.lease();
-        crate::publish_lease_snapshot(&mut self.echo, &mut self.clock, lease).unwrap();
+        crate::publish_lease_snapshot(&mut self.echo, &mut self.clock, lease, "test").unwrap();
     }
 
     async fn read(&mut self) -> Vec<u8> {
@@ -305,7 +305,7 @@ impl Robot {
     async fn apply(&mut self) -> (String, u64, bool) {
         let frame = self.read().await;
         let wire: Value = serde_json::from_slice(&frame).unwrap();
-        let command = crate::decode_command(&frame, ".ros/cmd/driver").unwrap();
+        let command = crate::decode_command(&frame, ".ros/cmd/driver", "test").unwrap();
         (
             wire["kind"].as_str().unwrap().into(),
             wire["expected_lease_epoch"].as_u64().unwrap(),

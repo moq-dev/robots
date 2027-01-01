@@ -1,0 +1,431 @@
+//! Ownership changes and velocity use separate reliable and datagram tracks.
+//! Never hold the command writer lock while waiting for a lease echo. E-stop
+//! must be able to pass a pending claim or an active movement.
+use super::*;
+use moq_ros_dds::{CmdVelFrame, operator_key};
+use moq_ros_rattle::CompiledSchema;
+use tokio::time::Instant;
+
+#[derive(Debug)]
+struct Refusal(Value);
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Refusal {}
+
+pub(super) fn error_data(error: &anyhow::Error) -> Value {
+    error
+        .downcast_ref::<Refusal>()
+        .map(|e| e.0.clone())
+        .unwrap_or_else(|| json!({"code":"REQUEST_FAILED","message":error.to_string()}))
+}
+
+pub(super) fn reject(code: &str, lease: &Lease) -> anyhow::Error {
+    Refusal(json!({"code":code,"lease":lease})).into()
+}
+pub(super) fn status(status: rpc::RpcStatus) -> anyhow::Error {
+    Refusal(json!(status)).into()
+}
+
+pub(super) fn token(lease: &Lease) -> Value {
+    json!({"broadcast_identity":lease.broadcast_identity,"lease_epoch":lease.lease_epoch})
+}
+
+pub(super) fn historical(data: &mut Value) {
+    data["fence"] = Value::Null;
+    data["fence_reason"] = json!("HISTORICAL");
+}
+
+pub(super) type Reader = moq_json::snapshot::Consumer<Value>;
+pub(super) fn snapshots(robot: &Robot, name: &str) -> Result<Reader> {
+    let mut cfg = moq_json::snapshot::consumer::Config::default();
+    cfg.max_size = Some(if name == "lease" {
+        64 * 1024
+    } else {
+        MAX_CATALOG_BYTES
+    });
+    Ok(Reader::new(robot.ros.track(name)?, cfg))
+}
+
+async fn next(reader: &mut Reader) -> Result<Lease> {
+    Ok(crate::parse_rpc_lease(
+        reader.next().await?.context("lease ended")?.value,
+    )?)
+}
+
+impl Robot {
+    pub(super) async fn lease(&self) -> Result<Lease> {
+        next(&mut snapshots(self, "lease")?).await
+    }
+    pub(super) fn live(&self, lease: &Lease) -> bool {
+        self.ros
+            .info()
+            .identity
+            .as_ref()
+            .is_some_and(|id| !id.is_minted() && id.as_str() == lease.broadcast_identity)
+    }
+
+    pub(super) async fn observe(
+        &self,
+        data: &mut Value,
+        before: &Lease,
+        oldest_us: Option<u64>,
+    ) -> Result<()> {
+        if !self.live(before) {
+            historical(data);
+            return Ok(());
+        }
+        let sample = snapshots(self, "lease")?
+            .latest()
+            .await?
+            .context("lease ended")?;
+        let after = crate::parse_rpc_lease(sample.value)?;
+        // changed_at rounds down to milliseconds. Within that millisecond
+        // the lease frame itself is an upper bound on the transition time.
+        let published = resources::micros(sample.at)?;
+        let boundary = before.changed_at.saturating_mul(1000);
+        let earliest = if before.lease_epoch == 0 {
+            boundary
+        } else {
+            published.clamp(boundary, boundary.saturating_add(1000))
+        };
+        let reason = if before.broadcast_identity != after.broadcast_identity
+            || before.lease_epoch != after.lease_epoch
+        {
+            "LEASE_CHANGED_DURING_READ"
+        } else if oldest_us.is_none_or(|ts| ts < earliest) {
+            "PREDATES_LEASE_TRANSITION"
+        } else {
+            data["fence"] = token(before);
+            return Ok(());
+        };
+        data["fence"] = Value::Null;
+        data["fence_reason"] = json!(reason);
+        Ok(())
+    }
+
+    pub(super) fn check(
+        &self,
+        lease: &Lease,
+        args: &Value,
+        clear: bool,
+    ) -> Result<rpc::CausalFence> {
+        let expected = &args["fence"];
+        let reason = if !self.live(lease) {
+            "HISTORICAL"
+        } else if expected["broadcast_identity"] != lease.broadcast_identity {
+            "ROBOT_RESTARTED"
+        } else if lease.estop && !clear {
+            "ESTOP_ACTIVE"
+        } else if lease.owner != 0 {
+            "LEASE_HELD"
+        } else if expected["lease_epoch"] != lease.lease_epoch
+            || expected
+                .get("deadline_ms")
+                .is_some_and(|d| d.as_u64().is_none_or(|d| crate::now_millis() >= d))
+        {
+            "STALE_FENCE"
+        } else {
+            return Ok(rpc::CausalFence::new(
+                &lease.broadcast_identity,
+                lease.lease_epoch,
+            )?);
+        };
+        Err(reject(reason, lease))
+    }
+}
+
+struct Writer {
+    track: track::Producer,
+    velocity: moq_net::datagram::Producer,
+    clock: crate::MonotonicTimestamp,
+}
+pub(super) struct Commands {
+    _route: origin::Route,
+    writer: Mutex<Writer>,
+}
+
+impl Commands {
+    fn new(bridge: &Bridge, path: String) -> Result<Self> {
+        let route = bridge
+            .outbound
+            .route(path, origin::RouteOptions::hidden())?;
+        let track = route
+            .broadcast()
+            .create_track(
+                "lease",
+                track::Info::default()
+                    .with_priority(127)
+                    .with_timescale(moq_net::Timescale::MICRO)
+                    .with_max_age(None),
+            )
+            .context("duplicate command path")?;
+        let velocity = route
+            .broadcast()
+            .create_datagrams(
+                "cmd_vel",
+                moq_net::datagram::Info::default()
+                    .with_priority(120)
+                    .with_timescale(moq_net::Timescale::MICRO),
+            )
+            .context("duplicate velocity track")?;
+        route.announce()?;
+        Ok(Self {
+            _route: route,
+            writer: Mutex::new(Writer {
+                track,
+                velocity,
+                clock: Default::default(),
+            }),
+        })
+    }
+    pub(super) fn finish(&self) -> Result<track::Finished> {
+        let w = self.writer.lock().unwrap();
+        w.velocity.clone().finish();
+        Ok(w.track.clone().finish()?)
+    }
+    async fn ready(&self, motion: bool) -> Result<()> {
+        let (mut demand, mut velocity) = {
+            let w = self.writer.lock().unwrap();
+            (w.track.demand(), w.velocity.clone())
+        };
+        while !demand.wanted() {
+            demand.wanted_changed().await?;
+        }
+        if motion {
+            while velocity.priority_changed().await.is_none() {}
+        }
+        Ok(())
+    }
+    fn control(&self, kind: &str, identity: &str, epoch: u64) -> Result<()> {
+        let mut w = self.writer.lock().unwrap();
+        let mut command = json!({"kind":kind,"expected_broadcast_identity":identity});
+        if kind != "estop" {
+            command["expected_lease_epoch"] = json!(epoch)
+        }
+        let time = w.clock.next()?;
+        Ok(w.track.write_frame(moq_net::frame::Frame::new(
+            time,
+            serde_json::to_vec(&command)?,
+        ))?)
+    }
+    fn twist(&self, epoch: u64, payload: &[u8]) -> Result<()> {
+        let frame = CmdVelFrame::new(epoch, payload)?.encode()?;
+        let mut w = self.writer.lock().unwrap();
+        ensure!(w.velocity.priority().is_some(), "velocity subscriber lost");
+        let time = w.clock.next()?;
+        Ok(w.velocity
+            .write(moq_net::datagram::Datagram::new(time, frame))?)
+    }
+}
+
+// Armed before the first await after sending a claim, even when its echo
+// never arrives. The robot checks both the epoch and owner on release.
+struct Motion<'a> {
+    commands: &'a Commands,
+    identity: &'a str,
+    epoch: u64,
+    armed: bool,
+}
+impl Motion<'_> {
+    fn stop(&mut self) -> Result<()> {
+        let zero = self
+            .commands
+            .twist(self.epoch, &moq_ros_dds::zero_twist_payload());
+        self.commands
+            .control("release", self.identity, self.epoch)?;
+        self.armed = false;
+        zero
+    }
+}
+impl Drop for Motion<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(e) = self.stop()
+        {
+            eprintln!("MCP stop: {e}")
+        }
+    }
+}
+
+fn velocity(args: &Value) -> Result<Vec<u8>> {
+    let vector = |name: &str, axis: &str| {
+        let v = &args[name];
+        if v.is_number() {
+            let mut xyz = json!({"x":0,"y":0,"z":0});
+            xyz[axis] = v.clone();
+            xyz
+        } else {
+            v.clone()
+        }
+    };
+    let schema = CompiledSchema::new(
+        "geometry_msgs/msg/Twist",
+        "Vector3 linear\nVector3 angular\n",
+        "geometry_msgs/msg/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n",
+    )?;
+    Ok(schema.encode(
+        &json!({"linear":vector("linear","x"),"angular":vector("angular","z")}).to_string(),
+    )?)
+}
+
+async fn changed(reader: &mut Reader, base: &Lease) -> Result<Lease> {
+    loop {
+        let current = next(reader).await?;
+        if current.broadcast_identity != base.broadcast_identity {
+            return Err(reject("ROBOT_RESTARTED", &current));
+        }
+        if current.lease_epoch != base.lease_epoch {
+            return Ok(current);
+        }
+    }
+}
+
+fn lost(lease: &Lease) -> anyhow::Error {
+    reject(
+        if lease.estop {
+            "ESTOP_ACTIVE"
+        } else if lease.owner != 0 {
+            "LEASE_HELD"
+        } else {
+            "STALE_FENCE"
+        },
+        lease,
+    )
+}
+
+pub(super) async fn control(
+    bridge: &Bridge,
+    robot: &Robot,
+    args: &Value,
+    motion: bool,
+) -> Result<Value> {
+    let command = bridge.options.command.as_ref().context("teleop disabled")?;
+    let _guard = if motion {
+        let lock = bridge.interlock(&robot.prefix);
+        match lock.clone().try_write_owned() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                let code = if lock.try_read().is_ok() {
+                    "ACTION_IN_FLIGHT"
+                } else {
+                    "SESSION_TELEOP_BUSY"
+                };
+                return Err(reject(code, &robot.lease().await?));
+            }
+        }
+    } else {
+        None
+    };
+    let mut reader = snapshots(robot, "lease")?;
+    let before = next(&mut reader).await?;
+    if !robot.live(&before) {
+        return Err(reject("HISTORICAL", &before));
+    }
+    let clear = args["action"] == "clear";
+    if motion || clear {
+        ensure!(args.get("fence").is_some(), "a current fence is required");
+        robot.check(&before, args, clear)?;
+    }
+    if clear && command.rank < before.estop_rank {
+        return Err(reject("INSUFFICIENT_RANK", &before));
+    }
+    if clear && !before.estop {
+        return Err(reject("STALE_FENCE", &before));
+    }
+    let commands = {
+        let mut map = bridge.commands.lock().unwrap();
+        if let Some(c) = map.get(&robot.prefix) {
+            c.clone()
+        } else {
+            ensure!(map.len() < crate::MAX_LOCAL_TOPICS, "command path limit");
+            let path = if robot.prefix.is_empty() {
+                command.path.clone()
+            } else {
+                format!("{}/{}", robot.prefix, command.path)
+            };
+            let c = Arc::new(Commands::new(bridge, path)?);
+            map.insert(robot.prefix.clone(), c.clone());
+            c
+        }
+    };
+    let payload = motion.then(|| velocity(args)).transpose()?;
+    commands.ready(motion).await?;
+    let identity = &before.broadcast_identity;
+    let epoch = before
+        .lease_epoch
+        .checked_add(1)
+        .context("epoch exhausted")?;
+    let result = if let Some(payload) = payload {
+        let duration = Duration::from_millis(
+            args["duration_ms"]
+                .as_u64()
+                .context("duration_ms required")?,
+        );
+        ensure!(
+            duration <= Duration::from_millis(2000)
+                && duration.as_millis() < u128::from(before.ttl_ms),
+            "invalid duration for robot TTL"
+        );
+        robot.check(&before, args, false)?;
+        commands.control("claim", identity, before.lease_epoch)?;
+        let mut movement = Motion {
+            commands: &commands,
+            identity,
+            epoch,
+            armed: true,
+        };
+        let granted = changed(&mut reader, &before).await?;
+        if granted.lease_epoch != epoch
+            || granted.owner != operator_key(&command.operator)
+            || granted.estop
+        {
+            return Err(lost(&granted));
+        }
+        let deadline = Instant::now() + duration;
+        // Match the robot's 20 ms dispatch interval. Never catch up missed ticks.
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                current=changed(&mut reader,&granted)=>return Err(lost(&current?)),
+                _=tokio::time::sleep_until(deadline)=>break,
+                _=tick.tick()=>commands.twist(epoch,&payload)?
+            }
+        }
+        movement.stop()?;
+        let released = changed(&mut reader, &granted).await?;
+        if released.owner != 0
+            || released.estop
+            || Some(released.lease_epoch) != epoch.checked_add(1)
+        {
+            return Err(lost(&released));
+        }
+        released
+    } else {
+        if clear {
+            robot.check(&before, args, true)?;
+        }
+        commands.control(
+            if clear { "clear_estop" } else { "estop" },
+            identity,
+            before.lease_epoch,
+        )?;
+        let mut echo = changed(&mut reader, &before).await?;
+        if clear {
+            if echo.estop || echo.lease_epoch != epoch {
+                return Err(lost(&echo));
+            }
+        } else {
+            // A concurrent claim or a weaker stop can arrive first.
+            while !echo.estop || echo.estop_rank < command.rank {
+                echo = changed(&mut reader, &echo).await?;
+            }
+        }
+        echo
+    };
+    Ok(json!({"lease":result,"fence":token(&result)}))
+}

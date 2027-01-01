@@ -5,11 +5,7 @@ use moq_ros_dds::{DdsConfig, RawCdrAdapter, SchemaCatalog, open_rtps_participant
 use moq_ros_rattle::CompiledSchema;
 use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
-    time::Duration,
-};
+use std::{process::Command, time::Duration};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Error, Message, client::IntoClientRequest},
@@ -20,63 +16,9 @@ const SCHEMAS: &str = "../../tests/fixtures/ros_schema/jazzy/official";
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type Publisher = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-async fn start(cmd: &mut Command, ready: &'static str) -> (Process, String) {
-    let mut child = Process(
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env_remove("MOQ_TOKEN")
-            .env_remove("MOQ_RELAY_BIN")
-            .env_remove("MOQ_URL")
-            .env_remove("MOQ_OPERATOR_ID")
-            .env_remove("AMENT_PREFIX_PATH")
-            .env("NO_COLOR", "1")
-            .spawn()
-            .unwrap(),
-    );
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let pipes: [Box<dyn std::io::Read + Send>; 2] = [
-        Box::new(child.0.stdout.take().unwrap()),
-        Box::new(child.0.stderr.take().unwrap()),
-    ];
-    for pipe in pipes {
-        let sender = tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(pipe)
-                .lines()
-                .map_while(std::result::Result::ok)
-            {
-                if !line.contains(" INFO ") && !line.contains(" WARN ") {
-                    eprintln!("{line}");
-                }
-                if line.contains(ready) {
-                    let _ = sender.try_send(line);
-                }
-            }
-        });
-    }
-    drop(tx);
-    let line = rx.recv().await.expect("child exited before ready");
-    let address = line
-        .split_once("127.0.0.1:")
-        .map(|(_, port)| {
-            format!(
-                "127.0.0.1:{}",
-                port.chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-            )
-        })
-        .unwrap_or_default();
-    (child, address)
-}
+#[path = "common/process.rs"]
+mod process;
+use process::{Process, start};
 
 async fn bridge(url: &str, args: &[&str]) -> (Process, String) {
     let (child, address) = start(
@@ -336,13 +278,7 @@ async fn robot(url: &str) -> Process {
 }
 
 async fn contract() {
-    let (_relay, addr) = start(
-        Command::new(std::env::var("MOQ_RELAY_BIN").unwrap_or_else(|_| "moq-relay".into()))
-            .args(["--listen-tcp-bind", "127.0.0.1:0", "--auth-public", ""])
-            .env("RUST_LOG", "info"),
-        "listening (tcp)",
-    )
-    .await;
+    let (_relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}");
     let node = open_rtps_participant(&DdsConfig {
         domain_id: 94,

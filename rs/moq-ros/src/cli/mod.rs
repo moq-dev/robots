@@ -19,6 +19,7 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    Mcp(crate::mcp::Options),
     Foxglove(crate::foxglove::Options),
     TopicList {
         url: RelayUrl,
@@ -134,6 +135,9 @@ where
 {
     let mut a = input.into_iter().map(Into::into).peekable();
     let group = a.next().ok_or(CliError::MissingValue("topic or graph"))?;
+    if group == "mcp" {
+        return crate::mcp::Options::parse(parse_url(&mut a)?, a).map(Command::Mcp);
+    }
     if group == "foxglove" {
         let url = parse_url(&mut a)?;
         let mut options = crate::foxglove::Options {
@@ -452,6 +456,7 @@ async fn catalog(
 
 pub async fn run(command: Command) -> Result<(), CliError> {
     match command {
+        Command::Mcp(options) => crate::mcp::run(options).await?,
         Command::Foxglove(options) => crate::foxglove::run(options).await?,
         Command::TopicList {
             url,

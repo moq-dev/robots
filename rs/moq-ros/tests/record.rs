@@ -7,13 +7,7 @@ use moq_ros_dds::{DdsConfig, RawCdrAdapter, dds_topic_name, dds_type_name, open_
 use moq_ros_rattle::CompiledSchema;
 use rustdds::{StatusEvented, dds::statusevents::DataWriterStatus};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::Path,
-    process::{Child, Command},
-    time::Duration,
-};
+use std::{collections::BTreeMap, fs, path::Path, process::Command, time::Duration};
 
 // A 32x32 black frame, x264 Annex B SPS, PPS and IDR (SEI removed).
 const H264: &[u8] = &[
@@ -23,14 +17,9 @@ const H264: &[u8] = &[
     0x98, 0xff,
 ];
 
-struct Process(Child);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+#[path = "common/process.rs"]
+mod process;
+use process::Process;
 
 fn start(args: &[&str]) -> Process {
     Process(
@@ -43,40 +32,6 @@ fn start(args: &[&str]) -> Process {
             .spawn()
             .unwrap(),
     )
-}
-
-async fn relay(prefix: &str) -> String {
-    if let Ok(url) = std::env::var("MOQ_TEST_RELAY") {
-        return format!("{url}/{prefix}");
-    }
-    let mut cfg = moq_tokio::listen::Config::default();
-    cfg.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-    let mut server = cfg
-        .init(Default::default())
-        .unwrap()
-        .listen()
-        .await
-        .unwrap();
-    let url = format!("tcp://{}", server.tcp_local_addr().unwrap());
-    let mut config = moq_net::origin::Config::default();
-    config.proxy = true;
-    let origin = moq_tokio::origin::spawn_config(config);
-    tokio::spawn(async move {
-        while let Ok(req) = server.accept().await {
-            let origin = origin.clone();
-            tokio::spawn(async move {
-                if let Ok(session) = req
-                    .with_publisher(&origin)
-                    .with_subscriber(origin.clone())
-                    .ok()
-                    .await
-                {
-                    let _ = session.closed().await;
-                }
-            });
-        }
-    });
-    url
 }
 
 async fn connect(
@@ -264,7 +219,14 @@ async fn round_trip() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, msg).unwrap();
     }
-    let url = relay("live").await;
+    let (_relay, relay_url) = match std::env::var("MOQ_TEST_RELAY") {
+        Ok(url) => (None, url),
+        Err(_) => {
+            let (relay, addr) = process::relay().await;
+            (Some(relay), format!("tcp://{addr}"))
+        }
+    };
+    let url = format!("{relay_url}/live");
     let up = start(&[
         "up",
         &url,
@@ -422,6 +384,8 @@ async fn round_trip() {
         }
         expected.push((clock + event.at.as_nanos().unwrap() as u64, event.value));
     }
+    let times = [first_tick.timestamp.value(), second_tick.timestamp.value()];
+    inspect_mcp(&url, false, &times);
     let dump = dir.join("dump.mcap");
     eprintln!("dumping history");
     let mut process = start(&[
@@ -491,7 +455,7 @@ async fn round_trip() {
     }
     assert!(exporting.0.wait().unwrap().success());
     assert_eq!(verify(&export, &samples, &expected), dumped);
-    let replay_url = relay("replay").await;
+    let replay_url = format!("{relay_url}/replay");
     let _replay = start(&["replay", store.as_str(), "--url", &replay_url]);
     let (_replay_conn, recorded) = connect(&replay_url, moq_tokio::origin::spawn()).await;
     let mut reader = recorded
@@ -514,6 +478,7 @@ async fn round_trip() {
         }
     }
     assert_eq!(history, expected);
+    inspect_mcp(&replay_url, true, &times);
 
     let qos = rustdds::QosPolicyBuilder::new()
         .history(rustdds::dds::qos::policy::History::KeepLast { depth: 2 })
@@ -632,4 +597,114 @@ async fn foxglove(url: &str, recorded: &[(u64, String, Vec<u8>)]) {
             message => panic!("the bridge closed the recording: {message:?}"),
         }
     }
+}
+
+/// Check the same clock samples on a live ring and the replay of that ring.
+fn inspect_mcp(url: &str, replay: bool, times: &[u64]) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut process = Process(
+        Command::new(env!("CARGO_BIN_EXE_moq-ros"))
+            .args(["mcp", url])
+            .env_remove("MOQ_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = BufReader::new(process.0.stdout.take().unwrap());
+    let mut stdin = process.0.stdin.take().unwrap();
+    let mut rpc = |method: &str, params: Value| {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let mut reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 1, "{reply}");
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].take()
+    };
+    assert_eq!(
+        rpc("initialize", json!({}))["capabilities"]["resources"]["subscribe"],
+        true
+    );
+    let tools = rpc("tools/list", json!({}));
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 7);
+    for name in [
+        "teleop_cmd",
+        "estop",
+        "service_call",
+        "action_start",
+        "action_status",
+        "action_cancel",
+        "topic_publish",
+    ] {
+        assert!(
+            tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["name"] != name)
+        );
+        assert_eq!(rpc("tools/call", json!({"name":name}))["isError"], true);
+    }
+    assert_eq!(
+        rpc("resources/list", json!({}))["resources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let escaped = moq_ros_dds::ros_bridge::escape_topic(b"/ticks");
+    let resource = rpc(
+        "resources/read",
+        json!({"uri":format!("ros://robot/topic/{escaped}")}),
+    );
+    let data: Value =
+        serde_json::from_str(resource["contents"][0]["text"].as_str().unwrap()).unwrap();
+    let reason = if replay {
+        "HISTORICAL"
+    } else {
+        "PREDATES_LEASE_TRANSITION"
+    };
+    assert_eq!(data["fence_reason"], reason, "{data}");
+    let mut call = |name: &str, args: Value| {
+        let result = rpc("tools/call", json!({"name":name,"arguments":args}));
+        assert_ne!(result["isError"], true, "{name} {args} failed {result}");
+        result
+    };
+    let info = call("topic_info", json!({"name":"/ticks"}));
+    assert!(info["structuredContent"]["json_schema"]["properties"]["data"].is_object());
+    let history = call("topic_history", json!({"topic":"/ticks","from":0}));
+    let data = &history["structuredContent"];
+    assert_eq!(data["fence_reason"], "HISTORICAL");
+    assert_eq!(data["samples"].as_array().unwrap().len(), 2, "{data}");
+    for (i, t) in times.iter().enumerate() {
+        assert_eq!(data["samples"][i]["media_ts"], *t);
+        assert_eq!(data["samples"][i]["data"]["data"], 42 + i);
+    }
+    let leases = call("lease_status", json!({"from":0}));
+    let transitions = &leases["structuredContent"]["samples"];
+    assert_eq!(transitions.as_array().unwrap().len(), 3, "{leases}");
+    assert_eq!(transitions[2]["data"]["estop"], true);
+    let stamp = transitions[2]["media_ts"].as_u64().unwrap();
+    let latest = call("camera_snapshot", json!({"camera":"/front"}));
+    assert_eq!(latest["structuredContent"]["fence_reason"], reason);
+    assert_eq!(latest["content"][1]["mimeType"], "image/jpeg");
+    let camera_ts = latest["structuredContent"]["media_ts"].as_u64().unwrap();
+    assert!(camera_ts < stamp);
+    let strip = call(
+        "camera_snapshot",
+        json!({"camera":"/front","from":camera_ts,"to":stamp,"max_frames":8,"format":"png","max_width":16}),
+    );
+    assert_eq!(strip["content"][1]["mimeType"], "image/png");
+    assert_eq!(strip["structuredContent"]["frames"][0]["width"], 16);
+    assert_eq!(strip["structuredContent"]["media_ts"], camera_ts);
+    assert_eq!(strip["structuredContent"]["fence_reason"], "HISTORICAL");
+    drop(stdin);
+    assert!(process.0.wait().unwrap().success());
 }

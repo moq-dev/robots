@@ -322,6 +322,17 @@ pub(super) async fn camera_tracks(
     camera: &moq_ros_dds::CatalogCamera,
     rendition: Option<&str>,
 ) -> Result<Vec<(u64, CameraTrack)>, CliError> {
+    scan_camera_catalog(broadcast, camera, rendition, None).await
+}
+
+/// Stop at a captured live edge for a ring. On a finished recording the
+/// entire catalog is authoritative, including changes still in flight.
+pub(super) async fn scan_camera_catalog(
+    broadcast: &moq_net::broadcast::Consumer,
+    camera: &moq_ros_dds::CatalogCamera,
+    rendition: Option<&str>,
+    edge: Option<moq_net::track::Position>,
+) -> Result<Vec<(u64, CameraTrack)>, CliError> {
     let mut config = moq_json::snapshot::consumer::Config::default();
     config.max_size = Some(MAX_CATALOG_BYTES);
     let mut decoder =
@@ -336,9 +347,11 @@ pub(super) async fn camera_tracks(
     let mut names = BTreeSet::new();
     let mut remaining = MAX_CATALOG_BYTES;
     let mut tracks = Vec::new();
-    while let Some(mut group) = groups.next_group().await.map_err(session_error)? {
+    let mut done = false;
+    while !done && let Some(mut group) = groups.next_group().await.map_err(session_error)? {
         let mut first = true;
-        while let Some(frame) = group.read_frame().await.map_err(session_error)? {
+        while !done && let Some(frame) = group.read_frame().await.map_err(session_error)? {
+            done = edge.is_some_and(|p| (group.start, group.index() - 1) >= (p.group, p.frame));
             if std::mem::take(&mut first) {
                 decoder.snapshot(&frame.payload).map_err(session_error)?;
             } else {

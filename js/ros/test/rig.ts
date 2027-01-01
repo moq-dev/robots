@@ -86,7 +86,7 @@ class Lines {
 
 export class Rig {
 	readonly url: string;
-	readonly #relayUrl: string;
+	readonly relayUrl: string;
 	readonly #domain: string;
 	readonly #release: () => void;
 	readonly #relay: Bun.Subprocess<"ignore", "pipe", "pipe">;
@@ -99,10 +99,11 @@ export class Rig {
 		port: number,
 		tcp: number,
 		domain: { domain: number; release: () => void },
+		prefix: string,
 	) {
 		this.#relay = relay;
-		this.url = `http://127.0.0.1:${port}/`;
-		this.#relayUrl = `tcp://127.0.0.1:${tcp}/`;
+		this.url = `http://127.0.0.1:${port}/${prefix}`;
+		this.relayUrl = `tcp://127.0.0.1:${tcp}/${prefix}`;
 		this.#domain = String(domain.domain);
 		this.#release = domain.release;
 		this.#bridge = this.#startBridge();
@@ -115,7 +116,7 @@ export class Rig {
 		this.#events = new Lines(this.#peer.stdout);
 	}
 
-	static async start(): Promise<Rig> {
+	static async start(prefix = ""): Promise<Rig> {
 		const domain = await claimDomain();
 		const [web, tcp] = [await freePort(), await freePort()];
 		const relay = Bun.spawn(
@@ -134,11 +135,11 @@ export class Rig {
 		const errors = new Lines(relay.stderr);
 		const ready = (lines: string[]) => lines.some((line) => line.includes("listening (tcp)")) || undefined;
 		await Promise.any([log.until(ready), errors.until(ready)]);
-		return new Rig(relay, web, tcp, domain);
+		return new Rig(relay, web, tcp, domain, prefix);
 	}
 
 	#startBridge() {
-		return Bun.spawn([binary("RIG_BRIDGE"), "up", this.#relayUrl, ...schemas.flatMap((path) => ["--msg-path", path])], {
+		return Bun.spawn([binary("RIG_BRIDGE"), "up", this.relayUrl, ...schemas.flatMap((path) => ["--msg-path", path])], {
 			cwd: repo,
 			env: { ...process.env, ROS_DOMAIN_ID: this.#domain, ROS_LOCALHOST_ONLY: "1" },
 			stdin: "ignore",

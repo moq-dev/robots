@@ -10,6 +10,15 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "tokio",
+] }
+image = { version = "0.25", default-features = false, features = [
+  "jpeg",
+  "png",
+] }
+jsonschema = { version = "0.68.0", default-features = false }
 async-stream = "0.3"
 async-trait = "0.1"
 moq-ros-mcap = { path = "../moq-ros-mcap" }
@@ -42,9 +51,12 @@ rustdds = { version = "0.15.1", default-features = false, features = [
   "mio_08",
 ] }
 tokio-stream = "0.1"
+tokio-util = "0.7"
 tokio-tungstenite = "0.30"
 tokio = { version = "1", features = [
   "macros",
+  "io-std",
+  "io-util",
   "net",
   "rt-multi-thread",
   "signal",
@@ -60,4 +72,3 @@ tempfile = "3"
 ferroscope-mcap = { version = "0.1.9", features = ["zstd"] }
 kio = { version = "0.7.4", features = ["sim"] }
 moq-net = { version = "0.22.6", features = ["test-support"] }
-jsonschema = { version = "0.68.0", default-features = false }

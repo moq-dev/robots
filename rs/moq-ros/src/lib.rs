@@ -44,6 +44,7 @@ type MediaCatalogs = moq_mux::catalog::Consumer<RosCatalogExt>;
 mod bag;
 mod cli;
 mod foxglove;
+mod mcp;
 mod media_writer;
 pub mod rpc;
 mod topic_forward;
@@ -66,6 +67,7 @@ Usage:
   moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt>]
   moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
   moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] --command-path <path> [--msg-path <dir>]... [--token <jwt>]
+  moq-ros mcp <url> [--fleet] [--listen 127.0.0.1:8766] [--allow-origin <origin>]... [--allow-write] [--allow-teleop (--command-path <path> | --command-suffix <rank-n/operator>)] [--token <jwt>]
   moq-ros foxglove <url> [--listen 127.0.0.1:8765] [--allow-origin <origin>]... [--allow-write] [--allow-teleop --command-path <path>] [--token <jwt>]
   moq-ros graph [<url>] [--json] [--token <jwt>]
   moq-ros service list <url>
@@ -82,6 +84,7 @@ Commands:
   topic echo  Decode remote ROS samples as JSON or raw CDR
   topic hz    Measure remote sample rate, frame size, and jitter
   topic pub   Publish a remote ROS sample, holding the robot's lease with --lease
+  mcp         Serve MCP over stdio or loopback Streamable HTTP (read-only by default)
   foxglove    Serve Foxglove Studio and Lichtblick over WebSocket (read-only by default)
   graph       Discover ROS broadcasts under a fleet prefix
   service     List or call remote ROS 2 Services without a ROS installation
@@ -449,7 +452,7 @@ where
     let Some(command) = args.next() else {
         return Ok(Command::Help);
     };
-    if matches!(command.as_str(), "topic" | "graph" | "foxglove") {
+    if matches!(command.as_str(), "topic" | "graph" | "foxglove" | "mcp") {
         let rest = args.collect::<Vec<_>>();
         if rest.iter().any(|value| value == "--help") {
             return Ok(Command::Help);
@@ -1447,8 +1450,9 @@ impl LiveMedia {
                             }
                         }
                     } => {
-                        let Some(mut sample) = unshown.take() else { continue };
-                        sample.timestamp_micros = media.clock.now().value();
+                        // Preserve the ingress time across encoder discovery.
+                        // A viewer may have arrived after a lease transition.
+                        let Some(sample) = unshown.take() else { continue };
                         sample
                     }
                 };
@@ -1978,7 +1982,11 @@ fn command_kind(value: &str) -> Option<CommandKind> {
     }
 }
 
-fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, CliError> {
+fn decode_command(
+    value: &[u8],
+    trusted_path: &str,
+    robot: &str,
+) -> Result<CommandMessage, CliError> {
     if value.len() > 1024 * 1024 {
         return Err(CliError::Session("command frame exceeds 1 MiB".into()));
     }
@@ -1986,7 +1994,7 @@ fn decode_command(value: &[u8], trusted_path: &str) -> Result<CommandMessage, Cl
     // A new robot can join the retained command track before the previous
     // robot's route has gone offline. Check the fence at the receiver.
     if let Some(identity) = &wire.expected_broadcast_identity
-        && *identity != broadcast_identity()
+        && identity != robot
     {
         return Err(session_error("command targets a different robot broadcast"));
     }
@@ -2070,21 +2078,15 @@ fn publish_lease_snapshot(
     producer: &mut moq_json::snapshot::Producer<serde_json::Value>,
     clock: &mut MonotonicTimestamp,
     lease: moq_ros_dds::LeaseSnapshot,
+    robot: &str,
 ) -> Result<(), CliError> {
     producer
         .update(
-            &serde_json::to_value(rpc_lease_snapshot(lease)).map_err(session_error)?,
+            &serde_json::to_value(rpc_lease_snapshot(lease, robot)).map_err(session_error)?,
             clock.next()?,
         )
         .map(|_| ())
         .map_err(session_error)
-}
-
-fn broadcast_identity() -> String {
-    static IDENTITY: OnceLock<String> = OnceLock::new();
-    IDENTITY
-        .get_or_init(|| format!("{}-{}", std::process::id(), now_millis()))
-        .clone()
 }
 
 fn rpc_transport(
@@ -2109,9 +2111,9 @@ fn operator_id() -> Result<String, CliError> {
     Ok(operator)
 }
 
-fn rpc_lease_snapshot(lease: moq_ros_dds::LeaseSnapshot) -> rpc::LeaseSnapshot {
+fn rpc_lease_snapshot(lease: moq_ros_dds::LeaseSnapshot, robot: &str) -> rpc::LeaseSnapshot {
     rpc::LeaseSnapshot {
-        broadcast_identity: broadcast_identity(),
+        broadcast_identity: robot.to_owned(),
         lease_epoch: lease.lease_epoch,
         owner: lease.owner,
         rank: lease.rank,
@@ -3000,6 +3002,7 @@ async fn consume_command_track(
     track: moq_net::track::Consumer,
     sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
     trusted_path: String,
+    robot: moq_net::Identity,
 ) {
     let Ok(subscription) = track.subscribe(command_subscription()).await else {
         return;
@@ -3015,7 +3018,11 @@ async fn consume_command_track(
             match group.read_frame().await {
                 Ok(Some(frame)) => {
                     if sender
-                        .send(decode_command(&frame.payload, &trusted_path))
+                        .send(decode_command(
+                            &frame.payload,
+                            &trusted_path,
+                            robot.as_str(),
+                        ))
                         .await
                         .is_err()
                     {
@@ -3098,6 +3105,7 @@ async fn consume_command_path(
     consumer: moq_net::origin::Consumer,
     path: String,
     sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+    robot: moq_net::Identity,
 ) -> String {
     let trusted_path = path.clone();
     let Ok(mut following) = consumer.follow(path, None) else {
@@ -3114,6 +3122,7 @@ async fn consume_command_path(
                 track,
                 sender.clone(),
                 trusted_path.clone(),
+                robot.clone(),
             ));
         }
         tokio::spawn(consume_cmd_vel_track(
@@ -3161,10 +3170,13 @@ async fn run_up(
         .connect(Url::parse(url.as_str()).map_err(session_error)?)
         .await
         .map_err(session_error)?;
+    // One named incarnation ties the lease to this run and its camera clocks.
+    // Replay opens new routes while preserving the recorded lease verbatim.
+    let robot = moq_net::Identity::random();
     let route = origin
         .route(
             moq_ros_dds::ros_bridge::broadcast_path(b""),
-            moq_net::origin::RouteOptions::hidden(),
+            moq_net::origin::RouteOptions::hidden().with_identity(robot.clone(), 0),
         )
         .map_err(session_error)?;
     let track_info = || {
@@ -3245,6 +3257,7 @@ async fn run_up(
         &mut lease_producer,
         &mut lease_clock,
         command_bridge.lease(),
+        robot.as_str(),
     )?;
     let clock_origin = catalog_clock_origin(&shared_media_clock)?;
     publish_catalog(
@@ -3259,7 +3272,10 @@ async fn run_up(
     for camera in cameras {
         let path = moq_ros_dds::ros_bridge::camera_path(b"", camera.name.as_bytes());
         let camera_route = origin
-            .route(path, moq_net::origin::RouteOptions::default())
+            .route(
+                path,
+                moq_net::origin::RouteOptions::default().with_identity(robot.clone(), 0),
+            )
             .map_err(session_error)?;
         let mut camera_broadcast = camera_route.broadcast().clone();
         let camera_catalog = moq_mux::catalog::Producer::<RosCatalogExt>::new(
@@ -3326,7 +3342,7 @@ async fn run_up(
         });
         camera_routes.push(camera_route);
     }
-    let rpc_gate = rpc::FenceGate::new(rpc_lease_snapshot(command_bridge.lease()));
+    let rpc_gate = rpc::FenceGate::new(rpc_lease_snapshot(command_bridge.lease(), robot.as_str()));
     let handler = dispatch.handler(rtps.clone(), rpc_gate.clone());
     let mut rpc_server = rpc::RpcServer::new(
         origin.clone(),
@@ -3397,8 +3413,9 @@ async fn run_up(
                 let done = command_done_tx.clone();
                 let consumer = remote_consumer.clone();
                 let sender = command_tx.clone();
+                let robot = robot.clone();
                 tokio::spawn(async move {
-                    let path = consume_command_path(consumer, prefix, sender).await;
+                    let path = consume_command_path(consumer, prefix, sender, robot).await;
                     let _ = done.send(path).await;
                 });
             }
@@ -3413,7 +3430,10 @@ async fn run_up(
             };
             let result = match rpc_gate.transition(|| {
                 let result = command_bridge.apply(&command, bridge_millis(&shared_media_clock));
-                (result, rpc_lease_snapshot(command_bridge.lease()))
+                (
+                    result,
+                    rpc_lease_snapshot(command_bridge.lease(), robot.as_str()),
+                )
             }) {
                 Ok(result) => result,
                 Err(error) => {
@@ -3520,7 +3540,12 @@ async fn run_up(
                     .write(moq_ros_dds::zero_twist_payload(), None)
                     .map_err(session_error)?;
             }
-            publish_lease_snapshot(&mut lease_producer, &mut lease_clock, result.state)?;
+            publish_lease_snapshot(
+                &mut lease_producer,
+                &mut lease_clock,
+                result.state,
+                robot.as_str(),
+            )?;
         }
         if command_bridge.lease().estop {
             pending_publishes.clear();
@@ -3560,7 +3585,10 @@ async fn run_up(
         }
         let timeout = rpc_gate.transition(|| {
             let timeout = command_bridge.tick(bridge_millis(&shared_media_clock));
-            (timeout, rpc_lease_snapshot(command_bridge.lease()))
+            (
+                timeout,
+                rpc_lease_snapshot(command_bridge.lease(), robot.as_str()),
+            )
         });
         if timeout.accepted {
             if timeout.emitted_zero_twist
@@ -3571,7 +3599,12 @@ async fn run_up(
                     .map_err(session_error)?;
             }
             let timeout_state = timeout.state.clone();
-            publish_lease_snapshot(&mut lease_producer, &mut lease_clock, timeout_state)?;
+            publish_lease_snapshot(
+                &mut lease_producer,
+                &mut lease_clock,
+                timeout_state,
+                robot.as_str(),
+            )?;
         }
 
         for discovered in rtps.discovered_topics() {
@@ -3645,7 +3678,10 @@ async fn run_up(
             let media = if let Some(kind) = media_kind(&type_name) {
                 let path = media_route_path(&remote_name)?;
                 let media_route = origin
-                    .route(path.clone(), moq_net::origin::RouteOptions::default())
+                    .route(
+                        path.clone(),
+                        moq_net::origin::RouteOptions::default().with_identity(robot.clone(), 0),
+                    )
                     .map_err(session_error)?;
                 let mut media_broadcast = media_route.broadcast().clone();
                 let media_catalog = moq_mux::catalog::Producer::<RosCatalogExt>::new(
@@ -5028,6 +5064,7 @@ mod tests {
             &mut snapshot_producer(lease_track),
             &mut MonotonicTimestamp::with_clock(clock.clone()),
             lease,
+            "test",
         )
         .unwrap();
         let published = unix_micros();
@@ -5389,6 +5426,7 @@ mod tests {
         let command = decode_command(
             serde_json::to_string(&json).unwrap().as_bytes(),
             ".ros/cmd/rank-1/operator",
+            "test",
         )
         .unwrap();
         assert_eq!(command.kind, CommandKind::Publish);
@@ -5404,7 +5442,8 @@ mod tests {
         assert!(
             decode_command(
                 serde_json::to_string(&malformed).unwrap().as_bytes(),
-                ".ros/cmd/rank-1/operator"
+                ".ros/cmd/rank-1/operator",
+                "test"
             )
             .is_err()
         );
