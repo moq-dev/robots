@@ -73,13 +73,10 @@ async fn main() -> Result<()> {
         .await?;
 
     let ros = robot.request(ros_bridge::broadcast_path(b""), None).await?;
-    let mut leases = moq_json::snapshot::Consumer::<serde_json::Value>::new(
-        ros.track("lease")?,
-        Default::default(),
-    );
+    let mut leases = moq_ros::LeaseReader::new(&ros)?;
     let initial = leases.next().await?.ok_or("lease snapshot ended")?.value;
-    let mut epoch = initial["lease_epoch"].as_u64().unwrap_or(0);
-    let ttl = initial["ttl_ms"].as_u64().unwrap_or(2_000).max(3);
+    let mut epoch = initial.lease_epoch;
+    let ttl = initial.ttl_ms.max(3);
 
     // Both tracks need the robot's subscription before anything is sent: a
     // datagram written earlier is dropped, and it would count as link loss.
@@ -118,14 +115,11 @@ async fn main() -> Result<()> {
     let owner = operator_key(&operator);
     loop {
         let snapshot = leases.next().await?.ok_or("lease snapshot ended")?.value;
-        let next = snapshot["lease_epoch"].as_u64().ok_or("lease epoch")?;
+        let next = snapshot.lease_epoch;
         if next <= epoch {
             continue;
         }
-        if Some(next) != epoch.checked_add(1)
-            || snapshot["owner"].as_u64() != Some(owner)
-            || snapshot["rank"] != 0
-        {
+        if Some(next) != epoch.checked_add(1) || snapshot.owner != owner || snapshot.rank != 0 {
             return Err("claim lost".into());
         }
         epoch = next;
@@ -158,7 +152,7 @@ async fn main() -> Result<()> {
             _ = heartbeat.tick() => send_lease("heartbeat", epoch, clock.next()?)?,
             snapshot = leases.next() => {
                 let value = snapshot?.ok_or("lease snapshot ended")?.value;
-                if value["owner"].as_u64() != Some(owner) || value["rank"] != 0 || value["lease_epoch"] != epoch {
+                if value.owner != owner || value.rank != 0 || value.lease_epoch != epoch {
                     return Err("the robot revoked the lease".into());
                 }
             }

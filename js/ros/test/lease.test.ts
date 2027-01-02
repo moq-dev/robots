@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { LeaseError, operatorKey, parseLease, Robot } from "../src/index.js";
+import { LeaseError, operatorKey, parseLease } from "../src/index.js";
+import { MAX_LEASE_BYTES } from "../src/lease.js";
 import { decodeFrame, encodeFrame } from "../src/mrpc.js";
 
 const text =
@@ -41,7 +42,7 @@ test("escaped keys and duplicates use the last JSON member's original token", ()
 	expect(() => parse(text.replace("}", ',"owner":"0"}'))).toThrow(LeaseError);
 });
 
-test("a runtime without reviver context.source fails before connecting or returning any lease", async () => {
+test("lease and MRPC integers stay exact without JSON.parse reviver context.source", () => {
 	const lease = parse(text);
 	const frame = encodeFrame({
 		kind: "Status",
@@ -50,18 +51,14 @@ test("a runtime without reviver context.source fails before connecting or return
 		payload: new Uint8Array(),
 		status: { code: "STALE_FENCE", message: "stale", lease },
 	});
-	const missing = "JSON.parse reviver context.source";
 	const native = JSON.parse;
-	let connecting: Promise<Robot>;
 	try {
 		JSON.parse = (json, revive) => native(json, revive && ((key, value) => revive(key, value)));
-		expect(() => parse(text)).toThrow(missing);
-		expect(() => decodeFrame(frame)).toThrow(missing);
-		connecting = Robot.connect({ url: "https://relay.example.org/robot" });
+		expect(parse(text)).toEqual(lease);
+		expect(decodeFrame(frame).status?.lease).toEqual(lease);
 	} finally {
 		JSON.parse = native;
 	}
-	await expect(connecting).rejects.toThrow(missing);
 });
 
 test("a lease that is not exactly one is refused", () => {
@@ -83,4 +80,16 @@ test("a lease that is not exactly one is refused", () => {
 	// An identity can look like a field without becoming one.
 	const quoted = text.replace("robot-1", '\\"owner\\":1,');
 	expect(parse(quoted)).toMatchObject({ broadcast_identity: '"owner":1,', owner: 5803779529149266183n });
+});
+
+test("SDK applies its pre-copy budget and decodes golden snapshots", async () => {
+	expect(parse(text.padEnd(MAX_LEASE_BYTES))).toEqual(parse(text));
+	expect(() => parse(text.padEnd(MAX_LEASE_BYTES + 1))).toThrow(LeaseError);
+	for (const kind of ["valid", "invalid"]) {
+		const file = new URL(`../../../tests/fixtures/ros_lease/${kind}.jsonl`, import.meta.url);
+		for (const line of (await Bun.file(file).text()).trim().split("\n")) {
+			if (kind === "valid") expect(parse(line).changed_at).toBe(18446744073709551615n);
+			else expect(() => parse(line), line).toThrow(LeaseError);
+		}
+	}
 });

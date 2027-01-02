@@ -113,16 +113,6 @@ impl Commands {
         })
     }
 
-    fn send(&mut self, value: Value) -> Result<()> {
-        if !self.track.demand().wanted() {
-            return Err(session_error("robot is not listening to the command path"));
-        }
-        let payload = serde_json::to_vec(&value).map_err(session_error)?;
-        self.track
-            .write_frame(moq_net::frame::Frame::new(self.clock.next()?, payload))
-            .map_err(session_error)
-    }
-
     fn control(
         &mut self,
         kind: &str,
@@ -130,7 +120,13 @@ impl Commands {
         epoch: Option<u64>,
         grant_id: u64,
     ) -> Result<()> {
-        self.send(json!({"kind":kind,"expected_broadcast_identity":identity,"expected_lease_epoch":epoch,"grant_id":grant_id}))
+        if !self.track.demand().wanted() {
+            return Err(session_error("robot is not listening to the command path"));
+        }
+        let payload = crate::encode_command(kind, identity, epoch, grant_id)?;
+        self.track
+            .write_frame(moq_net::frame::Frame::new(self.clock.next()?, payload))
+            .map_err(session_error)
     }
 
     fn twist(&mut self, epoch: u64, cdr: &[u8]) -> Result<()> {
@@ -354,7 +350,7 @@ impl Publication {
 
 struct State<'a> {
     access: &'a Access,
-    reader: Snapshots,
+    reader: crate::LeaseReader,
     lease: LeaseSnapshot,
     motion: Option<Motion<'a>>,
     publications: HashMap<u32, Publication>,
@@ -472,8 +468,8 @@ impl Calls {
 impl<'a> Writer<'a> {
     pub async fn new(bridge: &'a Bridge) -> Result<Self> {
         let state = if let Some(access) = &bridge.access {
-            let mut reader = snapshots(&bridge.ros, "lease", 64 * 1024)?;
-            let lease = crate::parse_rpc_lease(next(&mut reader).await?)?;
+            let mut reader = crate::LeaseReader::new(&bridge.ros)?;
+            let lease = reader.snapshot().await?.value;
             if !cli::live_robot(&bridge.ros, &lease) {
                 return Ok(Self::default());
             }
@@ -620,7 +616,7 @@ impl<'a> Writer<'a> {
         let deadline = state.motion.as_ref().map(|m| m.deadline);
         let result = tokio::select! {
             lease = state.reader.next() => {
-                let Some(lease) = lease.map_err(session_error)? else {
+                let Some(lease) = lease? else {
                     // A finished recording has no robot left to command.
                     state.stop();
                     self.state = None;
@@ -628,7 +624,7 @@ impl<'a> Writer<'a> {
                         json!({"op":"status","level":1,"message":"the robot's session ended: read-only"}),
                     )));
                 };
-                let lease = crate::parse_rpc_lease(lease.value)?;
+                let lease = lease.value;
                 if lease.broadcast_identity != state.lease.broadcast_identity {
                     return Err(session_error("robot identity changed"));
                 }

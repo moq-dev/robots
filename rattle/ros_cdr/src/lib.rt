@@ -1,0 +1,15 @@
+#![total]
+#![never_panics]
+pub mod base64;
+pub mod decode;
+pub mod encode;
+pub mod error;
+pub mod float;
+pub mod json;
+pub mod schema;
+pub mod wire;
+
+pub use decode::{cdr_to_json, cdr_to_json_base64, cdr_to_json_metadata};
+pub use encode::{json_to_cdr, json_to_cdr_base64, json_to_cdr_with_blobs};
+pub use error::CdrError;
+pub use schema::compile_schema_text;

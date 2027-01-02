@@ -37,5 +37,4 @@ Implementation guidance:
 
 ## Related
 
-- [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - builds `rattle/ros_catalog` on top of `ros_schema` and `ros_cdr`
 - [Delete dead moq-ros-dds mocks and fix concrete CLI and camera catalog bugs](/quest/m1/split-moq-ros-and-delete-mocks.md) - also cleans up `rs/moq-ros-dds/src/schema.rs`

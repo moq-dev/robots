@@ -1,0 +1,2 @@
+Foo child
+char legacy

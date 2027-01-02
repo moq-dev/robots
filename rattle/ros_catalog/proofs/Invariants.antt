@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ℕ
+mod invariants ⦃this_target : ThisTarget⦄ where
+use Rattle.ros_catalog.crate.given as given
+
+abbrev pub catalog-value-size {𝓁} : given.catalog-value-size-type {𝓁}
+catalog-value-size b start rule scratch depth = 2 * (10 - depth)
+abbrev pub catalog-record-size {𝓁} : given.catalog-record-size-type {𝓁}
+catalog-record-size b start object scratch depth = 2 * (10 - depth) + 1
+abbrev pub catalog-list-size {𝓁} : given.catalog-list-size-type {𝓁}
+catalog-list-size b start item limit scratch depth = 2 * (10 - depth) + 1
+
+abbrev pub catalog-record {𝓁} : given.catalog-record-given {𝓁, _}
+catalog-record = record {
+  members = λ now. 0 ≤ now.at;
+  members-measure = λ now. length now.b - now.at;
+}
+abbrev pub catalog-list {𝓁} : given.catalog-list-given {𝓁, _}
+catalog-list = record {
+  items = λ now. now.count ≤ now.limit;
+  items-measure = λ now. now.limit - now.count;
+}
+
+abbrev pub envelope-any-size {𝓁} : given.envelope-any-size-type {𝓁}
+envelope-any-size b start scratch depth = 127 - depth
+
+abbrev pub envelope-any {𝓁} : given.envelope-any-given {𝓁, _}
+envelope-any = record {
+  items = λ now. 0 ≤ now.at;
+  items-measure = λ now. length now.b - now.at;
+}
+abbrev pub envelope-fields {𝓁} : given.envelope-fields-given {𝓁, _}
+envelope-fields = record {
+  members = λ now. 0 ≤ now.at;
+  members-measure = λ now. length now.b - now.at;
+}

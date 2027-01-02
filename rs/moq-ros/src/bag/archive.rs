@@ -140,10 +140,7 @@ pub(super) async fn record(
     };
     let mut relay = crate::relay::Relay::new(connection.monitor());
     let ros = origin.request("ros", None).await?;
-    let mut config = moq_json::snapshot::consumer::Config::default();
-    config.max_size = Some(MAX_CATALOG_BYTES);
-    let mut catalogs =
-        moq_json::snapshot::Consumer::<serde_json::Value>::new(ros.track("catalog")?, config);
+    let mut catalogs = catalog_snapshots(&ros)?;
     let pool = ros.info().pool.clone();
     let flush = session.config.flush;
     session.add("ros".into(), ros).await?;

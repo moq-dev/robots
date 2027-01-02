@@ -7,7 +7,8 @@ use crate::relay::{
     CatalogEntry, CmdVelFrame, CommandKind, CommandMessage, LeaseSnapshot, MockRelay, RelayError,
     RelaySubscription, TopicFrame,
 };
-use crate::ros_bridge::{self as proven, Lease, LeaseEvent, LeaseResult, TopicClass};
+use crate::ros_bridge::{self as proven, TopicClass};
+use crate::ros_catalog::{self, AdmissionError, Lease, LeaseEvent, LeaseResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -21,10 +22,11 @@ pub struct BridgeConfig {
 
 impl Default for BridgeConfig {
     fn default() -> Self {
+        let config = ros_catalog::bridge_config();
         Self {
             prefix: "/".into(),
-            lease_ttl_ms: 5000,
-            max_latched_bytes: 64 * 1024 * 1024,
+            lease_ttl_ms: config.lease_ttl_ms,
+            max_latched_bytes: config.max_latched_bytes,
             authorized_operators: BTreeMap::new(),
         }
     }
@@ -75,10 +77,7 @@ impl From<RelayError> for BridgeError {
 }
 
 pub fn zero_twist_payload() -> Vec<u8> {
-    let mut payload = vec![0u8; 52];
-    payload[0] = 0;
-    payload[1] = 1;
-    payload
+    ros_catalog::zero_twist_payload().to_vec()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -99,17 +98,12 @@ pub struct CommandResult {
 pub struct LiveCommandBridge {
     config: BridgeConfig,
     lease: Lease,
-    operator_ids: BTreeMap<String, u64>,
 }
 
 impl LiveCommandBridge {
     pub fn new(config: BridgeConfig) -> Self {
-        let lease = proven::empty_lease(config.lease_ttl_ms);
-        Self {
-            config,
-            lease,
-            operator_ids: BTreeMap::new(),
-        }
+        let lease = ros_catalog::initial(config.lease_ttl_ms);
+        Self { config, lease }
     }
 
     pub fn lease(&self) -> LeaseSnapshot {
@@ -119,13 +113,7 @@ impl LiveCommandBridge {
     /// First bridge millisecond at which the lease kernel accepts a timeout.
     /// Heartbeats renew the lease without changing the published changed_at.
     pub fn expires_at_ms(&self) -> Option<u64> {
-        if self.lease.owner == 0 {
-            return None;
-        }
-        self.lease
-            .last_heartbeat
-            .checked_add(self.lease.ttl_ms)?
-            .checked_add(1)
+        ros_catalog::expires_at(self.lease)
     }
 
     pub fn apply(
@@ -133,65 +121,7 @@ impl LiveCommandBridge {
         command: &CommandMessage,
         now: u64,
     ) -> Result<CommandResult, BridgeError> {
-        let verified_rank = self.verified_rank(command)?;
-        if command.rank > verified_rank {
-            return Err(BridgeError::Unauthorized);
-        }
-        let operator = self.operator_id(&command.operator);
-        let result = match command.kind {
-            CommandKind::Claim | CommandKind::Takeover => proven::claim(
-                self.lease,
-                operator,
-                verified_rank,
-                command.rank,
-                command.expected_lease_epoch,
-                command.grant_id,
-                now,
-            ),
-            CommandKind::Heartbeat => proven::heartbeat(
-                self.lease,
-                operator,
-                command.expected_lease_epoch,
-                command.grant_id,
-                now,
-            ),
-            CommandKind::Release => proven::release(
-                self.lease,
-                operator,
-                command.expected_lease_epoch,
-                command.grant_id,
-                now,
-            ),
-            CommandKind::Estop => proven::estop(self.lease, operator, verified_rank, now),
-            CommandKind::ClearEstop => proven::clear_estop(
-                self.lease,
-                operator,
-                verified_rank,
-                command.expected_lease_epoch,
-                now,
-            ),
-            CommandKind::Twist => {
-                CmdVelFrame::new(
-                    command
-                        .expected_lease_epoch
-                        .ok_or(BridgeError::InvalidCommand)?,
-                    command.payload.clone(),
-                )?;
-                let expected_epoch = command
-                    .expected_lease_epoch
-                    .ok_or(BridgeError::InvalidCommand)?;
-                if !proven::admit_cmd_at(self.lease, operator, command.rank, expected_epoch, now) {
-                    return Err(BridgeError::Unauthorized);
-                }
-                LeaseResult {
-                    state: self.lease,
-                    event: LeaseEvent::Noop,
-                    emit_zero_twist: false,
-                    accepted: true,
-                    state_changed: false,
-                }
-            }
-        };
+        let result = self.config.apply(self.lease, command, now)?;
         if result.state_changed {
             self.lease = result.state;
         }
@@ -204,7 +134,7 @@ impl LiveCommandBridge {
     }
 
     pub fn tick(&mut self, now: u64) -> CommandResult {
-        let result = proven::timeout(self.lease, now);
+        let result = ros_catalog::tick(self.lease, now);
         if result.state_changed {
             self.lease = result.state;
         }
@@ -219,7 +149,7 @@ impl LiveCommandBridge {
     /// Revoke the lease, if any, because the bridge is stopping. The caller
     /// still has to write the zero Twist that the result asks for.
     pub fn shutdown(&mut self, now: u64) -> CommandResult {
-        let result = proven::disconnect(self.lease, self.lease.owner, now);
+        let result = ros_catalog::disconnect(self.lease, self.lease.owner, now);
         if result.state_changed {
             self.lease = result.state;
         }
@@ -230,29 +160,32 @@ impl LiveCommandBridge {
             state: self.lease.into(),
         }
     }
+}
 
-    fn operator_id(&mut self, operator: &str) -> u64 {
-        if let Some(value) = self.operator_ids.get(operator) {
-            return *value;
-        }
-        let value = operator_key(operator);
-        self.operator_ids.insert(operator.to_owned(), value);
-        value
-    }
-
-    fn verified_rank(&self, command: &CommandMessage) -> Result<u8, BridgeError> {
-        if let Some(rank) = self
-            .config
-            .authorized_operators
-            .get(&command.operator)
-            .copied()
-        {
-            return Ok(rank);
-        }
-        if command.relay_authorized {
-            return Ok(command.rank);
-        }
-        Err(BridgeError::Unauthorized)
+impl BridgeConfig {
+    fn apply(
+        &self,
+        state: Lease,
+        command: &CommandMessage,
+        now: u64,
+    ) -> Result<LeaseResult, BridgeError> {
+        ros_catalog::apply(
+            state,
+            command.kind,
+            &command.operator,
+            command.rank,
+            self.authorized_operators.get(&command.operator).copied(),
+            command.relay_authorized,
+            command.expected_lease_epoch,
+            command.grant_id,
+            &command.payload,
+            now,
+        )
+        .map_err(|error| match error {
+            AdmissionError::Unauthorized => BridgeError::Unauthorized,
+            AdmissionError::InvalidCommand => BridgeError::InvalidCommand,
+            AdmissionError::InvalidFrame => BridgeError::Relay(RelayError::InvalidCmdVelFrame),
+        })
     }
 }
 
@@ -611,7 +544,6 @@ pub struct CommandBridge {
     config: BridgeConfig,
     lease: Lease,
     cmd_writer: Option<DdsWriter>,
-    operator_ids: BTreeMap<String, u64>,
     zero_twists: usize,
 }
 
@@ -625,14 +557,13 @@ impl fmt::Debug for CommandBridge {
 
 impl CommandBridge {
     pub fn new(participant: DdsParticipant, relay: MockRelay, config: BridgeConfig) -> Self {
-        let lease = proven::empty_lease(config.lease_ttl_ms);
+        let lease = ros_catalog::initial(config.lease_ttl_ms);
         Self {
             relay,
             participant,
             config,
             lease,
             cmd_writer: None,
-            operator_ids: BTreeMap::new(),
             zero_twists: 0,
         }
     }
@@ -649,97 +580,18 @@ impl CommandBridge {
         self.zero_twists
     }
 
-    fn operator_id(&mut self, operator: &str) -> u64 {
-        if let Some(value) = self.operator_ids.get(operator) {
-            return *value;
-        }
-        let value = operator_key(operator);
-        self.operator_ids.insert(operator.to_owned(), value);
-        value
-    }
-
-    fn verified_rank(&self, command: &CommandMessage) -> Result<u8, BridgeError> {
-        if let Some(rank) = self
-            .config
-            .authorized_operators
-            .get(&command.operator)
-            .copied()
-        {
-            return Ok(rank);
-        }
-        if command.relay_authorized {
-            return Ok(command.rank);
-        }
-        Err(BridgeError::Unauthorized)
-    }
-
     pub fn apply(
         &mut self,
         command: CommandMessage,
         now: u64,
     ) -> Result<CommandResult, BridgeError> {
-        let verified_rank = self.verified_rank(&command)?;
-        if command.rank > verified_rank {
-            return Err(BridgeError::Unauthorized);
+        let result = self.config.apply(self.lease, &command, now)?;
+        if result.accepted
+            && command.kind == CommandKind::Twist
+            && let Some(writer) = self.cmd_writer.as_mut()
+        {
+            writer.publish(command.payload)?;
         }
-        let operator = self.operator_id(&command.operator);
-        let result = match command.kind {
-            CommandKind::Claim | CommandKind::Takeover => proven::claim(
-                self.lease,
-                operator,
-                verified_rank,
-                command.rank,
-                command.expected_lease_epoch,
-                command.grant_id,
-                now,
-            ),
-            CommandKind::Heartbeat => proven::heartbeat(
-                self.lease,
-                operator,
-                command.expected_lease_epoch,
-                command.grant_id,
-                now,
-            ),
-            CommandKind::Release => proven::release(
-                self.lease,
-                operator,
-                command.expected_lease_epoch,
-                command.grant_id,
-                now,
-            ),
-            CommandKind::Estop => proven::estop(self.lease, operator, verified_rank, now),
-            CommandKind::ClearEstop => proven::clear_estop(
-                self.lease,
-                operator,
-                verified_rank,
-                command.expected_lease_epoch,
-                now,
-            ),
-            CommandKind::Twist => {
-                let frame = CmdVelFrame::new(
-                    command
-                        .expected_lease_epoch
-                        .ok_or(BridgeError::InvalidCommand)?,
-                    command.payload.clone(),
-                )?;
-                let expected_epoch = command
-                    .expected_lease_epoch
-                    .ok_or(BridgeError::InvalidCommand)?;
-                if !proven::admit_cmd_at(self.lease, operator, command.rank, expected_epoch, now) {
-                    return Err(BridgeError::Unauthorized);
-                }
-                if let Some(writer) = self.cmd_writer.as_mut() {
-                    writer.publish(frame.cdr.clone())?;
-                }
-                LeaseResult {
-                    state: self.lease,
-                    event: LeaseEvent::Noop,
-                    emit_zero_twist: false,
-                    accepted: true,
-                    state_changed: false,
-                }
-            }
-        };
         if !result.state_changed && !result.accepted {
             return Ok(CommandResult {
                 accepted: false,
@@ -769,7 +621,7 @@ impl CommandBridge {
     }
 
     pub fn tick(&mut self, now: u64) -> Result<CommandResult, BridgeError> {
-        let result = proven::timeout(self.lease, now);
+        let result = ros_catalog::tick(self.lease, now);
         if result.state_changed {
             self.lease = result.state;
             if result.emit_zero_twist
@@ -789,8 +641,8 @@ impl CommandBridge {
     }
 
     pub fn disconnect(&mut self, operator: &str, now: u64) -> Result<CommandResult, BridgeError> {
-        let operator_id = self.operator_id(operator);
-        let result = proven::disconnect(self.lease, operator_id, now);
+        let operator_id = operator_key(operator);
+        let result = ros_catalog::disconnect(self.lease, operator_id, now);
         if result.accepted {
             self.lease = result.state;
             if result.emit_zero_twist

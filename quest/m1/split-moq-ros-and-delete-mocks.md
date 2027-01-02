@@ -22,7 +22,7 @@ Implementation guidance:
      - In `rs/moq-ros-dds/src/bridge.rs`: delete `UpBridge`, `JoinBridge`, `LocalMirror`, `CommandBridge` — **keep** `LiveCommandBridge`, `operator_key`, `BridgeConfig`, `BridgeError`, `CommandResult`, and `zero_twist_payload`.
    - Remove unused `moq-net` and `moq-tokio` dependencies (`rs/moq-ros-dds/Cargo.toml`, `dds.rs:19-23`), `#![allow(unexpected_cfgs, dead_code, unused_imports)]` (`lib.rs:2`), and `unsafe_code = "allow"` (`Cargo.toml:10`).
    - Migrate any non-redundant lease/bridge behavioral assertions from `rs/moq-ros-dds/tests/bridge_scenarios.rs` onto `LiveCommandBridge` / `kio::clock::sim`, and delete mock-only tests.
-   - In `rs/moq-ros-dds/src/schema.rs`: stop cloning the entire distro `BTreeMap<String, (PathBuf, String)>` on every lookup and guard `collect_files` against symlink cycles.
+   - In `rs/moq-ros-dds/src/schema.rs`: guard `collect_files` against symlink cycles and avoid unnecessary `BTreeMap` entry clones in `scan_prefixes`/`insert_msg` (lookup and dependency traversal now run on `rattle/ros_catalog/src/schema.rt`'s `SchemaIndex`).
 2. **Fix concrete CLI, fleet discovery, and camera-catalog bugs (`rs/moq-ros/src/`):**
    - Fix `next_camera_catalog` (`rs/moq-ros/src/lib.rs:2730`) so passthrough `"video"` tracks recover on restart.
    - Fix `Command::Graph` fleet discovery (`rs/moq-ros/src/cli/mod.rs`) to handle both `Present` and `Absent` with a bounded map instead of unbounded `Present`-only accumulation.
@@ -33,4 +33,4 @@ Implementation guidance:
 
 ## Related
 
-- [Compile REP-2011 TypeDescription and IDL directly in Rattle, retiring Rust/TS .msg reconstructors](/quest/m0/rattle-type-description-and-idl.md) - deletes `rpc/codec.rs`'s unverified schema parser and `schema.rs`'s hand-rolled `references_for`
+- [Compile REP-2011 TypeDescription and IDL directly in Rattle, retiring Rust/TS .msg reconstructors](/quest/m0/rattle-type-description-and-idl.md) - deletes `rpc/codec.rs`'s unverified schema parser and replaces `rattle/ros_catalog/src/schema.rt`'s `.msg` line scanner and `schema.rs`'s section helpers

@@ -1,0 +1,161 @@
+//! Sorted workspace records. The host enumerates directories and applies
+//! overlays, then submits the selected sources in canonical name order.
+use crate::dds::join;
+use ros_schema::ast::{self, ParseError};
+use ros_schema::rihs01::{MAX_REFERENCES, append_capped};
+
+pub fn valid_type_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 512 { return false; }
+    let mut count = 0usize;
+    for part in name.split('/') {
+        if part.is_empty() || count == 3 { return false; }
+        for b in part.as_bytes() {
+            if !b.is_ascii_alphanumeric() && *b != b'_' { return false; }
+        }
+        count = count.saturating_add(1);
+    }
+    count == 3
+}
+
+pub fn type_name_for_path(path: &str) -> Option<String> {
+    let (parent, file) = path.rsplit_once('/')?;
+    let (file, ext) = file.rsplit_once('.')?;
+    if !matches!(ext, "msg" | "srv" | "action" | "idl") { return None; }
+    let (base, kind) = parent.rsplit_once('/')?;
+    let module = match kind {
+        "msg" => "/msg/", "srv" => "/srv/", "action" => "/action/",
+        "idl" if ext == "idl" => "/msg/", _ => return None,
+    };
+    let package = base.rsplit('/').next()?;
+    let name = join(package, module, file, "")?;
+    if valid_type_name(&name) { Some(name) } else { None }
+}
+
+pub fn prefer_source(old: &str, next: &str) -> bool {
+    old.ends_with(".idl") && (next.ends_with(".msg") || next.ends_with(".srv") || next.ends_with(".action"))
+}
+
+#[derive(Clone, Copy)]
+pub struct Record { pub start: usize, pub middle: usize, pub end: usize }
+
+#[derive(Drop)]
+pub struct SchemaIndex { pub records: Vec<Record>, pub bytes: Vec<u8> }
+
+pub fn schema_index() -> SchemaIndex { SchemaIndex { records: Vec::new(), bytes: Vec::new() } }
+
+fn span<'a>(index: &'a SchemaIndex, start: usize, end: usize) -> Option<&'a str> {
+    if start > end || end > index.bytes.len() { return None; }
+    core::str::from_utf8(&index.bytes[start..end]).ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SourceError { NoMatchingStruct, Invalid, Limit, OutOfMemory }
+
+pub fn index_source(index: &mut SchemaIndex, path: &str, name: &str, input: &str) -> Result<(), SourceError> {
+    if index.records.len() >= 16384 || input.len() > ast::MAX_INPUT_BYTES { return Err(SourceError::Limit); }
+    if !valid_type_name(name) { return Err(SourceError::Invalid); }
+    if let Some(prev) = index.records.last() {
+        let last = span(index, prev.start, prev.middle).ok_or(SourceError::Invalid)?;
+        if name <= last { return Err(SourceError::Invalid); }
+    }
+    let converted;
+    let body = if path.ends_with(".idl") {
+        converted = match ast::idl_as_msg(name, input) {
+            Ok(msg) => msg, Err(ParseError::NoMatchingStruct) => return Err(SourceError::NoMatchingStruct),
+            Err(_) => return Err(SourceError::Invalid),
+        };
+        converted.as_str()
+    } else { input };
+    let start = index.bytes.len();
+    index.bytes.try_extend_from_copies(name.as_bytes()).map_err(|_| SourceError::OutOfMemory)?;
+    let middle = index.bytes.len();
+    index.bytes.try_extend_from_copies(body.as_bytes()).map_err(|_| SourceError::OutOfMemory)?;
+    let end = index.bytes.len();
+    index.records.try_push(Record { start, middle, end }).map_err(|_| SourceError::OutOfMemory)
+}
+
+fn lookup(index: &SchemaIndex, name: &str) -> Option<usize> {
+    index.records.binary_search_by(|r| span(index, r.start, r.middle).unwrap_or("").cmp(name)).ok()
+}
+
+pub fn definition(index: &SchemaIndex, name: &str) -> Option<String> {
+    let r = index.records.get(lookup(index, name)?)?;
+    join(span(index, r.middle, r.end)?, "", "", "")
+}
+
+// Return one unseen child and the byte position at which to resume this
+// record. A second edge to an active record is a cycle.
+fn child(index: &SchemaIndex, root: &str, marks: &[u8], name: &str, body: &str, start: usize) -> Option<Option<(usize, usize)>> {
+    let package = name.split('/').next()?;
+    let mut at = start;
+    for raw in body.get(start..body.len())?.split('\n') {
+        at = at.saturating_add(raw.len()).saturating_add(1);
+        if at > body.len() { at = body.len(); }
+        let Some(token) = raw.split_whitespace().next() else { continue; };
+        if token.starts_with('#') || token == "---" { continue; }
+        let ty = match ast::parse_type(token) {
+            Ok(ty) => ty,
+            Err(ParseError::InvalidType) if !token.contains('/') => ast::parse_type(&join(package, "/", token, "")?).ok()?,
+            Err(_) => return None,
+        };
+        let target = ty.nested_type_name.as_str();
+        if !target.contains("/msg/") { continue; }
+        if target == root { return None; }
+        let Some(i) = lookup(index, target) else { continue; };
+        match *marks.get(i)? {
+            2 => continue, 0 => return Some(Some((i, at))), _ => return None,
+        }
+    }
+    Some(None)
+}
+
+pub fn references_for(index: &SchemaIndex, name: &str, body: &str) -> Option<String>
+    ensures { (out : _) → result ≡ Some out → length out ≤ 1048576 }
+{
+    if index.records.len() > 16384 || !valid_type_name(name) || body.len() > ast::MAX_INPUT_BYTES { return None; }
+    let mut marks = Vec::new();
+    marks.try_resize(index.records.len(), 0u8).ok()?;
+    let mut output = String::new();
+    let mut stack = Vec::new();
+    let mut current = index.records.len();
+    let mut at = 0usize;
+    let mut count = 0usize;
+    // Each dependency makes exactly one descent and one ascent. The
+    // extra step finishes the root. Never recurse on the native stack.
+    for _ in 0..2 * MAX_REFERENCES + 1 {
+        let (ty, text) = if current == index.records.len() { (name, body) } else {
+            let r = index.records.get(current)?;
+            (span(index, r.start, r.middle)?, span(index, r.middle, r.end)?)
+        };
+        if let Some((i, next)) = child(index, name, &marks, ty, text, at)? {
+            if count >= MAX_REFERENCES { return None; }
+            count += 1;
+            *marks.get_mut(i)? = 1;
+            stack.try_push((current, next)).ok()?;
+            current = i;
+            at = 0;
+        } else {
+            if current == index.records.len() {
+                return if output.len() > 1048576 { None } else { Some(output) };
+            }
+            *marks.get_mut(current)? = 2;
+            if !output.is_empty() && !append_capped(&mut output, "\n===\n") { return None; }
+            if !append_capped(&mut output, ty) || !append_capped(&mut output, "\n") || !append_capped(&mut output, text) { return None; }
+            let (parent, next) = stack.pop()?;
+            current = parent;
+            at = next;
+        }
+    }
+    None
+}
+
+// rosidl adds these dependencies to generated service events and action
+// wrappers even though the source does not mention them.
+pub fn file_references(index: &SchemaIndex, path: &str, name: &str) -> Option<String> {
+    let mut body = definition(index, name)?;
+    if path.ends_with(".srv") || path.ends_with(".action") {
+        body.try_push_str("\nservice_msgs/msg/ServiceEventInfo info").ok()?;
+    }
+    if path.ends_with(".action") { body.try_push_str("\nunique_identifier_msgs/msg/UUID goal_id").ok()?; }
+    references_for(index, name, &body)
+}

@@ -185,7 +185,7 @@ impl Robot {
         rebind: bool,
         listed: impl Fn(&CatalogDocument) -> bool,
     ) -> Result<CatalogDocument> {
-        let mut catalogs = fence::snapshots(self, "catalog")?;
+        let mut catalogs = crate::catalog_snapshots(&self.ros)?;
         while let Some(snapshot) = catalogs.next().await? {
             let catalog = crate::decode_remote_catalog(snapshot.value)?;
             if !rebind || listed(&catalog) {
@@ -318,7 +318,7 @@ impl Robot {
                 (Output::from(data), Some(u64::MAX))
             }
             "topic_list" => {
-                let sample = fence::snapshots(self, "catalog")?
+                let sample = crate::catalog_snapshots(&self.ros)?
                     .next()
                     .await?
                     .context("catalog ended")?;

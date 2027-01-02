@@ -1,7 +1,7 @@
 import * as core from "#core";
 
 type Crates = {
-	[K in "ros_schema" | "ros_cdr" | "ros_bridge"]: Awaited<ReturnType<(typeof core)[K]>>;
+	[K in "ros_schema" | "ros_cdr" | "ros_bridge" | "ros_catalog"]: Awaited<ReturnType<(typeof core)[K]>>;
 };
 
 /** The JSON Schema that every peer's `ros/catalog` has to satisfy. */
@@ -34,20 +34,20 @@ export type ByteMode = "numbers" | "base64" | "metadata";
 const DECODE = { numbers: "cdr_to_json", base64: "cdr_to_json_base64", metadata: "cdr_to_json_metadata" } as const;
 const ENCODE = { numbers: "json_to_cdr", base64: "json_to_cdr_base64" } as const;
 
-// operatorKey is synchronous even before Robot.connect. Keep a failed
-// download out of the module cache so the next connection can load it.
-let bridge: Crates["ros_bridge"] | undefined;
-let bridgeError: unknown;
-try {
-	bridge = await core.ros_bridge();
-} catch (error) {
-	bridgeError = error;
-}
+// Synchronous entry points work before Robot.connect. A failed download
+// can be retried by Core.load without poisoning the module cache.
+let [bridge, catalog] = await Promise.allSettled([core.ros_bridge(), core.ros_catalog()]);
 
 /** @internal */
 export function loadedBridge(): Crates["ros_bridge"] {
-	if (!bridge) throw bridgeError;
-	return bridge;
+	if (bridge.status === "rejected") throw bridge.reason;
+	return bridge.value;
+}
+
+/** @internal */
+export function loadedCatalog(): Crates["ros_catalog"] {
+	if (catalog.status === "rejected") throw catalog.reason;
+	return catalog.value;
 }
 
 const encoder = new TextEncoder();
@@ -69,7 +69,7 @@ export function lend<R>(
 
 /**
  * The proven Rattle crates: RIHS01 hashing and JSON Schema (`ros_schema`), CDR and JSON (`ros_cdr`), and paths and
- * ranks (`ros_bridge`). No other module in this package parses a ROS schema, a CDR frame, or an escaped path.
+ * ranks (`ros_bridge`), and envelope validation (`ros_catalog`). No other module in this package parses a ROS schema, a CDR frame, or an escaped path.
  */
 export class Core {
 	static #shared?: Promise<Core>;
@@ -81,11 +81,16 @@ export class Core {
 
 	/** Load the WASM that ships beside this package, once per realm. A failed load is retried by the next caller. */
 	static load(): Promise<Core> {
-		Core.#shared ??= Promise.all([core.ros_schema(), core.ros_cdr(), bridge ?? core.ros_bridge()])
-			.then(([ros_schema, ros_cdr, ros_bridge]) => {
-				bridge = ros_bridge;
-				bridgeError = undefined;
-				return new Core({ ros_schema, ros_cdr, ros_bridge });
+		Core.#shared ??= Promise.all([
+			core.ros_schema(),
+			core.ros_cdr(),
+			bridge.status === "fulfilled" ? bridge.value : core.ros_bridge(),
+			catalog.status === "fulfilled" ? catalog.value : core.ros_catalog(),
+		])
+			.then(([ros_schema, ros_cdr, ros_bridge, ros_catalog]) => {
+				bridge = { status: "fulfilled", value: ros_bridge };
+				catalog = { status: "fulfilled", value: ros_catalog };
+				return new Core({ ros_schema, ros_cdr, ros_bridge, ros_catalog });
 			})
 			.catch((error) => {
 				Core.#shared = undefined;

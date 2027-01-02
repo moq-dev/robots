@@ -34,7 +34,7 @@ pub struct CausalFence {
 impl CausalFence {
     pub fn new(identity: impl Into<String>, epoch: u64) -> Result<Self, RpcError> {
         let identity = identity.into();
-        if identity.is_empty() || identity.len() > 256 || identity.contains('\0') {
+        if !mrpc::valid_identity(identity.as_bytes()) {
             return Err(RpcError::InvalidFence);
         }
         Ok(Self {
@@ -44,18 +44,7 @@ impl CausalFence {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LeaseSnapshot {
-    pub broadcast_identity: String,
-    pub lease_epoch: u64,
-    /// The command lease reserves zero for no operator.
-    pub owner: u64,
-    pub rank: u8,
-    pub estop: bool,
-    pub estop_rank: u8,
-    pub changed_at: u64,
-    pub ttl_ms: u64,
-}
+pub use moq_ros_rattle::ros_catalog::LeaseSnapshot;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -587,31 +576,7 @@ impl FenceGate {
     }
 }
 
-pub(super) fn dds_service_type_name(type_name: &str, suffix: &str) -> Option<String> {
-    let (package, name) = type_name.split_once("/srv/")?;
-    if package.is_empty() || name.is_empty() || name.contains('/') {
-        return None;
-    }
-    let name = if name.ends_with(suffix) {
-        name.to_owned()
-    } else {
-        format!("{name}{suffix}")
-    };
-    Some(format!("{package}::srv::dds_::{name}_"))
-}
-
-pub(super) fn dds_action_type_name(type_name: &str, suffix: &str) -> Option<String> {
-    let (package, name) = type_name.split_once("/action/")?;
-    if package.is_empty() || name.is_empty() || name.contains('/') {
-        return None;
-    }
-    let name = name
-        .strip_suffix("_Goal")
-        .or_else(|| name.strip_suffix("_Result"))
-        .or_else(|| name.strip_suffix("_Feedback"))
-        .unwrap_or(name);
-    Some(format!("{package}::action::dds_::{name}{suffix}_"))
-}
+pub(super) use moq_ros_rattle::ros_catalog::{dds_action_type_name, dds_service_type_name};
 
 // The UUID adds exactly 16 octets, preserving every CDR1 alignment.
 // Leave the payload opaque, including non-finite floats and NaN payloads.

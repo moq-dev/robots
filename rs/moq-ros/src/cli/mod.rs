@@ -3,7 +3,7 @@ use base64::Engine;
 use bytes::Bytes;
 use moq_ros_dds::{
     CatalogDefinition, CatalogDescription, CatalogDocument, CatalogFieldType, CatalogTopic,
-    CatalogType, CmdVelFrame, CommandKind, CommandMessage, MAX_CATALOG_BYTES, SchemaCatalog,
+    CatalogType, CmdVelFrame, CommandKind, CommandMessage, SchemaCatalog,
 };
 use moq_ros_rattle::{CdrError, CompiledSchema};
 use std::collections::HashMap;
@@ -429,10 +429,7 @@ pub(super) fn connect(
 pub(super) async fn read_catalog(
     broadcast: &moq_net::broadcast::Consumer,
 ) -> Result<CatalogDocument, CliError> {
-    let track = broadcast.track("catalog").map_err(session_error)?;
-    let mut config = moq_json::snapshot::consumer::Config::default();
-    config.max_size = Some(MAX_CATALOG_BYTES);
-    let snapshot = moq_json::snapshot::Consumer::<serde_json::Value>::new(track, config)
+    let snapshot = crate::catalog_snapshots(broadcast)?
         .next()
         .await
         .map_err(session_error)?
@@ -683,19 +680,7 @@ fn compiled(
             e.type_hash
         )));
     }
-    let refs = moq_ros_dds::schema::references_for(
-        name,
-        &e.definition,
-        &s.iter()
-            .map(|entry| {
-                (
-                    entry.type_name.clone(),
-                    (entry.source.clone(), entry.definition.clone()),
-                )
-            })
-            .collect(),
-    );
-    CompiledSchema::new(name, &e.definition, &refs)
+    s.compiled(name)
         .map_err(|error| CliError::Session(format!("invalid schema {name}: {error}")))
 }
 
@@ -1444,10 +1429,7 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
         None
     };
     route.announce().map_err(session_error)?;
-    let mut config = moq_json::snapshot::consumer::Config::default();
-    config.max_size = Some(64 * 1024);
-    let mut reader =
-        moq_json::snapshot::Consumer::new(ros.track("lease").map_err(session_error)?, config);
+    let mut reader = crate::LeaseReader::new(ros)?;
     let signal = shutdown_signal();
     tokio::pin!(signal);
     let mut demand = track.demand();
@@ -1474,9 +1456,7 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
     let grant_id = crate::grant_id()?;
     let mut clock = crate::MonotonicTimestamp::default();
     let mut send = |kind: &str, epoch: Option<u64>| -> Result<(), CliError> {
-        let payload = serde_json::json!({"kind":kind, "expected_broadcast_identity":initial.broadcast_identity,
-            "expected_lease_epoch":epoch,"grant_id":grant_id});
-        let bytes = serde_json::to_vec(&payload).map_err(session_error)?;
+        let bytes = crate::encode_command(kind, &initial.broadcast_identity, epoch, grant_id)?;
         track
             .write_frame(moq_net::frame::Frame::new(clock.next()?, bytes))
             .map_err(session_error)
@@ -1486,7 +1466,7 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
     let run = async {
         let claim = async {
             loop {
-                let snapshot = next_lease(&mut reader).await?;
+                let snapshot = reader.snapshot().await?.value;
                 if snapshot.broadcast_identity != initial.broadcast_identity || snapshot.estop {
                     return Err(session_error("robot restarted or E-stop latched"));
                 }
@@ -1508,8 +1488,8 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
         loop {
             tokio::select! {
                 _ = heartbeat.tick() => send("heartbeat", Some(epoch))?,
-                snapshot = next_lease(&mut reader) => {
-                    let snapshot = snapshot?;
+                snapshot = reader.snapshot() => {
+                    let snapshot = snapshot?.value;
                     if snapshot.estop {
                         return Err(session_error("lease was lost because the robot is e-stopped"));
                     }
@@ -1542,17 +1522,6 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
     let _finished = finished?;
     drained?;
     Ok(interrupted)
-}
-
-async fn next_lease(
-    reader: &mut moq_json::snapshot::Consumer<serde_json::Value>,
-) -> Result<rpc::LeaseSnapshot, CliError> {
-    let snapshot = reader
-        .next()
-        .await
-        .map_err(session_error)?
-        .ok_or_else(|| session_error("lease snapshot ended"))?;
-    crate::parse_rpc_lease(snapshot.value)
 }
 
 fn lease_matches(snapshot: &rpc::LeaseSnapshot, owner: u64, rank: u8, epoch: u64) -> bool {
@@ -1590,7 +1559,7 @@ mod tests {
         assert!(!lease_matches(&snapshot, ALICE, 3, 3));
         let mut malformed = serde_json::json!(snapshot);
         malformed["rank"] = serde_json::Value::Null;
-        assert!(crate::parse_rpc_lease(malformed).is_err());
+        assert!(serde_json::from_value::<rpc::LeaseSnapshot>(malformed).is_err());
     }
 
     fn test_catalog() -> (CatalogDocument, String, Vec<u8>) {

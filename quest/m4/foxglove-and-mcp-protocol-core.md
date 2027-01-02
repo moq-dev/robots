@@ -33,5 +33,4 @@ Implementation guidance:
 
 ## Required
 
-- [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - `rattle/ros_foxglove` and `rattle/ros_mcp` depend directly on `ros_catalog`
 - [Port RPC rendezvous/proxy, media framing, motion/forwarder state, and CLI/TOML config cores to native Rattle](/quest/m4/ros-rpc-and-media-core.md) - `rattle/ros_foxglove` and `rattle/ros_mcp` depend directly on `ros_rpc`

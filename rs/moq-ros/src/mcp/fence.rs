@@ -40,26 +40,9 @@ pub(super) fn historical(data: &mut Value) {
     data["fence_reason"] = json!("HISTORICAL");
 }
 
-pub(super) type Reader = moq_json::snapshot::Consumer<Value>;
-pub(super) fn snapshots(robot: &Robot, name: &str) -> Result<Reader> {
-    let mut cfg = moq_json::snapshot::consumer::Config::default();
-    cfg.max_size = Some(if name == "lease" {
-        64 * 1024
-    } else {
-        MAX_CATALOG_BYTES
-    });
-    Ok(Reader::new(robot.ros.track(name)?, cfg))
-}
-
-async fn next(reader: &mut Reader) -> Result<Lease> {
-    Ok(crate::parse_rpc_lease(
-        reader.next().await?.context("lease ended")?.value,
-    )?)
-}
-
 impl Robot {
     pub(super) async fn lease(&self) -> Result<Lease> {
-        next(&mut snapshots(self, "lease")?).await
+        Ok(crate::LeaseReader::new(&self.ros)?.snapshot().await?.value)
     }
     pub(super) fn live(&self, lease: &Lease) -> bool {
         self.ros
@@ -79,11 +62,8 @@ impl Robot {
             historical(data);
             return Ok(());
         }
-        let sample = snapshots(self, "lease")?
-            .latest()
-            .await?
-            .context("lease ended")?;
-        let after = crate::parse_rpc_lease(sample.value)?;
+        let sample = crate::LeaseReader::new(&self.ros)?.snapshot().await?;
+        let after = sample.value;
         // changed_at rounds down to milliseconds. Within that millisecond
         // the lease frame itself is an upper bound on the transition time.
         let published = resources::micros(sample.at)?;
@@ -151,7 +131,7 @@ impl Writer {
         let time = self.clock.next()?;
         self.track.write_frame(moq_net::frame::Frame::new(
             time,
-            serde_json::to_vec(&command)?,
+            crate::command_bytes(command)?,
         ))?;
         self.last_control = Some(time);
         Ok(time)
@@ -303,9 +283,9 @@ fn velocity(args: &Value) -> Result<Vec<u8>> {
     )?)
 }
 
-async fn changed(reader: &mut Reader, base: &Lease) -> Result<Lease> {
+async fn changed(reader: &mut crate::LeaseReader, base: &Lease) -> Result<Lease> {
     loop {
-        let current = next(reader).await?;
+        let current = reader.snapshot().await?.value;
         if current.broadcast_identity != base.broadcast_identity {
             return Err(reject("ROBOT_RESTARTED", &current));
         }
@@ -389,8 +369,8 @@ pub(super) async fn control(
     commands.ready(motion).await?;
     // A new cursor reads the current state even if nothing changed during
     // ready(). Keep that cursor for the echo so no intervening epoch is lost.
-    let mut reader = snapshots(robot, "lease")?;
-    let before = crate::parse_rpc_lease(reader.latest().await?.context("lease ended")?.value)?;
+    let mut reader = crate::LeaseReader::new(&robot.ros)?;
+    let before = reader.snapshot().await?.value;
     validate(&before)?;
     let identity = &before.broadcast_identity;
     let epoch = before

@@ -1,0 +1,97 @@
+//! Admission shared by the live bridge and the deterministic relay.
+use core::slice::copy_chunk_at;
+use crate::envelope::CommandKind;
+use ros_bridge::lease::{self, Lease, LeaseEvent, LeaseResult};
+use ros_bridge::paths::{parse_command_path, unescape_topic};
+
+#[derive(Clone, Copy)]
+pub struct BridgeConfig { pub lease_ttl_ms: u64, pub max_latched_bytes: usize }
+
+pub fn bridge_config() -> BridgeConfig {
+    BridgeConfig { lease_ttl_ms: 5000, max_latched_bytes: 64 * 1024 * 1024 }
+}
+
+#[derive(Drop)]
+pub struct Operator { pub name: String, pub rank: u8 }
+
+pub fn command_operator(path: &str) -> Option<Operator> {
+    if path.len() > 4096 { return None; }
+    let suffix = match path.strip_prefix(".ros/cmd/") {
+        Some(rest) => rest, None => path.split_once("/.ros/cmd/")?.1,
+    };
+    let parsed = parse_command_path(suffix.as_bytes());
+    if !parsed.valid { return None; }
+    let name = unescape_topic(suffix.rsplit('/').next()?.as_bytes());
+    if name.is_empty() || name.len() > 256 { return None; }
+    Some(Operator { name, rank: parsed.rank })
+}
+
+pub fn valid_twist(cdr: &[u8]) -> bool
+    ensures { result ≡ true → (5 ≤ length cdr.now) × (length cdr.now ≤ 65536) }
+{
+    cdr.len() > 4 && cdr.len() <= 65536 && cdr[0] == 0 && cdr[2] == 0 && cdr[3] == 0 &&
+        matches!(cdr[1], 0 | 1 | 6 | 7)
+}
+
+#[derive(Drop)]
+pub struct CmdVelFrame { pub lease_epoch: u64, pub cdr: Vec<u8> }
+
+pub fn decode_motion(b: &[u8]) -> Option<CmdVelFrame>
+    ensures { (frame : _) → result ≡ Some frame → (13 ≤ length b.now) × (length b.now ≤ 65544) }
+{
+    if b.len() < 13 || b.len() > 65544 || !valid_twist(&b[8..]) { return None; }
+    let mut cdr = Vec::new();
+    cdr.try_extend_from_copies(&b[8..]).ok()?;
+    Some(CmdVelFrame { lease_epoch: u64::from_le_bytes(copy_chunk_at(b, 0)), cdr })
+}
+
+pub fn encode_motion(epoch: u64, cdr: &[u8]) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out ≡ 8 + length cdr.now }
+{
+    if !valid_twist(cdr) { return None; }
+    let mut out = Vec::new();
+    out.try_extend_from_copies(&epoch.to_le_bytes()).ok()?;
+    out.try_extend_from_copies(cdr).ok()?;
+    if out.len() != 8 + cdr.len() { None } else { Some(out) }
+}
+
+pub fn zero_twist_payload() -> [u8; 52] {
+    let mut payload = [0u8; 52];
+    payload[1] = 1;
+    payload
+}
+
+pub fn initial(ttl: u64) -> Lease { lease::empty_lease(ttl) }
+pub fn tick(state: Lease, now: u64) -> LeaseResult { lease::timeout(state, now) }
+pub fn disconnect(state: Lease, operator: u64, now: u64) -> LeaseResult { lease::disconnect(state, operator, now) }
+
+pub fn expires_at(state: Lease) -> Option<u64> {
+    if state.owner == 0 { return None; }
+    state.last_heartbeat.checked_add(state.ttl_ms)?.checked_add(1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionError { Unauthorized, InvalidCommand, InvalidFrame }
+
+pub fn apply(state: Lease, kind: CommandKind, name: &str, rank: u8, configured: Option<u8>, authorized: bool,
+             epoch: Option<u64>, grant: Option<u64>, cdr: &[u8], now: u64) -> Result<LeaseResult, AdmissionError> {
+    let verified = match configured {
+        Some(value) => value, None if authorized => rank, None => return Err(AdmissionError::Unauthorized),
+    };
+    if rank > verified { return Err(AdmissionError::Unauthorized); }
+    if let Some(0) = grant { return Ok(lease::rejected(state)); }
+    let operator = lease::operator_key(name);
+    Ok(match kind {
+        CommandKind::Claim | CommandKind::Takeover => lease::claim(state, operator, verified, rank, epoch, grant, now),
+        CommandKind::Heartbeat => lease::heartbeat(state, operator, epoch, grant, now),
+        CommandKind::Release => lease::release(state, operator, epoch, grant, now),
+        CommandKind::Estop => lease::estop(state, operator, verified, now),
+        CommandKind::ClearEstop => lease::clear_estop(state, operator, verified, epoch, now),
+        CommandKind::Twist => {
+            let expected = epoch.ok_or(AdmissionError::InvalidCommand)?;
+            if !valid_twist(cdr) { return Err(AdmissionError::InvalidFrame); }
+            if !lease::admit_cmd_at(state, operator, rank, expected, now) { return Err(AdmissionError::Unauthorized); }
+            LeaseResult { state, event: LeaseEvent::Noop, emit_zero_twist: false, accepted: true, state_changed: false }
+        }
+    })
+}

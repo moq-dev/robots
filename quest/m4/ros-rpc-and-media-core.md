@@ -15,6 +15,7 @@ Decided 2027-01-01 with the maintainer (`/quest-plan` Rattle/snek rewrite):
 Implementation guidance:
 
 1. **Proven `rattle/ros_rpc` (`deps = ["ros_bridge", "ros_cdr", "ros_catalog"]`):**
+   - Build on `rattle/ros_catalog` (already landed for `ros/catalog`, `ros-command.v1`, `ros/lease`, `CmdVelFrame`, and motion admission).
    - Port the sans-IO `moq-socket` rendezvous and session state machine (`rs/moq-ros/src/rpc/socket.rs`: hidden track naming, request/response/feedback/cancel lifecycle, concurrency permit accounting, and disconnect-mid-goal cancel transition).
    - Port `CDR_LE` action goal-ID splicing (`action_payload_with_uuid`, `strip_action_goal_id`, failing closed on non-`CDR_LE` encapsulation headers without round-tripping floats through JSON) and `action_result_default_payload` (`rs/moq-ros/src/rpc/{mod,codec}.rs`).
    - Port the single-active join RPC proxy election, collision detection, and graceful-drain state machine (`rs/moq-ros/src/rpc/proxy.rs`) alongside `motion.rs` (lease-to-RPC fence coordination) and `topic_forward.rs` (topic forwarding/coalescing policy).
@@ -32,7 +33,6 @@ Implementation guidance:
 
 ## Required
 
-- [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - `rattle/ros_rpc` and `rattle/ros_config_media` depend directly on `ros_catalog`
 - [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - removes the publish request, so it is not ported first
 
 ## Related

@@ -1109,3 +1109,81 @@ async fn shutdown_waits_for_cancellation_even_before_acceptance() {
         .await
         .unwrap();
 }
+
+#[test]
+fn lease_snapshots_follow_the_open_schema_and_preserve_integer_tokens() {
+    let schema =
+        serde_json::from_str(include_str!("../../../../schemas/ros-lease.v1.schema.json")).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for (valid, records) in [
+        (
+            true,
+            include_str!("../../../../tests/fixtures/ros_lease/valid.jsonl"),
+        ),
+        (
+            false,
+            include_str!("../../../../tests/fixtures/ros_lease/invalid.jsonl"),
+        ),
+    ] {
+        for line in records.lines() {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            // JSON Schema sees mathematical integers. The wire additionally
+            // requires unsigned decimal tokens even when -0 or 1e3 is integral.
+            let token_only =
+                line.contains("\"lease_epoch\":-0,") || line.contains("\"lease_epoch\":1e3,");
+            assert_eq!(validator.is_valid(&value), valid || token_only, "{line}");
+            let raw = serde_json::from_str::<LeaseSnapshot>(line);
+            assert_eq!(raw.is_ok(), valid, "{line}");
+            if let Ok(lease) = raw {
+                assert_eq!(lease.changed_at, u64::MAX);
+                assert_eq!(
+                    serde_json::from_slice::<LeaseSnapshot>(&serde_json::to_vec(&lease).unwrap())
+                        .unwrap(),
+                    lease
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_lease_reads_original_tokens_and_checks_frame_size() {
+    let records = include_str!("../../../../tests/fixtures/ros_lease/valid.jsonl");
+    let duplicate = records.lines().nth(3).unwrap();
+    for (len, valid) in [(4096, true), (65536, true), (65537, false)] {
+        let ros = moq_net::broadcast::Info::new().produce();
+        let mut track = ros
+            .create_track(
+                "lease",
+                moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO),
+            )
+            .unwrap();
+        let mut reader = crate::LeaseReader::new(&ros.consume()).unwrap();
+        let at = moq_net::Timestamp::from_micros(42).unwrap();
+        let mut wire = format!(r#"{},"extension":""}}"#, &duplicate[..duplicate.len() - 1]);
+        wire.insert_str(wire.len() - 2, &"x".repeat(len - wire.len()));
+        track
+            .write_frame(moq_net::frame::Frame::new(at, wire.into_bytes()))
+            .unwrap();
+        let result = reader.snapshot().await;
+        if !valid {
+            assert!(matches!(result, Err(moq_json::Error::TooLarge(65536))));
+            continue;
+        }
+        let sample = result.unwrap();
+        assert_eq!(sample.at, at);
+        assert_eq!(sample.value.lease_epoch, 9007199254740992);
+        assert_eq!(sample.value.changed_at, u64::MAX);
+        let invalid = duplicate.replace("9007199254740992", "-0");
+        track
+            .write_frame(moq_net::frame::Frame::new(
+                moq_net::Timestamp::from_micros(43).unwrap(),
+                invalid.into_bytes(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            reader.snapshot().await,
+            Err(moq_json::Error::Json(_))
+        ));
+    }
+}
