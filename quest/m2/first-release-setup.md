@@ -28,6 +28,10 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
    - Verify `https://esm.sh/@moq/ros` loads its WASM cleanly in a real browser (headless Chromium importing `https://esm.sh/@moq/ros` and calling an exported WASM-backed schema/CDR helper with zero console or fetch errors). If a packaging or export snag surfaces (for example WASM asset URL resolution under `esm.sh`), fix it in `js/ros/` and add a regression test.
    - Delete this quest once both verifications pass.
 
+## Required
+
+- [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - changes the publish wire format, which would break clients after `v0.1.0`
+
 ## Waiting
 
 - Maintainer (action): as an `@moq` scope owner, run `nix develop --command release/npm.sh .tmp/release` and manually `npm publish --access public` on `@moq/ros` and then `@moq/ros-cockpit`, ensuring the version on `main` (`Cargo.toml`, `js/ros/package.json`, `js/cockpit/package.json`, plus lockfiles) is a higher strict-semver `X.Y.Z` than the bootstrapped npm version before tagging (verify: `npm view @moq/ros version` and `npm view @moq/ros-cockpit version` both return the bootstrapped version, and `release/version.sh` on `main` prints a newer `X.Y.Z`)

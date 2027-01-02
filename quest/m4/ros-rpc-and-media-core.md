@@ -33,6 +33,7 @@ Implementation guidance:
 ## Required
 
 - [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - `rattle/ros_rpc` and `rattle/ros_config_media` depend directly on `ros_catalog`
+- [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - removes the publish request, so it is not ported first
 
 ## Related
 

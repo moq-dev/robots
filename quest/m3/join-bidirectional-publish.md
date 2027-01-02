@@ -4,7 +4,7 @@
 
 Add opt-in local-to-remote publishing to `moq-ros join` (`--allow-write` for allowlisted topics via `.ros/pub`, and `--allow-teleop --command-path <path>` for leased `/cmd_vel` datagrams) so stock ROS 2 operator tools—RViz (`2D Goal Pose`, `2D Pose Estimate`), Nav2, and local joystick/teleop nodes—can drive and command a remote robot natively through the joined ROS graph without custom Rust clients.
 
-Non-goals: enabling writes by default (must remain read-only unless `--allow-write` or `--allow-teleop` is explicitly passed), bypassing the robot's `publish_topics` allowlist, adding acknowledged `TopicPublish` to `rmw_zenoh` (handled by clear error surfacing until Zenoh supports reader acks), or changing `rattle/` crates or wire schemas.
+Non-goals: enabling writes by default (must remain read-only unless `--allow-write` or `--allow-teleop` is explicitly passed), bypassing the robot's `publish_topics` allowlist, or changing `rattle/` crates or wire schemas.
 
 ## Plan
 
@@ -22,8 +22,9 @@ Implementation guidance:
    - When `--allow-write` or `--allow-teleop` is enabled on `join`, open the DDS bridge-marker reader (matching `up` and `merge_discovered_rpc_catalog`), continuously drain `graph.observe(&mut discovery)` so `discovery.ignored` tracks **every** participant publishing the bridge marker topic in the domain, and filter writers from **all** bridge participants—not only `join`'s own—before reading or claiming a lease (Zenoh already drops every bridge endpoint in `Inbox::push`).
 3. **Allowlisted local-to-remote topic forwarding (`--allow-write`):**
    - For each remote catalog topic marked `publishable: true` (excluding `/cmd_vel` and `geometry_msgs/msg/Twist`, which remain teleop-only), watch non-bridge local writers on `<prefix><topic>` via `graph::Graph`.
-   - Subscribe locally only when a non-bridge local writer exists (zero idle overhead), and forward raw CDR samples to the robot over `RpcKind::TopicPublish` (`.ros/pub`) using the active `(broadcast_identity, lease_epoch)` fence.
-   - Enforce **at most one in-flight `TopicPublish` call per topic** (matching the robot's single-slot `slot.try_lock()` contract in `rs/moq-ros/src/rpc/dispatch.rs` so overlapping calls never trip `Busy`). While a call is in flight for a topic, keep only the **newest** pending sample (overwriting any superseded unsent sample for both volatile and transient-local topics) so high-rate publishers like 50 Hz `/joy` never accumulate stale backlogs.
+   - Subscribe locally only when a non-bridge local writer exists (zero idle overhead), and forward raw CDR samples to the robot over one publish track per topic (`/quest/m1/publish-track-core.md`) using the active `(broadcast_identity, lease_epoch)` fence.
+   - Let the track's max delay skip stale samples, so a 50 Hz `/joy` never builds a backlog. Use the robot's limit by default, and newest only for best-effort volatile writers. Do not add a queue in front of the track.
+   - Log refused samples from the results track once per topic and reason.
    - Reset all local-to-remote forwarders atomically on `join_broadcast` generation transitions (introduced by `/quest/m3/join-publisher-restart.md`).
 4. **Leased local `/cmd_vel` bridging (`--allow-teleop`):**
    - Subscribe to local `<prefix>/cmd_vel` (`geometry_msgs/msg/Twist`), ignoring **every** bridge participant's writers (both own and sibling `moq-ros join`/`up` instances).
@@ -32,10 +33,14 @@ Implementation guidance:
 5. **Verification:**
    - Add end-to-end integration tests in `rs/moq-ros/tests/join.rs` covering:
      1. Default `moq-ros join` (no flags) ignores local writes on publishable topics and `/cmd_vel`.
-     2. `moq-ros join --allow-write` forwards local samples on an allowlisted topic to `moq-ros up` with at most one in-flight `.ros/pub` call per topic (newest-wins coalescing under slow RTT), without creating an echo loop when the same topic is mirrored back, and never forwards non-allowlisted topics.
+     2. `moq-ros join --allow-write` forwards local samples on an allowlisted topic to `moq-ros up` at their full rate under a slow RTT with stale samples skipped, without creating an echo loop when the same topic is mirrored back, and never forwards non-allowlisted topics.
      3. `moq-ros join --allow-teleop --command-path ...` acquires the lease on local `/cmd_vel` publication, forwards `Twist` datagrams to the robot's `/cmd_vel`, and releases the lease cleanly on publisher drop, idle timeout, robot restart, or `join` shutdown.
      4. **Two-`join` same-DDS-domain loop test:** run two `moq-ros join` instances in the same DDS domain (default prefix `/`), with the second passing `--allow-teleop --command-path ...`, while the robot publishes `/cmd_vel` and an allowlisted topic; verify the second `join` ignores the first `join`'s mirrored writers and neither claims the lease nor replays `/cmd_vel` or the allowlisted topic back to the robot.
    - Run `nix develop --command just ci`.
+
+## Required
+
+- [Accept topic publish tracks on the robot and use them in topic pub](/quest/m1/publish-track-robot.md) - carries high-rate local topics without one round trip per message
 
 ## Related
 
