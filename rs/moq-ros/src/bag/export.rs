@@ -16,15 +16,12 @@ fn writer(export: &Mutex<Export>) -> Result<std::sync::MutexGuard<'_, Export>> {
         .map_err(|_| anyhow::anyhow!("MCAP writer stopped"))
 }
 
-/// Whether a live robot no longer has what was asked for. A track `up` retires
-/// reads as `Dropped` in process and as `Internal` once it crossed a session.
 pub(super) fn lost_history(error: &moq_net::Error) -> bool {
     matches!(
         error,
         moq_net::Error::Dropped
             | moq_net::Error::Stream(
-                moq_net::StreamError::Internal
-                    | moq_net::StreamError::Evicted
+                moq_net::StreamError::Evicted
                     | moq_net::StreamError::Old
                     | moq_net::StreamError::NotFound
                     | moq_net::StreamError::TooFarBehind

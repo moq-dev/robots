@@ -882,27 +882,48 @@ async fn subscribed(writer: &StringWriter) {
     .expect("the bridge never subscribed");
 }
 
-/// Departed local writers must be pruned from `up`'s `live_topics` and `ros/catalog`
-/// so long-running robots with ephemeral topics do not hit `MAX_LOCAL_TOPICS`.
+/// A driver that restarts must not cost its viewers or a recording their
+/// subscription.
 #[tokio::test(flavor = "multi_thread")]
-async fn departed_local_topic_is_pruned_from_catalog() {
+async fn a_returning_node_continues_its_track() {
     let domain = dds::claim_dds_domain();
     let relay = Relay::new().await;
-    let mut robot = up(&relay, domain.id()).await;
+    let _robot = up(&relay, domain.id()).await;
     let mut catalogs = catalogs(&relay).await;
     let node = open_rtps_participant(&domain.dds_config()).unwrap();
-
-    let writer = string_writer(&node, "/ephemeral_chatter");
-    until_listed(&mut catalogs, "/ephemeral_chatter", true).await;
-    drop(writer);
-    until_listed(&mut catalogs, "/ephemeral_chatter", false).await;
-    // A returning node gets a fresh track.
-    let _writer = string_writer(&node, "/ephemeral_chatter");
-    until_listed(&mut catalogs, "/ephemeral_chatter", true).await;
-
-    robot.signal("TERM");
-    let (code, log) = robot.exit().await;
-    assert_eq!((code, log.as_str()), (Some(0), ""));
+    let writer = string_writer(&node, "/driver");
+    until_listed(&mut catalogs, "/driver", true).await;
+    let ros = relay
+        .origin
+        .consume()
+        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+        .await
+        .unwrap();
+    let mut samples = ros
+        .track("t/%2Fdriver")
+        .unwrap()
+        .subscribe(None)
+        .await
+        .unwrap()
+        .ordered();
+    for (writer, text) in [(Some(writer), b"one\0"), (None, b"two\0")] {
+        let writer = writer.unwrap_or_else(|| string_writer(&node, "/driver"));
+        subscribed(&writer).await;
+        let sample = [b"\x00\x01\0\0\x04\0\0\0", &text[..]].concat();
+        writer.write(sample.clone(), None).unwrap();
+        let mut group = timeout(DEADLINE, samples.next_group())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.read_frame().await.unwrap().unwrap().payload, sample);
+        drop(writer);
+        // Discovery reports one node's changes in order, so once a later topic
+        // is listed the bridge has also seen the writer leave.
+        let later = format!("/after_{}", text[0]);
+        let _writer = string_writer(&node, &later);
+        until_listed(&mut catalogs, &later, true).await;
+    }
 }
 
 fn dump(relay: &Relay, out: &std::path::Path) -> Process {
@@ -911,28 +932,6 @@ fn dump(relay: &Relay, out: &std::path::Path) -> Process {
             .args(["dump", &relay.url, "--from", "-30s", "--out"])
             .arg(out),
     )
-}
-
-/// One node leaving must not cost the rest of a dump that is reading it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_leaving_mid_dump_does_not_fail_the_dump() {
-    let domain = dds::claim_dds_domain();
-    let relay = Relay::new().await;
-    let _robot = up(&relay, domain.id()).await;
-    let mut catalogs = catalogs(&relay).await;
-    let node = open_rtps_participant(&domain.dds_config()).unwrap();
-    let writer = string_writer(&node, "/leaving");
-    until_listed(&mut catalogs, "/leaving", true).await;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("partial.mcap");
-    let mut dump = dump(&relay, &path);
-    // Without a recorder, only the dump makes the bridge read this topic.
-    subscribed(&writer).await;
-    drop(writer);
-    let (code, log) = timeout(DEADLINE, dump.exit()).await.unwrap();
-    assert_eq!(code, Some(0), "{log}");
-    assert!(path.exists());
 }
 
 /// The flight recorder exists for incidents, so a node that crashes must not

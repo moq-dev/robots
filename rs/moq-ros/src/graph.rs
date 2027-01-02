@@ -70,6 +70,8 @@ pub(super) struct Topic {
     pub qos: rustdds::QosPolicies,
     pub retained_limit: usize,
     pub input_only: bool,
+    /// Only this bridge still uses it.
+    pub departed: bool,
 }
 
 pub(super) trait LocalGraph: Send + Sync {
@@ -211,105 +213,42 @@ impl LocalGraph for Dds {
             services,
             actions,
         );
-        let local_prefix = self.participant.guid().prefix;
-        let topic_retained: BTreeMap<String, usize> = self
+        let local = self.participant.guid().prefix;
+        let writers = self.participant.discovered_writers();
+        let readers = self.participant.discovered_readers();
+        let used: BTreeSet<&str> = writers
+            .iter()
+            .map(|w| &w.publication_topic_data)
+            .filter(|w| w.key.prefix != local && !d.ignored.contains(&w.key))
+            .map(|w| w.topic_name.as_str())
+            .chain(
+                readers
+                    .iter()
+                    .map(|r| &r.subscription_topic_data)
+                    .filter(|r| r.key().prefix != local)
+                    .map(|r| r.topic_name().as_str()),
+            )
+            .collect();
+        Ok(self
             .participant
             .discovered_topics()
             .into_iter()
-            .map(|t| {
-                (
-                    t.topic_name().to_owned(),
-                    retained_limit(&t.topic_data.qos()),
-                )
-            })
-            .collect();
-        let mut live = BTreeMap::<String, Topic>::new();
-        for w in self.participant.discovered_writers() {
-            let data = &w.publication_topic_data;
-            if data.key.prefix == local_prefix
-                || d.ignored.contains(&data.key)
-                || data.topic_name == BRIDGE_MARKER_DDS_TOPIC
-                || action_endpoint(&data.topic_name, &data.type_name, "").is_some()
-            {
-                continue;
-            }
-            let (Some(name), Some(ty)) = (
-                ros_topic_name(&data.topic_name),
-                ros_type_name(&data.type_name),
-            ) else {
-                continue;
-            };
-            let raw_qos = data.qos();
-            let qos = discovered_qos(&raw_qos);
-            let limit = topic_retained
-                .get(&data.topic_name)
-                .copied()
-                .unwrap_or_else(|| retained_limit(&raw_qos));
-            live.entry(name.clone())
-                .and_modify(|existing| {
-                    existing.retained_limit = existing.retained_limit.max(limit);
-                    let transient = qos.durability()
-                        == Some(rustdds::dds::qos::policy::Durability::TransientLocal)
-                        || existing.qos.durability()
-                            == Some(rustdds::dds::qos::policy::Durability::TransientLocal);
-                    let reliable = matches!(
-                        qos.reliability(),
-                        Some(rustdds::dds::qos::policy::Reliability::Reliable { .. })
-                    ) || matches!(
-                        existing.qos.reliability(),
-                        Some(rustdds::dds::qos::policy::Reliability::Reliable { .. })
-                    );
-                    let mut merged = rustdds::QosPolicyBuilder::new();
-                    if transient {
-                        merged = merged
-                            .durability(rustdds::dds::qos::policy::Durability::TransientLocal);
-                    }
-                    if reliable {
-                        merged = merged.reliable(std::time::Duration::from_millis(100).into());
-                    } else {
-                        merged = merged.best_effort();
-                    }
-                    existing.qos = discovered_qos(&merged.build());
-                })
-                .or_insert(Topic {
-                    name,
-                    ty,
-                    qos,
-                    retained_limit: limit,
+            .filter_map(|t| {
+                if t.topic_name() == BRIDGE_MARKER_DDS_TOPIC
+                    || action_endpoint(t.topic_name(), t.type_name(), "").is_some()
+                {
+                    return None;
+                }
+                Some(Topic {
+                    name: ros_topic_name(t.topic_name())?,
+                    ty: ros_type_name(t.type_name())?,
+                    qos: discovered_qos(&t.topic_data.qos()),
+                    retained_limit: retained_limit(&t.topic_data.qos()),
                     input_only: false,
-                });
-        }
-        let mut inputs = BTreeMap::<String, Topic>::new();
-        for r in self.participant.discovered_readers() {
-            let data = &r.subscription_topic_data;
-            if data.key().prefix == local_prefix
-                || data.topic_name() == BRIDGE_MARKER_DDS_TOPIC
-                || action_endpoint(data.topic_name(), data.type_name(), "").is_some()
-            {
-                continue;
-            }
-            let (Some(name), Some(ty)) = (
-                ros_topic_name(data.topic_name()),
-                ros_type_name(data.type_name()),
-            ) else {
-                continue;
-            };
-            if live.contains_key(&name) || inputs.contains_key(&name) {
-                continue;
-            }
-            let raw_qos = data.qos();
-            inputs.insert(
-                name.clone(),
-                Topic {
-                    name,
-                    ty,
-                    qos: discovered_qos(&raw_qos),
-                    retained_limit: retained_limit(&raw_qos),
-                    input_only: true,
-                },
-            );
-        }
-        Ok(live.into_values().chain(inputs.into_values()).collect())
+                    departed: !used.contains(t.topic_name().as_str()),
+                })
+            })
+            .collect())
     }
     fn subscribe(&self, t: &Topic) -> Result<Reader, CliError> {
         let topic = self.topic(&t.name, &t.ty, &t.qos)?;
@@ -442,6 +381,7 @@ impl LocalGraph for z::Graph {
             .chain(snapshot.inputs.into_iter().map(|entry| (entry, true)))
             .map(|((name, (ty, q)), input_only)| Topic {
                 input_only,
+                departed: false,
                 name,
                 ty,
                 retained_limit: q.history_depth.clamp(1, MAX_RETAINED_PER_WRITER as u64) as usize,

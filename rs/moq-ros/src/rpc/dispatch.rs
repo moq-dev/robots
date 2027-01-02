@@ -1097,6 +1097,13 @@ impl Drop for Registration<'_> {
             && let Some(queue) = live.goals.remove(&self.uuid)
         {
             live.bytes -= queue.bytes;
+            // Read no feedback without a goal. The next one opens it again.
+            if live.goals.is_empty() {
+                slot.live = None;
+                if let Some(pump) = slot.pump.take() {
+                    pump.abort();
+                }
+            }
         }
     }
 }

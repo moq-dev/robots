@@ -196,20 +196,10 @@ async fn feedback_only_for_registered_goals_in_arrival_order() {
     assert_eq!(a.take(), None);
     assert_eq!(b.take(), None);
     route(&demux, &sample(2, 10));
-    drop((a, b));
-    assert_eq!(route(&demux, &sample(1, 5)), 0);
-    assert_eq!(route(&demux, &sample(2, 11)), 0);
-    assert!(
-        demux
-            .state
-            .lock()
-            .unwrap()
-            .live
-            .as_ref()
-            .unwrap()
-            .goals
-            .is_empty()
-    );
+    drop(a);
+    assert_eq!(route(&demux, &sample(1, 5)), 5);
+    drop(b);
+    assert!(!demux.is_live());
 }
 
 #[tokio::test]
@@ -244,9 +234,6 @@ async fn stalled_goals_evict_oldest_without_blocking_a_sibling() {
     let newest = &goals[goals.len() - 2];
     assert_eq!(newest.take().unwrap()[4], 2);
     assert!(newest.take().is_none());
-    drop(goals);
-    assert_eq!(route(&demux, &large), 0);
-    assert!(demux.register([255; 16]).is_ok());
 }
 
 #[tokio::test]
@@ -447,6 +434,16 @@ async fn feedback_demuxer_is_lazy_and_self_heals_after_reader_error() {
     assert!(demux.is_live());
     second.flush();
     assert_eq!(second.take().unwrap(), [0, 1, 0, 0, 99]);
+
+    // The last goal closes the reader, and the next one opens it again.
+    let third = demux.register([3; 16]).unwrap();
+    drop(second);
+    assert!(demux.is_live());
+    drop(third);
+    assert!(!demux.is_live());
+    assert_eq!(opens.load(Ordering::Acquire), 2);
+    let _fourth = demux.register([4; 16]).unwrap();
+    assert_eq!(opens.load(Ordering::Acquire), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

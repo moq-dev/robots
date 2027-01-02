@@ -151,6 +151,7 @@ async fn demand_and_data_flow_without_discovery_ticks() {
             qos: qos.clone(),
             retained_limit: 1,
             input_only: false,
+            departed: false,
         },
         track,
         reader: None,
@@ -333,6 +334,7 @@ async fn zenoh_match_and_inbox_wake_without_discovery_ticks() {
             qos,
             retained_limit: 1,
             input_only: false,
+            departed: false,
         },
     )
     .unwrap();
@@ -402,6 +404,7 @@ async fn live_topic_rate_limit_uses_monotonic_bridge_clock() {
                 qos,
                 retained_limit: 1,
                 input_only: false,
+                departed: false,
             },
             track,
             reader: None,
@@ -464,59 +467,39 @@ async fn live_topic_rate_limit_uses_monotonic_bridge_clock() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn dds_discover_prunes_departed_writers_and_classifies_reader_only_inputs() {
+async fn a_dds_topic_departs_with_its_last_other_user() {
     let domain = crate::test_dds::claim_dds_domain();
     let config = domain.dds_config();
     let schemas = SchemaCatalog::new();
     let (graph, discovery) = open(Rmw::Dds, &config, &schemas, true).await.unwrap();
     let (peer, _) = open(Rmw::Dds, &config, &schemas, false).await.unwrap();
     let qos = remote_topic_qos(Some("volatile"), Some("reliable"), Some(8));
-    let ty = "geometry_msgs/msg/Twist";
-    let writer = peer.publisher("/ephemeral_topic", ty, &qos).unwrap();
-    let _reader = peer
-        .subscribe(&Topic {
-            name: "/reader_only_input".into(),
-            ty: ty.into(),
-            qos: qos.clone(),
-            retained_limit: 1,
-            input_only: true,
-        })
+    let discovered = async |departed| {
+        let wait = async {
+            loop {
+                let topics = graph
+                    .discover(&discovery, &mut Vec::new(), &mut Vec::new())
+                    .unwrap();
+                if let Some(topic) = topics.into_iter().find(|t| t.departed == departed) {
+                    return topic;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+            .await
+            .unwrap_or_else(|_| panic!("no topic with departed={departed}"))
+    };
+
+    let writer = peer
+        .publisher("/ephemeral", "geometry_msgs/msg/Twist", &qos)
         .unwrap();
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let topics = graph
-            .discover(&discovery, &mut Vec::new(), &mut Vec::new())
-            .unwrap();
-        if topics
-            .iter()
-            .any(|t| t.name == "/ephemeral_topic" && !t.input_only)
-            && topics
-                .iter()
-                .any(|t| t.name == "/reader_only_input" && t.input_only)
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "ephemeral topic never discovered"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-
+    let topic = discovered(false).await;
+    // The bridge reading a topic does not keep it in use. Another node does.
+    let _bridge = graph.subscribe(&topic).unwrap();
+    let reader = peer.subscribe(&topic).unwrap();
     drop(writer);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let topics = graph
-            .discover(&discovery, &mut Vec::new(), &mut Vec::new())
-            .unwrap();
-        if !topics.iter().any(|t| t.name == "/ephemeral_topic") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "departed DDS writer was never pruned from discovery"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    discovered(false).await;
+    drop(reader);
+    assert_eq!(discovered(true).await.name, "/ephemeral");
 }

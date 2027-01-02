@@ -705,6 +705,10 @@ struct MotionQueue {
     completed_stop_gen: u64,
     stop_error: Option<String>,
     closed: bool,
+    /// The stop in force, until a later moving Twist replaces it.
+    stopped: Option<Vec<u8>>,
+    /// A subscriber got a moving Twist and no stop since.
+    moving: bool,
 }
 
 #[derive(Debug)]
@@ -720,11 +724,29 @@ struct MotionShared {
 /// traffic cannot sit ahead of a stop and Zenoh never silently drops a zero
 /// Twist. Moving Twists coalesce latest-wins; stops preempt queued moving
 /// Twists and surface delivery errors asynchronously.
+///
+/// Zenoh also accepts a put while the router is away and then drops it, so the
+/// stop in force is sent again whenever a subscriber returns.
 #[derive(Debug)]
 pub struct MotionPublisher {
     publisher: Arc<Publisher>,
     shared: Arc<MotionShared>,
     progress: tokio::sync::watch::Receiver<StopProgress>,
+}
+
+impl MotionShared {
+    fn reassert_stop(&self) {
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.pending_stop.is_none()
+            && let Some(stop) = q.stopped.clone()
+        {
+            q.pending_stop = Some((q.requested_stop_gen, stop));
+            self.wake.notify_one();
+        }
+    }
 }
 
 impl MotionPublisher {
@@ -736,6 +758,17 @@ impl MotionPublisher {
             wake: std::sync::Condvar::new(),
             progress: progress_tx,
         });
+        let returned = shared.clone();
+        publisher
+            .publisher
+            .matching_listener()
+            .callback(move |status| {
+                if status.matching() {
+                    returned.reassert_stop();
+                }
+            })
+            .background()
+            .wait()?;
         let worker_pub = publisher.clone();
         let worker_shared = shared.clone();
         std::thread::Builder::new()
@@ -778,12 +811,17 @@ impl MotionPublisher {
                 break;
             };
             let result = publisher.write_direct(data);
+            let matched = publisher.matched().unwrap_or(false);
             let mut q = shared
                 .queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match (stop_gen, result) {
+                // The robot may still move, and nobody heard the stop. It is
+                // sent again once a subscriber returns.
+                (Some(_), Ok(())) if q.moving && !matched => {}
                 (Some(generation), Ok(())) => {
+                    q.moving = false;
                     q.completed_stop_gen = q.completed_stop_gen.max(generation);
                     if q.completed_stop_gen >= q.requested_stop_gen {
                         q.stop_error = None;
@@ -803,7 +841,7 @@ impl MotionPublisher {
                         });
                     }
                 }
-                (None, Ok(())) => {}
+                (None, Ok(())) => q.moving |= matched,
                 (None, Err(error)) => {
                     eprintln!("moq-ros: dropping cmd_vel: {error}");
                 }
@@ -847,6 +885,7 @@ impl MotionPublisher {
         if q.pending_stop.is_some() || q.completed_stop_gen < q.requested_stop_gen {
             return Ok(());
         }
+        q.stopped = None;
         q.pending_twist = Some(data);
         self.shared.wake.notify_one();
         Ok(())
@@ -872,6 +911,7 @@ impl MotionPublisher {
         }
         q.requested_stop_gen = q.requested_stop_gen.saturating_add(1);
         q.pending_twist = None;
+        q.stopped = Some(data.clone());
         q.pending_stop = Some((q.requested_stop_gen, data));
         q.stop_error = None;
         let _ = self.shared.progress.send(StopProgress {

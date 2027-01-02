@@ -1367,20 +1367,18 @@ type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 struct LiveTopicHandle {
     refresh: Arc<tokio::sync::Notify>,
     retired: Arc<AtomicBool>,
-    /// When its last local writer left.
+    /// When the last other node using it left.
     departed: Option<std::time::Instant>,
 }
 
-/// Retire topics whose writers have all left. With a flight recorder, keep
-/// them listed until their history expires, so a dump still has the last
-/// messages of a node that crashed. Past `limit` topics, retire those that left
-/// first. The topic's own task removes it, so a retired topic stays listed
-/// until that task next runs.
+/// Make room for the `active` topics, out of `limit`, by retiring those that no
+/// other node uses any more, the ones that left first going first. The rest stay
+/// listed: their history is still readable, and a node that returns continues
+/// its track. A retired topic stays listed until its own task next runs.
 fn retire_departed(
     topics: &mut BTreeMap<String, LiveTopicHandle>,
     active: &BTreeSet<String>,
     now: std::time::Instant,
-    history: Option<std::time::Duration>,
     limit: usize,
 ) {
     let mut departed = Vec::new();
@@ -1391,14 +1389,11 @@ fn retire_departed(
             departed.push((*topic.departed.get_or_insert(now), topic));
         }
     }
+    let excess = (active.len() + departed.len()).saturating_sub(limit);
     departed.sort_by_key(|(since, _)| *since);
-    let lingering = departed.len();
-    for (index, (since, topic)) in departed.into_iter().enumerate() {
-        let expired = history.is_none_or(|age| now.duration_since(since) >= age);
-        if expired || active.len() + lingering - index > limit {
-            topic.retired.store(true, Ordering::Release);
-            topic.refresh.notify_one();
-        }
+    for (_, topic) in departed.into_iter().take(excess) {
+        topic.retired.store(true, Ordering::Release);
+        topic.refresh.notify_one();
     }
 }
 
@@ -3331,6 +3326,8 @@ async fn consume_cmd_vel_track(
         match lookup.await {
             Ok(mut datagrams) => {
                 while let Ok(Some(datagram)) = datagrams.recv().await {
+                    // A flood is always ready. Yield so this path's E-stop is read too.
+                    tokio::task::consume_budget().await;
                     // QUIC datagrams can arrive out of order. Keep the newest timestamp
                     // across a source handover so a late packet cannot move the robot
                     // backward in command time.
@@ -3688,6 +3685,7 @@ async fn run_up(
         .map_err(session_error)?
         .announced();
     let mut command_paths = BTreeMap::<String, tokio::sync::oneshot::Sender<()>>::new();
+    let mut waiting_paths = BTreeSet::<String>::new();
     let cmd_writer = if schemas.get("geometry_msgs/msg/Twist").is_some() {
         Some(graph.motion_publisher(
             "/cmd_vel",
@@ -3732,6 +3730,21 @@ async fn run_up(
                 break;
             }
             tokio::task::consume_budget().await;
+            // An operator past the limit waits for another to leave.
+            while routes.len() < MAX_COMMAND_PATHS
+                && let Some(path) = waiting_paths.pop_first()
+            {
+                let (hold, withdrawn) = tokio::sync::oneshot::channel();
+                routes.spawn(consume_command_path(
+                    remote_consumer.clone(),
+                    path.clone(),
+                    control_tx.clone(),
+                    velocity_slots.slot(),
+                    robot.clone(),
+                    withdrawn,
+                ));
+                command_paths.insert(path, hold);
+            }
             if catalog_dirty {
                 // A subscription alone contributes schema metadata, never a live
                 // track. A later publisher chooses that track's offered QoS.
@@ -3820,31 +3833,14 @@ async fn run_up(
                         Event::Present(announce) => {
                             let path = format!(".ros/cmd/{}", announce.prefix);
                             command_paths.retain(|_, hold| !hold.is_closed());
-                            while let Some(done) = routes.try_join_next() {
-                                done.map_err(session_error)?;
-                            }
                             if !command_paths.contains_key(&path) {
-                                if command_paths.len() >= MAX_COMMAND_PATHS
-                                    || routes.len() >= MAX_COMMAND_PATHS
-                                {
-                                    eprintln!("moq-ros: ignoring command path {path}: active command path limit reached");
-                                } else {
-                                    let (hold, withdrawn) = tokio::sync::oneshot::channel();
-                                    let slot = velocity_slots.slot();
-                                    routes.spawn(consume_command_path(
-                                        remote_consumer.clone(),
-                                        path.clone(),
-                                        control_tx.clone(),
-                                        slot,
-                                        robot.clone(),
-                                        withdrawn,
-                                    ));
-                                    command_paths.insert(path, hold);
-                                }
+                                waiting_paths.insert(path);
                             }
                         }
                         Event::Absent(announce) => {
-                            command_paths.remove(&format!(".ros/cmd/{}", announce.prefix));
+                            let path = format!(".ros/cmd/{}", announce.prefix);
+                            waiting_paths.remove(&path);
+                            command_paths.remove(&path);
                         }
                         _ => {}
                     }
@@ -3894,23 +3890,26 @@ async fn run_up(
             let previous_actions = catalog_actions.clone();
             let discovered =
                 graph.discover(&discovery, &mut catalog_services, &mut catalog_actions)?;
-            let active_live: BTreeSet<String> = discovered
+            let allowed = |t: &&graph::Topic| {
+                schemas.get(&t.ty).is_some()
+                    && config_file.as_ref().is_none_or(|f| f.allows_topic(&t.name))
+            };
+            let active: BTreeSet<String> = discovered
                 .iter()
-                .filter(|t| {
-                    !t.input_only
-                        && config_file
-                            .as_ref()
-                            .is_none_or(|file| file.allows_topic(&t.name))
-                        && schemas.get(&t.ty).is_some()
-                })
+                .filter(allowed)
+                .filter(|t| !t.input_only && !t.departed)
                 .map(|t| t.name.clone())
                 .collect();
+            let input_count = discovered
+                .iter()
+                .filter(allowed)
+                .filter(|t| t.input_only && !live_topics.contains_key(&t.name))
+                .count();
             retire_departed(
                 &mut live_topics,
-                &active_live,
+                &active,
                 std::time::Instant::now(),
-                age.filter(|_| budget.is_some()),
-                MAX_LOCAL_TOPICS,
+                MAX_LOCAL_TOPICS.saturating_sub(input_count),
             );
             for discovered in discovered {
                 let remote_name = discovered.name;
@@ -3925,8 +3924,8 @@ async fn run_up(
                 let Some(schema) = schemas.get(&type_name) else {
                     continue;
                 };
-                if live_topics.len() >= MAX_LOCAL_TOPICS {
-                    if active_live.len() <= MAX_LOCAL_TOPICS {
+                if live_topics.len() + inputs.len() >= MAX_LOCAL_TOPICS {
+                    if discovered.departed || active.len() + input_count <= MAX_LOCAL_TOPICS {
                         // Departed topics are retiring. Add it on a later pass.
                         continue;
                     }
@@ -4093,6 +4092,7 @@ async fn run_up(
                             qos,
                             retained_limit: discovered.retained_limit,
                             input_only: false,
+                            departed: false,
                         },
                         track,
                         reader: None,
@@ -4716,63 +4716,35 @@ mod tests {
     }
 
     #[test]
-    fn departed_topics_stay_until_their_history_expires() {
+    fn departed_topics_stay_until_others_need_the_room() {
         let start = std::time::Instant::now();
-        let second = std::time::Duration::from_secs(1);
-        let fresh = || {
-            ["/a", "/b", "/c"]
-                .map(|name| {
-                    let handle = LiveTopicHandle {
-                        refresh: Default::default(),
-                        retired: Default::default(),
-                        departed: None,
-                    };
-                    (name.to_owned(), handle)
-                })
-                .into_iter()
-                .collect::<BTreeMap<_, _>>()
-        };
-        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
-        let retired = |topics: &BTreeMap<String, LiveTopicHandle>| {
+        let mut topics: BTreeMap<_, _> = ["/a", "/b", "/c"]
+            .map(|name| {
+                let handle = LiveTopicHandle {
+                    refresh: Default::default(),
+                    retired: Default::default(),
+                    departed: None,
+                };
+                (name.to_owned(), handle)
+            })
+            .into();
+        let mut pass = |active: &[&str], at: u64, limit| {
+            let active = active.iter().map(|name| name.to_string()).collect();
+            let now = start + std::time::Duration::from_secs(at);
+            retire_departed(&mut topics, &active, now, limit);
             topics
                 .iter()
-                .filter(|(_, t)| t.retired.load(Ordering::Acquire))
+                .filter(|(_, topic)| topic.retired.load(Ordering::Acquire))
                 .map(|(name, _)| name.clone())
-                .collect::<BTreeSet<_>>()
+                .collect::<Vec<_>>()
         };
-
-        // Without a recorder there is no history to keep.
-        let mut topics = fresh();
-        retire_departed(&mut topics, &set(&["/a", "/b"]), start, None, 9);
-        assert_eq!(retired(&topics), set(&["/c"]));
-
-        // A writer that returns starts the wait again.
-        let mut topics = fresh();
-        let history = Some(10 * second);
-        let mut pass = |active: &[&str], at: u32, limit| {
-            retire_departed(
-                &mut topics,
-                &set(active),
-                start + at * second,
-                history,
-                limit,
-            );
-            retired(&topics)
-        };
-        assert_eq!(pass(&["/a"], 0, 9), set(&[]));
-        assert_eq!(pass(&["/a", "/b"], 5, 9), set(&[]));
-        assert_eq!(pass(&["/a"], 6, 9), set(&[]));
-        assert_eq!(pass(&["/a"], 10, 9), set(&["/c"]));
-        assert_eq!(pass(&["/a"], 15, 9), set(&["/c"]));
-        assert_eq!(pass(&["/a"], 16, 9), set(&["/b", "/c"]));
-
-        // New topics take the place of the ones that left first.
-        let mut topics = fresh();
-        retire_departed(&mut topics, &set(&["/a", "/b"]), start, history, 3);
-        retire_departed(&mut topics, &set(&["/a"]), start + second, history, 3);
-        assert_eq!(retired(&topics), set(&[]));
-        retire_departed(&mut topics, &set(&["/a", "/d"]), start + second, history, 3);
-        assert_eq!(retired(&topics), set(&["/c"]));
+        assert!(pass(&["/b", "/c"], 0, 3).is_empty());
+        // `/a` returns, so `/c` has now been gone the longest.
+        assert!(pass(&["/a", "/b"], 1, 3).is_empty());
+        assert!(pass(&["/a"], 2, 3).is_empty());
+        assert!(pass(&[], 3, 3).is_empty());
+        assert_eq!(pass(&["/d"], 4, 3), ["/c"]);
+        assert_eq!(pass(&["/d", "/e"], 5, 3), ["/b", "/c"]);
     }
 
     #[test]

@@ -1439,7 +1439,8 @@ async fn zenoh_service_and_action_exit_cleanly_when_session_closes() {
             if key.contains("%cancel_test/") {
                 seen_srv = true;
             }
-            if key.contains("%_action%cancel_goal/") {
+            // The last endpoint that an action proxy declares.
+            if key.contains("%_action%feedback/") {
                 seen_act = true;
             }
         }

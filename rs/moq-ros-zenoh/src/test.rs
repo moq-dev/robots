@@ -282,3 +282,80 @@ async fn motion_publisher_uses_realtime_priority_and_block_congestion_and_preemp
     graph.close().await;
     assert!(writer.write_stop(zero).is_err());
 }
+
+/// Zenoh reports success for a put that it drops because the router is away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_sent_while_the_router_is_away_arrives_once_it_returns() {
+    use std::time::Duration;
+    let config = zenoh::Config::from_json5(
+        r#"{mode:"router",listen:{endpoints:["tcp/127.0.0.1:0"]},
+            scouting:{multicast:{enabled:false},gossip:{enabled:false}}}"#,
+    )
+    .unwrap();
+    let router = zenoh::open(config).await.unwrap();
+    let locator = router.info().locators().await[0].to_string();
+    let address = locator.strip_prefix("tcp/").unwrap().to_owned();
+    // A link that can be cut, and then refuses until it is restored.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let (up, mut link) = tokio::sync::watch::channel(true);
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            if !*link.borrow_and_update() {
+                continue;
+            }
+            let mut peer = tokio::net::TcpStream::connect(&address).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut peer) => {}
+                _ = link.wait_for(|up| !up) => {}
+            }
+        }
+    });
+    let mut schemas = SchemaCatalog::new();
+    let ty = "geometry_msgs/msg/Twist";
+    let text = "float64 lx\nfloat64 ly\nfloat64 lz\nfloat64 ax\nfloat64 ay\nfloat64 az\n";
+    let hash = schemas.insert_msg(ty, text).unwrap().type_hash.clone();
+    let graph = Graph::open(0, &schemas, port, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let writer = graph
+        .motion_publisher("/cmd_vel", ty, DdsQos::default())
+        .unwrap();
+    let base = router
+        .declare_subscriber(format!("0/cmd_vel/geometry_msgs::msg::dds_::Twist_/{hash}"))
+        .await
+        .unwrap();
+    writer.wait_matched().await.unwrap();
+    let received = async || {
+        let sample = tokio::time::timeout(Duration::from_secs(10), base.recv_async());
+        let sample = sample.await.expect("no Twist arrived").unwrap();
+        sample.payload().to_bytes().to_vec()
+    };
+    let zero = moq_ros_dds::zero_twist_payload();
+    let mut forward = zero.clone();
+    forward[4..12].copy_from_slice(&1.0f64.to_le_bytes());
+    writer.write_twist(forward.clone()).unwrap();
+    assert_eq!(received().await, forward);
+
+    up.send(false).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while writer.matched().unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the cut link was not noticed");
+    writer.write_stop(zero.clone()).unwrap();
+    assert!(!writer.wait_for_stop(Duration::from_millis(200)).await);
+    // No new motion may overtake the stop.
+    writer.write_twist(forward.clone()).unwrap();
+    assert_eq!(writer.stop_state(), StopState::InFlight);
+
+    up.send(true).unwrap();
+    assert_eq!(received().await, zero);
+    assert!(writer.wait_for_stop(Duration::from_secs(10)).await);
+    writer.write_twist(forward.clone()).unwrap();
+    assert_eq!(received().await, forward);
+}
