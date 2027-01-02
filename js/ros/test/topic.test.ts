@@ -167,6 +167,79 @@ test("readBoundedFrame rejects oversized headers, chunk overflows, and early EOF
 	await expect(reading).rejects.toBe(reason);
 });
 
+test("topic subscription propagates FrameError overflow and truncation instead of swallowing them", async () => {
+	const { table, fake, settle } = await setup();
+	void fake;
+	for (const mode of ["overflow", "truncated"] as const) {
+		const fakeTrack = {
+			subscribe: () => ({
+				ordered: () => ({
+					close: () => {},
+					info: async () => ({ maxAge: null }),
+					async nextGroup() {
+						let delivered = false;
+						return {
+							close: () => {},
+							async nextFrame() {
+								if (delivered) return undefined;
+								delivered = true;
+								let step = 0;
+								return {
+									size: 16,
+									created: undefined,
+									timestamp: Time.Timestamp.fromMicros(1),
+									async readChunk() {
+										if (mode === "overflow") return step++ < 2 ? new Uint8Array(12) : undefined;
+										return step++ === 0 ? new Uint8Array(8) : undefined;
+									},
+								};
+							},
+						};
+					},
+				}),
+			}),
+		};
+		const { Derived, Signal } = await import("@moq/signals");
+		const proxiedTable = new Proxy(table, {
+			get(target, key) {
+				if (key === "follow") {
+					return (path: unknown) => {
+						const real = target.follow(path as never);
+						const wrapped = new Derived([real.active], (bc) =>
+							bc
+								? new Proxy(bc, {
+										get(bTarget, bKey) {
+											if (bKey === "track") {
+												return (name: string) => (name.startsWith("t/") ? fakeTrack : bTarget.track(name));
+											}
+											const v = Reflect.get(bTarget, bKey, bTarget);
+											return typeof v === "function" ? v.bind(bTarget) : v;
+										},
+									})
+								: undefined,
+						);
+						return {
+							close: () => real.close(),
+							active: wrapped,
+						};
+					};
+				}
+				const v = Reflect.get(target, key, target);
+				return typeof v === "function" ? v.bind(target) : v;
+			},
+		});
+		const robot = await Robot.connect({
+			connection: { origin: new Signal(proxiedTable) },
+		});
+		cleanup.push(() => robot.close());
+		await settle();
+		const { done } = collect(robot.subscribe("/odom"));
+		const err = await clock.drive(done.catch((error) => error));
+		expect(err).toBeInstanceOf(FrameError);
+		expect((err as FrameError).code).toBe(mode === "overflow" ? "OVERFLOW" : "TRUNCATED");
+	}
+});
+
 test("a later iterator cannot clear the latest reader's failure", async () => {
 	const { fake, robot, settle } = await setup();
 	const track = fake.topic(core, "/odom");
