@@ -351,6 +351,7 @@ impl Graph {
         Ok(self.next)
     }
 
+    #[cfg(test)]
     pub fn update(
         &mut self,
         doc: CatalogDocument,
