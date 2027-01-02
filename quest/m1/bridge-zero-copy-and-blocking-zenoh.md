@@ -16,6 +16,7 @@ Implementation guidance:
 
 1. **Isolate blocking Zenoh calls from Tokio worker threads in `rs/moq-ros-zenoh/`:**
    - Audit every `.wait()` call in `rs/moq-ros-zenoh/src/lib.rs` (`declare`, `subscribe`, `publisher`, `Reader::history`, `Publisher::matched`, `Publisher::write`) and `rs/moq-ros-zenoh/src/rpc.rs` (`server`, `Client::send`, `Request::reply`). Do **not** assume Zenoh 1.10.2's `.await` is non-blocking (its `IntoFuture` implementations can run `self.wait()` synchronously on the polling thread): verify Zenoh 1.10.2's `Resolvable` implementation and offload `CongestionControl::Block` writes and blocking declarations/queries onto dedicated blocking workers or `spawn_blocking` so a congested link can never starve Tokio workers. Reduce per-sample `Mutex<Discovery>` contention in `Inbox::push` (e.g., cache validated publisher GIDs or use lock-free/read-mostly lookup), and pass `Bytes` through `Reader` without an extra `.to_bytes().into_owned()` `Vec<u8>` copy when contiguous.
+   - Decided 2027-01-02 (afk, `/quest-afk`): fold `#117` here—keep all synchronous Zenoh `.wait()` calls (`Publisher::matched`, `Publisher::write` in `rs/moq-ros-zenoh/src/lib.rs`; `Client::send` in `rs/moq-ros-zenoh/src/rpc.rs`) completely out of `FenceGate::dispatch`'s `Mutex` (`rs/moq-ros/src/rpc/dispatch.rs`, `rs/moq-ros/src/rpc/mod.rs`), performing only a bounded non-blocking handoff/enqueue under the fence that preserves causal `(epoch, grant_id)` and E-stop ordering so `zenoh-transport 1.10.2`'s `1 ms + 50 ms` fragmented `CongestionControl::Drop` wait cannot block E-stop.
 2. **Zero-copy DDS forwarding (`rs/moq-ros-dds/src/dds.rs`, `bridge.rs`, `rs/moq-ros/src/lib.rs`):**
    - Change `RawCdrWriter` / `RawCdrAdapter` (`rs/moq-ros-dds/src/dds.rs`) and `graph::Writer::write` to accept `Bytes` and return `Ok(value.slice(4..))` zero-copy (matching `MediaFrameAdapter` in `media_writer.rs`), eliminating both `sample.to_vec()` (`lib.rs`) and `Bytes::copy_from_slice(body)` (`dds.rs`) — removing 20 MiB of extra allocations/copies per 10 MiB `/map`.
    - In `rs/moq-ros-dds/src/relay.rs` and `rattle/ros_catalog/src/motion.rt`, validate incoming `/cmd_vel` datagrams by length/header without allocating a temporary `CmdVelFrame` `Vec<u8>` copy (`rs/moq-ros-dds/src/bridge.rs` already validates `command.payload` in place via `ros_catalog::apply`).
@@ -25,7 +26,8 @@ Implementation guidance:
    - In `rs/moq-ros/src/cli/mod.rs` (`format_sample`), emit Rattle's already-valid compact JSON string directly when `--pretty` is false instead of parsing into `serde_json::Value` and re-serializing.
    - In `rs/moq-ros/src/mcp/resources.rs`, avoid downloading and discarding full-bandwidth camera/topic payloads solely to drive 500 ms dirty-flag `notifications/resources/updated` events (use track/catalog metadata or group-arrival notifications without pulling full frames where `moq-net` supports it; if `moq-net` lacks a header-only subscription mode, document the gap and file a concise upstream `moq-dev/moq` issue).
 4. **Verification:**
-   - Measure and report paired before/after numbers (≥ 5 alternating trials via `quest gate`): `load_schemas()` cold-start time, `/cmd_vel` bridge processing latency, 10 MiB `/map` `join` copy/memory & transfer latency, idle CPU with 30 latched topics, and Tokio worker stall time while a Zenoh link is congested.
+   - Measure and report paired before/after numbers (≥ 5 alternating trials via `quest gate`): `load_schemas()` cold-start time, `/cmd_vel` bridge processing latency, 10 MiB `/map` `join` copy/memory & transfer latency, idle CPU with 30 latched topics, Tokio worker stall time while a Zenoh link is congested, and `FenceGate::dispatch` hold duration instrumented separately from Zenoh enqueue/drop wait duration.
+   - Preserve the `< 51 ms` E-stop bound in `stalled_zenoh_topic_rpc_does_not_block_estop` (`rs/moq-ros/src/rpc/dispatch/test.rs`) without relaxing it, and verify `#103`'s zero-Twist stop invariant alongside it.
    - Run `nix develop --command just ci`.
 
 ## Required
@@ -39,3 +41,7 @@ Implementation guidance:
 - [Delete dead moq-ros-dds mocks and fix concrete CLI and camera catalog bugs](/quest/m1/split-moq-ros-and-delete-mocks.md) - touches overlapping `lib.rs` / `cli/mod.rs` / `schema.rs` code
 - [Re-run x86_64 transport benchmark post-#56 and add browser fan-out](/quest/m3/livekit-benchmark.md) - measures join and latched `/map` improvements in `bench/RESULTS.md`
 - [Build native Rattle RTPS/DDS and rmw_zenoh I/O drivers](/quest/m4/native-dds-and-zenoh-drivers.md) - inherits zero-copy non-blocking transport invariants
+
+## Closes
+
+- [#117](https://github.com/moq-dev/robots/issues/117)
