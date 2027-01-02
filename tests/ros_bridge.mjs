@@ -504,4 +504,120 @@ for (const test of fixtures.invalid) {
 		assert.equal(r.decode_status(f.kind, f.has_status, lend(code)), false, test.name);
 	});
 }
+
+const publishFrames = readFileSync(new URL("fixtures/ros_publish/v1.tsv", import.meta.url), "utf8");
+const stamp = (1n << 55n) + 123n;
+const max = (1n << 64n) - 1n;
+const sample = (bytes) =>
+	api.types.Result_ros_bridge_publish_wire_Sample_ros_bridge_mrpc_FrameError.split(r.decode_sample(lend(bytes)));
+const record = (bytes) =>
+	api.types.Result_ros_bridge_publish_wire_DecodedRecord_ros_bridge_mrpc_FrameError.split(r.decode_record(lend(bytes)));
+function checkWire(encoded, hex) {
+	const result = api.types.Result_Vec_u8_ros_bridge_mrpc_FrameError.split(encoded);
+	assert.equal(result.tag, "Ok");
+	assert.equal(Buffer.from(api.copyBytes(result.fields._0)).toString("hex"), hex);
+}
+for (const line of publishFrames.trimEnd().split("\n")) {
+	const [kind, hex] = line.split("\t");
+	const bytes = Buffer.from(hex, "hex");
+	api.arena(() => {
+		if (kind.startsWith("BadSample/")) return assert.equal(sample(bytes).tag, "Err", kind);
+		if (kind.startsWith("BadRecord/")) return assert.equal(record(bytes).tag, "Err", kind);
+		if (kind === "Sample") {
+			const digest = Buffer.from("df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18", "hex");
+			const payload = Buffer.from("000100000600000068656c6c6f00", "hex");
+			for (let end = 0; end < bytes.length - payload.length + 4; end++)
+				assert.equal(sample(bytes.subarray(0, end)).tag, "Err");
+			const decoded = sample(bytes);
+			assert.equal(decoded.tag, "Ok");
+			const s = r.Sample.split(decoded.fields._0).fields;
+			assert.deepEqual(bytes.subarray(Number(s.digest_start), Number(s.digest_start) + 32), digest);
+			assert.equal(bytes.toString("utf8", Number(s.identity_start), Number(s.identity_end)), "robot-1");
+			assert.deepEqual(bytes.subarray(Number(s.payload_start)), payload);
+			const h = r.SampleHeader.split(api.duplicate(s.header)).fields;
+			assert.equal(h.epoch, 7n);
+			assert.equal(h.deadline, stamp + 5000000n);
+			checkWire(r.encode_sample(lend(digest), lend("robot-1"), s.header, lend(payload)), hex);
+			return;
+		}
+		for (let end = 0; end < bytes.length; end++) assert.equal(record(bytes.subarray(0, end)).tag, "Err", kind);
+		const decoded = record(bytes);
+		assert.equal(decoded.tag, "Ok");
+		const d = r.DecodedRecord.split(decoded.fields._0).fields;
+		assert.equal(d.stamp, stamp);
+		const topic = bytes.toString("utf8", Number(d.topic_start));
+		assert.equal(topic, kind === "Clock" ? "" : "/lamp");
+		const item = r.Record.split(api.duplicate(d.record));
+		const [tag, code] = kind.split("/");
+		assert.equal(item.tag, tag);
+		if (tag === "Opening") {
+			assert.equal(item.fields._0, 5000000n);
+			assert.equal(r.Readiness.split(item.fields._1).tag, code);
+		} else if (tag === "Outcome") {
+			const range = r.PublishRange.split(item.fields._0).fields;
+			assert.equal(range.first, (1n << 53n) + 1n);
+			assert.equal(range.last, max);
+			assert.equal(r.PublishCode.split(range.code).tag, code);
+		}
+		checkWire(r.encode_record(stamp, d.record, lend(topic)), hex);
+	});
+}
+
+api.arena(() => {
+	const sender = "0123456789abcdef0123456789abcdef";
+	const path = (op, id) => api.copyText(r.samples_path(lend(""), lend("/a/b"), lend(op), lend(id)));
+	const suffix = `%2Fa%2Fb/x%2Fy/${sender}`;
+	assert.equal(path("x/y", sender), `.ros/pub/${suffix}`);
+	assert.equal(api.copyText(r.results_path(lend(""), lend("x/y"), lend(sender))), `.ros/pub/.results/x%2Fy/${sender}`);
+	assert.equal(path(".op", sender), "");
+	assert.equal(path("op", sender.toUpperCase()), "");
+	const parse = (name) => api.types.Option_ros_bridge_paths_SenderPath.split(r.parse_sender_path(lend(name)));
+	const parsed = r.SenderPath.split(parse(suffix).fields._0).fields;
+	assert.equal(suffix.slice(Number(parsed.operator_start), Number(parsed.sender_start) - 1), "x%2Fy");
+	assert.equal(parse(`%2Fa/%2Eop/${sender}`).tag, "None");
+	assert.equal(r.estimate_clock(0n, max), (max * 999n) / 1000n);
+	const deadline = (delay, rtt) =>
+		api.types.Result_u64_ros_bridge_publish_DeadlineError.split(r.publish_deadline(1n, 1000n, 5000n, delay, rtt));
+	assert.equal(deadline(0n, 1000n).fields._0, 6000n);
+	assert.equal(deadline(10n, 1000n).fields._0, 2010n);
+	assert.equal(deadline(10n, 5001n).tag, "Err");
+	const range = (first, last) => r.PublishRange.make({ first, last, code: r.PublishCode.make("Written", {}) });
+	const append = (n) =>
+		api.types.Option_ros_bridge_publish_RangeUpdate.split(r.append_range(range(0n, 1n), range(n, 3n)));
+	assert.equal(append(1n).tag, "None");
+	const merged = r.RangeUpdate.split(append(2n).fields._0).fields;
+	assert.equal(merged.flush, false);
+	const pending = r.PublishRange.split(merged.pending).fields;
+	assert.equal(pending.first, 0n);
+	assert.equal(pending.last, 3n);
+	const digest = new Uint8Array(32);
+	const admit = (topic, type, number, end, estop = false) => {
+		const result = api.types.Result_u64_ros_bridge_publish_PublishCode.split(
+			r.admit_publish(
+				max - 2n,
+				r.PublishLease.make({ epoch: 7n, owner: 1n, estop }),
+				lend("bot"),
+				1n,
+				lend(topic),
+				lend(type),
+				lend(digest),
+				r.PublishPolicy.make({ publishable: true, limit: 1n }),
+				api.types.Option_u64.make("Some", { _0: 0n }),
+				number,
+				r.SampleHeader.make({ epoch: 7n, deadline: end }),
+				lend("bot"),
+				lend(digest),
+			),
+		);
+		return result.tag === "Ok" ? result.fields._0 : r.PublishCode.split(result.fields._0).tag;
+	};
+	assert.equal(admit("/lamp", "T", 1n, max - 1n), 1n);
+	assert.equal(admit("/lamp", "T", 0n, max - 1n), "Duplicate");
+	assert.equal(admit("/lamp", "T", 1n, max - 2n), "Expired");
+	assert.equal(admit("/lamp", "T", 1n, max), "DeadlineTooFar");
+	assert.equal(admit("/lamp", "T", 1n, max - 1n, true), "Estop");
+	assert.equal(admit("/robot/cmd_vel", "T", 1n, max - 1n), "NotPublishable");
+	for (const type of ["Twist", "TwistStamped"])
+		assert.equal(admit("/lamp", `geometry_msgs/msg/${type}`, 1n, max - 1n), "NotPublishable");
+});
 console.log("ros_bridge wasm32 parity passed");

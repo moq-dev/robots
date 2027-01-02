@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mir2rs_test_sets)");
     println!("cargo:rerun-if-changed=../../snek.toml");
     emit_watch_path(Path::new("../../tests/fixtures/ros_rpc"));
+    emit_watch_path(Path::new("../../tests/fixtures/ros_publish"));
     for crate_name in CRATES {
         println!("cargo:rerun-if-changed=../../rattle/{crate_name}/snek.toml");
         emit_watch_path(&Path::new("../../rattle").join(crate_name).join("mir"));

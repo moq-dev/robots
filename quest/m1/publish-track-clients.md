@@ -8,7 +8,7 @@ Non-goals: new MCP tools, and changes to Services, Actions or teleop.
 
 ## Plan
 
-The design is settled in `/quest/m1/publish-track-core.md`. Guidance:
+Follow [the publish track design](/rattle/ros_bridge/README.md#topic-publish-tracks-v1). Guidance:
 
 1. **Foxglove (`rs/moq-ros/src/foxglove/write.rs`).**
    - Each client is its own sender, so two clients can publish to one topic. Hold one track per topic for each client. MoQ's age limit replaces the per-topic queue and its expiry timers, so delete them.

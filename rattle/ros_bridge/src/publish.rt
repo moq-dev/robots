@@ -18,7 +18,9 @@ pub struct PublishPolicy { pub publishable: bool, pub limit: u64 }
 #[derive(Clone, Copy)]
 pub struct SampleHeader { pub epoch: u64, pub deadline: u64 }
 
-pub(crate) fn valid_topic(topic: &[u8]) -> bool {
+pub(crate) fn valid_topic(topic: &[u8]) -> bool
+    ensures { result ≡ true → (2 ≤ length topic.now) × (length topic.now ≤ 4096) }
+{
     if topic.len() < 2 || topic.len() as u64 > MAX_PATH_BYTES || topic[0] != b'/'
         || topic[topic.len() - 1] == b'/' || core::str::from_utf8(topic).is_err() { return false; }
     let mut slash = false;
