@@ -535,6 +535,32 @@ pub(super) async fn write_with_schemas(
     ensure!(!out.try_exists()?, "{} already exists", out.display());
     let ros = origin.request("ros", None).await?;
     let doc = cli::read_catalog(&ros).await?;
+    ensure!(
+        doc.topics.len() <= MAX_LOCAL_TOPICS,
+        "too many recording tracks"
+    );
+    archive::camera_paths(&doc)?;
+    // Resolve unique topic schemas concurrently BEFORE fixing the live dump window so RTTs
+    // across large graphs never eat into ring retention.
+    let unique_types: BTreeSet<(String, String)> = doc
+        .topics
+        .iter()
+        .map(|topic| (topic.type_name.clone(), topic.type_hash.clone()))
+        .collect();
+    let resolved_types: BTreeMap<
+        (String, String),
+        Result<Arc<crate::schema_store::ResolvedSchema>, crate::schema_store::SchemaError>,
+    > = stream::iter(unique_types)
+        .map(|(name, hash)| {
+            let ros = ros.clone();
+            async move {
+                let result = schema_store.resolve_classified(&ros, &name, &hash).await;
+                ((name, hash), result)
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
     let payload = tokio::sync::Mutex::new(0);
     let window = Window::new(&payload, &doc, offsets)?;
     let directory = out
@@ -543,34 +569,35 @@ pub(super) async fn write_with_schemas(
         .unwrap_or(Path::new("."));
     let mut export = Export::new(directory, scratch_dir.as_deref().unwrap_or(directory), zstd)?;
     let lease = export.lease()?;
-    ensure!(
-        doc.topics.len() <= MAX_LOCAL_TOPICS,
-        "too many recording tracks"
-    );
-    archive::camera_paths(&doc)?;
     let mut topics = Vec::new();
     let mut schemas: BTreeMap<(&str, &str), Option<u16>> = BTreeMap::new();
     for topic in &doc.topics {
         let identity = (topic.type_name.as_str(), topic.type_hash.as_str());
         let schema = match schemas.get(&identity) {
             Some(id) => *id,
-            None => match schema_store
-                .resolve_if_present(&ros, &topic.type_name, &topic.type_hash)
-                .await?
+            None => match resolved_types
+                .get(&(topic.type_name.clone(), topic.type_hash.clone()))
+                .expect("every topic type was resolved")
             {
-                Some(resolved) => {
+                Ok(resolved) => {
                     let definition = resolved.ros2msg()?;
                     let id = export.ros_schema(&topic.type_name, &definition)?;
                     schemas.insert(identity, Some(id));
                     Some(id)
                 }
-                None => {
+                Err(
+                    crate::schema_store::SchemaError::Absent(msg)
+                    | crate::schema_store::SchemaError::Transient(msg),
+                ) => {
                     eprintln!(
-                        "moq-ros: skipping {} ({}): schema track not found",
+                        "moq-ros: skipping {} ({}): {msg}",
                         topic.name, topic.type_name
                     );
                     schemas.insert(identity, None);
                     None
+                }
+                Err(crate::schema_store::SchemaError::Invalid(msg)) => {
+                    return Err(anyhow::anyhow!("{msg}"));
                 }
             },
         };

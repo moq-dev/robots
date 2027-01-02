@@ -275,7 +275,9 @@ test("a malformed frame throws, and a catalog that lies about a type never decod
 	const error = await clock.drive(broken.done.catch((error) => error));
 	expect(String(error)).toContain("InvalidFrame");
 
-	fake.publishCatalog(catalog("reliable", `RIHS01_${"0".repeat(64)}`));
+	const lyingHash = `RIHS01_${"0".repeat(64)}`;
+	fake.publishSchema(core, { ...TWIST, type_hash: lyingHash }, lyingHash);
+	fake.publishCatalog(catalog("reliable", lyingHash));
 	await settle();
 	const lying = collect(robot.subscribe("/odom"));
 	expect(String(await clock.drive(lying.done.catch((error) => error)))).toContain("MessageTypeError");

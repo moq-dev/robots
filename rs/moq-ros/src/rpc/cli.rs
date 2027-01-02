@@ -146,13 +146,18 @@ pub(crate) async fn run_service_call(
         .find(|entry| entry.name == service)
         .ok_or_else(|| CliError::Session(format!("unknown service {service}")))?;
     let schemas = crate::schema_store::SchemaStore::shared();
-    let request_schema = schemas
-        .resolve(
+    let (request_schema, response_schema) = tokio::try_join!(
+        schemas.resolve(
             &broadcast,
             &definition.request_type,
             &definition.request_hash,
-        )
-        .await?;
+        ),
+        schemas.resolve(
+            &broadcast,
+            &definition.response_type,
+            &definition.response_hash,
+        ),
+    )?;
     let request_json = json.unwrap_or_else(|| "{}".into());
     let payload = request_schema
         .compiled
@@ -185,13 +190,6 @@ pub(crate) async fn run_service_call(
     if response.type_hash != definition.response_hash {
         return Err(session_error("service response RIHS01 mismatch"));
     }
-    let response_schema = schemas
-        .resolve(
-            &broadcast,
-            &definition.response_type,
-            &definition.response_hash,
-        )
-        .await?;
     let value = response_schema
         .compiled
         .decode(&response.payload)
@@ -217,9 +215,15 @@ pub(crate) async fn run_action_send_goal(
         .find(|entry| entry.name == action)
         .ok_or_else(|| CliError::Session(format!("unknown action {action}")))?;
     let schemas = crate::schema_store::SchemaStore::shared();
-    let goal_schema = schemas
-        .resolve(&broadcast, &definition.goal_type, &definition.goal_hash)
-        .await?;
+    let (goal_schema, feedback_schema, result_schema) = tokio::try_join!(
+        schemas.resolve(&broadcast, &definition.goal_type, &definition.goal_hash),
+        schemas.resolve(
+            &broadcast,
+            &definition.feedback_type,
+            &definition.feedback_hash,
+        ),
+        schemas.resolve(&broadcast, &definition.result_type, &definition.result_hash),
+    )?;
     let payload = goal_schema
         .compiled
         .encode(&json)
@@ -237,20 +241,8 @@ pub(crate) async fn run_action_send_goal(
     )
     .map_err(session_error)?;
     let path = rpc::action_track_path("", &action).map_err(session_error)?;
-    let feedback_schema = schemas
-        .resolve(
-            &broadcast,
-            &definition.feedback_type,
-            &definition.feedback_hash,
-        )
-        .await?
-        .compiled
-        .clone();
-    let result_schema = schemas
-        .resolve(&broadcast, &definition.result_type, &definition.result_hash)
-        .await?
-        .compiled
-        .clone();
+    let feedback_schema = feedback_schema.compiled.clone();
+    let result_schema = result_schema.compiled.clone();
     let mut call = rpc_transport(origin, consumer)?
         .dial(&path, frame)
         .map_err(session_error)?;

@@ -425,34 +425,24 @@ async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
     let mut graph = Graph::default();
     let mut panels = Panels::default();
     let mut catalog_ended = false;
-    let mut pending_catalog: Option<catalog::PendingResolution> = None;
+    let mut resolver =
+        catalog::Resolver::new(bridge.schemas.clone(), bridge.ros.clone(), writer.enabled());
     loop {
         let result = tokio::select! {
             catalog = catalogs.next(), if !catalog_ended => {
                 let Some(catalog) = catalog.map_err(session_error)? else {
                     catalog_ended = true;
-                    if pending_catalog.is_none() && panels.playback.is_none() {
+                    if !resolver.has_initial_pending() && panels.playback.is_none() {
                         panels.play(&bridge, &graph);
                     }
                     continue;
                 };
                 let doc = crate::decode_remote_catalog(catalog.value)?;
-                pending_catalog = Some(Box::pin(catalog::resolve(
-                    bridge.schemas.clone(),
-                    bridge.ros.clone(),
-                    doc,
-                    writer.enabled(),
-                )));
+                resolver.set_catalog(doc);
                 continue;
             }
-            Some((doc, resolved)) = async {
-                match pending_catalog.as_mut() {
-                    Some(fut) => Some(fut.await),
-                    None => std::future::pending().await,
-                }
-            } => {
-                pending_catalog = None;
-                let messages = graph.update(doc, resolved, writer.enabled())?;
+            (doc, resolved, pending) = resolver.next_ready() => {
+                let messages = graph.update_with_pending(doc, resolved, &pending, writer.enabled())?;
                 panels.channels.retain(|id, (channel, _)| {
                     if graph.channels.contains_key(channel) { return true; }
                     panels.streams.remove(id);
@@ -460,7 +450,7 @@ async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
                 });
                 writer.refresh(&graph)?;
                 for msg in messages { deliver(&mut socket,&mut writer,msg).await?; }
-                if catalog_ended && panels.playback.is_none() {
+                if catalog_ended && !resolver.has_initial_pending() && panels.playback.is_none() {
                     panels.play(&bridge, &graph);
                 }
                 continue;

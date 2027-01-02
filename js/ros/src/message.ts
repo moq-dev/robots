@@ -266,6 +266,14 @@ export function verifyTypeDocumentBytes(
 	return new MessageType(core, doc);
 }
 
+/** Transient transport or timeout error while fetching a `schema/<RIHS01>` track. @internal */
+export class SchemaFetchError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "SchemaFetchError";
+	}
+}
+
 interface CacheEntry {
 	type: MessageType;
 	weight: number;
@@ -374,7 +382,8 @@ export class SchemaStore {
 		trackName: string,
 		expectedHash: string,
 	): Promise<MessageType> {
-		const limit = timeoutSignal(this.#timeout);
+		const done = new AbortController();
+		const limit = timeoutSignal(this.#timeout, { signal: done.signal });
 		const track = broadcast
 			.track(trackName)
 			.subscribe({ ranges: [{ order: "ascending" }] })
@@ -383,12 +392,17 @@ export class SchemaStore {
 		limit.addEventListener("abort", close, { once: true });
 		try {
 			const group = await abortable(track.nextGroup(), limit);
-			if (!group) throw new MessageTypeError(`schema track ${trackName} is empty`);
+			if (!group) throw new SchemaFetchError(`schema track ${trackName} is empty`);
 			try {
 				const frame = await abortable(group.nextFrame(), limit);
-				if (!frame) throw new MessageTypeError(`schema track ${trackName} has no frame`);
+				if (!frame) throw new SchemaFetchError(`schema track ${trackName} has no frame`);
 				const bytes = await readBoundedSchemaFrame(frame, MAX_SCHEMA_BYTES, limit);
-				const doc = parseTypeDocument(bytes);
+				let doc: ReturnType<typeof parseTypeDocument>;
+				try {
+					doc = parseTypeDocument(bytes);
+				} catch (error) {
+					throw new MessageTypeError(`invalid schema document on ${trackName}`, { cause: error });
+				}
 				if (doc.type_hash !== expectedHash) {
 					throw new MessageTypeError(
 						`schema track RIHS01 mismatch: document ${doc.type_hash} != expected ${expectedHash}`,
@@ -401,12 +415,13 @@ export class SchemaStore {
 				group.close();
 			}
 		} catch (error) {
-			if (error instanceof MessageTypeError) throw error;
+			if (error instanceof MessageTypeError || error instanceof SchemaFetchError) throw error;
 			if (limit.aborted) {
-				throw new MessageTypeError(`timed out fetching schema track ${trackName}`, { cause: limit.reason });
+				throw new SchemaFetchError(`timed out fetching schema track ${trackName}`, { cause: limit.reason });
 			}
-			throw new MessageTypeError(`failed to read schema track ${trackName}`, { cause: error });
+			throw new SchemaFetchError(`failed to read schema track ${trackName}`, { cause: error });
 		} finally {
+			done.abort();
 			limit.removeEventListener("abort", close);
 			track.close();
 		}

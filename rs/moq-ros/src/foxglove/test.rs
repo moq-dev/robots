@@ -767,3 +767,111 @@ fn foxglove_advertises_idl_char_ros2msg_and_skips_tampered_hash() {
     assert_eq!(messages2[0]["channels"], json!([]));
     assert_eq!(messages2[1]["op"], "status");
 }
+
+#[tokio::test]
+async fn resolver_advertises_ready_topics_without_waiting_and_retries_transient_timeouts() {
+    let mut schemas = moq_ros_dds::SchemaCatalog::new();
+    schemas
+        .insert_msg("demo/msg/Fast", "uint32 value\n")
+        .unwrap();
+    schemas
+        .insert_msg("demo/msg/Slow", "string label\n")
+        .unwrap();
+    let fast_doc = schemas.type_document("demo/msg/Fast").unwrap().unwrap();
+    let slow_doc = schemas.type_document("demo/msg/Slow").unwrap().unwrap();
+
+    let broadcast = moq_net::broadcast::Info::new().produce();
+    let info = moq_net::track::Info::default()
+        .with_timescale(moq_net::Timescale::MICRO)
+        .with_max_age(None);
+    let mut clock = crate::MonotonicTimestamp::default();
+    let _fast =
+        crate::schema_store::publish_type_document_track(&broadcast, &info, &mut clock, &fast_doc)
+            .unwrap()
+            .unwrap();
+    // Create the slow schema track without publishing its frame yet so the initial fetch times out.
+    let slow_track_name = moq_ros_dds::ros_bridge::schema_track_name(slow_doc.type_hash.as_bytes());
+    let slow_track = broadcast
+        .create_track(slow_track_name.as_str(), info)
+        .unwrap();
+
+    let mut doc = crate::initial_catalog(None, Vec::new());
+    doc.topics.push(moq_ros_dds::CatalogTopic {
+        name: "/fast".into(),
+        type_name: fast_doc.type_name.clone(),
+        type_hash: fast_doc.type_hash.clone(),
+        qos_profile: "reliable".into(),
+        publishable: false,
+    });
+    doc.topics.push(moq_ros_dds::CatalogTopic {
+        name: "/slow".into(),
+        type_name: slow_doc.type_name.clone(),
+        type_hash: slow_doc.type_hash.clone(),
+        qos_profile: "reliable".into(),
+        publishable: false,
+    });
+
+    let store = crate::schema_store::SchemaStore::with_limits(
+        16,
+        crate::schema_store::MAX_CACHED_SCHEMA_BYTES,
+        Duration::from_millis(120),
+    );
+    let mut resolver = catalog::Resolver::new(store, broadcast.consume(), false);
+    let mut graph = Graph::default();
+    resolver.set_catalog(doc);
+
+    // 1. `/fast` advertises quickly (~50 ms) while `/slow` is still stalled.
+    let (doc1, resolved1, pending1) = timeout(Duration::from_millis(100), resolver.next_ready())
+        .await
+        .expect("ready topic must not wait for stalled schema");
+    let msgs1 = graph
+        .update_with_pending(doc1, resolved1, &pending1, false)
+        .unwrap();
+    assert!(graph.channels.values().any(|s| match s {
+        catalog::Source::Topic(t) => t.name == "/fast",
+        _ => false,
+    }));
+    assert!(!graph.channels.values().any(|s| match s {
+        catalog::Source::Topic(t) => t.name == "/slow",
+        _ => false,
+    }));
+    assert!(msgs1.iter().all(|m| {
+        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        v["op"] != "status"
+    }));
+
+    // 2. `/slow` times out transiently and reports a warning status.
+    let (doc2, resolved2, pending2) = timeout(Duration::from_millis(300), resolver.next_ready())
+        .await
+        .expect("transient timeout update");
+    let msgs2 = graph
+        .update_with_pending(doc2, resolved2, &pending2, false)
+        .unwrap();
+    assert!(msgs2.iter().any(|m| {
+        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        v["op"] == "status"
+    }));
+
+    // 3. Deliver `/slow`'s schema frame; retry must advertise `/slow` without any new catalog!
+    let ts = clock.next().unwrap();
+    slow_track
+        .append_group(moq_net::frame::Frame::new(
+            ts,
+            slow_doc.to_json_bytes().unwrap(),
+        ))
+        .unwrap()
+        .finish_at(ts.value())
+        .unwrap();
+    let _slow_finished = slow_track.finish().unwrap();
+
+    let (doc3, resolved3, pending3) = timeout(Duration::from_secs(2), resolver.next_ready())
+        .await
+        .expect("retry should recover `/slow` without a new catalog");
+    let _msgs3 = graph
+        .update_with_pending(doc3, resolved3, &pending3, false)
+        .unwrap();
+    assert!(graph.channels.values().any(|s| match s {
+        catalog::Source::Topic(t) => t.name == "/slow",
+        _ => false,
+    }));
+}

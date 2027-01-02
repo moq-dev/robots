@@ -236,16 +236,33 @@ impl Proxies {
                             );
                             return Ok(());
                         };
-                        match schema_store
-                            .resolve(&broadcast, &def.result_type, &def.result_hash)
-                            .await
-                        {
-                            Ok(resolved) => resolved.catalog_type(),
-                            Err(error) => {
-                                eprintln!(
-                                    "moq-ros: skipping unsupported action {action_name}: {error}"
-                                );
-                                return Ok(());
+                        let mut backoff = Duration::from_millis(250);
+                        let mut warned = false;
+                        loop {
+                            match schema_store
+                                .resolve_classified(&broadcast, &def.result_type, &def.result_hash)
+                                .await
+                            {
+                                Ok(resolved) => break resolved.catalog_type(),
+                                Err(crate::schema_store::SchemaError::Transient(msg)) => {
+                                    if !warned {
+                                        eprintln!(
+                                            "moq-ros: delaying action {action_name} until schema resolves: {msg}"
+                                        );
+                                        warned = true;
+                                    }
+                                    tokio::time::sleep(backoff).await;
+                                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                                }
+                                Err(
+                                    crate::schema_store::SchemaError::Invalid(msg)
+                                    | crate::schema_store::SchemaError::Absent(msg),
+                                ) => {
+                                    eprintln!(
+                                        "moq-ros: skipping unsupported action {action_name}: {msg}"
+                                    );
+                                    return Ok(());
+                                }
                             }
                         }
                     }

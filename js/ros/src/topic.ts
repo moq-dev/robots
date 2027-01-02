@@ -5,7 +5,7 @@ import type { CatalogTopic } from "./catalog.js";
 import type { Core } from "./core.js";
 import { RETRY, type Session } from "./live.js";
 import type { MessageType } from "./message.js";
-import { MAX_BULK_PAYLOAD_BYTES, MessageTypeError } from "./message.js";
+import { MAX_BULK_PAYLOAD_BYTES, MessageTypeError, SchemaFetchError } from "./message.js";
 import { abortable, asError, until } from "./wait.js";
 
 /** The most retained samples a robot resends in one group of a `transient_local` topic. */
@@ -132,10 +132,10 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 			const resolveStop = new AbortController();
 			const onCloseResolve = () => resolveStop.abort(closed.reason);
 			closed.addEventListener("abort", onCloseResolve, { once: true });
-			let replacedBeforeSchema = false;
+			let sessionChanged = false;
 			const unsubResolve = this.#session.subscribe((next) => {
-				if (!next || next.broadcast === broadcast) return;
-				replacedBeforeSchema = true;
+				if (next && next.broadcast === broadcast) return;
+				sessionChanged = true;
 				resolveStop.abort();
 			});
 			let type: MessageType;
@@ -143,8 +143,18 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 				type = await session.types.get(topic.type_name, topic.type_hash, resolveStop.signal);
 			} catch (error) {
 				if (closed.aborted) return;
-				if (replacedBeforeSchema) continue;
-				throw error;
+				if (sessionChanged) continue;
+				if (!(error instanceof SchemaFetchError)) throw error;
+				if (latest || !this.#following) {
+					problem = asError(error);
+					this.#error.set(problem);
+				}
+				await until(
+					this.#session,
+					(next) => (next && next.broadcast !== broadcast ? true : undefined),
+					timeoutSignal(RETRY, { signal: closed }),
+				).catch(() => {});
+				continue;
 			} finally {
 				unsubResolve();
 				closed.removeEventListener("abort", onCloseResolve);

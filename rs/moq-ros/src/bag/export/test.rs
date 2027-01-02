@@ -511,9 +511,11 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
     assert!(err.to_string().contains("RIHS01"), "{err}");
     assert!(!bad_out.exists());
 
-    // A missing schema track (e.g. an interrupted recording whose catalog arrived before the new
-    // schema track flushed) skips only that topic while preserving `/moq/lease` and other topics.
+    // A missing or empty schema track (e.g. an interrupted recording whose catalog or track
+    // `.info` landed before the schema object flushed) skips only that topic while preserving
+    // `/moq/lease` and other valid topics.
     let mut partial = doc;
+    let empty_hash = format!("RIHS01_{}", "e".repeat(64));
     partial.topics.push(moq_ros_dds::CatalogTopic {
         name: "/unflushed".into(),
         type_name: "demo/msg/Missing".into(),
@@ -521,8 +523,26 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
         qos_profile: "volatile".into(),
         publishable: false,
     });
+    partial.topics.push(moq_ros_dds::CatalogTopic {
+        name: "/empty_schema".into(),
+        type_name: "demo/msg/EmptyTrack".into(),
+        type_hash: empty_hash.clone(),
+        qos_profile: "volatile".into(),
+        publishable: false,
+    });
     let partial_out = dir.path().join("partial.mcap");
-    let (origin, _route, _schema) = publish(&partial, &type_doc, &payload)?;
+    let (origin, route, _schema) = publish(&partial, &type_doc, &payload)?;
+    let empty_track_name = moq_ros_dds::ros_bridge::schema_track_name(empty_hash.as_bytes());
+    let empty_track = route
+        .broadcast()
+        .create_track(
+            empty_track_name.as_str(),
+            track::Info::default()
+                .with_timescale(Timescale::MICRO)
+                .with_max_age(None),
+        )
+        .unwrap();
+    let _empty_finished = empty_track.finish()?;
     write_with_schemas(
         origin.consume(),
         None,
@@ -541,5 +561,6 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
     assert!(topics.contains("/moq/lease"));
     assert!(topics.contains("/char_packet"));
     assert!(!topics.contains("/unflushed"));
+    assert!(!topics.contains("/empty_schema"));
     Ok(())
 }

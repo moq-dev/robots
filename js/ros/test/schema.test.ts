@@ -4,7 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Time } from "@moq/net";
 import { Core } from "../src/core.js";
 import { type CatalogType, MAX_SCHEMA_BYTES, MessageTypeError, Robot } from "../src/index.js";
-import { MessageType, SchemaStore, TWIST, verifyTypeDocumentBytes } from "../src/message.js";
+import { MessageType, SchemaFetchError, SchemaStore, TWIST, verifyTypeDocumentBytes } from "../src/message.js";
 import { catalogOf, connection, FakeRobot } from "./fake.js";
 
 const core = await Core.load();
@@ -180,8 +180,61 @@ test("cache hit avoids duplicate MoQ schema track subscriptions across topics an
 	// stringType is still cached on b2; item0 was evicted so resolving on b2 fails (no track).
 	expect(await store.resolve(core, b2, stringType.type_name, stringType.type_hash)).toBe(t1);
 	await expect(clock.drive(store.resolve(core, b2, items[0].type_name, items[0].type_hash))).rejects.toThrow(
-		MessageTypeError,
+		SchemaFetchError,
 	);
+});
+
+test("topic subscription recovers from transient schema timeout once schema arrives", async () => {
+	const { origin, table } = connection();
+	const transientType = makeType(99);
+	const cat = catalogOf({
+		topics: [
+			{
+				name: "/odom",
+				type_name: transientType.type_name,
+				type_hash: transientType.type_hash,
+				qos_profile: "reliable",
+			},
+		],
+	});
+	// Robot advertises /odom before publishing its schema track, causing the first fetch to time out.
+	const fake = new FakeRobot(core, table, { catalog: cat, schemas: [] });
+	const stalledTrack = fake.broadcast.createTrack(core.schemaTrack(transientType.type_hash), {
+		timescale: Time.Timescale.MICRO,
+		maxAge: null,
+	});
+	const odomTrack = fake.topic(core, "/odom");
+	const robot = await Robot.connect({ connection: { origin } });
+	cleanup.push(
+		() => stalledTrack?.close(),
+		() => fake.stop(),
+		() => robot.close(),
+	);
+
+	const sub = robot.subscribe<{ value_99: number }>("/odom");
+	cleanup.push(() => sub.close());
+	void sub.latest;
+
+	// Let the first schema fetch hit the 5 s timeout.
+	await clock.advance(Duration.millis(5_100));
+	expect(sub.error.peek()).toBeInstanceOf(SchemaFetchError);
+
+	// Now deliver the schema frame and a topic sample: the subscription must recover on retry.
+	stalledTrack
+		?.appendGroup({
+			timestamp: fake.stamp(),
+			payload: encoder.encode(JSON.stringify({ version: 1, ...transientType })),
+		})
+		.finish();
+	stalledTrack?.finish();
+	const codec = new MessageType(core, transientType);
+	odomTrack.writeFrame({
+		timestamp: Time.Timestamp.fromMicros(5_500_000),
+		payload: codec.encode({ value_99: 42 }),
+	});
+	await clock.advance(Duration.millis(1_500));
+	expect(sub.latest.peek()?.value.value_99).toBe(42);
+	expect(sub.error.peek()).toBeUndefined();
 });
 
 test("slow or tampered schema never blocks E-stop, lease, or other topics", async () => {
