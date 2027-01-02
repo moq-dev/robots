@@ -2,6 +2,11 @@ deps = ["ros_schema"]
 [rs]
 exports = [
   "ros_cdr::schema::compile_schema_text",
+  "ros_cdr::schema::compile_idl_text",
+  "ros_cdr::schema::compile_type_description",
+  "ros_cdr::type_description::hash_type_description",
+  "ros_cdr::type_description::ros2msg_from_type_description",
+  "ros_cdr::type_description::json_schema_from_type_description",
   "ros_cdr::decode::cdr_to_json",
   "ros_cdr::decode::cdr_to_json_base64",
   "ros_cdr::decode::cdr_to_json_metadata",

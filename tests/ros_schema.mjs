@@ -28,6 +28,13 @@ api.arena(() => {
 	};
 	const idl = (type, body, refs = "") => idlText(ros.hash_idl_text(encode(type), encode(body), encode(refs)));
 	const idlDependencies = (type, body) => idlText(ros.idl_dependencies_text(encode(type), encode(body)));
+	const idlCanonical = (type, body, refs = "") =>
+		idlText(ros.idl_canonical_json_text(encode(type), encode(body), encode(refs)));
+	const descText = (result) => {
+		const { tag, fields } = api.types.Result_String_ros_schema_descriptor_DescriptorError.split(result);
+		return tag === "Ok" ? text(fields._0) : ros.DescriptorError.split(fields._0).tag;
+	};
+	const msgDependencies = (type, body) => descText(ros.msg_dependencies_text(encode(type), encode(body)));
 	const digest = (document) => `RIHS01_${createHash("sha256").update(document).digest("hex")}`;
 	assert.equal(hash(name, source), expected);
 	assert.equal(hash(name, "# comment\n string   data # trailing\n"), expected);
@@ -265,5 +272,34 @@ api.arena(() => {
 		required: ["data"],
 		additionalProperties: false,
 	});
+
+	// IDL typedef with tabs/newlines and bounded string arrays, plus malformed type names.
+	assert.equal(
+		idlHash(
+			"module example { typedef\tstring<10>\nAlias[4]; typedef\nwstring<6>\tWide[2]; struct Same { Alias names; Wide labels; }; };",
+		),
+		msgHash("string<=10[4] names\nwstring<=6[2] labels\n"),
+	);
+	for (const bad of ["", "Valid", "pkg/idl/Valid", "pkg/msg/9Valid", "pkg/msg/Valid/Extra"]) {
+		assert.equal(idl(bad, "struct Valid { long a; };"), "InvalidDefinition");
+		assert.equal(idlDependencies(bad, "struct Valid { long a; };"), "InvalidDefinition");
+		assert.equal(idlCanonical(bad, "struct Valid { long a; };"), "InvalidDefinition");
+	}
+	assert.equal(
+		msgDependencies("geometry_msgs/msg/Pose", "Point p\nQuaternion q\n"),
+		"geometry_msgs/msg/Point\ngeometry_msgs/msg/Quaternion\n",
+	);
+
+	// IDL canonical JSON and tagged `idl:` references preserve IDL char (type_id = 13/61/109/157).
+	const childIdl = "module example { struct Child { char code; char tag[4]; }; };";
+	const parentIdl =
+		"module example { struct Parent { example::msg::Child child; sequence<char, 3> letters; sequence<char> stream; }; };";
+	const parentCanonical = idlCanonical("example/msg/Parent", parentIdl, `idl:example/msg/Child\n${childIdl}`);
+	const parentHash = idl("example/msg/Parent", parentIdl, `idl:example/msg/Child\n${childIdl}`);
+	assert.equal(digest(parentCanonical), parentHash);
+	assert.match(parentCanonical, /"type_id": 13,/);
+	assert.match(parentCanonical, /"type_id": 61,/);
+	assert.match(parentCanonical, /"type_id": 109,/);
+	assert.match(parentCanonical, /"type_id": 157,/);
 });
 console.log("ros_schema wasm32 parity passed");

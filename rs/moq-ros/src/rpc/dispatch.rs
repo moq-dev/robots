@@ -1,9 +1,6 @@
 //! Robot-side route table and per-call ROS clients. Each request owns its own
 //! reader/writer pair, so parallel calls cannot drain one another's replies.
-use super::{
-    codec::{ActionResultCodec, action_result_codec},
-    *,
-};
+use super::{codec::ActionResultCodec, *};
 use crate::graph::RpcGraph;
 use crate::{
     CliError, MAX_DDS_ACTION_WAIT, MAX_DDS_RPC_WAIT, dds_type_name, remote_topic_qos,
@@ -119,8 +116,10 @@ impl Dispatch {
         for action in actions {
             let path = action_track_path("", &action.name).map_err(session_error)?;
             // The result entry includes the entire closure of referenced descriptions
-            // consumed by action_result_codec. Unrelated types can change freely.
-            let result_type = types.iter().find(|t| t.type_name == action.result_type);
+            // consumed by ActionResultCodec::compile. Unrelated types can change freely.
+            let result_type = types
+                .iter()
+                .find(|t| t.type_name == action.result_type && t.type_hash == action.result_hash);
             let endpoint = if let Some(old) = current.get(&path)
                 && let Endpoint::Action(a) = old.as_ref()
                 && a.definition == *action
@@ -132,7 +131,7 @@ impl Dispatch {
                 Arc::new(Endpoint::Action(Box::new(Action {
                     definition: action.clone(),
                     result_type: result_type.cloned(),
-                    codec: action_result_codec(types, action),
+                    codec: ActionResultCodec::compile(types, action),
                     feedback: FeedbackDemuxer::open(&self.graph, action),
                 })))
             };

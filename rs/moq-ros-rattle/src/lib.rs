@@ -93,6 +93,18 @@ impl CompiledSchema {
         Ok(Self { descriptor })
     }
 
+    /// Parse and check a root `.idl` definition and its references, preserving IDL `char` (`type_id = 13`).
+    pub fn from_idl(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
+        let descriptor = ros_cdr::compile_idl_text(type_name, definition, references)?;
+        Ok(Self { descriptor })
+    }
+
+    /// Compile a canonical REP-2011 `TypeDescription` JSON document directly into a descriptor.
+    pub fn from_type_description(definition_json: &str) -> Result<Self, CdrError> {
+        let descriptor = ros_cdr::compile_type_description(definition_json)?;
+        Ok(Self { descriptor })
+    }
+
     /// Decode a frame to JSON, with each byte sequence or fixed array as an array of numbers.
     pub fn decode(&self, frame: &[u8]) -> Result<String, CdrError> {
         ros_cdr::cdr_to_json(&self.descriptor, frame)

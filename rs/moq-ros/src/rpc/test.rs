@@ -226,26 +226,25 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
     let config = domain.dds_config();
     let dds = open_rtps_participant(&config).unwrap();
     let node = open_rtps_participant(&config).unwrap();
+    let result_canonical = moq_ros_dds::ros_schema::canonical_json_with_references_text(
+        "demo/action/Rotate_Result",
+        "uint8 value\n",
+        "",
+    );
+    let result_hash = moq_ros_rattle::ros_cdr::hash_type_description(&result_canonical).unwrap();
     let action = CatalogAction {
         name: format!("/rotate_{}", std::process::id()),
         goal_type: "demo/action/Rotate_Goal".into(),
         result_type: "demo/action/Rotate_Result".into(),
         feedback_type: "demo/action/Rotate_Feedback".into(),
         goal_hash: HASH.into(),
-        result_hash: HASH.into(),
+        result_hash: result_hash.clone(),
         feedback_hash: HASH.into(),
     };
     let result = CatalogType {
         type_name: action.result_type.clone(),
-        type_hash: HASH.into(),
-        definition: serde_json::from_str(
-            &moq_ros_dds::ros_schema::canonical_json_with_references_text(
-                &action.result_type,
-                "uint8 value\n",
-                "",
-            ),
-        )
-        .unwrap(),
+        type_hash: result_hash,
+        definition: serde_json::from_str(&result_canonical).unwrap(),
     };
     let act = action_track_path("", &action.name).unwrap();
     let gate = FenceGate::new(lease());
@@ -719,26 +718,25 @@ async fn unsupported_action_result_fails_only_its_own_calls() {
     let (robot, client, _server) = peers().await;
     let domain = crate::test_dds::claim_dds_domain();
     let dds = open_rtps_participant(&domain.dds_config()).unwrap();
+    let wide_canonical = moq_ros_dds::ros_schema::canonical_json_with_references_text(
+        "demo/action/Wide_Result",
+        "wstring label\n",
+        "",
+    );
+    let wide_hash = moq_ros_rattle::ros_cdr::hash_type_description(&wide_canonical).unwrap();
     let action = CatalogAction {
         name: "/wide".into(),
         goal_type: "demo/action/Wide_Goal".into(),
         result_type: "demo/action/Wide_Result".into(),
         feedback_type: "demo/action/Wide_Feedback".into(),
         goal_hash: HASH.into(),
-        result_hash: HASH.into(),
+        result_hash: wide_hash.clone(),
         feedback_hash: HASH.into(),
     };
     let result = CatalogType {
         type_name: action.result_type.clone(),
-        type_hash: HASH.into(),
-        definition: serde_json::from_str(
-            &moq_ros_dds::ros_schema::canonical_json_with_references_text(
-                &action.result_type,
-                "wstring label\n",
-                "",
-            ),
-        )
-        .unwrap(),
+        type_hash: wide_hash,
+        definition: serde_json::from_str(&wide_canonical).unwrap(),
     };
     let gate = FenceGate::new(lease());
     let dispatch = Dispatch::new(dds);
@@ -778,10 +776,16 @@ async fn feedback_after_restart(
         proxy::test::{action, immediate_feedback, move_schemas},
     };
     let (robot, client, _relay) = peers().await;
-    let action = action();
+    let mut action = action();
     let types = move_schemas()
         .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
         .unwrap();
+    action.result_hash = types
+        .iter()
+        .find(|entry| entry.type_name == action.result_type)
+        .unwrap()
+        .type_hash
+        .clone();
     let path = action_track_path("", &action.name).unwrap();
     let gate = FenceGate::new(lease());
     let dispatch = Dispatch::new(graph.clone());
@@ -991,10 +995,16 @@ async fn abrupt_connection_loss_cancels_accepted_goal_before_releasing_permit() 
         dispatch.handler(gate),
     )
     .unwrap();
-    let action = action();
+    let mut action = action();
     let types = move_schemas()
         .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
         .unwrap();
+    action.result_hash = types
+        .iter()
+        .find(|entry| entry.type_name == action.result_type)
+        .unwrap()
+        .type_hash
+        .clone();
     let path = action_track_path("", &action.name).unwrap();
     let service = moq_ros_dds::CatalogService {
         name: "/during_goal".into(),
@@ -1068,10 +1078,16 @@ async fn shutdown_waits_for_cancellation_even_before_acceptance() {
         dispatch.handler(gate),
     )
     .unwrap();
-    let action = action();
+    let mut action = action();
     let types = move_schemas()
         .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
         .unwrap();
+    action.result_hash = types
+        .iter()
+        .find(|entry| entry.type_name == action.result_type)
+        .unwrap()
+        .type_hash
+        .clone();
     let path = action_track_path("", &action.name).unwrap();
     server
         .update(dispatch.replace(&[], &[action], &[], &types).unwrap())

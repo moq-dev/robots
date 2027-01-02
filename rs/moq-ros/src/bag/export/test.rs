@@ -386,3 +386,101 @@ async fn delayed_topic_resumes_after_admitting_the_next_topic() -> Result<()> {
     assert_eq!(messages[1].channel.topic, "late");
     Ok(())
 }
+
+#[tokio::test]
+async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()> {
+    let idl =
+        "module demo { struct CharPacket { char code; char tag[2]; sequence<char> body; }; };";
+    let canonical =
+        moq_ros_dds::ros_schema::idl_canonical_json_text("demo/msg/CharPacket", idl, "").unwrap();
+    let hash = moq_ros_dds::ros_schema::hash_idl_text("demo/msg/CharPacket", idl, "").unwrap();
+    let entry = moq_ros_dds::CatalogType {
+        type_name: "demo/msg/CharPacket".into(),
+        type_hash: hash.clone(),
+        definition: serde_json::from_str(&canonical)?,
+    };
+    let codec = cli::catalog_schema(&entry)?;
+    let payload = codec.encode(r#"{"code":65,"tag":[66,67],"body":[68,69]}"#)?;
+
+    let publish = |doc: &moq_ros_dds::CatalogDocument, cdr: &[u8]| {
+        let origin = moq_tokio::origin::spawn();
+        let route = origin.route("ros", Default::default())?;
+        let b = route.broadcast().clone();
+        let info = track::Info::default()
+            .with_timescale(Timescale::NANO)
+            .with_max_age(None);
+        let mut catalog = b.create_track("catalog", info.clone()).unwrap();
+        catalog.write_frame(Frame::new(
+            Timestamp::from_nanos(10)?,
+            serde_json::to_vec(doc)?,
+        ))?;
+        let _catalog = catalog.finish()?;
+        let mut lease = b.create_track("lease", info.clone()).unwrap();
+        let lease_doc = serde_json::json!({
+            "broadcast_identity": "test-robot",
+            "lease_epoch": 0,
+            "owner": 0,
+            "rank": 0,
+            "estop": false,
+            "estop_rank": 0,
+            "changed_at": 0,
+            "ttl_ms": 1000
+        });
+        lease.write_frame(Frame::new(
+            Timestamp::from_nanos(10)?,
+            serde_json::to_vec(&lease_doc)?,
+        ))?;
+        let _lease = lease.finish()?;
+        let mut topic = b
+            .create_track(topic_track_name("/char_packet"), info)
+            .unwrap();
+        topic.write_frame(Frame::new(Timestamp::from_nanos(20)?, cdr.to_vec()))?;
+        let _topic = topic.finish()?;
+        route.announce()?;
+        anyhow::Ok((origin, route))
+    };
+
+    let mut doc = crate::initial_catalog(None, Vec::new());
+    doc.clock = Some(moq_ros_dds::CatalogClock { unix_origin_us: 0 });
+    doc.types.push(entry);
+    doc.topics.push(moq_ros_dds::CatalogTopic {
+        name: "/char_packet".into(),
+        type_name: "demo/msg/CharPacket".into(),
+        type_hash: hash,
+        qos_profile: "volatile".into(),
+        publishable: false,
+    });
+
+    let dir = tempfile::tempdir()?;
+    let out = dir.path().join("idl-char.mcap");
+    let (origin, _route) = publish(&doc, &payload)?;
+    write(origin.consume(), None, out.clone(), None, false).await?;
+    let bytes = std::fs::read(&out)?;
+    let messages: Vec<_> = ::mcap::MessageStream::new(&bytes)?.collect::<Result<_, _>>()?;
+    let topic_msg = messages
+        .iter()
+        .find(|m| m.channel.topic == "/char_packet")
+        .context("missing exported topic")?;
+    let schema = topic_msg.channel.schema.as_ref().unwrap();
+    assert_eq!(schema.name, "demo/msg/CharPacket");
+    assert_eq!(schema.encoding, "ros2msg");
+    assert_eq!(&*schema.data, b"char code\nchar[2] tag\nchar[] body\n");
+    assert_eq!(
+        codec.decode(&topic_msg.data).unwrap(),
+        r#"{"code":65,"tag":[66,67],"body":[68,69]}"#
+    );
+
+    // Tampering the type_hash in the catalog (e.g. substituting the `.msg` char hash) must fail export.
+    let mut tampered = doc;
+    let fake_hash = format!("RIHS01_{}", "0".repeat(64));
+    tampered.types[0].type_hash = fake_hash.clone();
+    tampered.topics[0].type_hash = fake_hash;
+    let bad_out = dir.path().join("tampered.mcap");
+    let (origin, _route) = publish(&tampered, &payload)?;
+    let err = write(origin.consume(), None, bad_out.clone(), None, false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("RIHS01"), "{err}");
+    assert!(!bad_out.exists());
+    Ok(())
+}

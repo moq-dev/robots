@@ -69,7 +69,7 @@ impl Robot {
                 .context("topic hash mismatch")?;
             (
                 self.ros.track(&crate::topic_track_name(&t.name))?,
-                Some(cli::catalog_schema(ty, &ty.definition)?),
+                Some(cli::catalog_schema(ty)?),
                 t.qos_profile.contains("transient_local"),
             )
         };

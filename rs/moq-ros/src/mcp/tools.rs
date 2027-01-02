@@ -185,14 +185,9 @@ impl Schema {
             .iter()
             .find(|t| t.type_name == name && t.type_hash == hash)
             .context("missing catalog type or hash mismatch")?;
-        let (root, refs) = cli::verified_schema_text(entry, &entry.definition)?;
-        let json = serde_json::from_str(
-            &moq_ros_dds::ros_schema::json_schema_with_references_text(name, &root, &refs),
-        )?;
-        Ok(Self {
-            json,
-            codec: CompiledSchema::new(name, &root, &refs)?,
-        })
+        let json = cli::verified_json_schema(entry)?;
+        let codec = cli::catalog_schema(entry)?;
+        Ok(Self { json, codec })
     }
     fn encode(&self, value: &Value) -> Result<Vec<u8>> {
         ensure!(
