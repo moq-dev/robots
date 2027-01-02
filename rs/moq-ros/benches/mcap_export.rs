@@ -457,6 +457,7 @@ fn dump_high_bdp_60ms_rtt(run: &mut HighBdpRun<'_>) -> u64 {
         export_origin(
             subscriber.consume(),
             Some((Duration::from_secs(300), Duration::ZERO)),
+            None,
             out.clone(),
             Some(scratch),
             false,
@@ -597,6 +598,7 @@ fn export_multi_camera_video_zstd(run: &mut MultiCameraRun<'_>) -> u64 {
     run.setup.rt.block_on(async {
         export_origin(
             run.setup.origin.consume(),
+            None,
             None,
             out.clone(),
             Some(scratch),

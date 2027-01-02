@@ -38,6 +38,7 @@ async fn exact_subgroup_nanosecond_windows() {
             budget: &budget,
             edge_wait: cli::BASELINE_WAIT,
             backlog: None,
+            shelf: None,
             origin: 100,
             range: Some((100 + from, 100 + to)),
         };
@@ -67,6 +68,7 @@ async fn exact_subgroup_nanosecond_windows() {
         budget: &budget,
         edge_wait: cli::BASELINE_WAIT,
         backlog: None,
+        shelf: None,
         origin: 0,
         range: Some((0, 30)),
     };
@@ -106,6 +108,7 @@ async fn state_includes_only_the_predecessor_before_the_requested_window() {
         budget: &budget,
         edge_wait: cli::BASELINE_WAIT,
         backlog: None,
+        shelf: None,
         origin: 0,
         range: Some((18, 25)),
     };
@@ -138,7 +141,7 @@ async fn an_existing_output_is_refused_before_any_transfer() {
     let file = tempfile::NamedTempFile::new().unwrap();
     // The origin holds no robot, so reaching it would fail differently.
     let origin = moq_tokio::origin::spawn().consume();
-    let error = write(origin, None, file.path().into(), None, false)
+    let error = write(origin, None, None, file.path().into(), None, false)
         .await
         .unwrap_err();
     assert!(error.to_string().ends_with("already exists"), "{error}");
@@ -156,6 +159,7 @@ async fn a_late_edge_is_awaited_only_while_other_payloads_arrive() {
         budget: &budget,
         edge_wait: Duration::from_millis(50),
         backlog: None,
+        shelf: None,
         origin: 0,
         range: Some((0, 30)),
     };
@@ -248,6 +252,7 @@ async fn unsupported_cameras_warn_and_leave_the_rest_of_the_export_intact() -> R
         budget: &budget,
         edge_wait: cli::BASELINE_WAIT,
         backlog: None,
+        shelf: None,
         origin: 0,
         range: None,
     };
@@ -258,16 +263,28 @@ async fn unsupported_cameras_warn_and_leave_the_rest_of_the_export_intact() -> R
         range: Some((0, 1_000_000_000)),
         ..window
     };
-    camera(&origin.consume(), &camera_info, live, &sink, 4, |msg| {
-        warnings.push(msg)
-    })
+    camera(
+        &origin.consume(),
+        &camera_info,
+        live,
+        &sink,
+        4,
+        None,
+        |msg| warnings.push(msg),
+    )
     .await?;
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("left, unsupported camera codec vp8"));
     warnings.clear();
-    camera(&origin.consume(), &camera_info, window, &sink, 1, |msg| {
-        warnings.push(msg)
-    })
+    camera(
+        &origin.consume(),
+        &camera_info,
+        window,
+        &sink,
+        1,
+        None,
+        |msg| warnings.push(msg),
+    )
     .await?;
     assert_eq!(warnings.len(), 2);
     assert!(warnings[0].contains("left, unsupported camera codec vp8"));
@@ -299,6 +316,7 @@ async fn history_is_kept_when_the_live_edge_is_delayed() -> Result<()> {
         backlog: Some(&AtomicBool::new(true)),
         origin: 0,
         range: Some((0, 30)),
+        shelf: None,
     };
     let reader = track.subscribe(history()).ordered();
     let (sent, received) = tokio::sync::oneshot::channel();
@@ -341,6 +359,7 @@ async fn silent_topics_yield_slots_to_queued_topics_during_other_transfers() -> 
         backlog: Some(&AtomicBool::new(true)),
         origin: 0,
         range: Some((0, 30)),
+        shelf: None,
     };
     let traffic = async {
         for _ in 0..10 {
@@ -382,6 +401,7 @@ async fn delayed_topic_resumes_after_admitting_the_next_topic() -> Result<()> {
         budget: &budget,
         edge_wait: cli::BASELINE_WAIT,
         backlog: None,
+        shelf: None,
         origin: 0,
         range: Some((0, 30)),
     };
@@ -445,6 +465,7 @@ async fn slow_large_frame_keeps_quiet_tracks_alive_past_baseline_wait() -> Resul
         budget: &budget,
         edge_wait: cli::BASELINE_WAIT,
         backlog: None,
+        shelf: None,
         origin: 0,
         range: Some((0, 100)),
     };
@@ -511,6 +532,7 @@ async fn a_topic_keeps_its_slot_while_its_first_frame_arrives() -> Result<()> {
         backlog: Some(&AtomicBool::new(true)),
         origin: 0,
         range: Some((0, 30)),
+        shelf: None,
     };
     let reader = track.subscribe(history()).ordered();
     let producer = async move {
@@ -551,6 +573,7 @@ async fn a_topic_can_go_quiet_again_once_its_frame_is_lost() {
         backlog: Some(&AtomicBool::new(true)),
         origin: 0,
         range: Some((0, 30)),
+        shelf: None,
     };
     let own = AtomicBool::new(false);
     let arrival = Arrival::new(&budget, &own);
@@ -634,6 +657,7 @@ async fn a_slow_compressed_frame_keeps_quiet_topics_waiting() -> Result<()> {
         budget: &budget,
         edge_wait: cli::BASELINE_WAIT,
         backlog: None,
+        shelf: None,
         origin: 0,
         range: Some((0, 100)),
     };
@@ -669,75 +693,6 @@ async fn a_slow_compressed_frame_keeps_quiet_topics_waiting() -> Result<()> {
     Ok(())
 }
 
-// Each group read needs its whole archive object in the replay cache, so stored
-// topics read together would evict and download each other's again and again.
-#[tokio::test]
-async fn stored_topics_are_read_one_at_a_time() -> Result<()> {
-    let origin = moq_tokio::origin::spawn();
-    let mut schemas = moq_ros_dds::SchemaCatalog::new();
-    schemas.insert_msg("std_msgs/msg/UInt32", "uint32 data\n")?;
-    let types = schemas.catalog_types_for(["std_msgs/msg/UInt32"])?;
-    let mut doc = crate::initial_catalog(None, Vec::new());
-    doc.clock = Some(moq_ros_dds::CatalogClock { unix_origin_us: 0 });
-    for name in ["/first", "/second"] {
-        doc.topics.push(moq_ros_dds::CatalogTopic {
-            name: name.into(),
-            type_name: types[0].type_name.clone(),
-            type_hash: types[0].type_hash.clone(),
-            qos_profile: "volatile".into(),
-            publishable: false,
-        });
-    }
-    doc.types = types;
-    let route = origin.route("ros", Default::default())?;
-    let b = route.broadcast();
-    let info = track::Info::default()
-        .with_timescale(Timescale::NANO)
-        .with_max_age(None);
-    let at = |ns| Timestamp::from_nanos(ns).unwrap();
-    let mut catalog = b.create_track("catalog", info.clone()).unwrap();
-    catalog.write_frame(Frame::new(at(1), serde_json::to_vec(&doc)?))?;
-    let _catalog = catalog.finish()?;
-    let mut lease = b.create_track("lease", info.clone()).unwrap();
-    lease.write_frame(Frame::new(
-        at(1),
-        serde_json::to_vec(&serde_json::json!({
-            "broadcast_identity": "robot", "lease_epoch": 0, "owner": 0, "rank": 0,
-            "estop": false, "estop_rank": 0, "changed_at": 0, "ttl_ms": 1000
-        }))?,
-    ))?;
-    let _lease = lease.finish()?;
-    let sample = [0, 1, 0, 0, 7, 0, 0, 0].as_slice();
-    let mut tracks = Vec::new();
-    for name in ["/first", "/second"] {
-        let mut track = b
-            .create_track(topic_track_name(name), info.clone())
-            .unwrap();
-        track.write_frame(Frame::new(at(2), sample))?;
-        tracks.push(track);
-    }
-    route.announce()?;
-    let second = tracks.pop().unwrap();
-    let first = tracks.pop().unwrap();
-    let dir = tempfile::tempdir()?;
-    let out = dir.path().join("stored.mcap");
-    let feed = async {
-        let mut demand = first.demand();
-        while !demand.wanted_changed().await? {}
-        // The first topic is still open, so the second must not be asked for.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!second.demand().wanted(), "both topics were read together");
-        anyhow::Ok((first.finish()?, second.finish()?))
-    };
-    let (_, _tracks) = tokio::try_join!(
-        write(origin.consume(), None, out.clone(), None, false),
-        feed
-    )?;
-    let bytes = std::fs::read(&out)?;
-    assert_eq!(::mcap::MessageStream::new(&bytes)?.count(), 3);
-    Ok(())
-}
-
 #[tokio::test]
 async fn concurrent_tracks_and_large_frames_respect_assembly_budget() -> Result<()> {
     // Part A: prove concurrent tracks genuinely overlap frame reads instead of
@@ -759,6 +714,7 @@ async fn concurrent_tracks_and_large_frames_respect_assembly_budget() -> Result<
             budget: &budget,
             edge_wait: cli::BASELINE_WAIT,
             backlog: None,
+            shelf: None,
             origin: 0,
             range: None,
         };
@@ -800,9 +756,13 @@ async fn concurrent_tracks_and_large_frames_respect_assembly_budget() -> Result<
                 }
             }));
             let watch = async {
-                // Wait until every one of the 32 tracks is concurrently inside read_frame.
+                // Wait until all 32 frames hold their assembly permits at once. Tracks
+                // that only wait for one already count as in flight.
+                let held = TRACKS * progress_watch.charge(2 * CHUNK_LEN as u64) as usize;
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    while progress_watch.in_flight.load(Ordering::Acquire) < TRACKS {
+                    while progress_watch.permits.available_permits()
+                        > progress_watch.capacity - held
+                    {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -896,6 +856,7 @@ async fn concurrent_tracks_and_large_frames_respect_assembly_budget() -> Result<
             budget: &budget,
             edge_wait: cli::BASELINE_WAIT,
             backlog: None,
+            shelf: None,
             origin: 0,
             range: None,
         };
@@ -1077,8 +1038,8 @@ async fn offline_multi_camera_export_is_byte_for_byte_deterministic() -> Result<
     for zstd in [false, true] {
         let out_a = dir.path().join(format!("a_{zstd}.mcap"));
         let out_b = dir.path().join(format!("b_{zstd}.mcap"));
-        write(origin.consume(), None, out_a.clone(), None, zstd).await?;
-        write(origin.consume(), None, out_b.clone(), None, zstd).await?;
+        write(origin.consume(), None, None, out_a.clone(), None, zstd).await?;
+        write(origin.consume(), None, None, out_b.clone(), None, zstd).await?;
         let bytes_a = std::fs::read(&out_a)?;
         let bytes_b = std::fs::read(&out_b)?;
         assert_eq!(
@@ -1135,6 +1096,7 @@ async fn failed_reader_aborts_worker_and_cleans_scratch() -> Result<()> {
     let out = dir.path().join("aborted.mcap");
     let err = write(
         origin.consume(),
+        None,
         None,
         out.clone(),
         Some(scratch.clone()),
@@ -1219,7 +1181,7 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("idl-char.mcap");
     let (origin, _route) = publish(&doc, &payload)?;
-    write(origin.consume(), None, out.clone(), None, false).await?;
+    write(origin.consume(), None, None, out.clone(), None, false).await?;
     let bytes = std::fs::read(&out)?;
     let messages: Vec<_> = ::mcap::MessageStream::new(&bytes)?.collect::<Result<_, _>>()?;
     let topic_msg = messages
@@ -1242,7 +1204,7 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
     tampered.topics[0].type_hash = fake_hash;
     let bad_out = dir.path().join("tampered.mcap");
     let (origin, _route) = publish(&tampered, &payload)?;
-    let err = write(origin.consume(), None, bad_out.clone(), None, false)
+    let err = write(origin.consume(), None, None, bad_out.clone(), None, false)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("RIHS01"), "{err}");

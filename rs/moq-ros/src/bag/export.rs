@@ -436,6 +436,8 @@ struct Window<'a> {
     range: Option<(u64, u64)>,
     edge_wait: Duration,
     backlog: Option<&'a AtomicBool>,
+    // The archive cache to share and the broadcast read from it, when stored.
+    shelf: Option<(&'a archive::Shelf, &'a str)>,
 }
 
 impl<'a> Window<'a> {
@@ -460,6 +462,7 @@ impl<'a> Window<'a> {
         Ok(Self {
             edge_wait: cli::BASELINE_WAIT,
             backlog: None,
+            shelf: None,
             budget,
             origin,
             range,
@@ -489,6 +492,10 @@ impl<'a> Window<'a> {
         limit: usize,
         receive: impl Receive,
     ) -> Result<Read> {
+        let _room = match self.shelf {
+            Some((shelf, path)) => Some(shelf.reserve(path, name).await?),
+            None => None,
+        };
         match self.drain(b, name, limit, receive).await {
             Err(error)
                 if self.range.is_some() && error.downcast_ref().is_some_and(lost_history) =>
@@ -955,9 +962,20 @@ async fn camera(
     window: Window<'_>,
     export: &ExportSink,
     parallel: usize,
+    turn: Option<(&tokio::sync::watch::Sender<usize>, usize)>,
     mut warn: impl FnMut(String),
 ) -> Result<()> {
+    let window = Window {
+        shelf: window
+            .shelf
+            .map(|(shelf, _)| (shelf, descriptor.track.as_str())),
+        ..window
+    };
     let discovered = discover_camera(origin, descriptor, window).await?;
+    // Every earlier camera is already running, and nothing is reserved here.
+    if let Some((turns, index)) = turn {
+        turns.subscribe().wait_for(|&next| next == index).await?;
+    }
     for warning in discovered.warnings {
         warn(warning);
     }
@@ -967,6 +985,9 @@ async fn camera(
             .camera(format!("/{}/{}", discovered.track, plan.name))
             .await?;
         tasks.push((plan, channel));
+    }
+    if let Some((turns, index)) = turn {
+        turns.send_replace(index + 1);
     }
     let broadcast = &discovered.broadcast;
     let ids = &discovered.ids;
@@ -1097,6 +1118,7 @@ async fn read_topics(
 pub async fn write(
     origin: moq_net::origin::Consumer,
     offsets: Option<(Duration, Duration)>,
+    shelf: Option<Arc<archive::Shelf>>,
     out: PathBuf,
     scratch_dir: Option<PathBuf>,
     zstd: bool,
@@ -1116,7 +1138,8 @@ pub async fn write(
     );
     archive::camera_paths(&doc)?;
     let budget = AssemblyBudget::new(ASSEMBLY_BUDGET_BYTES);
-    let window = Window::new(&budget, &doc, offsets)?;
+    let mut window = Window::new(&budget, &doc, offsets)?;
+    window.shelf = shelf.as_deref().map(|shelf| (shelf, "ros"));
     let directory = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1176,22 +1199,26 @@ pub async fn write(
     );
     // Give expiring topics the same bounded fan-out as camera discovery.
     // Bound simultaneous metadata histories to the size of one bulk frame.
-    // Drain stored data one track at a time: each group read needs its whole
-    // archive object, and tracks read together would evict each other's.
-    let parallel = if offsets.is_some() {
-        media::MAX_MEDIA_BYTES / MAX_CATALOG_BYTES
-    } else {
-        1
-    };
+    let parallel = media::MAX_MEDIA_BYTES / MAX_CATALOG_BYTES;
     let cdr = read_topics(&ros, topics, window, &sink, parallel);
-    let cameras =
-        stream::iter(&cameras_doc)
-            .map(Ok)
-            .try_for_each_concurrent(parallel, |descriptor| {
-                camera(&origin, descriptor, window, &sink, parallel, |warning| {
-                    eprintln!("moq-ros: {warning}")
-                })
-            });
+    // Number a recording's camera channels in catalog order, so exporting it
+    // again writes the same bytes. Live, waiting for a camera that is slow to
+    // answer would let the others' history expire.
+    let turns = tokio::sync::watch::Sender::new(0);
+    let cameras = stream::iter(cameras_doc.iter().enumerate())
+        .map(Ok)
+        .try_for_each_concurrent(parallel, |(index, descriptor)| {
+            let turn = offsets.is_none().then_some((&turns, index));
+            camera(
+                &origin,
+                descriptor,
+                window,
+                &sink,
+                parallel,
+                turn,
+                |warning| eprintln!("moq-ros: {warning}"),
+            )
+        });
     let transfer = tokio::try_join!(leases, cdr, cameras);
     drop(sink);
     let (leased, (), ()) = match transfer {

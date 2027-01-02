@@ -3,9 +3,17 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::TryStreamExt;
 use moq_archive::{Consumer, Producer, Store, producer};
 use moq_net::{broadcast, origin};
-use object_store::{ObjectStore, ObjectStoreExt, path::Path};
-use tokio::task::JoinSet;
+use object_store::{
+    ObjectStore, ObjectStoreExt,
+    path::{Path, PathPart},
+};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    task::JoinSet,
+};
 
+#[derive(Clone, Debug)]
 struct Session {
     store: Arc<dyn ObjectStore>,
     root: Path,
@@ -208,8 +216,58 @@ async fn report_pressure(pool: moq_net::cache::Pool, flush: Duration) -> Result<
     }
 }
 
+// moq-archive stores a track as one percent-encoded segment.
+const TRACK_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+
+/// Shares the replay cache between the tracks of one export. Each group read
+/// needs its whole object, so tracks whose objects do not fit together would
+/// keep evicting and downloading each other's.
+#[derive(Debug)]
+pub struct Shelf {
+    store: Session,
+    room: Semaphore,
+    capacity: u32,
+}
+
+impl Shelf {
+    fn new(store: Session, capacity: u32) -> Self {
+        Self {
+            store,
+            room: Semaphore::new(capacity as usize),
+            capacity,
+        }
+    }
+
+    /// Wait until this track's objects fit beside those already being read.
+    /// Hold one reservation per reader at most, or two could wait on each other.
+    pub(super) async fn reserve(&self, path: &str, track: &str) -> Result<SemaphorePermit<'_>> {
+        let segment = utf8_percent_encode(track, TRACK_SEGMENT).to_string();
+        let dir = self
+            .store
+            .broadcast(path)
+            .prefix()
+            .clone()
+            .join(PathPart::parse(&segment)?);
+        let largest = self
+            .store
+            .store
+            .list(Some(&dir))
+            .try_fold(None, |largest, meta| {
+                std::future::ready(Ok(largest.max(Some(meta.size))))
+            })
+            .await?;
+        // Leave room for the next object too, which can arrive before this
+        // one's last group. A track with no listing reads alone.
+        let bytes = largest.map_or(u32::MAX, |size: u64| {
+            u32::try_from(size.saturating_mul(2)).unwrap_or(u32::MAX)
+        });
+        Ok(self.room.acquire_many(bytes.min(self.capacity)).await?)
+    }
+}
+
 pub(super) struct Replay {
     pub(super) origin: origin::Producer,
+    pub(super) shelf: Arc<Shelf>,
     routes: Vec<origin::Route>,
     readers: JoinSet<Result<(), moq_archive::Error>>,
     config: moq_archive::consumer::Config,
@@ -249,16 +307,14 @@ impl Replay {
 // is split between the native caches, which spare small objects holding many
 // groups a decode per group but cannot admit large ones.
 const DECODED_BYTES: u64 = ring::DEFAULT_BYTES / 4;
+const ENCODED_BYTES: u32 = (ring::DEFAULT_BYTES - DECODED_BYTES) as u32;
 
 pub(super) async fn open(url: Url) -> Result<Replay> {
-    replay(Session::new(url)?).await
+    replay(Session::new(url)?, ENCODED_BYTES).await
 }
 
-async fn replay(mut store: Session) -> Result<Replay> {
-    store.store = Arc::new(cache::Cached::new(
-        store.store,
-        ring::DEFAULT_BYTES - DECODED_BYTES,
-    ));
+async fn replay(mut store: Session, encoded: u32) -> Result<Replay> {
+    store.store = Arc::new(cache::Cached::new(store.store, encoded.into()));
     let mut config = origin::Config::default();
     config.pool = moq_net::cache::Pool::new(
         moq_net::cache::Config::default()
@@ -267,6 +323,7 @@ async fn replay(mut store: Session) -> Result<Replay> {
     );
     let mut session = Replay {
         origin: moq_tokio::origin::spawn_config(config),
+        shelf: Arc::new(Shelf::new(store.clone(), encoded)),
         routes: vec![],
         readers: JoinSet::new(),
         config: moq_archive::consumer::Config::default().with_finished(true),

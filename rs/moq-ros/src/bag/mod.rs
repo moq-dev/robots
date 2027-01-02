@@ -153,7 +153,7 @@ pub(super) async fn run(cmd: Command) -> anyhow::Result<()> {
             zstd,
         } => {
             let (_connection, origin) = cli::connect(&url, token).await?;
-            export::write(origin, Some((from, to)), out, scratch_dir, zstd).await
+            export::write(origin, Some((from, to)), None, out, scratch_dir, zstd).await
         }
         Command::Record {
             url,
@@ -190,8 +190,9 @@ pub(super) async fn run(cmd: Command) -> anyhow::Result<()> {
         } => {
             let session = archive::open(store).await?;
             let origin = session.origin.consume();
+            let shelf = Some(session.shelf.clone());
             session
-                .serve(export::write(origin, None, out, scratch_dir, zstd))
+                .serve(export::write(origin, None, shelf, out, scratch_dir, zstd))
                 .await
         }
     }

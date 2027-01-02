@@ -13,6 +13,7 @@ anyhow = "1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 parking_lot = "0.12"
+percent-encoding = "2"
 axum = { version = "0.8", default-features = false, features = [
   "http1",
   "tokio",
