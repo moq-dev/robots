@@ -37,4 +37,5 @@ Implementation guidance:
 
 ## Related
 
-- [Delete dead moq-ros-dds mocks, split lib.rs, extract moq-ros-client, and feature-gate operator tools](/quest/m1/split-moq-ros-and-delete-mocks.md) - splits `rs/moq-ros/src/lib.rs` and unifies CLI parsing
+- [Delete dead moq-ros-dds mocks and fix concrete CLI and camera catalog bugs](/quest/m1/split-moq-ros-and-delete-mocks.md) - cleans up `rs/moq-ros` CLI and `next_camera_catalog` bugs before `m4` absorbs CLI/config parsing
+- [RFC 10069 multipath bonding across Wi-Fi, 5G, and Starlink](/quest/m3/multipath-bonding.md) - if multipath lands first, add `[network.paths]` and `--interfaces` to `rattle/ros_config_media`

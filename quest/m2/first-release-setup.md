@@ -30,13 +30,17 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
 
 ## Required
 
+- [Echo grant_id in LeaseSnapshot and CmdVelFrame and switch operator_key to SHA-256](/quest/m0/rattle-lease-grant-and-sha256-keys.md) - finalizes `grant_id` lease/datagram wire format and SHA-256 `operator_key` before `v0.1.0`
+- [Compile REP-2011 TypeDescription and IDL directly in Rattle, retiring Rust/TS .msg reconstructors](/quest/m0/rattle-type-description-and-idl.md) - fixes IDL `char` (`type_id = 13`) and RIHS01 verification across Rust, Foxglove, MCAP export, and `@moq/ros` before `v0.1.0`
+- [Fix Zenoh proxy panics, separate E-stop control plane, drain shutdowns, and harden RPC dispatch](/quest/m1/bridge-control-plane-and-rpc-safety.md) - fixes Zenoh proxy panics, E-stop HOL blocking, and shutdown lease/Zenoh flushing before `v0.1.0`
+- [Harden @moq/ros framing and WASM init, cockpit E-stop preemption, and moq-ros mcp bounds](/quest/m2/js-cockpit-estop-and-mcp-hardening.md) - fixes cockpit E-stop stall during release and removes `@moq/ros` top-level-await WASM init before the first npm publish
 - [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - changes the publish wire format, which would break clients after `v0.1.0`
 
 ## Waiting
 
 - Maintainer (action): as an `@moq` scope owner, run `nix develop --command release/npm.sh .tmp/release` and manually `npm publish --access public` on `@moq/ros` and then `@moq/ros-cockpit`, ensuring the version on `main` (`Cargo.toml`, `js/ros/package.json`, `js/cockpit/package.json`, plus lockfiles) is a higher strict-semver `X.Y.Z` than the bootstrapped npm version before tagging (verify: `npm view @moq/ros version` and `npm view @moq/ros-cockpit version` both return the bootstrapped version, and `release/version.sh` on `main` prints a newer `X.Y.Z`)
 - Maintainer (action): before pushing the first `v*` tag, add npm trusted publishers (`moq-dev/robots`, workflow `release.yml`, environment `npm`, publish allowed) to both `@moq/ros` and `@moq/ros-cockpit`, restrict the GitHub `npm` environment to `v*` tags, and add a GitHub ruleset restricting `v*` tag creation (verify: `gh api repos/moq-dev/robots/environments/npm/deployment-branch-policies` lists `v*`, `gh api repos/moq-dev/robots/rulesets` shows the `v*` tag ruleset, and both npm packages list `moq-dev/robots` / `release.yml` / `npm` under Trusted Publishers)
-- Maintainer (action): once `/quest/m3/action-feedback-demuxer.md` (PR `#73`) and `/quest/m3/join-publisher-restart.md` (PR `#74`) have also merged to `main`, push the first `v*` tag from `main` so `.github/workflows/release.yml` completes and, once the OCI image is pushed, change `ghcr.io/moq-dev/robots` package visibility to public (verify: `test ! -e quest/m3/action-feedback-demuxer.md && test ! -e quest/m3/join-publisher-restart.md`, the `v*` `Release` workflow run succeeded, `npm view @moq/ros version` and `npm view @moq/ros-cockpit version` match the tag, and an unauthenticated `docker manifest inspect ghcr.io/moq-dev/robots:latest` succeeds)
+- Maintainer (action): push the first `v*` tag from `main` so `.github/workflows/release.yml` completes and, once the OCI image is pushed, change `ghcr.io/moq-dev/robots` package visibility to public (verify: the `v*` `Release` workflow run succeeded, `npm view @moq/ros version` and `npm view @moq/ros-cockpit version` match the tag, and an unauthenticated `docker manifest inspect ghcr.io/moq-dev/robots:latest` succeeds)
 
 ## Closes
 

@@ -1,16 +1,16 @@
-# [M] Delete dead moq-ros-dds mocks, split lib.rs, extract moq-ros-client, and feature-gate operator tools
+# [S] Delete dead moq-ros-dds mocks and fix concrete CLI and camera catalog bugs
 
 ## Goal
 
-Eliminate ~1,600 lines of dead mock bridge/DDS/relay code in `rs/moq-ros-dds`, break up the 5,485-line `rs/moq-ros/src/lib.rs` god-file and 4 fragmented CLI parsers, extract a single shared `rs/moq-ros-client` crate (removing 7× duplicated client plumbing and the unverified `rpc/codec.rs` schema parser), and Cargo-feature-gate operator/cloud subcommands (`archive`/`cloud-store` for `dump`/`record`/`replay`/`export`, `foxglove`, `mcp`) while keeping robot-side `up --ring` and `join` playback working under `--no-default-features` and keeping the default `moq-ros` CLI a single binary.
+Delete ~1,600 lines of dead mock bridge/DDS/relay code in `rs/moq-ros-dds`, tighten `rs/moq-ros-dds/src/schema.rs`, and fix the concrete CLI, catalog, and camera-catalog bugs (`next_camera_catalog` passthrough `"video"` rollover, `Command::Graph` `Absent` handling, `topic echo --json`, `topic info` hardcoded mode, `topic list --json`, duplicate `catalog()` open, `service list` typo, `heartbeat` immediate burst) without investing in throwaway Rust-only structural refactors (`rs/moq-ros-client`, 6-file `lib.rs` split, 4-parser Rust CLI rewrite, or Cargo feature-gating) that `/quest/m4/` is replacing with native Rattle crates.
 
-Non-goals: splitting `moq-ros` into multiple published binaries or refactoring `rpc/proxy.rs`/`rpc/dispatch.rs` internals.
+Non-goals: creating a throwaway `rs/moq-ros-client` crate, splitting `rs/moq-ros/src/lib.rs` into 6 Rust modules, Cargo-feature-gating subcommands in `rs/moq-ros` (all superseded by `m4` Wave 1's `rattle/ros_catalog`, `rattle/ros_rpc`, `rattle/ros_config_media`, `rattle/ros_foxglove`, and `rattle/ros_mcp`), or touching `rpc/codec.rs`'s `.msg` reconstructor (deleted directly by `/quest/m0/rattle-type-description-and-idl.md`).
 
 ## Plan
 
-Decided 2027-01-01 with the maintainer (`/quest-plan` audit):
+Decided 2027-01-01 and rescoped 2027-01-02 with the maintainer (`/quest-plan` post-audit):
 
-- **Delete dead `moq-ros-dds` mocks, split `lib.rs`, extract `rs/moq-ros-client`, and Cargo-feature-gate cloud/operator subcommands inside one `moq-ros` binary.** ✅ Removes ~45% dead LOC in `moq-ros-dds`, stops merge collisions on `lib.rs`, eliminates 6–7× duplicated connect/catalog/lease/schema/video plumbing (including `rpc/codec.rs`'s RIHS01 verification hole and the passthrough `"video"` rollover bug), and lets `--no-default-features` robot builds omit `object_store` AWS/Azure/GCP, `axum`, `tokio-tungstenite`, `image`, and `zstd` without breaking `up --ring` or `join` playback (rejected: splitting into separate binaries; keeping monolithic `lib.rs` and dead mocks).
+- **Shrink this quest to fast surgical cleanup (dead `moq-ros-dds` mock deletion + concrete CLI/`schema.rs`/`next_camera_catalog` bug fixes) and let `m4` Wave 1 absorb structural decomposition instead of building a throwaway `rs/moq-ros-client` crate.** ✅ Immediately removes ~45% dead LOC in `rs/moq-ros-dds` and fixes every user-visible CLI and passthrough-camera rollover bug without creating merge conflicts against active `m4` Wave 1 PRs or building a Rust crate that `m4/retire-rust-workspace-and-release-cutover.md` will delete (rejected: building `rs/moq-ros-client` and splitting `lib.rs` across 6 Rust modules during `m4`; dropping the dead-mock cleanup and CLI bug fixes completely).
 
 Implementation guidance:
 
@@ -19,23 +19,18 @@ Implementation guidance:
      - `rs/moq-ros-dds/src/wire.rs` (`RtpsData`)
      - In `rs/moq-ros-dds/src/relay.rs`: delete `MockRelay`, `RelaySubscription`, `TopicFrame`, `CatalogEntry`, `RelayStats` — **keep** `RelayError`, `CmdVelFrame`, `CommandKind`, `CommandMessage`, `CommandTrack`, `LeaseSnapshot`, `MAX_CMD_VEL_CDR_BYTES` (and any other live types imported by `moq-ros`).
      - In `rs/moq-ros-dds/src/dds.rs`: delete fake in-memory `DdsParticipant`, `DdsWriter`, `DdsReader`, `DdsSample`, `DdsTopic` — **keep** `dds_type_name`, `open_rtps_participant`, `RawCdrAdapter`, `DdsConfig`, `Durability`, `Reliability`, and all live RustDDS helpers.
-     - In `rs/moq-ros-dds/src/bridge.rs`: delete `UpBridge`, `JoinBridge`, `LocalMirror`, `CommandBridge` — **keep** `LiveCommandBridge` (including `LiveCommandBridge::operator_id`, `verified_rank`, `apply`, `tick`, `lease`), `operator_key`, `BridgeConfig`, `BridgeError`, `CommandResult`, and `zero_twist_payload`.
+     - In `rs/moq-ros-dds/src/bridge.rs`: delete `UpBridge`, `JoinBridge`, `LocalMirror`, `CommandBridge` — **keep** `LiveCommandBridge`, `operator_key`, `BridgeConfig`, `BridgeError`, `CommandResult`, and `zero_twist_payload`.
    - Remove unused `moq-net` and `moq-tokio` dependencies (`rs/moq-ros-dds/Cargo.toml`, `dds.rs:19-23`), `#![allow(unexpected_cfgs, dead_code, unused_imports)]` (`lib.rs:2`), and `unsafe_code = "allow"` (`Cargo.toml:10`).
    - Migrate any non-redundant lease/bridge behavioral assertions from `rs/moq-ros-dds/tests/bridge_scenarios.rs` onto `LiveCommandBridge` / `kio::clock::sim`, and delete mock-only tests.
-   - In `rs/moq-ros-dds/src/schema.rs`: stop cloning the entire distro `BTreeMap<String, (PathBuf, String)>` on every lookup, avoid symlink cycles in `collect_files`, and handle `.idl` `sequence<pkg::msg::Foo>` references cleanly in `references_for`.
-2. **Extract shared `rs/moq-ros-client` crate:**
-   - Create `rs/moq-ros-client` (workspace member) owning the single canonical implementation of:
-     - MoQ relay connect + URL/token auth (replacing 7 copies across `cli`, `rpc/cli`, `bag`, `foxglove`, `mcp`, `lib.rs`, without `#[cfg(test)] config.tls.insecure = Some(true)` baked into production code).
-     - Bounded `ros/catalog` and `ros/lease` snapshot consumers and bounded fleet announcement discovery handling both `Present` and `Absent` (fixing `cli/mod.rs:509-528`'s unbounded `Present`-only `Command::Graph`).
-     - RIHS01-verified, cached `SchemaRegistry` (`CatalogDefinition` -> `CompiledSchema` + `ros2msg` + `jsonschema::Validator`), deleting the unverified duplicate functions (`catalog_field_type`, `catalog_description_text`, `catalog_compiled_schema`, `action_result_codec`) in `rs/moq-ros/src/rpc/codec.rs` while **keeping** `action_result_default_payload`, and eliminating per-call recompilations in `foxglove/write.rs:643-645`, `foxglove.rs:495-496`, `mcp/fence.rs:235-239`, and `mcp/tools.rs:177-196`.
-     - Shared Hang video track reader + `avcC`/`hvcC` -> Annex B converter + `CompressedVideo` encoder (deduplicating `bag/export.rs:274-331`, `foxglove.rs:437-527`, `lib.rs:2740-2890`, `mcp/resources/camera.rs:107-177` and fixing `next_camera_catalog` at `lib.rs:2552` so passthrough `"video"` tracks recover on restart).
-     - Shared command/lease client used by `cli`, `foxglove`, and `mcp`.
-3. **Split `rs/moq-ros/src/lib.rs` and unify CLI parsing:**
-   - Split `rs/moq-ros/src/lib.rs` into cohesive modules (`config.rs`, `up.rs`, `join.rs`, `media_bridge.rs`, `command.rs`, `dds_util.rs`, alongside existing `graph.rs`), removing `use crate::*;` wildcards from `rpc/proxy.rs` and `rpc/cli.rs`.
-   - Consolidate the 4 hand-rolled CLI parsers (`lib.rs`, `cli/mod.rs`, `bag/mod.rs`, `mcp/mod.rs`) into one shared argument parser so `MOQ_URL`/`MOQ_TOKEN`/`--token` work consistently across every subcommand (including `join`), and fix the concrete CLI bugs: `service list` error message typo (`lib.rs:568`), `topic echo --json` silently ignored (`cli/mod.rs:1005`), `topic info` hardcoding `"mode":"reliable"` (`cli/mod.rs:545`), `topic list --json` dumping the whole catalog (`cli/mod.rs:470-478`), and `catalog()` opening the `ros` broadcast twice (`cli/mod.rs:437-455`).
-4. **Cargo-feature-gate operator/cloud subcommands without breaking `up --ring` or `join`:**
-   - Move `bag::Ring`, `bag::Budget`, `bag::ring::watch`, and `bag::Playback` (plus any shared helpers used by `up` and `join`) out of the feature-gated archive module into core modules (`ring.rs` / `playback.rs`) so robot-side `up --ring` and `join` replay playback always compile and work under `--no-default-features`.
-   - Define Cargo features `archive` (gating `dump`, `record`, `replay`, `export`, `moq-archive`, `zstd`, and `object_store/{aws,azure,gcp}`), `foxglove` (gating `foxglove` and `tokio-tungstenite`), and `mcp` (gating `mcp`, `axum`, `image`, and `jsonschema`), all enabled in `default` so `cargo build`, Nix packages, and releases ship the single full `moq-ros` binary.
-   - Verify `cargo check -p moq-ros --no-default-features` compiles a lean `up` (including `--ring`)/`join`/CLI robot build without `object_store`, `moq-archive`, `zstd`, `axum`, `tokio-tungstenite`, `image`, or `jsonschema`, and returns a clear CLI error if a disabled subcommand is invoked.
-5. **Verification:**
-   - Run `cargo check --workspace --all-targets`, `cargo check -p moq-ros --no-default-features`, and `nix develop --command just ci`.
+   - In `rs/moq-ros-dds/src/schema.rs`: stop cloning the entire distro `BTreeMap<String, (PathBuf, String)>` on every lookup and guard `collect_files` against symlink cycles.
+2. **Fix concrete CLI, fleet discovery, and camera-catalog bugs (`rs/moq-ros/src/`):**
+   - Fix `next_camera_catalog` (`rs/moq-ros/src/lib.rs:2730`) so passthrough `"video"` tracks recover on restart.
+   - Fix `Command::Graph` fleet discovery (`rs/moq-ros/src/cli/mod.rs`) to handle both `Present` and `Absent` with a bounded map instead of unbounded `Present`-only accumulation.
+   - Fix the concrete CLI bugs: `service list` error message typo (`lib.rs`), `topic echo --json` silently ignored (`cli/mod.rs`), `topic info` hardcoding `"mode":"reliable"` (`cli/mod.rs:540-545`), `topic list --json` dumping the whole catalog (`cli/mod.rs`), `catalog()` opening the `ros` broadcast twice (`cli/mod.rs:443`), and `cli/mod.rs:1505`'s `heartbeat` interval firing an immediate redundant tick with `Burst` missed-tick behavior.
+   - Accept `MOQ_URL`/`MOQ_TOKEN`/`--token` consistently on `join` as well as other subcommands, and remove `#[cfg(test)] config.tls.insecure = Some(true)` from production connect helpers.
+3. **Verification:**
+   - Run `cargo check --workspace --all-targets` and `nix develop --command just ci`.
+
+## Related
+
+- [Compile REP-2011 TypeDescription and IDL directly in Rattle, retiring Rust/TS .msg reconstructors](/quest/m0/rattle-type-description-and-idl.md) - deletes `rpc/codec.rs`'s unverified schema parser and `schema.rs`'s hand-rolled `references_for`
