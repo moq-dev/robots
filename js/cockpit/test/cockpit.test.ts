@@ -392,6 +392,40 @@ test("cockpit replaces dead owned connections, isolates cross-origin archive tok
 		await owned.close();
 	}
 
+	// 2b. Non-special schemes (moql://) have origin === "null" in WHATWG URL, so cross-host archives
+	// must still be isolated by protocol+host while same-host archives receive live tokens.
+	const moqlCrossHost = new Cockpit({
+		url: "moql://relay.example.invalid/bot",
+		archive: "moql://replay.vendor.invalid/bot",
+		tokens: new Signal<readonly string[]>(["live-only-token"]),
+	});
+	try {
+		const replay = await moqlCrossHost.play(10n);
+		expect(replay).toBeDefined();
+		await expect(replay?.connection.answered()).resolves.toBeUndefined();
+	} finally {
+		await moqlCrossHost.close();
+	}
+	const moqlSameHost = new Cockpit({
+		url: "moql://relay.example.invalid/bot",
+		archive: "moql://relay.example.invalid/archive",
+		tokens: new Signal<readonly string[]>(["live-only-token"]),
+	});
+	try {
+		const replay = await moqlSameHost.play(10n);
+		expect(replay).toBeDefined();
+		const sameHostAnswer = await Promise.race([
+			replay?.connection.answered().then(
+				() => "answered",
+				() => "rejected",
+			),
+			new Promise<string>((resolve) => setTimeout(() => resolve("pending"), 30)),
+		]);
+		expect(sameHostAnswer).not.toBe("answered");
+	} finally {
+		await moqlSameHost.close();
+	}
+
 	// 3. Returning to live while a prior Teleop.close() still reserves commandPath must NOT destroy #live.
 	const borrowed = new Connection({ url: new URL("https://example.invalid/bot"), enabled: false });
 	const cmdCockpit = new Cockpit({ connection: borrowed, commandPath: ".ros/cmd/alice" });

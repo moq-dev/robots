@@ -51,6 +51,12 @@ function resolveUrl(value: URL | string): URL {
 	return new URL(String(value), typeof document === "undefined" ? undefined : document.baseURI);
 }
 
+function sameOrigin(a: URL, b: URL): boolean {
+	if (a.protocol !== b.protocol || a.host === "" || b.host === "") return false;
+	if (a.origin !== "null" && b.origin !== "null") return a.origin === b.origin;
+	return a.host.toLowerCase() === b.host.toLowerCase();
+}
+
 /** Starts idle. Call play only while visible, and pause when hidden. */
 export class Cockpit {
 	readonly #options: Options;
@@ -198,8 +204,10 @@ export class Cockpit {
 				if (!arch || arch.href !== archiveUrl.href || isDeadConnection(arch.connection)) {
 					await closeArchive();
 					if (signal.aborted) return;
-					const sameOrigin = liveUrl !== undefined && archiveUrl.origin === liveUrl.origin;
-					const archiveConnection = openConnection(archiveUrl, sameOrigin);
+					const archiveConnection = openConnection(
+						archiveUrl,
+						liveUrl !== undefined && sameOrigin(liveUrl, archiveUrl),
+					);
 					let archiveRobot: Robot;
 					try {
 						archiveRobot = await Robot.connect({ connection: archiveConnection, prefix });

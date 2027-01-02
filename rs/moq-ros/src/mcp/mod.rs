@@ -372,14 +372,15 @@ async fn serve(mut options: Options) -> Result<()> {
         let finish = async {
             let _drained = bridge.operations.acquire_many(LIMIT as u32).await?;
             let commands = std::mem::take(&mut *bridge.commands.lock());
-            commands
+            let finished = commands
                 .values()
                 .map(|c| c.finish())
-                .collect::<Result<Vec<_>>>()
+                .collect::<Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((commands, finished))
         }
         .await;
         let drain = match finish {
-            Ok(_finished) => connection
+            Ok((_commands, _finished)) => connection
                 .drain(crate::MAX_DDS_RPC_WAIT)
                 .await
                 .map_err(anyhow::Error::from),
