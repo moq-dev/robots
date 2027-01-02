@@ -21,8 +21,12 @@ The design is settled in `/quest/m1/publish-track-core.md`. Guidance:
 3. **Delete the old path.**
    - Remove `RpcKind::TopicPublish`, its dispatch arm, `rpc::cli::publish`, its path helper if unused, and the replay capacity reserved for topic writes. Keep kind 8 reserved so it is never reused.
    - Update the MRPC fixtures, `js/ros/src/mrpc.ts` and the relay grant examples. Explain the upgrade order in the README: robot first, then clients.
-4. **Tests.** Port every allowlist, fence, E-stop and motion refusal test to the tracks before deleting the old one. Run the live Foxglove contract, the MCP tests and `tests/ros_interop.sh`. No old client is released, so nothing answers its request and it times out. Say so in the README's upgrade notes.
+4. **Tests.** Port every allowlist, fence, E-stop, stalled-Zenoh `< 51 ms` E-stop (`#117`), and motion refusal test to the tracks before deleting the old one (retiring the blocking `RpcKind::TopicPublish` Zenoh arm permanently). Run the live Foxglove contract, the MCP tests and `tests/ros_interop.sh`. No old client is released, so nothing answers its request and it times out. Say so in the README's upgrade notes.
 
 ## Required
 
 - [Accept topic publish tracks on the robot and use them in topic pub](/quest/m1/publish-track-robot.md) - supplies the robot receiver and results track
+
+## Closes
+
+- [#117](https://github.com/moq-dev/robots/issues/117)

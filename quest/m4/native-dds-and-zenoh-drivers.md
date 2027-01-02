@@ -11,6 +11,7 @@ Non-goals: replacing the MoQ relay client or `moq-ros` CLI binary yet (tracked i
 Decided 2027-01-01 with the maintainer (`/quest-plan` Rattle/snek rewrite):
 
 - **Drive both RTPS/DDS (`rattle/ros_dds`) and `rmw_zenoh` (`rattle/ros_zenoh`) natively over Rattle `std::net` / `std::fs` + hosted `mir2llvm` networking across Linux and macOS, retiring `rustdds` and `zenoh` completely.** ✅ Gives `moq-ros` zero-Rust, zero-C local ROS 2 graph transports with identical Linux and macOS Apple Silicon support (rejected: keeping `rustdds` or `zenoh` via Rust/C FFI; restricting DDS discovery to Linux only).
+- **Retire `rustdds 0.15.1`'s `EDEADLK` discovery-thread shutdown race (`#119`) by replacing `rustdds` with `rattle/ros_dds` and deleting `rs/` in `/quest/m4/retire-rust-workspace-and-release-cutover.md` (Decided 2027-01-02, afk, `/quest-afk`).** ✅ `rustdds 0.15.1` exposes no shutdown API and its `"RustDDS discovery thread"` can drop the last `Arc<Mutex<DomainParticipantDisc>>` and self-join during teardown (`rs/moq-ros/tests/up.rs:606`); retiring `rustdds` permanently fixes the root cause without an external `Atostek/RustDDS` report or temporary workaround, and `#119` closes only when `retire-rust-workspace-and-release-cutover.md` removes `rustdds` from the shipped binary (rejected: patching `rustdds` locally; filing an upstream `Atostek/RustDDS` issue).
 
 Implementation guidance:
 
@@ -18,6 +19,7 @@ Implementation guidance:
    - Bind shared SPDP multicast discovery sockets (`239.255.0.1:7400 + 250 * domain_id` and IPv6 multicast where enabled) with pre-bind `SO_REUSEADDR` + `SO_REUSEPORT`, `IP_MULTICAST_IF` (supporting loopback-only and specific interface selection), `IP_MULTICAST_LOOP`, and tuned `SO_RCVBUF`/`SO_SNDBUF` via `std::net::UdpSocket`.
    - Enumerate local IPv4/IPv6 interface addresses via `std::os::linux` read-only `NETLINK_ROUTE` `RTM_GETADDR` on Linux and `getifaddrs` parity on macOS to populate SPDP unicast locators.
    - Drive `rattle/rtps` discovery, reliable/best-effort writers/readers, `DATA_FRAG` reassembly, `wait_for_acknowledgments`, and periodic SPDP/HEARTBEAT timers on a non-blocking `epoll`/`kqueue` event loop with zero polling sleeps.
+   - Ensure participant teardown cleanly stops sockets and timers without self-joining threads, retiring `rustdds 0.15.1`'s `EDEADLK` shutdown race (`#119`).
    - Implement `$AMENT_PREFIX_PATH` / `--msg-path` `.msg`/`.srv`/`.action`/`.idl` directory scanning via `std::fs` (with symlink-cycle protection) feeding `rattle/ros_catalog::SchemaIndex`.
 2. **Native Rattle `rmw_zenoh` I/O driver (`rattle/ros_zenoh/`):**
    - Implement `--rmw auto` router probe (verifying an actual Zenoh `InitAck` handshake rather than merely a TCP accept, matching `rs/moq-ros/src/graph_test.rs`) and non-blocking TCP session loop driving `rattle/zenoh_wire` + `rattle/ros_zenoh_core` against `rmw_zenohd`.
@@ -38,3 +40,7 @@ Implementation guidance:
 
 - linux - required for `snek prove --write`, `just upload`, and ROS 2 Humble/Jazzy + `rmw_zenohd` container interop
 - macos - verifies hosted `aarch64-darwin` UDP multicast discovery and `getifaddrs`
+
+## Related
+
+- [#119](https://github.com/moq-dev/robots/issues/119) - closed by `/quest/m4/retire-rust-workspace-and-release-cutover.md` once `rs/` and `rustdds 0.15.1` are removed from the shipped `moq-ros` binary
