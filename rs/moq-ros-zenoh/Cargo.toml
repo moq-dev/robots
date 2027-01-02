@@ -22,3 +22,8 @@ zenoh-ext = { version = "1.10.2", default-features = false, features = [
 moq-ros-dds = { path = "../moq-ros-dds" }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+moq-ros-rattle = { path = "../moq-ros-rattle" }
+zenoh-codec = "1.10.2"
+zenoh-protocol = "1.10.2"

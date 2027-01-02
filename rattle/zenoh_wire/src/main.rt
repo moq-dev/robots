@@ -1,0 +1,12 @@
+#![total]
+#![never_panics]
+
+pub mod wire;
+pub mod encode;
+pub mod network;
+pub mod transport;
+pub mod session;
+pub mod table;
+pub mod history;
+
+fn main() {}

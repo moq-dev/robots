@@ -4,7 +4,13 @@ use std::{
     process::Command,
 };
 
-const CRATES: [&str; 3] = ["ros_schema", "ros_bridge", "ros_cdr"];
+const CRATES: [&str; 5] = [
+    "ros_schema",
+    "ros_bridge",
+    "ros_cdr",
+    "zenoh_wire",
+    "ros_zenoh_core",
+];
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(mir2rs_scalar)");

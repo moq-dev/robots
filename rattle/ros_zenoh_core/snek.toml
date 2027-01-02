@@ -1,0 +1,23 @@
+deps = ["zenoh_wire"]
+[rs]
+exports = [
+  "ros_zenoh_core::discovery::writer",
+  "ros_zenoh_core::attachment::matches_reply",
+  "ros_zenoh_core::discovery::discovery",
+  "ros_zenoh_core::discovery::observe",
+  "ros_zenoh_core::discovery::reader",
+  "ros_zenoh_core::discovery::route",
+  "ros_zenoh_core::discovery::precedes",
+  "ros_zenoh_core::discovery::elect",
+  "ros_zenoh_core::keys::parse_token",
+  "ros_zenoh_core::keys::rank",
+  "ros_zenoh_core::keys::topic_key",
+  "ros_zenoh_core::keys::format_token",
+  "ros_zenoh_core::qos::parse_qos",
+  "ros_zenoh_core::qos::history_depth",
+  "ros_zenoh_core::qos::format_qos",
+  "ros_zenoh_core::gid::gid",
+  "ros_zenoh_core::attachment::decode_attachment",
+  "ros_zenoh_core::attachment::encode_attachment",
+]
+no-interp-reason = "Host and wasm32 parity against rmw_zenohd captures and native ROS graph oracles."

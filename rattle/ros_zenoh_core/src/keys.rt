@@ -1,0 +1,174 @@
+//! A ROS name uses '/' on the data path, '%' only in a liveliness token.
+use crate::qos::{Error, Qos, decimal, format_qos, number, parse_qos, push};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind { Node, Publisher, Subscriber, Service, Client }
+
+#[derive(PartialEq, Eq, Drop)]
+pub struct Token {
+    pub domain: u32, pub zid: String, pub nid: u64, pub eid: u64, pub kind: Kind,
+    pub enclave: String, pub namespace: String, pub node: String,
+    pub name: String, pub ty: String, pub hash: String, pub qos: Option<Qos>,
+}
+
+fn hex(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' { Some(b - b'0') }
+    else if b >= b'a' && b <= b'f' { Some(b - b'a' + 10) }
+    else { None }
+}
+
+// ZenohId::Ord compares the little-endian byte array, not the displayed hex.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rank { pub high: u64, pub low: u64 }
+
+pub fn rank(zid: &str) -> Option<Rank> {
+    if zid.is_empty() || zid.len() > 32 || zid.starts_with('0') { return None; }
+    let mut n = 0u128;
+    for b in zid.as_bytes() { n = (n << 4) | hex(*b)? as u128; }
+    let a = (n & 0xffffffffffffffff) as u64;
+    let b = (n >> 64) as u64;
+    Some(Rank { high: u64::from_be_bytes(a.to_le_bytes()), low: u64::from_be_bytes(b.to_le_bytes()) })
+}
+
+fn valid_hash(s: &str) -> bool {
+    if s.len() != 71 { return false; }
+    let Some(rest) = s.strip_prefix("RIHS01_") else { return false; };
+    for b in rest.as_bytes() { if hex(*b).is_none() { return false; } }
+    true
+}
+
+fn ident(part: &str) -> bool {
+    if part.is_empty() { return false; }
+    for b in part.as_bytes() {
+        if !((*b >= b'a' && *b <= b'z') || (*b >= b'A' && *b <= b'Z') || (*b >= b'0' && *b <= b'9') || *b == b'_') { return false; }
+    }
+    true
+}
+
+fn valid_path(s: &str, separator: char, root: bool) -> bool {
+    let Some(rest) = s.strip_prefix(separator) else { return false; };
+    if rest.is_empty() { return root; }
+    for part in rest.split(separator) { if !ident(part) { return false; } }
+    true
+}
+
+fn translated(s: &str, from: char, to: char) -> Result<String, Error> {
+    let mut out = String::new();
+    for c in s.chars() {
+        if out.try_push(if c == from { to } else { c }).is_err() { return Err(Error::OutOfMemory); }
+    }
+    Ok(out)
+}
+
+pub(crate) fn copy(s: &str) -> Result<String, Error> {
+    let mut out = String::new();
+    push(&mut out, s)?;
+    Ok(out)
+}
+
+fn type_name(package: &str, module: &str, name: &str, dds: bool) -> Result<String, Error> {
+    if !ident(package) || !ident(name) || (module != "msg" && module != "srv" && module != "action") { return Err(Error::Invalid); }
+    let mut out = copy(package)?;
+    push(&mut out, if dds { "::" } else { "/" })?;
+    push(&mut out, module)?;
+    push(&mut out, if dds { "::dds_::" } else { "/" })?;
+    push(&mut out, name)?;
+    if dds { push(&mut out, "_")?; }
+    Ok(out)
+}
+
+fn ros_type(s: &str) -> Result<String, Error> {
+    let (pkg, rest) = s.split_once("::").ok_or(Error::Invalid)?;
+    let (module, name) = rest.split_once("::dds_::").ok_or(Error::Invalid)?;
+    type_name(pkg, module, name.strip_suffix('_').ok_or(Error::Invalid)?, false)
+}
+
+fn dds_type(s: &str) -> Result<String, Error> {
+    let (pkg, rest) = s.split_once('/').ok_or(Error::Invalid)?;
+    let (module, name) = rest.split_once('/').ok_or(Error::Invalid)?;
+    type_name(pkg, module, name, true)
+}
+
+pub fn parse_token(s: &str) -> Result<Token, Error> {
+    if s.len() > 65535 { return Err(Error::Limit); }
+    let mut parts = s.strip_prefix("@ros2_lv/").ok_or(Error::Invalid)?.split('/');
+    let domain = decimal(parts.next().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?;
+    if domain > 4294967295 { return Err(Error::Invalid); }
+    let zid = parts.next().ok_or(Error::Invalid)?;
+    if rank(zid).is_none() { return Err(Error::Invalid); }
+    let nid = decimal(parts.next().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?;
+    let eid = decimal(parts.next().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?;
+    let kind = match parts.next().ok_or(Error::Invalid)? {
+        "NN" => Kind::Node, "MP" => Kind::Publisher, "MS" => Kind::Subscriber,
+        "SS" => Kind::Service, "SC" => Kind::Client, _ => return Err(Error::Invalid),
+    };
+    let enclave = parts.next().ok_or(Error::Invalid)?;
+    let namespace = parts.next().ok_or(Error::Invalid)?;
+    let node = parts.next().ok_or(Error::Invalid)?;
+    if !valid_path(enclave, '%', true) || !valid_path(namespace, '%', true) || !ident(node) { return Err(Error::Invalid); }
+    let mut token = Token { domain: domain as u32, zid: copy(zid)?, nid, eid, kind,
+        enclave: translated(enclave, '%', '/')?, namespace: translated(namespace, '%', '/')?, node: copy(node)?,
+        name: String::new(), ty: String::new(), hash: String::new(), qos: None };
+    if kind == Kind::Node {
+        if nid != eid { return Err(Error::Invalid); }
+    } else {
+        let name = parts.next().ok_or(Error::Invalid)?;
+        let ty = parts.next().ok_or(Error::Invalid)?;
+        let hash = parts.next().ok_or(Error::Invalid)?;
+        if !valid_path(name, '%', false) || !valid_hash(hash) { return Err(Error::Invalid); }
+        token.name = translated(name, '%', '/')?;
+        token.ty = ros_type(ty)?;
+        token.hash = copy(hash)?;
+        token.qos = Some(parse_qos(parts.next().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?);
+    }
+    if parts.next().is_some() { return Err(Error::Invalid); }
+    Ok(token)
+}
+
+pub fn topic_key(domain: u32, name: &str, ty: &str, hash: &str) -> Result<String, Error> {
+    if name.len() > 65535 || ty.len() > 65535 { return Err(Error::Limit); }
+    if !valid_path(name, '/', false) || !valid_hash(hash) { return Err(Error::Invalid); }
+    let mut out = String::new();
+    number(&mut out, domain as u64)?;
+    push(&mut out, name)?;
+    push(&mut out, "/")?;
+    push(&mut out, &dds_type(ty)?)?;
+    push(&mut out, "/")?;
+    push(&mut out, hash)?;
+    Ok(out)
+}
+
+pub fn format_token(t: &Token) -> Result<String, Error> {
+    if t.enclave.len() > 65535 || t.namespace.len() > 65535 || t.node.len() > 65535 || t.name.len() > 65535 || t.ty.len() > 65535 {
+        return Err(Error::Limit);
+    }
+    if rank(&t.zid).is_none() || !ident(&t.node) || !valid_path(&t.enclave, '/', true) || !valid_path(&t.namespace, '/', true) { return Err(Error::Invalid); }
+    let mut out = copy("@ros2_lv/")?;
+    number(&mut out, t.domain as u64)?;
+    push(&mut out, "/")?;
+    push(&mut out, &t.zid)?;
+    push(&mut out, "/")?;
+    number(&mut out, t.nid)?;
+    push(&mut out, "/")?;
+    number(&mut out, t.eid)?;
+    push(&mut out, match t.kind { Kind::Node => "/NN/", Kind::Publisher => "/MP/", Kind::Subscriber => "/MS/", Kind::Service => "/SS/", Kind::Client => "/SC/" })?;
+    push(&mut out, &translated(&t.enclave, '/', '%')?)?;
+    push(&mut out, "/")?;
+    push(&mut out, &translated(&t.namespace, '/', '%')?)?;
+    push(&mut out, "/")?;
+    push(&mut out, &t.node)?;
+    if t.kind == Kind::Node {
+        if t.nid != t.eid || t.qos.is_some() || !t.name.is_empty() || !t.ty.is_empty() || !t.hash.is_empty() { return Err(Error::Invalid); }
+    } else {
+        if !valid_path(&t.name, '/', false) || !valid_hash(&t.hash) { return Err(Error::Invalid); }
+        push(&mut out, "/")?;
+        push(&mut out, &translated(&t.name, '/', '%')?)?;
+        push(&mut out, "/")?;
+        push(&mut out, &dds_type(&t.ty)?)?;
+        push(&mut out, "/")?;
+        push(&mut out, &t.hash)?;
+        push(&mut out, "/")?;
+        push(&mut out, &format_qos(t.qos.ok_or(Error::Invalid)?)?)?;
+    }
+    Ok(out)
+}

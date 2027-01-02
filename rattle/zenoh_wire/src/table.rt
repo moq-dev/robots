@@ -1,0 +1,81 @@
+//! Session-local declarations and pending queries. Keep one table per kind and side.
+//! A mapping is resolved at declaration time, so subsequent lookups cannot
+//! recurse through a peer-controlled chain. Scope zero always means literal.
+use crate::network::{Op, valid_key};
+use crate::session::{Budget, charge};
+use crate::wire::{Error, Span, KEY, append};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Binding { pub id: u32, pub key: Span }
+
+#[derive(Drop)]
+pub struct Table { pub kind: Op, pub entries: Vec<Binding>, pub text: Vec<u8> }
+
+pub fn table(kind: Op) -> Table { Table { kind, entries: Vec::new(), text: Vec::new() } }
+
+/// The five namespaces each get one catalog budget. A key mapping and
+/// its scoped token cannot consume two entries from the same allowance.
+pub fn lookup(t: &Table, id: u32) -> Option<Span> {
+    if t.entries.len() > 4096 || t.text.len() > 1048576 { return None; }
+    for e in &t.entries {
+        if e.id == id && e.key.start < e.key.end && e.key.end <= t.text.len() { return Some(e.key); }
+    }
+    None
+}
+
+pub fn resolve(t: &Table, op: Op, scope: u16, suffix: &[u8]) -> Result<Vec<u8>, Error> {
+    if suffix.len() > KEY { return Err(Error::Limit); }
+    let mut key = Vec::new();
+    if scope != 0 {
+        if t.kind != Op::Key { return Err(Error::Invalid); }
+        let span = lookup(t, scope as u32).ok_or(Error::Invalid)?;
+        if span.start > span.end || span.end > t.text.len() || span.end - span.start > KEY - suffix.len() { return Err(Error::Limit); }
+        append(&mut key, &t.text[span.start..span.end])?;
+    }
+    append(&mut key, suffix)?;
+    if !valid_key(op, &key) { return Err(Error::Invalid); }
+    Ok(key)
+}
+
+/// Insert a resolved declaration or request. IDs cannot be rebound in place.
+/// Finish requests on ResponseFinal, cancellation or timeout.
+pub fn bind(t: &mut Table, id: u32, key: &[u8]) -> Result<(), Error> {
+    let kind = t.kind;
+    match kind {
+        Op::Key => { if id == 0 || id > 65535 { return Err(Error::Invalid); } }
+        Op::Subscriber | Op::Queryable | Op::Token | Op::Query => {}
+        _ => return Err(Error::Invalid),
+    }
+    if !valid_key(kind, key) || lookup(t, id).is_some() { return Err(Error::Invalid); }
+    let start = t.text.len();
+    let admission = charge(Budget { count: t.entries.len(), bytes: start }, Budget { count: 0, bytes: 0 },
+        Budget { count: 1, bytes: key.len() }, Budget { count: 4096, bytes: 1048576 });
+    if !admission.accepted { return Err(Error::Limit); }
+    append(&mut t.text, key)?;
+    let entry = Binding { id, key: Span { start, end: admission.used.bytes } };
+    if t.entries.try_push(entry).is_err() { t.text.truncate(start); return Err(Error::OutOfMemory); }
+    Ok(())
+}
+
+pub fn unbind(t: &mut Table, id: u32) -> Result<(), Error> {
+    let span = lookup(t, id).ok_or(Error::Invalid)?;
+    let n = t.text.len();
+    if span.start >= span.end || span.end > n { return Err(Error::Invalid); }
+    let width = span.end - span.start;
+    t.text.copy_within(span.end..n, span.start);
+    t.text.truncate(n - width);
+    let mut i = 0usize;
+    let mut found = None;
+    for entry in &mut t.entries {
+        if entry.id == id { found = Some(i); }
+        if entry.key.start >= span.end {
+            entry.key.start = entry.key.start.saturating_sub(width);
+            entry.key.end = entry.key.end.saturating_sub(width);
+        }
+        i = i.saturating_add(1);
+    }
+    let slot = found.ok_or(Error::Invalid)?;
+    let last = t.entries.pop().ok_or(Error::Invalid)?;
+    if slot < t.entries.len() { t.entries[slot] = last; }
+    Ok(())
+}

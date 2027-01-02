@@ -34,7 +34,6 @@ Implementation guidance:
 
 - [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - provides `rattle/ros_catalog`
 - [Build proven sans-IO RTPS 2.3/DDS protocol core in Rattle (rattle/rtps)](/quest/m4/rtps-wire-core.md) - provides `rattle/rtps`
-- [Build proven sans-IO Zenoh 1.x client and rmw_zenoh protocol core in Rattle](/quest/m4/zenoh-wire-core.md) - provides `rattle/zenoh_wire` and `rattle/ros_zenoh_core`
 - [Port MCAP codec, chunked merge-sort, ring budget, and playback state machines to native Rattle](/quest/m4/mcap-and-bag-core.md) - provides `rattle/ros_mcap`
 
 ## Waiting

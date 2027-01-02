@@ -1,0 +1,27 @@
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, no_more, fallible_allocations
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+    -- Build bounded key and QoS text, reporting any failed growth.
+    ("qos::push", fallible_allocations),
+    ("qos::number", fallible_allocations),
+    ("qos::emit_duration", fallible_allocations),
+    ("qos::format_qos", fallible_allocations),
+    -- Allocate or release the bounded strings of a token and its key.
+    ("keys::Token::impl-Drop", fallible_allocations),
+    ("keys::translated", fallible_allocations),
+    ("keys::copy", fallible_allocations),
+    ("keys::type_name", fallible_allocations),
+    ("keys::ros_type", fallible_allocations),
+    ("keys::dds_type", fallible_allocations),
+    ("keys::parse_token", fallible_allocations),
+    ("keys::topic_key", fallible_allocations),
+    ("keys::format_token", fallible_allocations),
+    -- Release the endpoint table, or parse and insert a live token.
+    ("discovery::Discovery::impl-Drop", fallible_allocations),
+    ("discovery::observe", fallible_allocations),
+    ("", no_more)
+]

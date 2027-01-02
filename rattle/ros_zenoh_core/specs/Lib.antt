@@ -1,0 +1,51 @@
+pub mod Allows
+
+from Rattle.ros_zenoh_core.types use discovery-Route
+from Rattle.ros_zenoh_core.types use discovery-Endpoint, keys-Kind, keys-Rank
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, not, ◌&&◌, ◌||◌
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, ltb
+abbrev pub Rejected : discovery-Route → Type 0
+Rejected Rattle.ros_zenoh_core.types.Reject = Unit
+Rejected Rattle.ros_zenoh_core.types.Primary = ⊥
+Rejected Rattle.ros_zenoh_core.types.CheckPeers = ⊥
+Rejected Rattle.ros_zenoh_core.types.OwnedGoalsOnly = ⊥
+
+abbrev pub Owned : discovery-Route → Type 0
+Owned Rattle.ros_zenoh_core.types.Reject = ⊥
+Owned Rattle.ros_zenoh_core.types.Primary = ⊥
+Owned Rattle.ros_zenoh_core.types.CheckPeers = ⊥
+Owned Rattle.ros_zenoh_core.types.OwnedGoalsOnly = Unit
+
+abbrev pub Check : discovery-Route → Type 0
+Check Rattle.ros_zenoh_core.types.Reject = ⊥
+Check Rattle.ros_zenoh_core.types.Primary = ⊥
+Check Rattle.ros_zenoh_core.types.CheckPeers = Unit
+Check Rattle.ros_zenoh_core.types.OwnedGoalsOnly = ⊥
+
+abbrev pub PrimaryRoute : discovery-Route → Type 0
+PrimaryRoute Rattle.ros_zenoh_core.types.Reject = ⊥
+PrimaryRoute Rattle.ros_zenoh_core.types.Primary = Unit
+PrimaryRoute Rattle.ros_zenoh_core.types.CheckPeers = ⊥
+PrimaryRoute Rattle.ros_zenoh_core.types.OwnedGoalsOnly = ⊥
+
+
+abbrev pub service : keys-Kind → Bool
+service Rattle.ros_zenoh_core.types.Node = false
+service Rattle.ros_zenoh_core.types.Publisher = false
+service Rattle.ros_zenoh_core.types.Subscriber = false
+service Rattle.ros_zenoh_core.types.Service = true
+service Rattle.ros_zenoh_core.types.Client = false
+
+abbrev pub peer : discovery-Endpoint → ℕ → keys-Rank → Bool
+peer e channel local = service e.kind && eqb e.channel channel &&
+    not (eqb e.zid.high local.high && eqb e.zid.low local.low)
+
+abbrev pub veto : discovery-Endpoint → ℕ → keys-Rank → Bool
+veto e channel local = peer e channel local &&
+    (not e.bridge || ltb e.zid.high local.high || (eqb e.zid.high local.high && ltb e.zid.low local.low))
+
+abbrev pub fold : (discovery-Endpoint → ℕ → keys-Rank → Bool) → List discovery-Endpoint → ℕ → keys-Rank → Bool → Bool
+fold vote [] channel local state = state
+fold vote (e ∷ rest) channel local state = fold vote rest channel local (state || vote e channel local)

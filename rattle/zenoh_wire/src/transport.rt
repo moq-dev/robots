@@ -1,0 +1,179 @@
+//! Unicast stream transport. Negotiate only 32-bit SN and request ids, QoS
+//! and patch 1 (fragment boundaries), as used by the Jazzy router.
+use crate::network::decode_message;
+use crate::wire::{Error, Span, EMPTY, KEY, append, blob, byte, bytes, put, take, z};
+
+// zenoh-transport/common/seq_num.rs reserves four bits in U32 resolution.
+pub const MASK: u32 = 0x0fffffff;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind { InitSyn, InitAck, OpenSyn, OpenAck, KeepAlive, Close, Frame, Fragment }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub kind: Kind, pub batch_size: u16, pub lease_ms: u64, pub sn: u32, pub priority: u8,
+    pub reliable: bool, pub first: bool, pub more: bool, pub drop: bool, pub session_close: bool, pub reason: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Batch { pub header: Header, pub zid: Span, pub cookie: Span, pub body: Span, pub end: usize, pub discarded: bool }
+
+fn le16(b: &[u8], at: &mut usize) -> Result<u16, Error> {
+    let lo = byte(b, at)?;
+    Ok(u16::from_le_bytes([lo, byte(b, at)?]))
+}
+
+/// Pass exactly one length-prefixed TCP batch. Body offsets are absolute.
+pub fn decode_batch(b: &[u8]) -> Result<Batch, Error>
+    ensures { (v : _) → result ≡ Ok v → (3 ≤ length b.now) × (length b.now ≤ 65537) }
+{
+    let mut at = 0usize;
+    if b.len() < 3 { return Err(Error::Truncated); }
+    if b.len() > 65537 || le16(b, &mut at)? as usize != b.len() - 2 { return Err(Error::Invalid); }
+    transport_at(b, at)
+}
+
+/// Frames of different reliability can share one TCP batch. A Fragment
+/// consumes the entire remainder. Only scan each network message once.
+pub fn transport_at(b: &[u8], start: usize) -> Result<Batch, Error>
+    ensures { (v : _) → result ≡ Ok v → (start < v.end) × (v.end ≤ length b.now) }
+{
+    if start < 2 || b.len() > 65537 { return Err(Error::Invalid); }
+    let mut at = start;
+    let h = byte(b, &mut at)?;
+    let mut header = Header { kind: Kind::KeepAlive, batch_size: 65535, lease_ms: 0, sn: 0,
+        priority: 5, reliable: false, first: false, more: false, drop: false, session_close: false, reason: 0 };
+    let mut zid = EMPTY;
+    let mut cookie = EMPTY;
+    let mut body = EMPTY;
+    let ack = h & 32 != 0;
+    match h & 31 {
+        1 => {
+            header.kind = if ack { Kind::InitAck } else { Kind::InitSyn };
+            if h & 128 == 0 || byte(b, &mut at)? != 9 { return Err(Error::Unsupported); }
+            let flags = byte(b, &mut at)?;
+            let role = if ack { 0 } else { 2 };
+            if flags & 15 != role { return Err(Error::Unsupported); }
+            zid = take(b, &mut at, 1 + (flags >> 4) as usize)?;
+            if at == 0 || at > b.len() || b[at - 1] == 0 { return Err(Error::Invalid); }
+            if h & 64 != 0 {
+                if byte(b, &mut at)? != 10 { return Err(Error::Unsupported); }
+                header.batch_size = le16(b, &mut at)?;
+                if header.batch_size == 0 { return Err(Error::Invalid); }
+            }
+            if ack { cookie = blob(b, &mut at, KEY)?; }
+            if byte(b, &mut at)? != 129 || byte(b, &mut at)? != 39 || byte(b, &mut at)? != 1 {
+                return Err(Error::Unsupported);
+            }
+        }
+        2 => {
+            header.kind = if ack { Kind::OpenAck } else { Kind::OpenSyn };
+            if h & 128 != 0 { return Err(Error::Unsupported); }
+            let unit = if h & 64 != 0 { 1000u64 } else { 1u64 };
+            let lease = z(b, &mut at, u64::MAX)?;
+            if lease == 0 { return Err(Error::Invalid); }
+            header.lease_ms = match lease.checked_mul(unit) { Some(v) => v, None => return Err(Error::Limit) };
+            header.sn = z(b, &mut at, MASK as u64)? as u32;
+            if !ack { cookie = blob(b, &mut at, KEY)?; }
+        }
+        3 => {
+            if h & 192 != 0 { return Err(Error::Unsupported); }
+            header.kind = Kind::Close;
+            header.session_close = ack;
+            header.reason = byte(b, &mut at)?;
+        }
+        4 => { if h != 4 { return Err(Error::Unsupported); } }
+        5 | 6 => {
+            let frag = h & 31 == 6;
+            header.kind = if frag { Kind::Fragment } else { Kind::Frame };
+            header.reliable = ack;
+            header.more = h & 64 != 0;
+            header.sn = z(b, &mut at, MASK as u64)? as u32;
+            if h & 128 != 0 {
+                let ext = byte(b, &mut at)?;
+                if ext & 127 == 49 { header.priority = z(b, &mut at, 7)? as u8; }
+                if ext != 49 {
+                    let marker = if ext == 177 { byte(b, &mut at)? } else { ext };
+                    if marker == 2 { header.first = true; }
+                    else if marker == 3 { header.drop = true; }
+                    else { return Err(Error::Unsupported); }
+                }
+            }
+            let begin = at;
+            if at > b.len() { return Err(Error::Truncated); }
+            if frag {
+                if header.drop != (begin == b.len()) { return Err(Error::Invalid); }
+                at = b.len();
+            } else {
+                if header.first || header.more || header.drop { return Err(Error::Invalid); }
+                'frame: while at < b.len() {
+                    if b[at] & 31 == 5 { break; }
+                    let m = decode_message(b, at)?;
+                    if m.end <= at || m.end > b.len() { return Err(Error::Invalid); }
+                    at = m.end;
+                }
+                if begin == at { return Err(Error::Invalid); }
+            }
+            body = Span { start: begin, end: at };
+        }
+        _ => return Err(Error::Unsupported),
+    }
+    if (header.kind == Kind::InitAck || header.kind == Kind::OpenSyn) && cookie.start == cookie.end { return Err(Error::Invalid); }
+    if at <= start || at > b.len() || (header.kind != Kind::Frame && at != b.len()) { return Err(Error::Invalid); }
+    Ok(Batch { header, zid, cookie, body, end: at, discarded: false })
+}
+
+pub fn encode_batch(h: Header, zid: &[u8], cookie: &[u8], body: &[u8]) -> Result<Vec<u8>, Error> {
+    if zid.len() > 16 || cookie.len() > KEY || body.len() > KEY { return Err(Error::Limit); }
+    let needs_cookie = h.kind == Kind::InitAck || h.kind == Kind::OpenSyn;
+    let needs_zid = h.kind == Kind::InitSyn || h.kind == Kind::InitAck;
+    let needs_body = h.kind == Kind::Frame || (h.kind == Kind::Fragment && !h.drop);
+    if needs_cookie != !cookie.is_empty() || needs_zid != !zid.is_empty() || needs_body != !body.is_empty()
+        || (h.drop && (h.kind != Kind::Fragment || h.first)) || h.sn > MASK { return Err(Error::Invalid); }
+    let mut out = Vec::new();
+    append(&mut out, &[0, 0])?;
+    match h.kind {
+        Kind::InitSyn | Kind::InitAck => {
+            if zid.is_empty() || zid[zid.len() - 1] == 0 || h.batch_size == 0 { return Err(Error::Invalid); }
+            let ack = h.kind == Kind::InitAck;
+            let size = h.batch_size != 65535;
+            let tag = 129u8 | (if ack { 32 } else { 0 }) | (if size { 64 } else { 0 });
+            let flags = (((zid.len() - 1) as u8) << 4) | (if ack { 0 } else { 2 });
+            append(&mut out, &[tag, 9, flags])?;
+            append(&mut out, zid)?;
+            if size { append(&mut out, &[10])?; append(&mut out, &h.batch_size.to_le_bytes())?; }
+            if ack { bytes(&mut out, cookie)?; }
+            append(&mut out, &[129, 39, 1])?;
+        }
+        Kind::OpenSyn | Kind::OpenAck => {
+            if h.lease_ms == 0 { return Err(Error::Invalid); }
+            let seconds = h.lease_ms % 1000 == 0;
+            let tag = 2u8 | (if h.kind == Kind::OpenAck { 32 } else { 0 }) | (if seconds { 64 } else { 0 });
+            append(&mut out, &[tag])?;
+            put(&mut out, if seconds { h.lease_ms / 1000 } else { h.lease_ms })?;
+            put(&mut out, h.sn as u64)?;
+            if h.kind == Kind::OpenSyn { bytes(&mut out, cookie)?; }
+        }
+        Kind::KeepAlive => append(&mut out, &[4])?,
+        Kind::Close => append(&mut out, &[if h.session_close { 35 } else { 3 }, h.reason])?,
+        Kind::Frame | Kind::Fragment => {
+            if h.priority > 7 || (h.kind == Kind::Frame && (h.first || h.more)) { return Err(Error::Invalid); }
+            let mut tag = if h.kind == Kind::Frame { 5u8 } else { 6u8 };
+            if h.reliable { tag |= 32; }
+            if h.more { tag |= 64; }
+            if h.priority != 5 || h.first || h.drop { tag |= 128; }
+            append(&mut out, &[tag])?;
+            put(&mut out, h.sn as u64)?;
+            if h.priority != 5 { append(&mut out, &[if h.first || h.drop { 177 } else { 49 }, h.priority])?; }
+            if h.first { append(&mut out, &[2])?; }
+            if h.drop { append(&mut out, &[3])?; }
+            append(&mut out, body)?;
+            if out.len() > h.batch_size as usize { return Err(Error::Limit); }
+        }
+    }
+    if out.len() < 3 || out.len() > 65537 { return Err(Error::Limit); }
+    let prefix = ((out.len() - 2) as u16).to_le_bytes();
+    out[0] = prefix[0];
+    out[1] = prefix[1];
+    Ok(out)
+}

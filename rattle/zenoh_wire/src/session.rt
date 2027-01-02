@@ -1,0 +1,228 @@
+//! One receive lane per (priority, reliability). Keep the byte budget shared
+//! across lanes, declarations and calls of the same class.
+use crate::wire::{Error, MESSAGE};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Budget { pub count: usize, pub bytes: usize }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Admission { pub accepted: bool, pub used: Budget }
+
+/// Replace a reservation atomically. Invalid releases never create capacity.
+pub fn charge(used: Budget, old: Budget, new: Budget, limit: Budget) -> Admission
+    ensures { result.accepted ≡ false → result.used ≡ used }
+    ensures { result.accepted ≡ true → (old.count ≤ used.count) × (old.bytes ≤ used.bytes) }
+    ensures { result.accepted ≡ true → (result.used.count ≤ limit.count) × (result.used.bytes ≤ limit.bytes) }
+    ensures { result.accepted ≡ true → (result.used.count + old.count ≡ used.count + new.count) × (result.used.bytes + old.bytes ≡ used.bytes + new.bytes) }
+{
+    if old.count > used.count || old.bytes > used.bytes || new.count > limit.count || new.bytes > limit.bytes {
+        return Admission { accepted: false, used };
+    }
+    let count = used.count - old.count;
+    let bytes = used.bytes - old.bytes;
+    if count > limit.count - new.count || bytes > limit.bytes - new.bytes { return Admission { accepted: false, used }; }
+    Admission { accepted: true, used: Budget { count: count + new.count, bytes: bytes + new.bytes } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Lane { pub next: u32, pub buffered: usize }
+
+/// Check one contiguous lane step after ingest has handled forward gaps.
+/// Restarting or discarding a message releases any old partial first.
+pub fn receive(lane: Lane, sn: u32, fragment: bool, first: bool, more: bool, size: usize) -> Result<Lane, Error>
+    ensures { (s : _) → result ≡ Ok s → (sn ≡ lane.next) × (lane.buffered + size ≤ 67174399) }
+    ensures { (s : _) → result ≡ Ok s → more ≡ true → s.buffered ≡ lane.buffered + size }
+    ensures { (s : _) → result ≡ Ok s → more ≡ false → s.buffered ≡ 0 }
+{
+    if sn > MASK || sn != lane.next || (!fragment && (first || more || lane.buffered != 0)) ||
+        (fragment && (first != (lane.buffered == 0) || (first && !more))) { return Err(Error::Sequence); }
+    if size == 0 || size > 65535 || lane.buffered > MESSAGE - size { return Err(Error::Limit); }
+    // zenoh-transport 1.10 common/pipeline.rs fetches a fresh SN after
+    // every fragment, including the last (see edges-rx.bin).
+    let step = if fragment && !more { 2 } else { 1 };
+    Ok(Lane { next: sn.wrapping_add(step) & MASK, buffered: if more { lane.buffered + size } else { 0 } })
+}
+
+use crate::transport::{Kind, Header, Batch, decode_batch, encode_batch, transport_at, MASK};
+use crate::network::decode_message;
+use crate::wire::append;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase { Init, Open, Active, Closed }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Client {
+    pub phase: Phase, pub batch_size: u16, pub lease_ms: u64, pub last_rx: u64,
+    pub next: [u32; 16], pub buffered: [u32; 16], pub held: usize,
+}
+
+pub fn client(batch_size: u16) -> Client {
+    Client { phase: Phase::Init, batch_size, lease_ms: 0, last_rx: 0, next: [0; 16], buffered: [0; 16], held: 0 }
+}
+
+pub fn expired(c: &Client, now: u64) -> bool {
+    c.phase == Phase::Closed || now < c.last_rx || (c.phase == Phase::Active && now.saturating_sub(c.last_rx) >= c.lease_ms)
+}
+
+fn validate(b: &[u8], start: usize, single: bool) -> Result<(), Error> {
+    if start >= b.len() { return Err(Error::Truncated); }
+    let mut at = start;
+    'messages: while at < b.len() {
+        let m = decode_message(b, at)?;
+        if m.end <= at || m.end > b.len() || (single && m.end != b.len()) { return Err(Error::Invalid); }
+        at = m.end;
+    }
+    Ok(())
+}
+
+pub fn lane_index(h: Header) -> usize {
+    2 * h.priority as usize + (if h.reliable { 1 } else { 0 })
+}
+
+// A fixed set of named lanes keeps every byte vector shallow at the
+// mir2rs boundary. No nested Vec conversion or allocation on an idle lane.
+#[derive(Drop)]
+pub struct Pair { pub reliable: Vec<u8>, pub best_effort: Vec<u8> }
+
+#[derive(Drop)]
+pub struct Buffers {
+    pub control: Pair, pub real_time: Pair, pub interactive_high: Pair, pub interactive_low: Pair,
+    pub data_high: Pair, pub data: Pair, pub data_low: Pair, pub background: Pair,
+}
+
+fn pair() -> Pair { Pair { reliable: Vec::new(), best_effort: Vec::new() } }
+
+pub fn buffers() -> Buffers {
+    Buffers { control: pair(), real_time: pair(), interactive_high: pair(), interactive_low: pair(),
+        data_high: pair(), data: pair(), data_low: pair(), background: pair() }
+}
+
+fn buffer(parts: &mut Buffers, h: Header) -> &mut Vec<u8> {
+    let pair = match h.priority {
+        0 => &mut parts.control, 1 => &mut parts.real_time, 2 => &mut parts.interactive_high, 3 => &mut parts.interactive_low,
+        4 => &mut parts.data_high, 5 => &mut parts.data, 6 => &mut parts.data_low, _ => &mut parts.background,
+    };
+    if h.reliable { &mut pair.reliable } else { &mut pair.best_effort }
+}
+
+pub fn take_completed(parts: &mut Buffers, batch: Batch) -> Result<Vec<u8>, Error> {
+    let h = batch.header;
+    if h.kind != Kind::Fragment || h.more || h.drop || h.priority > 7 || batch.discarded { return Err(Error::Invalid); }
+    let data = buffer(parts, h);
+    if data.is_empty() { return Err(Error::Invalid); }
+    Ok(std::mem::replace(data, Vec::new()))
+}
+
+// Check the half-range rule against the previous accepted number. A
+// forward gap can never join bytes from two different network messages.
+fn lane_step(c: &mut Client, b: &[u8], batch: Batch, parts: &mut Buffers) -> Result<bool, Error> {
+    let h = batch.header;
+    let i = lane_index(h);
+    if i >= 16 || h.sn > MASK { return Err(Error::Invalid); }
+    let partial = buffer(parts, h);
+    let expected = c.next[i];
+    if h.sn.wrapping_sub(expected) & MASK >= MASK >> 1 { return Err(Error::Sequence); }
+    let n = c.buffered[i] as usize;
+    if n > c.held { return Err(Error::Sequence); }
+    let fragment = h.kind == Kind::Fragment;
+    let lost = h.sn != expected || n == 0;
+    let abandon = h.drop || !fragment || h.first || lost;
+    if abandon && n != 0 {
+        if partial.len() != n { return Err(Error::Sequence); }
+        *partial = Vec::new();
+        c.held -= n;
+        c.buffered[i] = 0;
+    }
+    if h.drop || (fragment && !h.first && lost) {
+        c.next[i] = h.sn.wrapping_add(1) & MASK;
+        return Ok(false);
+    }
+    let at = batch.body.start;
+    if at >= batch.body.end || batch.body.end > b.len() { return Err(Error::Invalid); }
+    let size = batch.body.end - at;
+    let lane = Lane { next: h.sn, buffered: c.buffered[i] as usize };
+    if fragment {
+        let total = charge(Budget { count: 0, bytes: c.held }, Budget { count: 0, bytes: 0 },
+            Budget { count: 0, bytes: size }, Budget { count: 0, bytes: MESSAGE });
+        if lane.buffered != partial.len() || lane.buffered > c.held { return Err(Error::Sequence); }
+        if !total.accepted {
+            // Drop this message, including all continuations until First.
+            *partial = Vec::new();
+            c.held -= lane.buffered;
+            c.buffered[i] = 0;
+            c.next[i] = h.sn.wrapping_add(1) & MASK;
+            return Ok(false);
+        }
+        let next = receive(lane, h.sn, true, h.first, h.more, size)?;
+        append(partial, &b[at..batch.body.end])?;
+        if !h.more { validate(partial, 0, true)?; }
+        c.held = if h.more { total.used.bytes } else { c.held - lane.buffered };
+        c.buffered[i] = next.buffered as u32;
+        c.next[i] = next.next;
+    } else {
+        c.next[i] = receive(lane, h.sn, false, false, false, size)?.next;
+    }
+    Ok(true)
+}
+
+fn advance(c: &mut Client, b: &[u8], now: u64, parts: &mut Buffers) -> Result<Batch, Error> {
+    if expired(c, now) { return Err(Error::Sequence); }
+    let batch = decode_batch(b)?;
+    let h = batch.header;
+    c.last_rx = now;
+    if h.kind == Kind::Close { c.phase = Phase::Closed; return Ok(batch); }
+    if c.phase == Phase::Init && h.kind == Kind::InitAck {
+        if h.batch_size > c.batch_size { return Err(Error::Invalid); }
+        c.batch_size = h.batch_size;
+        c.phase = Phase::Open;
+        return Ok(batch);
+    }
+    if c.phase == Phase::Open && h.kind == Kind::OpenAck {
+        c.phase = Phase::Active;
+        c.lease_ms = h.lease_ms;
+        c.next = [h.sn; 16];
+        return Ok(batch);
+    }
+    if c.phase != Phase::Active { return Err(Error::Sequence); }
+    if b.len() > c.batch_size as usize { return Err(Error::Limit); }
+    if h.kind == Kind::KeepAlive { return Ok(batch); }
+    if h.kind != Kind::Frame && h.kind != Kind::Fragment { return Err(Error::Sequence); }
+    let mut first = batch;
+    if !lane_step(c, b, batch, parts)? { first.discarded = true; }
+    let mut at = batch.end;
+    if at > b.len() { return Err(Error::Invalid); }
+    'frames: while at < b.len() {
+        let next = transport_at(b, at)?;
+        if next.end <= at || next.end > b.len() || next.header.kind != Kind::Frame { return Err(Error::Invalid); }
+        lane_step(c, b, next, parts)?;
+        at = next.end;
+    }
+    Ok(first)
+}
+
+/// Advance every lane in the batch before dispatch. Iterate additional
+/// Frames with transport_at(b, previous.end). For a non-discarded final
+/// Fragment call take_completed before the next ingest.
+pub fn ingest(c: &mut Client, b: &[u8], now: u64, parts: &mut Buffers) -> Result<Batch, Error> {
+    match advance(c, b, now, parts) {
+        Ok(batch) => Ok(batch),
+        Err(e) => { c.phase = Phase::Closed; Err(e) }
+    }
+}
+
+#[derive(Drop)]
+pub struct Packet { pub wire: Vec<u8>, pub end: usize, pub next_sn: u32 }
+
+/// Split a message on negotiated batch boundaries. Reserve space for a
+/// TCP prefix, header, z32 SN, QoS and first marker (2 + 1 + 5 + 2 + 1).
+pub fn packet(mut h: Header, message: &[u8], offset: usize) -> Result<Packet, Error> {
+    if message.len() > MESSAGE || h.batch_size <= 11 || offset >= message.len() { return Err(Error::Limit); }
+    if offset == 0 { validate(message, 0, true)?; }
+    let room = h.batch_size as usize - 11;
+    let end = if message.len() - offset <= room { message.len() } else { offset + room };
+    h.drop = false;
+    h.more = end < message.len();
+    h.first = offset == 0 && h.more;
+    h.kind = if h.more || offset != 0 { Kind::Fragment } else { Kind::Frame };
+    let next_sn = h.sn.wrapping_add(if offset != 0 && !h.more { 2 } else { 1 }) & MASK;
+    Ok(Packet { wire: encode_batch(h, &[], &[], &message[offset..end])?, end, next_sn })
+}

@@ -1,0 +1,31 @@
+//! zenoh-ext z_serialize((i64, i64, [u8; 16])). No CDR alignment.
+use core::slice::copy_chunk_at;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Attachment { pub sequence: i64, pub timestamp_ns: i64, pub gid: [u8; 16] }
+
+pub fn decode_attachment(b: &[u8]) -> Option<Attachment>
+    ensures { (a : _) → result ≡ Some a → length b.now ≡ 33 }
+{
+    if b.len() != 33 || b[16] != 16 { return None; }
+    Some(Attachment {
+        sequence: i64::from_le_bytes(copy_chunk_at(b, 0)),
+        timestamp_ns: i64::from_le_bytes(copy_chunk_at(b, 8)),
+        gid: copy_chunk_at(b, 17),
+    })
+}
+
+pub fn encode_attachment(a: Attachment) -> [u8; 33] {
+    let [s0,s1,s2,s3,s4,s5,s6,s7] = a.sequence.to_le_bytes();
+    let [t0,t1,t2,t3,t4,t5,t6,t7] = a.timestamp_ns.to_le_bytes();
+    let [g0,g1,g2,g3,g4,g5,g6,g7,g8,g9,g10,g11,g12,g13,g14,g15] = a.gid;
+    [s0,s1,s2,s3,s4,s5,s6,s7,t0,t1,t2,t3,t4,t5,t6,t7,16,g0,g1,g2,g3,g4,g5,g6,g7,g8,g9,g10,g11,g12,g13,g14,g15]
+}
+
+/// On an outstanding request id also require the original client GID and
+/// sequence, so a delayed service response cannot satisfy a different call.
+pub fn matches_reply(expected: Attachment, received: Attachment, size: usize) -> bool
+    ensures { result ≡ true → (4 ≤ size) × (size ≤ 4194304) }
+{
+    size >= 4 && size <= 4194304 && expected.sequence == received.sequence && expected.gid == received.gid
+}

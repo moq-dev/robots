@@ -1,0 +1,122 @@
+//! AdvancedPublisher cache. Handles refer to immutable driver-owned payloads
+//! (including attachment). Each successful replacement transfers the old
+//! handle back to the driver. Use one shared Budget across all writers.
+use crate::session::{Budget, charge};
+use crate::wire::{Error, CDR, KEY, append};
+use crate::network::{Op, fields, valid_key};
+use crate::encode::encode_message;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Sample { pub handle: u64, pub size: usize }
+
+#[derive(Drop)]
+pub struct Ring { pub depth: usize, pub next: usize, pub samples: Vec<Sample> }
+
+pub fn ring(depth: usize) -> Result<Ring, Error> {
+    if depth == 0 || depth > 4096 { return Err(Error::Limit); }
+    Ok(Ring { depth, next: 0, samples: Vec::new() })
+}
+
+pub fn retain(r: &mut Ring, used: &mut Budget, sample: Sample) -> Result<Option<Sample>, Error> {
+    let n = r.samples.len();
+    if r.depth == 0 || r.depth > 4096 || n > r.depth || r.next >= r.depth || sample.size < 4 || sample.size > CDR {
+        return Err(Error::Limit);
+    }
+    let mut removed = None;
+    let mut old = Budget { count: 0, bytes: 0 };
+    let i = r.next;
+    if n == r.depth {
+        if i >= r.samples.len() { return Err(Error::Invalid); }
+        let previous = r.samples[i];
+        old = Budget { count: 1, bytes: previous.size };
+        removed = Some(previous);
+    }
+    let admission = charge(*used, old, Budget { count: 1, bytes: sample.size }, Budget { count: 4096, bytes: 2 * CDR });
+    if !admission.accepted { return Err(Error::Limit); }
+    if n == r.depth {
+        if i >= r.samples.len() { return Err(Error::Invalid); }
+        r.samples[i] = sample;
+        r.next = i.saturating_add(1) % r.depth;
+    } else if r.samples.try_push(sample).is_err() { return Err(Error::OutOfMemory); }
+    *used = admission.used;
+    Ok(removed)
+}
+
+/// Oldest first within the requested suffix, as in AdvancedCache.
+pub fn history_sample(r: &Ring, max: usize, index: usize) -> Option<Sample> {
+    let n = r.samples.len();
+    if n == 0 || n > 4096 || r.next >= n || index >= n || index >= max { return None; }
+    let skip = n.saturating_sub(max);
+    let i = (r.next.saturating_add(skip).saturating_add(index)) % n;
+    r.samples.get(i).copied()
+}
+
+fn number(out: &mut Vec<u8>, value: u32) -> Result<(), Error> {
+    let mut digits = [b'0'; 10];
+    let mut start = 10usize;
+    let mut rest = value;
+    'digits: while start > 0 {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 { break; }
+    }
+    append(out, &digits[start..])
+}
+
+pub fn history_key(key: &[u8], zid: &[u8], eid: u32) -> Result<Vec<u8>, Error> {
+    if !valid_key(Op::Put, key) || zid.is_empty() || zid.len() > 32 || zid[0] == b'0' { return Err(Error::Invalid); }
+    for b in zid {
+        if !((*b >= b'0' && *b <= b'9') || (*b >= b'a' && *b <= b'f')) { return Err(Error::Invalid); }
+    }
+    let mut out = Vec::new();
+    append(&mut out, key)?;
+    append(&mut out, b"/@adv/pub/")?;
+    append(&mut out, zid)?;
+    append(&mut out, b"/")?;
+    number(&mut out, eid)?;
+    append(&mut out, b"/_")?;
+    if out.len() > KEY { return Err(Error::Limit); }
+    Ok(out)
+}
+
+pub fn history_query(key: &[u8], id: u32, depth: u32, timeout: u64) -> Result<Vec<u8>, Error> {
+    if !valid_key(Op::Put, key) || depth == 0 || depth > 4096 { return Err(Error::Invalid); }
+    let mut selector = Vec::new();
+    append(&mut selector, key)?;
+    append(&mut selector, b"/@adv/**")?;
+    let mut params = Vec::new();
+    append(&mut params, b"_max=")?;
+    number(&mut params, depth)?;
+    append(&mut params, b";_anyke")?;
+    let mut f = fields(Op::Query, id);
+    f.sender = true;
+    f.qos = Some(13);
+    f.target = 1;
+    f.consolidation = 1;
+    f.timeout = Some(timeout);
+    encode_message(f, &selector, &params, &[], &[], &[], &[], &[])
+}
+
+pub fn history_depth(params: &str) -> Option<usize> {
+    if params.len() > KEY { return None; }
+    let suffix = params.strip_prefix("_max=")?;
+    let digits = suffix.strip_suffix(";_anyke").unwrap_or(suffix);
+    let mut value = 0usize;
+    for c in digits.as_bytes() {
+        if *c < b'0' || *c > b'9' { return None; }
+        value = value.checked_mul(10)?.checked_add((*c - b'0') as usize)?;
+    }
+    if value == 0 || value > 4096 { None } else { Some(value) }
+}
+
+/// Serve one retained sample on its original key. The caller ends the
+/// sequence with ResponseFinal, including when no sample matches.
+pub fn history_reply(id: u32, key: &[u8], sample: Sample, payload: &[u8], attachment: &[u8], timestamp: &[u8], source: &[u8]) -> Result<Vec<u8>, Error> {
+    if !valid_key(Op::Put, key) || payload.len() != sample.size || payload.len() < 4 || payload.len() > CDR { return Err(Error::Invalid); }
+    if source.is_empty() && timestamp.is_empty() { return Err(Error::Invalid); }
+    let mut reply = fields(Op::Reply, id);
+    reply.sender = true;
+    reply.qos = Some(13);
+    encode_message(reply, key, &[], payload, attachment, timestamp, source, &[])
+}

@@ -1,0 +1,74 @@
+//! Zenoh v9 scalar and length codecs. All ranges refer to the original input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Error { Truncated, Invalid, Unsupported, Limit, Sequence, OutOfMemory }
+
+// Same whole-message envelope as Graph::open. Key suffixes have a z16 length.
+pub const CDR: usize = 67108864;
+pub const KEY: usize = 65535;
+pub const MESSAGE: usize = CDR + KEY;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Span { pub start: usize, pub end: usize }
+pub const EMPTY: Span = Span { start: 0, end: 0 };
+
+pub(crate) fn take(b: &[u8], at: &mut usize, n: usize) -> Result<Span, Error>
+    ensures { (s : _) → result ≡ Ok s → (s.start + n ≡ s.end) × (s.end ≤ length b.now) }
+{
+    let start = *at;
+    if start > b.len() || n > b.len() - start { return Err(Error::Truncated); }
+    *at = start + n;
+    Ok(Span { start, end: *at })
+}
+
+pub(crate) fn byte(b: &[u8], at: &mut usize) -> Result<u8, Error> {
+    if *at >= b.len() { return Err(Error::Truncated); }
+    let v = b[*at];
+    *at += 1;
+    Ok(v)
+}
+
+// The ninth byte carries all eight remaining bits. Refuse overlong integers.
+pub(crate) fn z(b: &[u8], at: &mut usize, max: u64) -> Result<u64, Error>
+    ensures { (v : _) → result ≡ Ok v → v ≤ max }
+{
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    'digits: while shift <= 56 {
+        let d = byte(b, at)?;
+        if d < 128 || shift == 56 {
+            if shift != 0 && d == 0 { return Err(Error::Invalid); }
+            v |= (d as u64) << shift;
+            if v > max { return Err(Error::Limit); }
+            return Ok(v);
+        }
+        v |= ((d & 127) as u64) << shift;
+        shift += 7;
+    }
+    Err(Error::Invalid)
+}
+
+pub(crate) fn blob(b: &[u8], at: &mut usize, max: usize) -> Result<Span, Error> {
+    let size = z(b, at, max as u64)? as usize;
+    take(b, at, size)
+}
+
+pub(crate) fn append(out: &mut Vec<u8>, b: &[u8]) -> Result<(), Error> {
+    if out.len() > MESSAGE || b.len() > MESSAGE - out.len() { return Err(Error::Limit); }
+    match out.try_extend_from_copies(b) { Ok(()) => Ok(()), Err(_) => Err(Error::OutOfMemory) }
+}
+
+pub(crate) fn put(out: &mut Vec<u8>, value: u64) -> Result<(), Error> {
+    let mut v = value;
+    let mut i = 0usize;
+    'digits: while i < 8 && v >= 128 {
+        append(out, &[((v & 127) as u8) | 128])?;
+        v >>= 7;
+        i += 1;
+    }
+    append(out, &[(v & 255) as u8])
+}
+
+pub(crate) fn bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), Error> {
+    put(out, b.len() as u64)?;
+    append(out, b)
+}

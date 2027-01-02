@@ -1,0 +1,105 @@
+//! rmw_zenoh compact profiles. Omitted depth means 42 on the wire.
+//! Durations omit seconds and nanoseconds independently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Error { Invalid, Limit, OutOfMemory }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Duration { pub sec: u64, pub nsec: u64 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Qos {
+    pub reliable: bool, pub transient_local: bool, pub keep_all: bool, pub depth: u64,
+    pub deadline: Duration, pub lifespan: Duration, pub liveliness: u8, pub lease: Duration,
+}
+
+const INFINITE: Duration = Duration { sec: 9223372036, nsec: 854775807 };
+
+pub(crate) fn decimal(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 || (s.len() > 1 && s.starts_with('0')) { return None; }
+    let mut v = 0u64;
+    for b in s.as_bytes() {
+        if *b < b'0' || *b > b'9' { return None; }
+        v = v.checked_mul(10)?.checked_add((*b - b'0') as u64)?;
+    }
+    Some(v)
+}
+
+fn component(s: &str, default: u64) -> Option<u64> {
+    if s.is_empty() { Some(default) } else { decimal(s) }
+}
+
+fn duration(s: &str) -> Option<Duration> {
+    let (sec, nsec) = s.split_once(',')?;
+    Some(Duration { sec: component(sec, INFINITE.sec)?, nsec: component(nsec, INFINITE.nsec)? })
+}
+
+pub fn parse_qos(s: &str) -> Option<Qos> {
+    // Eleven decimal fields and ten separators.
+    if s.len() > 230 { return None; }
+    let mut it = s.split(':');
+    let reliable = match it.next()? { "" | "0" | "1" => true, "2" => false, _ => return None };
+    let transient_local = match it.next()? { "" | "0" | "2" => false, "1" => true, _ => return None };
+    let (history, count) = it.next()?.split_once(',')?;
+    let keep_all = match history { "" | "0" | "1" => false, "2" => true, _ => return None };
+    let raw = component(count, 42)?;
+    let depth = if keep_all { 0 } else if raw == 0 { 42 } else { raw };
+    let deadline = duration(it.next()?)?;
+    let lifespan = duration(it.next()?)?;
+    let (kind, value) = it.next()?.split_once(',')?;
+    let liveliness = match kind { "" | "0" | "1" => 1u8, "3" => 3u8, _ => return None };
+    let lease = duration(value)?;
+    if it.next().is_some() { return None; }
+    Some(Qos { reliable, transient_local, keep_all, depth, deadline, lifespan, liveliness, lease })
+}
+
+pub(crate) fn push(out: &mut String, text: &str) -> Result<(), Error> {
+    if out.len() > 65535 || text.len() > 65535 - out.len() { return Err(Error::Limit); }
+    match out.try_push_str(text) { Ok(()) => Ok(()), Err(_) => Err(Error::OutOfMemory) }
+}
+
+pub(crate) fn number(out: &mut String, value: u64) -> Result<(), Error> {
+    let mut digits = [b'0'; 20];
+    let mut start = 20usize;
+    let mut rest = value;
+    'digits: while start > 0 {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 { break; }
+    }
+    let text = core::str::from_utf8(&digits[start..]).map_err(|_| Error::Invalid)?;
+    push(out, text)
+}
+
+fn emit_duration(out: &mut String, d: Duration) -> Result<(), Error> {
+    if d.sec != INFINITE.sec { number(out, d.sec)?; }
+    push(out, ",")?;
+    if d.nsec != INFINITE.nsec { number(out, d.nsec)?; }
+    Ok(())
+}
+
+pub fn format_qos(q: Qos) -> Result<String, Error> {
+    let mut out = String::new();
+    if !q.reliable { push(&mut out, "2")?; }
+    push(&mut out, if q.transient_local { ":1:" } else { "::" })?;
+    push(&mut out, if q.keep_all { "2," } else { "," })?;
+    if !q.keep_all && q.depth != 42 {
+        if q.depth == 0 { return Err(Error::Invalid); }
+        number(&mut out, q.depth)?;
+    }
+    push(&mut out, ":")?;
+    emit_duration(&mut out, q.deadline)?;
+    push(&mut out, ":")?;
+    emit_duration(&mut out, q.lifespan)?;
+    match q.liveliness { 1 => push(&mut out, ":,")?, 3 => push(&mut out, ":3,")?, _ => return Err(Error::Invalid) }
+    emit_duration(&mut out, q.lease)?;
+    Ok(out)
+}
+
+/// KeepAll and large KeepLast depths share the bridge's catalog cap.
+pub fn history_depth(q: Qos) -> usize
+    ensures { (1 ≤ result) × (result ≤ 4096) }
+    ensures { q.keep_all ≡ true → result ≡ 4096 }
+{
+    if q.keep_all || q.depth > 4096 { 4096 } else if q.depth == 0 { 1 } else { q.depth as usize }
+}

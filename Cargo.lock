@@ -3148,10 +3148,13 @@ dependencies = [
  "bytes",
  "hiroz-protocol",
  "moq-ros-dds",
+ "moq-ros-rattle",
  "tokio",
  "xxhash-rust",
  "zenoh",
+ "zenoh-codec",
  "zenoh-ext",
+ "zenoh-protocol",
 ]
 
 [[package]]

@@ -1,0 +1,45 @@
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, no_more, fallible_allocations
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+    -- Grow the bounded output vector, propagating reserve failures.
+    ("wire::append", fallible_allocations),
+    ("wire::put", fallible_allocations),
+    ("wire::bytes", fallible_allocations),
+    -- Own the batch during construction and drop it on rejected input.
+    ("transport::encode_batch", fallible_allocations),
+    -- These append to the message buffer via wire::append, put or bytes.
+    ("encode::expr", fallible_allocations),
+    ("encode::extensions", fallible_allocations),
+    ("encode::declaration", fallible_allocations),
+    ("encode::write_query", fallible_allocations),
+    ("encode::write_sample", fallible_allocations),
+    ("encode::encode_message", fallible_allocations),
+    -- Reassemble into one caller-owned vector or emit and drop one packet.
+    -- Grow the 16 receive buffers lazily and drop abandoned partials.
+    ("session::Pair::impl-Drop", fallible_allocations),
+    ("session::Buffers::impl-Drop", fallible_allocations),
+    ("session::lane_step", fallible_allocations),
+    ("session::advance", fallible_allocations),
+    ("session::ingest", fallible_allocations),
+    ("session::packet", fallible_allocations),
+    ("session::Packet::impl-Drop", fallible_allocations),
+    -- The two declaration vectors own and release entries and text.
+    ("table::Table::impl-Drop", fallible_allocations),
+    ("table::bind", fallible_allocations),
+    -- Truncation drops the removed key bytes.
+    ("table::unbind", fallible_allocations),
+    ("table::resolve", fallible_allocations),
+    -- Grow and release the retained handle ring and serialize selectors.
+    ("history::Ring::impl-Drop", fallible_allocations),
+    ("history::retain", fallible_allocations),
+    ("history::number", fallible_allocations),
+    ("history::history_key", fallible_allocations),
+    ("history::history_query", fallible_allocations),
+    -- Serialize a retained reply into a fallible network buffer.
+    ("history::history_reply", fallible_allocations),
+    ("", no_more)
+]

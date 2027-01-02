@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget, length, ◌-◌, ◌+◌, ◌*◌, ◌^◌, ◌≤◌, ◌<◌, ◌≡◌, ℕ
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.ros_zenoh_core.specs use fold, veto, peer
+from std.Bool use false
+use Rattle.ros_zenoh_core.crate.given as given
+abbrev pub gid-medium {𝓁} : given.gid-medium-given {𝓁, _}
+gid-medium = record {
+    pairs = λ now. now.i ≤ 4; pairs-measure = λ now. now.i;
+    rounds = λ now. now.n ≤ 240; rounds-measure = λ now. 240 - now.i;
+}
+abbrev pub gid-stripe {𝓁} : given.gid-stripe-given {𝓁, _}
+gid-stripe = record {
+    lanes = λ now. (now.start ≤ 65535) × (now.k ≤ 128); lanes-measure = λ now. 8 - now.i;
+    scramble = λ now. now.j ≤ 8; scramble-measure = λ now. 8 - now.j;
+}
+abbrev pub gid-merge {𝓁} : given.gid-merge-given {𝓁, _}
+gid-merge = record { pairs = λ now. now.start ≤ 128; pairs-measure = λ now. 7 - now.i }
+abbrev pub gid-long {𝓁} : given.gid-long-given {𝓁, _}
+gid-long = record { stripes = λ now. (240 < now.n) × (now.n ≤ 65535); stripes-measure = λ now. 65535 - now.i }
+abbrev pub qos-number {𝓁} : given.qos-number-given {𝓁, _}
+qos-number = record {
+  digits = λ now. (now.start ≤ 20) × (length now.digits ≡ 20);
+  digits-measure = λ now. now.start;
+}
+abbrev pub discovery-locate {𝓁} : given.discovery-locate-given {𝓁, _}
+discovery-locate = record {
+  scan = λ now. now.i ≤ length now.g.now.endpoints;
+  scan-measure = λ now. length now.g.endpoints - now.i;
+}
+
+abbrev pub discovery-election {𝓁} : given.discovery-election-given {𝓁, _}
+discovery-election = record {
+  loop-rest = λ now.
+    (fold veto now.rest.now now.channel now.local now.state.blocked ≡ fold veto now.entries.now now.channel now.local false) ×
+    (fold peer now.rest.now now.channel now.local now.state.peers ≡ fold peer now.entries.now now.channel now.local false);
+  loop-rest-measure = λ now. length now.rest;
+}

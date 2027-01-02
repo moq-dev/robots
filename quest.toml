@@ -138,6 +138,31 @@ tags = ["test"]
 paths = ["rattle/ros_bridge/**", "tests/ros_bridge.*", "snek.toml"]
 run = "just test-crate ros_bridge"
 
+[tests.zenoh_wire]
+tier = "gate"
+tags = ["test"]
+paths = [
+  "rattle/zenoh_wire/**",
+  "tests/zenoh_wire.*",
+  "tests/fail_alloc.rs",
+  "tests/fixtures/zenoh/**",
+  "snek.toml",
+]
+run = "just test-crate zenoh_wire"
+
+[tests.ros_zenoh_core]
+tier = "gate"
+tags = ["test"]
+paths = [
+  "rattle/ros_zenoh_core/**",
+  "rattle/zenoh_wire/**",
+  "tests/ros_zenoh_core.*",
+  "tests/fail_alloc.rs",
+  "tests/fixtures/zenoh/**",
+  "snek.toml",
+]
+run = "just test-crate ros_zenoh_core"
+
 [tests.rust]
 tier = "gate"
 tags = ["test"]
@@ -151,6 +176,7 @@ paths = [
   "tests/fixtures/ros_rpc/**",
   "tests/fixtures/ros_peer/**",
   "tests/fixtures/ros_schema/**",
+  "tests/fixtures/zenoh/**",
   "snek.toml",
   "rattle/*/snek.toml",
   "rattle/*/mir/**",

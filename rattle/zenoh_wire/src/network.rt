@@ -1,0 +1,274 @@
+//! One network message at a time. A Frame can have several. All variable
+//! fields are spans so a 64 MiB sample is never copied while decoding.
+use crate::wire::{Error, Span, EMPTY, KEY, CDR, MESSAGE, byte, blob, z, take};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Key, ForgetKey, Subscriber, ForgetSubscriber, Queryable, ForgetQueryable, Token, ForgetToken,
+    Final, Interest, Put, Delete, Query, Reply, ReplyDelete, ReplyErr, ResponseFinal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Fields {
+    pub op: Op, pub id: u32, pub scope: u16, pub sender: bool, pub interest: Option<u32>,
+    pub mode: u8, pub options: u8, pub info: u64, pub qos: Option<u8>,
+    pub target: u8, pub timeout: Option<u64>, pub consolidation: u8,
+}
+
+pub fn fields(op: Op, id: u32) -> Fields {
+    Fields { op, id, scope: 0, sender: false, interest: None, mode: 0, options: 0, info: 0,
+        qos: None, target: 0, timeout: None, consolidation: 0 }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Message {
+    pub fields: Fields, pub key: Span, pub parameters: Span, pub payload: Span, pub attachment: Span,
+    pub timestamp: Span, pub source: Span, pub responder: Span, pub end: usize, pub skipped: bool,
+}
+
+fn id(b: &[u8], at: &mut usize) -> Result<u32, Error> { Ok(z(b, at, 4294967295)? as u32) }
+
+fn key(b: &[u8], at: &mut usize, flags: u8, response: bool, m: &mut Message) -> Result<(), Error> {
+    m.fields.sender = flags & 64 != 0;
+    m.fields.scope = z(b, at, 65535)? as u16;
+    if flags & 32 != 0 {
+        m.key = blob(b, at, KEY)?;
+        if m.key.start == m.key.end { return Err(Error::Invalid); }
+    } else if !response && m.fields.scope == 0 { return Err(Error::Invalid); }
+    Ok(())
+}
+
+pub(crate) fn ascii(b: &[u8], s: Span) -> bool {
+    if s.end > b.len() || s.start > s.end { return false; }
+    let mut i = s.start;
+    'scan: while i < s.end {
+        if b[i] < 32 || b[i] > 126 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The ROS subset uses concrete segments and whole-segment wildcards.
+pub(crate) fn valid_key(op: Op, b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > KEY || !ascii(b, Span { start: 0, end: b.len() }) { return false; }
+    let mut start = true;
+    let mut stars = 0u8;
+    for c in b {
+        if *c == b'/' {
+            if start { return false; }
+            start = true;
+            stars = 0;
+        } else {
+            if *c == b'#' || *c == b'?' || *c == b'$' { return false; }
+            if *c == b'*' {
+                if op == Op::Put || op == Op::Delete || op == Op::Reply || op == Op::ReplyDelete || op == Op::Token { return false; }
+                if !start && stars != 1 { return false; }
+                stars = if start { 1 } else { 2 };
+            } else if stars != 0 { return false; }
+            start = false;
+        }
+    }
+    !start
+}
+
+// Consume complete fields even when their contents cannot be delivered to
+// ROS. A bad length or an unknown mandatory extension is a framing error.
+fn bounded(b: &[u8], at: &mut usize, limit: usize, m: &mut Message) -> Result<Span, Error> {
+    let span = blob(b, at, MESSAGE)?;
+    if span.end.saturating_sub(span.start) > limit { m.skipped = true; return Ok(EMPTY); }
+    Ok(span)
+}
+
+fn encoding(b: &[u8], at: &mut usize) -> Result<u64, Error> {
+    let value = z(b, at, 4294967295)?;
+    if value & 1 != 0 { blob(b, at, 255)?; }
+    Ok(value)
+}
+
+// Network and application headers have disjoint IDs. Parse the chain
+// iteratively, without allocating a list or trusting its extension count.
+fn extensions(b: &[u8], at: &mut usize, kind: u8, m: &mut Message) -> Result<(), Error> {
+    let mut pos = *at;
+    if pos >= b.len() { return Err(Error::Truncated); }
+    let mut seen = 0u16;
+    'chain: while pos < b.len() {
+        let start = pos;
+        let ext = byte(b, &mut pos)?;
+        let tag = ext & 127;
+        let bit = 1u16 << (tag & 15);
+        if seen & bit != 0 { m.skipped = true; }
+        seen |= bit;
+        if kind >= 25 && tag == 33 { m.fields.qos = Some(z(b, &mut pos, 255)? as u8); }
+        else if kind == 28 && tag == 52 { m.fields.target = z(b, &mut pos, 2)? as u8; }
+        else if kind == 28 && tag == 38 { m.fields.timeout = Some(z(b, &mut pos, u64::MAX)?); }
+        else if kind == 27 && tag == 67 { m.responder = entity(b, &mut pos, false)?; }
+        else if (kind == 1 || kind == 2) && tag == 65 { m.source = entity(b, &mut pos, true)?; }
+        else if (kind == 1 && tag == 67) || (kind == 2 && tag == 66) || (kind == 3 && tag == 69) {
+            m.attachment = bounded(b, &mut pos, KEY, m)?;
+        } else if kind == 3 && tag == 67 {
+            let value = blob(b, &mut pos, MESSAGE)?;
+            let mut payload = value.start;
+            let code = encoding(b, &mut payload)?;
+            if payload > value.end { return Err(Error::Invalid); }
+            if code != 0 || value.end - payload > CDR { m.skipped = true; }
+            else { m.payload = Span { start: payload, end: value.end }; }
+        } else {
+            if tag & 16 != 0 { return Err(Error::Unsupported); }
+            match tag & 96 {
+                0 => {}
+                32 => { z(b, &mut pos, u64::MAX)?; }
+                64 => { blob(b, &mut pos, MESSAGE)?; }
+                _ => return Err(Error::Unsupported),
+            }
+            m.skipped = true;
+        }
+        if pos <= start || pos > b.len() { return Err(Error::Invalid); }
+        if ext & 128 == 0 { *at = pos; return Ok(()); }
+    }
+    Err(Error::Truncated)
+}
+
+// EntityGlobalId and SourceInfo both start with the length nibble of a ZID.
+fn entity(b: &[u8], at: &mut usize, sample: bool) -> Result<Span, Error> {
+    let data = blob(b, at, 1 + 16 + 5 + 5)?;
+    let mut pos = data.start;
+    let flags = byte(b, &mut pos)?;
+    if flags & 15 != 0 { return Err(Error::Invalid); }
+    take(b, &mut pos, (flags >> 4) as usize + 1)?;
+    id(b, &mut pos)?;
+    if sample { id(b, &mut pos)?; }
+    if pos != data.end { return Err(Error::Invalid); }
+    Ok(data)
+}
+
+fn declare(b: &[u8], at: &mut usize, m: &mut Message) -> Result<(), Error> {
+    let h = byte(b, at)?;
+    if h == 26 { m.fields.op = Op::Final; return Ok(()); }
+    let tag = h & 31;
+    m.fields.op = match tag {
+        0 => Op::Key, 1 => Op::ForgetKey, 2 => Op::Subscriber, 3 => Op::ForgetSubscriber,
+        4 => Op::Queryable, 5 => Op::ForgetQueryable, 6 => Op::Token, 7 => Op::ForgetToken,
+        _ => return Err(Error::Unsupported),
+    };
+    m.fields.id = id(b, at)?;
+    if tag <= 1 && (m.fields.id == 0 || m.fields.id > 65535 || h & 192 != 0) { return Err(Error::Invalid); }
+    if tag & 1 == 0 {
+        key(b, at, h, false, m)?;
+        if h & 128 != 0 {
+            if tag != 4 || byte(b, at)? != 33 { return Err(Error::Unsupported); }
+            m.fields.info = z(b, at, 4294967295)?;
+        }
+    } else {
+        if h & 96 != 0 { return Err(Error::Invalid); }
+        if h & 128 != 0 {
+            if byte(b, at)? != 95 { return Err(Error::Unsupported); }
+            let data = blob(b, at, KEY)?;
+            let mut pos = data.start;
+            let flags = byte(b, &mut pos)?;
+            m.fields.scope = z(b, &mut pos, 65535)? as u16;
+            m.fields.sender = flags & 2 != 0;
+            if flags > 3 || pos > data.end || (flags & 1 != 0) != (pos < data.end) { return Err(Error::Invalid); }
+            if pos < data.end { m.key = Span { start: pos, end: data.end }; }
+            else if m.fields.scope == 0 && (tag == 3 || flags != 0) { return Err(Error::Invalid); }
+        } else if tag == 5 || tag == 7 { return Err(Error::Invalid); }
+    }
+    Ok(())
+}
+
+fn query(b: &[u8], at: &mut usize, m: &mut Message) -> Result<(), Error> {
+    let h = byte(b, at)?;
+    if h & 31 != 3 { return Err(Error::Unsupported); }
+    if h & 32 != 0 { m.fields.consolidation = z(b, at, 3)? as u8; }
+    if h & 64 != 0 { m.parameters = bounded(b, at, KEY, m)?; }
+    if h & 128 != 0 { extensions(b, at, 3, m)?; }
+    Ok(())
+}
+
+fn sample(b: &[u8], at: &mut usize, reply: bool, m: &mut Message) -> Result<(), Error> {
+    let mut h = byte(b, at)?;
+    if reply {
+        if h & 31 == 5 {
+            m.fields.op = Op::ReplyErr;
+            if h & 64 != 0 { encoding(b, at)?; m.skipped = true; }
+            if h & 128 != 0 { extensions(b, at, 5, m)?; }
+            m.payload = bounded(b, at, CDR, m)?;
+            return Ok(());
+        }
+        if m.fields.scope == 0 && m.key.start == m.key.end { return Err(Error::Invalid); }
+        if h & 31 != 4 { return Err(Error::Unsupported); }
+        if h & 32 != 0 { m.fields.consolidation = z(b, at, 3)? as u8; }
+        if h & 128 != 0 { extensions(b, at, 4, m)?; }
+        h = byte(b, at)?;
+    }
+    let del = h & 31 == 2;
+    if (del && h & 64 != 0) || (!del && h & 31 != 1) { return Err(Error::Unsupported); }
+    m.fields.op = if del { if reply { Op::ReplyDelete } else { Op::Delete } } else if reply { Op::Reply } else { Op::Put };
+    if h & 32 != 0 {
+        let start = *at;
+        z(b, at, u64::MAX)?;
+        let size = z(b, at, 16)?;
+        if size == 0 { return Err(Error::Invalid); }
+        take(b, at, size as usize)?;
+        m.timestamp = Span { start, end: *at };
+    }
+    if h & 64 != 0 { encoding(b, at)?; m.skipped = true; }
+    if h & 128 != 0 { extensions(b, at, h & 31, m)?; }
+    if !del { m.payload = bounded(b, at, CDR, m)?; }
+    Ok(())
+}
+
+/// Start at zero in a reassembled message, or at Batch.body.start in a frame.
+/// Advance to end on success. Reject the frame on any error.
+pub fn decode_message(b: &[u8], start: usize) -> Result<Message, Error>
+    ensures { (m : _) → result ≡ Ok m → (start < m.end) × (m.end ≤ length b.now) }
+    ensures { (m : _) → result ≡ Ok m → (m.key.start ≤ m.key.end) × (m.key.end ≤ m.end) × (m.key.end - m.key.start ≤ 65535) }
+    ensures { (m : _) → result ≡ Ok m → (m.payload.start ≤ m.payload.end) × (m.payload.end ≤ m.end) × (m.payload.end - m.payload.start ≤ 67108864) }
+{
+    if b.len() > MESSAGE { return Err(Error::Limit); }
+    let mut at = start;
+    let mut m = Message { fields: fields(Op::Final, 0), key: EMPTY, parameters: EMPTY, payload: EMPTY, attachment: EMPTY,
+        timestamp: EMPTY, source: EMPTY, responder: EMPTY, end: 0, skipped: false };
+    let h = byte(b, &mut at)?;
+    let kind = h & 31;
+    match kind {
+        30 => {
+            if h & 64 != 0 { return Err(Error::Invalid); }
+            if h & 32 != 0 { m.fields.interest = Some(id(b, &mut at)?); }
+            if h & 128 != 0 { extensions(b, &mut at, kind, &mut m)?; }
+            declare(b, &mut at, &mut m)?;
+        }
+        25 => {
+            m.fields.op = Op::Interest;
+            m.fields.id = id(b, &mut at)?;
+            m.fields.mode = (h >> 5) & 3;
+            if m.fields.mode != 0 {
+                let flags = byte(b, &mut at)?;
+                m.fields.options = flags & 143;
+                if flags & 16 != 0 { key(b, &mut at, flags, false, &mut m)?; }
+                else if flags & 96 != 0 { return Err(Error::Invalid); }
+            }
+            if h & 128 != 0 { extensions(b, &mut at, kind, &mut m)?; }
+        }
+        26 | 27 | 28 | 29 => {
+            if kind != 29 { m.fields.id = id(b, &mut at)?; }
+            if kind != 26 { key(b, &mut at, h, kind == 27, &mut m)?; }
+            else if h & 96 != 0 { return Err(Error::Invalid); }
+            if h & 128 != 0 { extensions(b, &mut at, kind, &mut m)?; }
+            if kind == 26 { m.fields.op = Op::ResponseFinal; }
+            else if kind == 28 { m.fields.op = Op::Query; query(b, &mut at, &mut m)?; }
+            else { sample(b, &mut at, kind == 27, &mut m)?; }
+        }
+        _ => return Err(Error::Unsupported),
+    }
+    if at <= start || at > b.len() { return Err(Error::Invalid); }
+    if !ascii(b, m.parameters) { m.skipped = true; }
+    if m.payload.start > m.payload.end || m.payload.end > at || m.payload.end - m.payload.start > CDR
+        || m.key.start > m.key.end || m.key.end > at || m.key.end - m.key.start > KEY { return Err(Error::Limit); }
+    // A scoped suffix may begin inside a segment. Validate it after
+    // resolution. Literal expressions are already complete.
+    if m.fields.scope == 0 && m.key.start < m.key.end {
+        if !valid_key(m.fields.op, &b[m.key.start..m.key.end]) { m.skipped = true; }
+    } else if !ascii(b, m.key) { m.skipped = true; }
+    m.end = at;
+    Ok(m)
+}

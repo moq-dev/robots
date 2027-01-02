@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget, length, ◌-◌, ◌+◌, ◌*◌, ◌^◌, ◌≤◌, ◌<◌, ◌≡◌, ℕ
+mod invariants ⦃this_target : ThisTarget⦄ where
+use Rattle.zenoh_wire.crate.given as given
+abbrev pub wire-z {𝓁} : given.wire-z-given {𝓁, _}
+wire-z = record { digits = λ now. now.shift ≤ 63; digits-measure = λ now. 57 - now.shift }
+abbrev pub wire-put {𝓁} : given.wire-put-given {𝓁, _}
+wire-put = record { digits = λ now. now.i ≤ 8; digits-measure = λ now. 8 - now.i }
+abbrev pub network-ascii {𝓁} : given.network-ascii-given {𝓁, _}
+network-ascii = record { scan = λ now. now.s.end ≤ length now.b.now; scan-measure = λ now. now.s.end - now.i }
+abbrev pub session-validate {𝓁} : given.session-validate-given {𝓁, _}
+session-validate = record { messages = λ now. now.at ≤ length now.b.now; messages-measure = λ now. length now.b - now.at }
+abbrev pub history-number {𝓁} : given.history-number-given {𝓁, _}
+history-number = record {
+  digits = λ now. (now.start ≤ 10) × (length now.digits ≡ 10);
+  digits-measure = λ now. now.start;
+}
+
+abbrev pub transport-transport_at {𝓁} : given.transport-transport_at-given {𝓁, _}
+transport-transport_at = record { frame = λ now. now.at ≤ length now.b.now; frame-measure = λ now. length now.b - now.at }
+
+abbrev pub session-advance {𝓁} : given.session-advance-given {𝓁, _}
+session-advance = record { frames = λ now. now.at ≤ length now.b.now; frames-measure = λ now. length now.b - now.at }
+
+abbrev pub network-extensions {𝓁} : given.network-extensions-given {𝓁, _}
+network-extensions = record { chain = λ now. now.pos ≤ length now.b.now; chain-measure = λ now. length now.b - now.pos }

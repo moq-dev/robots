@@ -1,0 +1,135 @@
+//! The local-router subset of Zenoh v9. The driver supplies slices, never
+//! pre-encoded network headers or lengths.
+use crate::network::{Fields, Op, decode_message};
+use crate::wire::{Error, CDR, KEY, append, bytes, put};
+
+fn flag(yes: bool, mask: u8) -> u8 { if yes { mask } else { 0 } }
+
+fn expr(out: &mut Vec<u8>, scope: u16, key: &[u8]) -> Result<(), Error> {
+    put(out, scope as u64)?;
+    if !key.is_empty() { bytes(out, key)?; }
+    Ok(())
+}
+
+fn extensions(out: &mut Vec<u8>, f: Fields, responder: &[u8]) -> Result<(), Error> {
+    if let Some(qos) = f.qos {
+        let more = f.target != 0 || f.timeout.is_some() || !responder.is_empty();
+        append(out, &[33 | flag(more, 128)])?;
+        put(out, qos as u64)?;
+    }
+    if f.target != 0 { append(out, &[52 | flag(f.timeout.is_some(), 128), f.target])?; }
+    if let Some(timeout) = f.timeout { append(out, &[38])?; put(out, timeout)?; }
+    if !responder.is_empty() { append(out, &[67])?; bytes(out, responder)?; }
+    Ok(())
+}
+
+fn declaration(out: &mut Vec<u8>, f: Fields, key: &[u8], flags: u8) -> Result<(), Error> {
+    let tag = match f.op {
+        Op::Key => 0u8, Op::ForgetKey => 1, Op::Subscriber => 2, Op::ForgetSubscriber => 3,
+        Op::Queryable => 4, Op::ForgetQueryable => 5, Op::Token => 6, Op::ForgetToken => 7,
+        Op::Final => return append(out, &[26]),
+        _ => return Err(Error::Invalid),
+    };
+    if tag & 1 == 0 {
+        append(out, &[tag | flags | flag(f.info != 0, 128)])?;
+        put(out, f.id as u64)?;
+        expr(out, f.scope, key)?;
+        if f.info != 0 { append(out, &[33])?; put(out, f.info)?; }
+    } else {
+        // Queryables and tokens carry WireExprExt even for a null expression.
+        let named = tag == 5 || tag == 7 || f.scope != 0 || !key.is_empty();
+        append(out, &[tag | flag(named, 128)])?;
+        put(out, f.id as u64)?;
+        if named {
+            if key.len() > KEY { return Err(Error::Limit); }
+            let width = if f.scope < 128 { 1u64 } else if f.scope < 16384 { 2 } else { 3 };
+            append(out, &[95])?;
+            put(out, key.len() as u64 + 1 + width)?;
+            append(out, &[flags >> 5])?;
+            put(out, f.scope as u64)?;
+            append(out, key)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_query(out: &mut Vec<u8>, f: Fields, params: &[u8], payload: &[u8], att: &[u8]) -> Result<(), Error> {
+    let h = 3 | flag(f.consolidation != 0, 32) | flag(!params.is_empty(), 64) | flag(!payload.is_empty() || !att.is_empty(), 128);
+    append(out, &[h])?;
+    if f.consolidation != 0 { append(out, &[f.consolidation])?; }
+    if !params.is_empty() { bytes(out, params)?; }
+    if !payload.is_empty() {
+        if payload.len() > CDR { return Err(Error::Limit); }
+        append(out, &[67 | flag(!att.is_empty(), 128)])?;
+        put(out, 1 + payload.len() as u64)?;
+        append(out, &[0])?;
+        append(out, payload)?;
+    }
+    if !att.is_empty() { append(out, &[69])?; bytes(out, att)?; }
+    Ok(())
+}
+
+fn write_sample(out: &mut Vec<u8>, f: Fields, payload: &[u8], att: &[u8], timestamp: &[u8], source: &[u8]) -> Result<(), Error> {
+    if f.op == Op::ReplyErr { append(out, &[5])?; return bytes(out, payload); }
+    if f.op == Op::Reply || f.op == Op::ReplyDelete {
+        append(out, &[4 | flag(f.consolidation != 0, 32)])?;
+        if f.consolidation != 0 { append(out, &[f.consolidation])?; }
+    }
+    let del = f.op == Op::Delete || f.op == Op::ReplyDelete;
+    let tag = if del { 2u8 } else { 1u8 };
+    append(out, &[tag | flag(!timestamp.is_empty(), 32) | flag(!source.is_empty() || !att.is_empty(), 128)])?;
+    append(out, timestamp)?;
+    if !source.is_empty() { append(out, &[65 | flag(!att.is_empty(), 128)])?; bytes(out, source)?; }
+    if !att.is_empty() { append(out, &[if del { 66 } else { 67 }])?; bytes(out, att)?; }
+    if !del { bytes(out, payload)?; }
+    Ok(())
+}
+
+/// For new messages start with fields(op, id). Timestamp, SourceInfo and
+/// ResponderId are optional wire values, e.g. for replay from a history cache.
+pub fn encode_message(f: Fields, key: &[u8], params: &[u8], payload: &[u8], att: &[u8],
+    timestamp: &[u8], source: &[u8], responder: &[u8]) -> Result<Vec<u8>, Error> {
+    if key.len() > KEY || params.len() > KEY || payload.len() > CDR || att.len() > KEY ||
+        timestamp.len() > 26 || source.len() > 27 || responder.len() > 22 { return Err(Error::Limit); }
+    if f.mode > 3 || f.options & 112 != 0 || f.target > 2 || f.consolidation > 3 { return Err(Error::Invalid); }
+    let mut out = Vec::new();
+    let flags = flag(!key.is_empty(), 32) | flag(f.sender, 64);
+    let ext = flag(f.qos.is_some() || f.timeout.is_some() || f.target != 0 || !responder.is_empty(), 128);
+    let tag = match f.op {
+        Op::Interest => 25u8, Op::ResponseFinal => 26, Op::Reply | Op::ReplyDelete | Op::ReplyErr => 27,
+        Op::Query => 28, Op::Put | Op::Delete => 29, _ => 30,
+    };
+    if tag == 30 {
+        append(&mut out, &[30 | ext | flag(f.interest.is_some(), 32)])?;
+        if let Some(i) = f.interest { put(&mut out, i as u64)?; }
+        extensions(&mut out, f, responder)?;
+        declaration(&mut out, f, key, flags)?;
+    } else if tag == 25 {
+        append(&mut out, &[25 | ext | (f.mode << 5)])?;
+        put(&mut out, f.id as u64)?;
+        if f.mode != 0 {
+            let restricted = f.scope != 0 || !key.is_empty();
+            append(&mut out, &[f.options | flags | flag(restricted, 16)])?;
+            if restricted { expr(&mut out, f.scope, key)?; }
+        }
+        extensions(&mut out, f, responder)?;
+    } else {
+        append(&mut out, &[tag | ext | flags])?;
+        if tag != 29 { put(&mut out, f.id as u64)?; }
+        if tag != 26 { expr(&mut out, f.scope, key)?; }
+        extensions(&mut out, f, responder)?;
+        if tag == 28 { write_query(&mut out, f, params, payload, att)?; }
+        else if tag != 26 { write_sample(&mut out, f, payload, att, timestamp, source)?; }
+    }
+    // Use the same acceptance grammar in both directions. This walks headers
+    // and key text, skipping opaque CDR in constant time.
+    let decoded = decode_message(&out, 0)?;
+    if decoded.skipped || decoded.end != out.len() || decoded.fields != f || decoded.key.end.saturating_sub(decoded.key.start) != key.len()
+        || decoded.parameters.end.saturating_sub(decoded.parameters.start) != params.len()
+        || decoded.payload.end.saturating_sub(decoded.payload.start) != payload.len()
+        || decoded.attachment.end.saturating_sub(decoded.attachment.start) != att.len()
+        || decoded.timestamp.end.saturating_sub(decoded.timestamp.start) != timestamp.len()
+        || decoded.source.end.saturating_sub(decoded.source.start) != source.len()
+        || decoded.responder.end.saturating_sub(decoded.responder.start) != responder.len() { return Err(Error::Invalid); }
+    Ok(out)
+}

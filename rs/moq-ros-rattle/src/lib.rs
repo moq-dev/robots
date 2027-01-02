@@ -117,3 +117,33 @@ impl CompiledSchema {
         ros_cdr::json_to_cdr_with_blobs(&self.descriptor, json, blobs)
     }
 }
+
+/// Sans-IO TCP session and Zenoh v9 message codecs.
+pub mod zenoh_wire {
+    #![allow(
+        clippy::all,
+        unreachable_patterns,
+        dead_code,
+        improper_ctypes_definitions,
+        rustdoc::all,
+        unused_imports,
+        unused_macros,
+        unused_unsafe
+    )]
+    include!(concat!(env!("OUT_DIR"), "/zenoh_wire/lib.rs"));
+}
+
+/// rmw_zenoh liveliness, graph routing and attachment codecs.
+pub mod ros_zenoh_core {
+    #![allow(
+        clippy::all,
+        unreachable_patterns,
+        dead_code,
+        improper_ctypes_definitions,
+        rustdoc::all,
+        unused_imports,
+        unused_macros,
+        unused_unsafe
+    )]
+    include!(concat!(env!("OUT_DIR"), "/ros_zenoh_core/lib.rs"));
+}

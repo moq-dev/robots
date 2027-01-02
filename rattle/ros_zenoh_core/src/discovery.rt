@@ -1,0 +1,177 @@
+//! A channel is the driver's stable catalog index for one exact data key.
+//! Check the key, including the local wrapper RIHS01, before binding the id.
+use crate::keys::{Kind, Rank, parse_token, rank, topic_key};
+use crate::qos::{Error, Qos};
+use crate::gid::gid;
+use zenoh_wire::session::{Budget, charge};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Endpoint {
+    pub gid: [u8; 16], pub zid: Rank, pub channel: u32, pub kind: Kind, pub bridge: bool,
+    pub control: bool, pub bytes: usize, pub qos: Qos,
+}
+
+#[derive(Drop)]
+pub struct Discovery { pub endpoints: Vec<Endpoint>, pub bytes: usize, pub overflow: bool }
+
+pub fn discovery() -> Discovery { Discovery { endpoints: Vec::new(), bytes: 0, overflow: false } }
+
+fn locate(g: &Discovery, id: [u8; 16]) -> Option<usize> {
+    let mut i = 0usize;
+    'scan: while i < g.endpoints.len() {
+        if g.endpoints[i].gid == id { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// An incompatible or malformed token cannot create an endpoint. Losing an
+/// admissible endpoint (including OOM) poisons all reads until a new snapshot.
+pub fn observe(g: &mut Discovery, token: &str, channel: u32, expected_key: &str, put: bool) -> Result<(), Error> {
+    if g.overflow || g.endpoints.len() > 4096 || g.bytes > 1048576 { g.overflow = true; return Err(Error::Limit); }
+    let id = gid(token.as_bytes()).ok_or(Error::Invalid)?;
+    if let Some(i) = locate(g, id) {
+        if put { return Ok(()); }
+        if i >= g.endpoints.len() { return Err(Error::Invalid); }
+        let size = g.endpoints[i].bytes;
+        if size > g.bytes || size != token.len() { g.overflow = true; return Err(Error::Invalid); }
+        if let Some(last) = g.endpoints.pop() {
+            if i < g.endpoints.len() { g.endpoints[i] = last; }
+            g.bytes -= size;
+            return Ok(());
+        }
+        return Err(Error::Invalid);
+    }
+    if !put { return Ok(()); }
+    let t = match parse_token(token) {
+        Ok(t) => t,
+        Err(e) => { if e == Error::OutOfMemory { g.overflow = true; } return Err(e); }
+    };
+    if t.kind == Kind::Node { return Ok(()); }
+    let key = match topic_key(t.domain, &t.name, &t.ty, &t.hash) {
+        Ok(key) => key,
+        Err(e) => { if e == Error::OutOfMemory { g.overflow = true; } return Err(e); }
+    };
+    if key.as_str() != expected_key { return Err(Error::Invalid); }
+    let used = Budget { count: g.endpoints.len(), bytes: g.bytes };
+    let admission = charge(used, Budget { count: 0, bytes: 0 }, Budget { count: 1, bytes: token.len() },
+        Budget { count: 4096, bytes: 1048576 });
+    if !admission.accepted { g.overflow = true; return Err(Error::Limit); }
+    let endpoint = Endpoint { gid: id, zid: rank(&t.zid).ok_or(Error::Invalid)?, channel, kind: t.kind,
+        bridge: t.node.as_str() == "moq_ros_bridge", bytes: token.len(), qos: t.qos.ok_or(Error::Invalid)?,
+        control: t.name.ends_with("/_action/get_result") || t.name.ends_with("/_action/cancel_goal") };
+    if g.endpoints.try_push(endpoint).is_err() { g.overflow = true; return Err(Error::OutOfMemory); }
+    g.bytes = admission.used.bytes;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Match { pub liveliness: bool, pub transport: bool, pub writable: bool }
+
+pub fn reader(g: &Discovery, channel: u32, transport: bool) -> Match
+    ensures { result.writable ≡ true → (result.liveliness ≡ true) × (transport ≡ true) × (g.now.overflow ≡ false) }
+{
+    let mut live = false;
+    if !g.overflow && g.endpoints.len() <= 4096 {
+        for e in &g.endpoints {
+            if e.channel == channel && !e.bridge && e.kind == Kind::Subscriber { live = true; }
+        }
+    }
+    Match { liveliness: live, transport, writable: live && transport && !g.overflow }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Route { Reject, Primary, CheckPeers, OwnedGoalsOnly }
+
+/// A total order over Zenoh's 16 little-endian bytes, grouped into two
+/// big-endian integers to compare the first differing byte first.
+pub fn precedes(a: Rank, b: Rank) -> bool
+    ensures { result ≡ true → (a.high < b.high) ⊎ ((a.high ≡ b.high) × (a.low < b.low)) }
+    ensures { result ≡ false → (b.high < a.high) ⊎ ((a.high ≡ b.high) × (b.low ≤ a.low)) }
+{
+    a.high < b.high || (a.high == b.high && a.low < b.low)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Election { pub blocked: bool, pub peers: bool }
+
+pub fn elect(state: Election, local: Rank, other: Rank, native: bool) -> Election
+    ensures { state.blocked ≡ true → result.blocked ≡ true }
+    ensures { native ≡ true → result.blocked ≡ true }
+    ensures { state.peers ≡ true → result.peers ≡ true }
+    ensures { result.peers ≡ false → (local.high ≡ other.high) × (local.low ≡ other.low) }
+    ensures { (state.peers ≡ false) × (local.high ≡ other.high) × (local.low ≡ other.low) → result.peers ≡ false }
+    ensures { result.blocked ≡ false → (local.high < other.high) ⊎ ((local.high ≡ other.high) × (local.low ≤ other.low)) }
+    ensures { result.blocked ≡ true → (state.blocked ≡ true) ⊎ (native ≡ true) ⊎ (other.high < local.high) ⊎ ((other.high ≡ local.high) × (other.low < local.low)) }
+{
+    Election { blocked: state.blocked || native || precedes(other, local), peers: state.peers || local.high != other.high || local.low != other.low }
+}
+
+/// No forwarding decision can promote a bridge client or a blocked
+/// candidate. An old owner may handle only controls of its own goals.
+pub fn decision(bridge: bool, control: bool, election: Election) -> Route
+    ensures { bridge ≡ true → specs.Rejected result }
+    ensures { (control ≡ false) × (election.blocked ≡ true) → specs.Rejected result }
+    ensures { (bridge ≡ false) × (control ≡ true) × (election.blocked ≡ true) → specs.Owned result }
+    ensures { (bridge ≡ false) × (control ≡ true) × (election.blocked ≡ false) × (election.peers ≡ true) → specs.Check result }
+    ensures { (bridge ≡ false) × (election.blocked ≡ false) × ((control ≡ false) ⊎ (election.peers ≡ false)) → specs.PrimaryRoute result }
+{
+    if bridge { return Route::Reject; }
+    if election.blocked { if control { Route::OwnedGoalsOnly } else { Route::Reject } }
+    else if control && election.peers { Route::CheckPeers }
+    else { Route::Primary }
+}
+
+fn vote(e: &Endpoint, channel: u32, local: Rank, state: Election) -> Election
+    ensures { result.blocked ≡ (state.blocked || specs.veto e.now channel local) }
+    ensures { result.peers ≡ (state.peers || specs.peer e.now channel local) }
+{
+    if e.kind == Kind::Service && e.channel == channel && (e.zid.high != local.high || e.zid.low != local.low) {
+        return elect(state, local, e.zid, !e.bridge);
+    }
+    state
+}
+
+fn election(entries: &[Endpoint], channel: u32, local: Rank) -> Election
+    ensures { result.blocked ≡ specs.fold specs.veto entries.now channel local false }
+    ensures { result.peers ≡ specs.fold specs.peer entries.now channel local false }
+{
+    let mut state = Election { blocked: false, peers: false };
+    let mut rest = entries;
+    while let Some((e, after)) = rest.split_first() {
+        state = vote(e, channel, local, state);
+        rest = after;
+    }
+    state
+}
+
+// The immutable snapshot supplies both the caller and the complete election.
+fn route_from(g: &Discovery, source: &Endpoint, channel: u32, local: Rank) -> Route
+    ensures { source.now.bridge ≡ true → specs.Rejected result }
+    ensures { specs.fold specs.veto g.now.endpoints channel local false ≡ true → (specs.Rejected result) ⊎ (specs.Owned result) }
+{
+    if source.kind != Kind::Client || source.channel != channel || source.bridge { return Route::Reject; }
+    decision(source.bridge, source.control, election(&g.endpoints, channel, local))
+}
+
+pub fn route(g: &Discovery, client: [u8; 16], channel: u32, local: Rank) -> Route
+    ensures { g.now.overflow ≡ true → specs.Rejected result }
+    ensures { specs.fold specs.veto g.now.endpoints channel local false ≡ true → (specs.Rejected result) ⊎ (specs.Owned result) }
+{
+    if g.overflow || g.endpoints.len() > 4096 { return Route::Reject; }
+    let i = match locate(g, client) { Some(i) => i, None => return Route::Reject };
+    if i >= g.endpoints.len() { return Route::Reject; }
+    route_from(g, &g.endpoints[i], channel, local)
+}
+
+/// Gate live and retained samples identically. The caller resolves the exact
+/// key to a catalog channel before passing the publisher's attachment.
+pub fn writer(g: &Discovery, id: [u8; 16], channel: u32, size: usize) -> bool
+    ensures { result ≡ true → (g.now.overflow ≡ false) × (4 ≤ size) × (size ≤ 67108864) }
+{
+    if g.overflow || g.endpoints.len() > 4096 || size < 4 || size > 67108864 { return false; }
+    let i = match locate(g, id) { Some(i) => i, None => return false };
+    if i >= g.endpoints.len() { return false; }
+    let e = g.endpoints[i];
+    !e.bridge && e.kind == Kind::Publisher && e.channel == channel
+}
