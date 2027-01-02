@@ -114,6 +114,7 @@ struct Relay {
     origin: moq_net::origin::Producer,
     accepted: Arc<AtomicUsize>,
     retire: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Relay {
@@ -130,10 +131,17 @@ impl Relay {
         let shared = origin.clone();
         let accepted = Arc::new(AtomicUsize::new(0));
         let count = accepted.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut sessions = Vec::new();
             loop {
                 tokio::select! {
+                    biased;
+                    // Dropping the fixture stops the listener before runtime
+                    // teardown can cancel its TCP accept task.
+                    signal = &mut retired => match signal {
+                        Ok(()) => break,
+                        Err(_) => return,
+                    },
                     request = server.accept() => {
                         count.fetch_add(1, Ordering::Relaxed);
                         let request = request
@@ -142,7 +150,6 @@ impl Relay {
                             .with_subscriber(shared.clone());
                         sessions.push(request.ok().await.unwrap());
                     }
-                    Ok(()) = &mut retired => break,
                 }
             }
             let goaway = moq_net::goaway::Goaway::redirect("tcp://relay.invalid:4443");
@@ -156,6 +163,7 @@ impl Relay {
             origin,
             accepted,
             retire: Some(retire),
+            task,
         }
     }
 
@@ -528,6 +536,10 @@ fn reader(domain: u32, reliable: bool) -> (Reader, rustdds::DomainParticipant) {
         ..Default::default()
     })
     .unwrap();
+    (twist_reader(&node, reliable), node)
+}
+
+fn twist_reader(node: &rustdds::DomainParticipant, reliable: bool) -> Reader {
     let qos = rustdds::QosPolicyBuilder::new();
     let qos = if reliable {
         qos.reliable(Duration::from_millis(100).into())
@@ -542,12 +554,10 @@ fn reader(domain: u32, reliable: bool) -> (Reader, rustdds::DomainParticipant) {
     let topic = node
         .create_topic("rt/cmd_vel".into(), ty, &qos, kind)
         .unwrap();
-    let reader = node
-        .create_subscriber(&qos)
+    node.create_subscriber(&qos)
         .unwrap()
         .create_datareader_no_key(&topic, Some(qos))
-        .unwrap();
-    (reader, node)
+        .unwrap()
 }
 
 fn twists(
@@ -570,26 +580,46 @@ fn twists(
 async fn stops(reliable: bool, stop: impl FnOnce(&Process, &mut Relay)) -> (Option<i32>, String) {
     let domain = dds::claim_dds_domain();
     let mut relay = Relay::new().await;
-    let (reader, _node) = reader(domain.id(), reliable);
+    let (reader, node) = reader(domain.id(), reliable);
     let (mut up, writer) = start_up(&relay.url, domain.id(), &[]).await;
-    let mut twists = twists(reader, writer);
+    let mut live = twists(reader, writer);
     let _operator = drive(&relay, 20);
-    let (moving, sample) = timeout(DEADLINE, twists.next()).await.unwrap().unwrap();
+    let (moving, sample) = timeout(DEADLINE, live.next()).await.unwrap().unwrap();
     assert_ne!(sample, zero_twist_payload());
 
     let asked = Instant::now();
     stop(&up, &mut relay);
     let stopped = async {
+        // Deliberately read after shutdown, as a descheduled observer would.
+        let exit = up.exit().await;
+        assert!(!exit.1.contains("did not acknowledge"), "{exit:?}");
+        assert!(!exit.1.contains("could not stop"), "{exit:?}");
+        // RustDDS 0.15.1 forgets the reliable sequence frontier on unmatch.
+        // The sole reader during the run was reliable when requested. Open
+        // a timestamp cursor on that participant's topic cache *after exit*
+        // so it can only see what the reliable reader actually received.
+        let mut twists = if reliable {
+            let mut cached = twists(twist_reader(&node, false), writer);
+            assert_eq!(cached.next().await.unwrap(), (moving, sample));
+            cached
+        } else {
+            live
+        };
+        let mut last = moving;
         loop {
-            let (sequence, sample) = twists.next().await.unwrap();
-            assert!(sequence > moving);
-            if sample == zero_twist_payload() {
+            let (sequence, payload) = twists.next().await.unwrap();
+            assert!(sequence > last);
+            if reliable {
+                assert_eq!(sequence, last + 1);
+            }
+            last = sequence;
+            if payload == zero_twist_payload() {
                 break;
             }
         }
+        (exit, twists)
     };
-    timeout(PROMPT, stopped).await.expect("kept moving");
-    let exit = up.exit().await;
+    let (exit, mut twists) = timeout(PROMPT, stopped).await.expect("kept moving");
     assert!(asked.elapsed() < PROMPT, "{:?}", asked.elapsed());
     // The writer is gone, so nothing can follow what is already here.
     let more = timeout(Duration::from_millis(200), twists.next()).await;
@@ -765,6 +795,8 @@ async fn a_returning_viewer_gets_the_latched_image() {
             .await
             .unwrap_or_else(|_| panic!("no image after {released}"));
     }
+    drop(relay.retire);
+    relay.task.await.unwrap();
 }
 
 /// Visit the camera until a keyframe arrives, and return the name of its track.
@@ -774,6 +806,7 @@ async fn watch(camera: &moq_net::broadcast::Consumer) -> String {
     let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(camera.track(catalog).unwrap());
     loop {
         let video = catalogs.next().await.unwrap().unwrap().value.video;
+        eprintln!("camera catalog {:?}", video.renditions.keys());
         let Some((name, config)) = video.renditions.into_iter().next() else {
             continue;
         };
@@ -783,11 +816,13 @@ async fn watch(camera: &moq_net::broadcast::Consumer) -> String {
         let Ok(track) = camera.track(&name).unwrap().subscribe(None).await else {
             continue;
         };
+        eprintln!("subscribed to {name}");
         // A track that ended while this viewer arrived is replaced in the next catalog.
         let mut reader = moq_mux::container::Consumer::new(track, wire);
         while let Ok(Some(read)) = reader.read().await {
             if matches!(read, Read::Frame { frame, .. } if frame.keyframe && !frame.payload.is_empty())
             {
+                eprintln!("keyframe on {name}");
                 return name;
             }
         }

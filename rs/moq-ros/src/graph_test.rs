@@ -141,7 +141,6 @@ async fn demand_and_data_flow_without_discovery_ticks() {
     let topic = LiveTopic {
         demand: track.demand(),
         raw_wanted: false,
-        media_wanted: false,
         refresh: Default::default(),
         retired: Default::default(),
         ringed: false,
@@ -160,7 +159,6 @@ async fn demand_and_data_flow_without_discovery_ticks() {
         last_emit_micros: None,
         max_rate_hz: 0,
         media: None,
-        media_active: false,
     };
     let mut topics = FuturesUnordered::new();
     topics.push(topic.ready());
@@ -394,7 +392,6 @@ async fn live_topic_rate_limit_uses_monotonic_bridge_clock() {
         let mut live = LiveTopic {
             demand: track.demand(),
             raw_wanted: true,
-            media_wanted: false,
             refresh: Default::default(),
             retired: Default::default(),
             ringed: false,
@@ -413,7 +410,6 @@ async fn live_topic_rate_limit_uses_monotonic_bridge_clock() {
             last_emit_micros: None,
             max_rate_hz: 10, // 100 ms minimum interval
             media: None,
-            media_active: false,
         };
         let mut retained_bytes = 0;
         let writer = [1u8; 16];
