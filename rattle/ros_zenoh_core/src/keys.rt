@@ -1,5 +1,5 @@
 //! A ROS name uses '/' on the data path, '%' only in a liveliness token.
-use crate::qos::{Error, Qos, decimal, format_qos, number, parse_qos, push};
+use crate::qos::{Error, Qos, decimal, format_qos, number, profile, push};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind { Node, Publisher, Subscriber, Service, Client }
@@ -35,6 +35,24 @@ fn valid_hash(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("RIHS01_") else { return false; };
     for b in rest.as_bytes() { if hex(*b).is_none() { return false; } }
     true
+}
+
+// Compare decoded RIHS01 bytes with the lowercase catalog digest. The
+// previous bridge parsed pairs as unsigned hex, so "+a" also meant 0a.
+fn read_hash(s: &str, legacy: bool) -> Result<String, Error> {
+    if valid_hash(s) { return copy(s); }
+    if !legacy || s.len() != 71 { return Err(Error::Invalid); }
+    let digits = s.strip_prefix("RIHS01_").ok_or(Error::Invalid)?;
+    let mut out = copy("RIHS01_")?;
+    let mut high = true;
+    for b in digits.as_bytes() {
+        let d = if high && *b == b'+' { b'0' }
+            else if *b >= b'A' && *b <= b'F' { *b + 32 } else { *b };
+        if hex(d).is_none() { return Err(Error::Invalid); }
+        if out.try_push(d as char).is_err() { return Err(Error::OutOfMemory); }
+        high = !high;
+    }
+    Ok(out)
 }
 
 fn ident(part: &str) -> bool {
@@ -77,8 +95,11 @@ fn type_name(package: &str, module: &str, name: &str, dds: bool) -> Result<Strin
     Ok(out)
 }
 
-fn ros_type(s: &str) -> Result<String, Error> {
+fn ros_type(s: &str, legacy: bool) -> Result<String, Error> {
     let (pkg, rest) = s.split_once("::").ok_or(Error::Invalid)?;
+    // rmw_zenoh_cpp demangles at the first "dds_::". If it starts in
+    // the package, the old bridge could never round-trip the wire name.
+    if legacy && pkg.ends_with("dds_") { return Err(Error::Invalid); }
     let (module, name) = rest.split_once("::dds_::").ok_or(Error::Invalid)?;
     type_name(pkg, module, name.strip_suffix('_').ok_or(Error::Invalid)?, false)
 }
@@ -90,14 +111,41 @@ fn dds_type(s: &str) -> Result<String, Error> {
 }
 
 pub fn parse_token(s: &str) -> Result<Token, Error> {
+    parse(s, false)
+}
+
+/// Admission for the existing bridge. Zenoh has already checked the key
+/// expression. Older publishers use opaque node metadata and short QoS.
+/// Keep the strict token grammar for the sans-IO driver.
+pub fn parse_endpoint(s: &str) -> Result<Token, Error>
+    ensures { (t : _) → result ≡ Ok t → length s.now ≤ 65535 }
+{
+    parse(s, true)
+}
+
+fn parse(s: &str, legacy: bool) -> Result<Token, Error>
+    ensures { (t : _) → result ≡ Ok t → length s.now ≤ 65535 }
+{
     if s.len() > 65535 { return Err(Error::Limit); }
+    if legacy {
+        for b in s.as_bytes() { if *b > 127 { return Err(Error::Invalid); } }
+    }
     let mut parts = s.strip_prefix("@ros2_lv/").ok_or(Error::Invalid)?.split('/');
-    let domain = decimal(parts.next().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?;
+    let domain = decimal(parts.next().ok_or(Error::Invalid)?, legacy).ok_or(Error::Invalid)?;
     if domain > 4294967295 { return Err(Error::Invalid); }
-    let zid = parts.next().ok_or(Error::Invalid)?;
+    let mut zid = parts.next().ok_or(Error::Invalid)?;
+    if legacy && let Some(digits) = zid.strip_prefix('+') {
+        // Zenoh rejects a leading zero but accepts a leading plus before
+        // a zero-padded, nonzero integer. Rank the canonical spelling.
+        zid = digits;
+        for b in digits.as_bytes() {
+            if *b != b'0' { break; }
+            zid = zid.strip_prefix('0').ok_or(Error::Invalid)?;
+        }
+    }
     if rank(zid).is_none() { return Err(Error::Invalid); }
-    let nid = decimal(parts.next().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?;
-    let eid = decimal(parts.next().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?;
+    let nid = decimal(parts.next().ok_or(Error::Invalid)?, legacy).ok_or(Error::Invalid)?;
+    let eid = decimal(parts.next().ok_or(Error::Invalid)?, legacy).ok_or(Error::Invalid)?;
     let kind = match parts.next().ok_or(Error::Invalid)? {
         "NN" => Kind::Node, "MP" => Kind::Publisher, "MS" => Kind::Subscriber,
         "SS" => Kind::Service, "SC" => Kind::Client, _ => return Err(Error::Invalid),
@@ -105,7 +153,9 @@ pub fn parse_token(s: &str) -> Result<Token, Error> {
     let enclave = parts.next().ok_or(Error::Invalid)?;
     let namespace = parts.next().ok_or(Error::Invalid)?;
     let node = parts.next().ok_or(Error::Invalid)?;
-    if !valid_path(enclave, '%', true) || !valid_path(namespace, '%', true) || !ident(node) { return Err(Error::Invalid); }
+    if legacy {
+        if kind == Kind::Node || enclave.is_empty() || namespace.is_empty() || node.is_empty() { return Err(Error::Invalid); }
+    } else if !valid_path(enclave, '%', true) || !valid_path(namespace, '%', true) || !ident(node) { return Err(Error::Invalid); }
     let mut token = Token { domain: domain as u32, zid: copy(zid)?, nid, eid, kind,
         enclave: translated(enclave, '%', '/')?, namespace: translated(namespace, '%', '/')?, node: copy(node)?,
         name: String::new(), ty: String::new(), hash: String::new(), qos: None };
@@ -115,11 +165,11 @@ pub fn parse_token(s: &str) -> Result<Token, Error> {
         let name = parts.next().ok_or(Error::Invalid)?;
         let ty = parts.next().ok_or(Error::Invalid)?;
         let hash = parts.next().ok_or(Error::Invalid)?;
-        if !valid_path(name, '%', false) || !valid_hash(hash) { return Err(Error::Invalid); }
+        if !valid_path(name, '%', false) { return Err(Error::Invalid); }
         token.name = translated(name, '%', '/')?;
-        token.ty = ros_type(ty)?;
-        token.hash = copy(hash)?;
-        token.qos = Some(parse_qos(parts.next().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?);
+        token.ty = ros_type(ty, legacy)?;
+        token.hash = read_hash(hash, legacy)?;
+        token.qos = Some(profile(parts.next().ok_or(Error::Invalid)?, legacy).ok_or(Error::Invalid)?);
     }
     if parts.next().is_some() { return Err(Error::Invalid); }
     Ok(token)

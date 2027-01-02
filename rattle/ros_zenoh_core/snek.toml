@@ -10,6 +10,7 @@ exports = [
   "ros_zenoh_core::discovery::precedes",
   "ros_zenoh_core::discovery::elect",
   "ros_zenoh_core::keys::parse_token",
+  "ros_zenoh_core::keys::parse_endpoint",
   "ros_zenoh_core::keys::rank",
   "ros_zenoh_core::keys::topic_key",
   "ros_zenoh_core::keys::format_token",

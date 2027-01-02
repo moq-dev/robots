@@ -35,6 +35,12 @@ api.arena(() => {
 	}
 	const key = ok("String", r.topic_key(78, input("/robot/chat"), input("std_msgs/msg/String"), input(hash)));
 	assert.equal(api.copyText(key), `78/robot/chat/std_msgs::msg::dds_::String_/${hash}`);
+	for (const profile of ["::,10", "::,+010:::", "::,10:,:,:,,::"]) {
+		const s = pub.replace("::,10:,:,:,,", profile).replace("df668c", "DF668C");
+		assert.equal(result("ros_zenoh_core_keys_Token", r.parse_token(input(s))).tag, "Err");
+		const endpoint = ok("ros_zenoh_core_keys_Token", r.parse_endpoint(input(s)));
+		assert.equal(api.copyText(ok("String", r.format_token(endpoint))), pub);
+	}
 	for (const s of [
 		pub.replace("MP", "XX"),
 		pub.replace(hash, "RIHS01_bad"),
@@ -43,6 +49,7 @@ api.arena(() => {
 		pub.replace("::,10", "9:8:,10"),
 	]) {
 		assert.equal(result("ros_zenoh_core_keys_Token", r.parse_token(input(s))).tag, "Err");
+		assert.equal(result("ros_zenoh_core_keys_Token", r.parse_endpoint(input(s))).tag, "Err");
 	}
 	for (const rel of ["", "2"])
 		for (const dur of ["", "1"])

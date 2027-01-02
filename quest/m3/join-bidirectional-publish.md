@@ -25,10 +25,10 @@ Implementation guidance:
    - Subscribe locally only when a non-bridge local writer exists (zero idle overhead), and forward raw CDR samples to the robot over one publish track per topic (`/quest/m1/publish-track-core.md`) using the active `(broadcast_identity, lease_epoch)` fence.
    - Let the track's max delay skip stale samples, so a 50 Hz `/joy` never builds a backlog. Use the robot's limit by default, and newest only for best-effort volatile writers. Do not add a queue in front of the track.
    - Log refused samples from the results track once per topic and reason.
-   - Reset all local-to-remote forwarders atomically on `join_broadcast` generation transitions (introduced by `/quest/m3/join-publisher-restart.md`).
+   - Reset all local-to-remote forwarders atomically on `join_broadcast` generation transitions.
 4. **Leased local `/cmd_vel` bridging (`--allow-teleop`):**
    - Subscribe to local `<prefix>/cmd_vel` (`geometry_msgs/msg/Twist`), ignoring **every** bridge participant's writers (both own and sibling `moq-ros join`/`up` instances).
-   - Lazily open a per-claim `grant_id`-fenced teleop lease on `--command-path` (using `/quest/m1/fenced-lease-release.md`'s lease protocol) when a non-bridge local publisher sends `Twist` samples, stream raw CDR `cmd_vel` datagrams to the robot while the lease is active, and maintain heartbeats while local commands arrive.
+   - Lazily open a per-claim `grant_id`-fenced teleop lease on `--command-path` when a non-bridge local publisher sends `Twist` samples, stream raw CDR `cmd_vel` datagrams to the robot while the lease is active, and maintain heartbeats while local commands arrive.
    - Release the lease cleanly (with `grant_id`) when local `/cmd_vel` goes idle past a bounded dead-man window, the local publisher disappears, the robot restarts, or `moq-ros join` shuts down.
 5. **Verification:**
    - Add end-to-end integration tests in `rs/moq-ros/tests/join.rs` covering:
@@ -45,3 +45,4 @@ Implementation guidance:
 ## Related
 
 - [Re-run x86_64 transport benchmark post-#56 and add browser fan-out](/quest/m3/livekit-benchmark.md) - can replace `examples/bench_operator.rs` once `join --allow-teleop` lands
+- [Unify join live/replay typestate and shared discovery, offload media/bag I/O, and bound archive RAM](/quest/m1/join-typestate-and-media-bag-offload.md) - introduces the shared `join` discovery watcher and typestate

@@ -11,7 +11,6 @@ workspace = true
 
 [dependencies]
 bytes = "1"
-hiroz-protocol = "0.2.1"
 zenoh = { version = "1.10.2", default-features = false, features = [
   "transport_tcp",
   "unstable",
@@ -20,10 +19,10 @@ zenoh-ext = { version = "1.10.2", default-features = false, features = [
   "unstable",
 ] }
 moq-ros-dds = { path = "../moq-ros-dds" }
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+moq-ros-rattle = { path = "../moq-ros-rattle" }
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
-moq-ros-rattle = { path = "../moq-ros-rattle" }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zenoh-codec = "1.10.2"
 zenoh-protocol = "1.10.2"

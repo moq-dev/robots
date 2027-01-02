@@ -14,8 +14,10 @@ pub struct Qos {
 
 const INFINITE: Duration = Duration { sec: 9223372036, nsec: 854775807 };
 
-pub(crate) fn decimal(s: &str) -> Option<u64> {
-    if s.is_empty() || s.len() > 20 || (s.len() > 1 && s.starts_with('0')) { return None; }
+pub(crate) fn decimal(s: &str, legacy: bool) -> Option<u64> {
+    if !legacy && (s.len() > 20 || (s.len() > 1 && s.starts_with('0'))) { return None; }
+    let s = if legacy { s.strip_prefix('+').unwrap_or(s) } else { s };
+    if s.is_empty() { return None; }
     let mut v = 0u64;
     for b in s.as_bytes() {
         if *b < b'0' || *b > b'9' { return None; }
@@ -24,31 +26,54 @@ pub(crate) fn decimal(s: &str) -> Option<u64> {
     Some(v)
 }
 
-fn component(s: &str, default: u64) -> Option<u64> {
-    if s.is_empty() { Some(default) } else { decimal(s) }
+fn component(s: &str, default: u64, legacy: bool) -> Option<u64> {
+    if s.is_empty() { Some(default) } else { decimal(s, legacy) }
 }
 
-fn duration(s: &str) -> Option<Duration> {
+fn duration(s: &str, legacy: bool) -> Option<Duration> {
+    if legacy && s.is_empty() { return Some(INFINITE); }
     let (sec, nsec) = s.split_once(',')?;
-    Some(Duration { sec: component(sec, INFINITE.sec)?, nsec: component(nsec, INFINITE.nsec)? })
+    Some(Duration { sec: component(sec, INFINITE.sec, legacy)?, nsec: component(nsec, INFINITE.nsec, legacy)? })
+}
+
+fn keep_last(raw: u64) -> u64
+    ensures { raw ≡ 0 → result ≡ 42 }
+    ensures { 0 < raw → result ≡ raw }
+{
+    if raw == 0 { 42 } else { raw }
 }
 
 pub fn parse_qos(s: &str) -> Option<Qos> {
-    // Eleven decimal fields and ten separators.
-    if s.len() > 230 { return None; }
+    profile(s, false)
+}
+
+// The bridge also discovers pre-D5 profiles. Only the first three fields
+// were mandatory. Read at most six even when a peer sends extra fields.
+pub(crate) fn profile(s: &str, legacy: bool) -> Option<Qos> {
+    // Eleven decimal fields and ten separators in canonical profiles.
+    if s.len() > 65535 || (!legacy && s.len() > 230) { return None; }
     let mut it = s.split(':');
     let reliable = match it.next()? { "" | "0" | "1" => true, "2" => false, _ => return None };
     let transient_local = match it.next()? { "" | "0" | "2" => false, "1" => true, _ => return None };
-    let (history, count) = it.next()?.split_once(',')?;
+    let history = it.next()?;
+    let deadline = duration(it.next().unwrap_or(""), legacy)?;
+    let lifespan = duration(it.next().unwrap_or(""), legacy)?;
+    let last = it.next();
+    let (history, count) = if legacy && history.is_empty() && last.is_some() {
+        ("", "")
+    } else { history.split_once(',')? };
     let keep_all = match history { "" | "0" | "1" => false, "2" => true, _ => return None };
-    let raw = component(count, 42)?;
-    let depth = if keep_all { 0 } else if raw == 0 { 42 } else { raw };
-    let deadline = duration(it.next()?)?;
-    let lifespan = duration(it.next()?)?;
-    let (kind, value) = it.next()?.split_once(',')?;
-    let liveliness = match kind { "" | "0" | "1" => 1u8, "3" => 3u8, _ => return None };
-    let lease = duration(value)?;
-    if it.next().is_some() { return None; }
+    let raw = if legacy && keep_all { 0 } else { component(count, 42, legacy)? };
+    let depth = if keep_all { 0 } else { keep_last(raw) };
+    let live = last.unwrap_or("");
+    let live = if legacy && live.is_empty() { ",," } else { live };
+    let (kind, value) = live.split_once(',')?;
+    let liveliness = match kind {
+        "" | "0" | "1" => 1u8, "2" if legacy => 2u8, "3" => 3u8, _ => return None,
+    };
+    if value.is_empty() { return None; }
+    let lease = duration(value, legacy)?;
+    if !legacy && it.next().is_some() { return None; }
     Some(Qos { reliable, transient_local, keep_all, depth, deadline, lifespan, liveliness, lease })
 }
 

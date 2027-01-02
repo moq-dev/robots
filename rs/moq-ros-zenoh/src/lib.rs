@@ -1,14 +1,10 @@
-//! Native rmw_zenoh edge. Zenoh and hiroz own transport and graph syntax.
+//! Native rmw_zenoh edge. Zenoh owns transport, Rattle owns graph syntax.
 //! Only endpoints matching the local AMENT contract can enter the bridge.
-use hiroz_protocol::{
-    EndpointEntity, EndpointKind as Kind, Entity, KeyExprFormatter, NodeEntity,
-    RmwZenohFormatter as Rmw, TypeHash, TypeInfo,
-    qos::{QosDurability, QosHistory, QosProfile, QosReliability},
-};
 use moq_ros_dds::{
     DdsQos, Durability, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, Reliability, SchemaCatalog,
     dds::MAX_RAW_CDR_BYTES,
 };
+use moq_ros_rattle::ros_zenoh_core::{self as ros, Kind, Qos, Token};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -51,59 +47,34 @@ fn decode(bytes: Option<&ZBytes>) -> Option<Attachment> {
     z_deserialize(bytes).ok()
 }
 
-fn gid(token: &str) -> Gid {
-    xxhash_rust::xxh3::xxh3_128(token.as_bytes()).to_le_bytes()
+fn rpc_qos() -> Qos {
+    // Reliable, volatile, KeepLast(10). An omitted depth would mean 42.
+    ros::parse_qos("::,10:,:,:,,").expect("valid static service profile")
 }
 
-fn qos(q: DdsQos) -> QosProfile {
-    QosProfile {
-        reliability: if q.reliability == Reliability::Reliable {
-            QosReliability::Reliable
-        } else {
-            QosReliability::BestEffort
-        },
-        durability: if q.durability == Durability::TransientLocal {
-            QosDurability::TransientLocal
-        } else {
-            QosDurability::Volatile
-        },
-        history: QosHistory::KeepLast(q.history_depth.clamp(1, MAX_CATALOG_ENTRIES as u64) as usize),
-        ..Default::default()
+fn qos(q: DdsQos) -> Qos {
+    Qos {
+        reliable: q.reliability == Reliability::Reliable,
+        transient_local: q.durability == Durability::TransientLocal,
+        depth: q.history_depth.clamp(1, MAX_CATALOG_ENTRIES as u64),
+        ..rpc_qos()
     }
 }
 
-fn local(q: QosProfile) -> DdsQos {
+fn local(q: Qos) -> DdsQos {
     DdsQos {
-        reliability: if q.reliability == QosReliability::Reliable {
+        reliability: if q.reliable {
             Reliability::Reliable
         } else {
             Reliability::BestEffort
         },
-        durability: if q.durability == QosDurability::TransientLocal {
+        durability: if q.transient_local {
             Durability::TransientLocal
         } else {
             Durability::Volatile
         },
-        history_depth: match q.history {
-            QosHistory::KeepLast(depth) => depth.min(MAX_CATALOG_ENTRIES),
-            QosHistory::KeepAll => MAX_CATALOG_ENTRIES,
-        } as u64,
+        history_depth: ros::history_depth(q) as u64,
     }
-}
-
-fn valid_name(name: &str) -> bool {
-    name.strip_prefix('/').is_some_and(|name| {
-        name.split('/')
-            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-    })
-}
-
-fn wire_name(ty: &str) -> Option<String> {
-    let (namespace, name) = ty.rsplit_once('/')?;
-    Some(hiroz_protocol::format::rmw_zenoh::dds_type_name(
-        &namespace.replace('/', "::"),
-        name,
-    ))
 }
 
 #[derive(Debug, Clone)]
@@ -117,29 +88,35 @@ struct Endpoint {
 }
 
 const NODE: &str = "moq_ros_bridge";
-fn parse(key: &KeyExpr, hashes: &Hashes) -> Option<Endpoint> {
-    if !key.is_ascii() || key.split('/').count() != 13 {
-        return None;
+fn node(domain: u32, zid: zenoh::session::ZenohId) -> Token {
+    Token {
+        domain,
+        zid: zid.to_string(),
+        nid: 0,
+        eid: 0,
+        kind: Kind::Node,
+        enclave: "/".into(),
+        namespace: "/".into(),
+        node: NODE.into(),
+        name: String::new(),
+        ty: String::new(),
+        hash: String::new(),
+        qos: None,
     }
-    let Entity::Endpoint(e) = Rmw::parse_liveliness(key).ok()? else {
-        return None;
-    };
-    let node = e.node?;
-    let info = e.type_info?;
-    let ty = hiroz_protocol::format::rmw_zenoh::ros_type_name(&info.name);
-    if !valid_name(&e.topic)
-        || wire_name(&ty)? != info.name
-        || hashes.get(&ty)? != &info.hash.to_string()
-    {
-        return None;
+}
+
+fn parse(key: &KeyExpr, hashes: &Hashes) -> std::result::Result<Endpoint, ros::Error> {
+    let e = ros::parse_endpoint(key.as_str())?;
+    if hashes.get(&e.ty) != Some(&e.hash) {
+        return Err(ros::Error::Invalid);
     }
-    Some(Endpoint {
+    Ok(Endpoint {
         kind: e.kind,
-        name: e.topic,
-        ty,
-        qos: local(e.qos),
-        bridge: node.name == NODE,
-        zid: node.z_id,
+        name: e.name,
+        ty: e.ty,
+        qos: local(e.qos.ok_or(ros::Error::Invalid)?),
+        bridge: e.node == NODE,
+        zid: e.zid.parse().map_err(|_| ros::Error::Invalid)?,
     })
 }
 
@@ -153,14 +130,23 @@ struct Discovery {
 impl Discovery {
     fn observe(&mut self, s: Sample, hashes: &Hashes) {
         let key = s.key_expr();
-        let id = gid(key.as_str());
+        // GIDs cover the original bytes, including any omitted QoS fields.
+        let Some(id) = ros::gid(key.as_bytes()) else {
+            return;
+        };
         if s.kind() == SampleKind::Delete {
             if self.endpoints.remove(&id).is_some() {
                 self.bytes -= key.len()
             }
-        } else if !self.endpoints.contains_key(&id)
-            && let Some(endpoint) = parse(key, hashes)
-        {
+        } else if !self.endpoints.contains_key(&id) {
+            let endpoint = match parse(key, hashes) {
+                Ok(endpoint) => endpoint,
+                Err(ros::Error::OutOfMemory) => {
+                    self.overflow = true;
+                    return;
+                }
+                Err(_) => return,
+            };
             if self.endpoints.len() >= MAX_CATALOG_ENTRIES
                 || self.bytes + key.len() > MAX_CATALOG_BYTES
             {
@@ -178,7 +164,7 @@ pub struct Graph(Arc<Inner>);
 #[derive(Debug)]
 struct Inner {
     session: Session,
-    node: NodeEntity,
+    node: Token,
     _token: LivelinessToken,
     next: AtomicUsize,
     discovery: Arc<Mutex<Discovery>>,
@@ -237,17 +223,10 @@ impl Graph {
         if auto && session.info().routers_zid().await.next().is_none() {
             return Ok(None);
         }
-        let node = NodeEntity::new(
-            domain as usize,
-            session.zid(),
-            0,
-            NODE.into(),
-            "/".into(),
-            String::new(),
-        );
+        let node = node(domain, session.zid());
         let token = session
             .liveliness()
-            .declare_token(Rmw::node_liveliness_key_expr(&node)?.0)
+            .declare_token(ros::format_token(&node).map_err(|e| format!("ROS node token: {e:?}"))?)
             .await?;
         let hashes = Arc::new(schemas.endpoint_hashes());
         let discovery = Arc::new(Mutex::new(Discovery::default()));
@@ -277,31 +256,26 @@ impl Graph {
         }))))
     }
 
-    fn declare(&self, kind: Kind, name: &str, ty: &str, qos: QosProfile) -> Result<Declaration> {
-        if !valid_name(name) {
-            return Err("invalid ROS name".into());
-        }
+    fn declare(&self, kind: Kind, name: &str, ty: &str, qos: Qos) -> Result<Declaration> {
         let hash = self
             .0
             .hashes
             .get(ty)
-            .and_then(|h| TypeHash::from_rihs_string(h))
             .ok_or_else(|| format!("missing RIHS01 for {ty}"))?;
-        let endpoint = EndpointEntity {
-            id: self.0.next.fetch_add(1, Ordering::Relaxed),
-            node: Some(self.0.node.clone()),
+        let key = ros::topic_key(self.0.node.domain, name, ty, hash)
+            .map_err(|e| format!("ROS topic key: {e:?}"))?;
+        let endpoint = Token {
+            eid: self.0.next.fetch_add(1, Ordering::Relaxed) as u64,
             kind,
-            topic: name.into(),
-            type_info: Some(TypeInfo::new(
-                &wire_name(ty).ok_or("invalid ROS type")?,
-                hash,
-            )),
-            qos,
+            name: name.into(),
+            ty: ty.into(),
+            hash: hash.clone(),
+            qos: Some(qos),
+            ..self.0.node.clone()
         };
-        let key = Rmw::topic_key_expr(&endpoint)?.to_string();
-        let lv = Rmw::liveliness_key_expr(&endpoint, &self.0.node.z_id)?;
-        let gid = gid(lv.as_str());
-        let token = self.0.session.liveliness().declare_token(lv.0).wait()?;
+        let lv = ros::format_token(&endpoint).map_err(|e| format!("ROS endpoint token: {e:?}"))?;
+        let gid = ros::gid(lv.as_bytes()).ok_or("invalid ROS token length")?;
+        let token = self.0.session.liveliness().declare_token(lv).wait()?;
         Ok(Declaration {
             key,
             gid,
@@ -346,7 +320,7 @@ impl Graph {
                 }
                 // Include command schemas for ROS-free operators, without
                 // treating a reader's requested QoS as a writer's offer.
-                Kind::Subscription if e.ty.contains("/msg/") && !e.name.contains("/_action/") => {
+                Kind::Subscriber if e.ty.contains("/msg/") && !e.name.contains("/_action/") => {
                     out.inputs.insert(e.name.clone(), (e.ty.clone(), e.qos));
                 }
                 _ => {}
@@ -380,7 +354,7 @@ impl Graph {
         self.0.discovery.lock().is_ok_and(|s| {
             !s.overflow
                 && s.endpoints.values().any(|e| {
-                    !e.bridge && e.kind == Kind::Subscription && e.name == name && e.ty == ty
+                    !e.bridge && e.kind == Kind::Subscriber && e.name == name && e.ty == ty
                 })
         })
     }
@@ -403,7 +377,7 @@ impl Graph {
 
     pub fn subscribe(&self, name: &str, ty: &str, profile: DdsQos) -> Result<Reader> {
         let qos = qos(profile);
-        let declaration = self.declare(Kind::Subscription, name, ty, qos)?;
+        let declaration = self.declare(Kind::Subscriber, name, ty, qos)?;
         // History can arrive in one burst from several writers, even
         // with KeepLast(1). Allocate channel blocks only as samples arrive.
         let (tx, rx) = tokio::sync::mpsc::channel(MAX_CATALOG_ENTRIES);
@@ -431,7 +405,7 @@ impl Graph {
             rx,
             inbox,
             session: self.0.session.clone(),
-            depth: qos.history.depth(),
+            depth: ros::history_depth(qos),
             known: Default::default(),
             pending: Default::default(),
         })
@@ -481,7 +455,7 @@ impl Graph {
             .advanced();
         if profile.durability == Durability::TransientLocal {
             publisher = publisher
-                .cache(CacheConfig::default().max_samples(qos.history.depth()))
+                .cache(CacheConfig::default().max_samples(ros::history_depth(qos)))
                 .publisher_detection()
                 .sample_miss_detection(Default::default());
         }

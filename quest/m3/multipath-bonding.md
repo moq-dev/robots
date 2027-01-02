@@ -25,3 +25,7 @@ Implementation guidance:
 ## Hosts
 
 - linux - multipath interface binding and cutover tests require Linux network namespaces
+
+## Related
+
+- [Port RPC rendezvous/proxy, media framing, motion/forwarder state, and CLI/TOML config cores to native Rattle](/quest/m4/ros-rpc-and-media-core.md) - owns `moq-ros.toml` and CLI parsing once `rattle/ros_config_media` lands

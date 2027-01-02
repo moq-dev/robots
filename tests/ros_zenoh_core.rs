@@ -128,6 +128,63 @@ fn native_names_and_profiles() {
 }
 
 #[test]
+fn bridge_admission_keeps_legacy_spellings_separate_from_strict_tokens() {
+    let canonical = token("MP", "::,7:,:,:,,");
+    let expected = parse_token(&canonical).unwrap();
+    for s in [
+        token("MP", "::,7"),
+        token("MP", "::,7:,:"),
+        token("MP", "::,+007:::"),
+        token("MP", "::,7:,:,:,,::"),
+        canonical.replace("/0/10/", "/+0/010/"),
+        canonical.replace("8b209", "+008b209"),
+        canonical.replace("df668c", "DF668C"),
+        canonical.replace("a70d", "a7+d"),
+    ] {
+        assert!(parse_token(&s).is_err(), "{s}");
+        assert_eq!(parse_endpoint(&s).unwrap(), expected, "{s}");
+    }
+    let old = token("MS", "2:1:2,0:1,2:3,4:2,5,6").replace("%/%/talker", "e/%ns%sub/my-node");
+    let t = parse_endpoint(&old).unwrap();
+    assert_eq!(t.namespace, "/ns/sub");
+    let q = t.qos.unwrap();
+    assert!(!q.reliable && q.transient_local && q.keep_all);
+    assert_eq!(q.liveliness, 2);
+    assert_eq!(q.deadline, Duration { sec: 1, nsec: 2 });
+    assert_eq!(q.lifespan, Duration { sec: 3, nsec: 4 });
+    assert_eq!(q.lease, Duration { sec: 5, nsec: 6 });
+    let ambiguous = canonical.replace("std_msgs", "custom_dds_");
+    assert_eq!(
+        parse_token(&ambiguous).unwrap().ty,
+        "custom_dds_/msg/String"
+    );
+    assert_eq!(parse_endpoint(&ambiguous), Err(Error::Invalid));
+    let unambiguous = canonical.replace("std_msgs", "dds_example");
+    assert_eq!(
+        parse_endpoint(&unambiguous).unwrap().ty,
+        "dds_example/msg/String"
+    );
+    for bad in [
+        token("MP", "::"),
+        token("MP", "::,+"),
+        token("MP", "::,1:,:,:,"),
+        token("MP", "::,1:,:,:,1,18446744073709551616"),
+        canonical.replace("a70d", "a70+"),
+        canonical.replace("8b209", "08b209"),
+        canonical.replace("talker", "café"),
+        canonical.replace("/0/8b", "/4294967296/8b"),
+        format!("{canonical}/extra"),
+    ] {
+        assert_eq!(parse_endpoint(&bad), Err(Error::Invalid), "{bad}");
+    }
+    assert_eq!(parse_endpoint(&"a".repeat(65536)), Err(Error::Limit));
+    assert_eq!(
+        fail_alloc::without_heap(|| parse_endpoint(&canonical)),
+        Err(Error::OutOfMemory)
+    );
+}
+
+#[test]
 fn only_the_expected_wrapper_can_create_a_route() {
     for (name, ty, hash) in [
         ("/sum", "example_interfaces/srv/AddTwoInts", ADD),
