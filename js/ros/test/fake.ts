@@ -4,7 +4,7 @@ import { Duration, Instant, now, sleep } from "@moq/clock";
 import { type Broadcast, Identity, Origin, Path, Time, type Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { ros_bridge } from "#core";
-import type { Catalog } from "../src/catalog.js";
+import type { Catalog, CatalogType, TypeDocument } from "../src/catalog.js";
 import type { Core } from "../src/core.js";
 import { type Lease, operatorKey } from "../src/lease.js";
 import { wideIntegerReviver } from "./exact.js";
@@ -125,7 +125,6 @@ const json = (value: unknown) =>
 /** An empty catalog with these entries. */
 export const catalogOf = (entries: Partial<Catalog> = {}): Catalog => ({
 	version: 1,
-	types: [],
 	topics: [],
 	services: [],
 	actions: [],
@@ -148,13 +147,21 @@ export class FakeRobot {
 	readonly #route: Origin.Route;
 	readonly #catalog: Track.Producer;
 	readonly #lease: Track.Producer;
+	readonly #schemas = new Map<string, Track.Producer>();
 	readonly #effect = new Effect();
 	#stamp = 0;
 
 	constructor(
 		core: Core,
 		origin: Origin.Producer,
-		options: { prefix?: string; identity?: string; ttl?: bigint; catalog?: Catalog; commands?: string[] } = {},
+		options: {
+			prefix?: string;
+			identity?: string;
+			ttl?: bigint;
+			catalog?: Catalog;
+			schemas?: (CatalogType | TypeDocument)[];
+			commands?: string[];
+		} = {},
 	) {
 		const prefix = options.prefix ?? "";
 		this.identity = options.identity ?? "robot-1";
@@ -168,6 +175,7 @@ export class FakeRobot {
 			if (!producer) throw new Error(`${name} exists`);
 			return producer;
 		};
+		for (const schema of options.schemas ?? []) this.publishSchema(core, schema);
 		this.#catalog = track("catalog");
 		this.#lease = track("lease");
 		this.publishCatalog(options.catalog ?? catalogOf());
@@ -190,6 +198,18 @@ export class FakeRobot {
 	stamp(): Time.Timestamp {
 		this.#stamp = Math.max(this.#stamp + 1, Math.floor(now().since(Instant.ZERO).asMicros()));
 		return Time.Timestamp.fromMicros(this.#stamp);
+	}
+
+	publishSchema(core: Core, schema: CatalogType | TypeDocument, trackHash = schema.type_hash): void {
+		const name = core.schemaTrack(trackHash);
+		if (this.#schemas.has(name)) return;
+		const track = this.broadcast.createTrack(name, MICRO);
+		if (!track) throw new Error(`${name} exists`);
+		const doc: TypeDocument = { version: 1, ...schema };
+		const group = track.appendGroup({ timestamp: this.stamp(), payload: json(doc) });
+		group.finish();
+		track.finish();
+		this.#schemas.set(name, track);
 	}
 
 	publishCatalog(catalog: Catalog | Uint8Array): void {

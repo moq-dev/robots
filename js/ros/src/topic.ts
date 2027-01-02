@@ -1,10 +1,11 @@
 import { Duration, timeoutSignal } from "@moq/clock";
 import type { Frame, Track } from "@moq/net";
 import { Effect, type Getter, Signal } from "@moq/signals";
+import type { CatalogTopic } from "./catalog.js";
 import type { Core } from "./core.js";
 import { RETRY, type Session } from "./live.js";
 import type { MessageType } from "./message.js";
-import { MAX_BULK_PAYLOAD_BYTES, MessageTypeError } from "./message.js";
+import { MAX_BULK_PAYLOAD_BYTES, MessageTypeError, SchemaFetchError } from "./message.js";
 import { abortable, asError, until } from "./wait.js";
 
 /** The most retained samples a robot resends in one group of a `transient_local` topic. */
@@ -126,11 +127,40 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 				throw error;
 			});
 			if (!found) return;
-			const { session, type, retained } = found;
+			const { session, topic, retained } = found;
+			const { broadcast } = session;
+			const resolveStop = new AbortController();
+			const onCloseResolve = () => resolveStop.abort(closed.reason);
+			closed.addEventListener("abort", onCloseResolve, { once: true });
+			let sessionChanged = false;
+			const unsubResolve = this.#session.subscribe((next) => {
+				if (next && next.broadcast === broadcast) return;
+				sessionChanged = true;
+				resolveStop.abort();
+			});
+			let type: MessageType;
+			try {
+				type = await session.types.get(topic.type_name, topic.type_hash, resolveStop.signal);
+			} catch (error) {
+				if (closed.aborted) return;
+				if (sessionChanged) continue;
+				if (!(error instanceof SchemaFetchError)) throw error;
+				if (latest || !this.#following) {
+					problem = asError(error);
+					this.#error.set(problem);
+				}
+				await until(
+					this.#session,
+					(next) => (next && next.broadcast !== broadcast ? true : undefined),
+					timeoutSignal(RETRY, { signal: closed }),
+				).catch(() => {});
+				continue;
+			} finally {
+				unsubResolve();
+				closed.removeEventListener("abort", onCloseResolve);
+			}
 			hash ??= type.hash;
 			if (type.hash !== hash) throw new MessageTypeError(`${this.topic} changed its type to ${type.name}`);
-
-			const { broadcast } = session;
 			if (cursor && cursor.identity !== broadcast.identity) cursor = undefined;
 			// On reconnect the first group can replay the last microsecond, including multiple frames.
 			let replay = cursor?.count ?? 0;
@@ -192,12 +222,12 @@ export class TopicSubscription<T = unknown> implements AsyncIterable<Sample<T>> 
 		}
 	}
 
-	#find(session: Session | undefined): { session: Session; type: MessageType; retained: boolean } | undefined {
+	#find(session: Session | undefined): { session: Session; topic: CatalogTopic; retained: boolean } | undefined {
 		const topic = session?.catalog.topics.find((topic) => topic.name === this.topic);
 		if (!session || !topic) return undefined;
 		return {
 			session,
-			type: session.types.get(topic.type_name, topic.type_hash),
+			topic,
 			retained: topic.qos_profile.includes("transient_local"),
 		};
 	}

@@ -22,6 +22,15 @@ api.arena(() => {
 		api.copyText(r.track_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("/scan")))),
 		"ros/t/%2Fscan",
 	);
+	const canonicalHash = "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18";
+	assert.equal(r.valid_canonical_hash(api.copy(new TextEncoder().encode(canonicalHash))), true);
+	assert.equal(r.valid_canonical_hash(api.copy(new TextEncoder().encode(canonicalHash.toUpperCase()))), false);
+	assert.equal(
+		api.copyText(r.schema_track_name(api.copy(new TextEncoder().encode(canonicalHash)))),
+		`schema/${canonicalHash}`,
+	);
+	assert.equal(api.copyText(r.schema_track_name(api.copy(new TextEncoder().encode(canonicalHash.toUpperCase())))), "");
+	assert.equal(api.copyText(r.schema_track_name(api.copy(new TextEncoder().encode("../bad")))), "");
 	assert.equal(
 		api.copyText(r.camera_path(api.copy(new TextEncoder().encode("")), api.copy(new TextEncoder().encode("front")))),
 		"cam/front.hang",

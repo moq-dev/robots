@@ -1,4 +1,4 @@
-//! The bounded `ros/catalog` wire document.
+//! The bounded `ros/catalog` and `schema/<RIHS01>` wire documents.
 //!
 //! Serde projects the host structs. The generated core gates both directions.
 use crate::ros_catalog;
@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+pub const MAX_SCHEMA_BYTES: usize = 256 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 4096;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CatalogDocument {
     pub version: u8,
@@ -14,7 +16,6 @@ pub struct CatalogDocument {
     /// order and space events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<CatalogClock>,
-    pub types: Vec<CatalogType>,
     pub topics: Vec<CatalogTopic>,
     pub services: Vec<CatalogService>,
     pub actions: Vec<CatalogAction>,
@@ -39,6 +40,70 @@ impl CatalogClock {
     /// or `None` past the `u64` range. `lease.changed_at` is in milliseconds.
     pub fn unix_micros(&self, bridge_micros: u64) -> Option<u64> {
         self.unix_origin_us.checked_add(bridge_micros)
+    }
+}
+
+/// A standalone content-addressed `schema/<RIHS01>` wire document
+/// (`schemas/ros-type.v1.schema.json`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TypeDocument {
+    pub version: u8,
+    pub type_name: String,
+    pub type_hash: String,
+    pub definition: CatalogDefinition,
+}
+
+impl TypeDocument {
+    pub fn from_catalog_type(ty: CatalogType) -> Self {
+        Self {
+            version: 1,
+            type_name: ty.type_name,
+            type_hash: ty.type_hash,
+            definition: ty.definition,
+        }
+    }
+
+    pub fn to_catalog_type(&self) -> CatalogType {
+        CatalogType {
+            type_name: self.type_name.clone(),
+            type_hash: self.type_hash.clone(),
+            definition: self.definition.clone(),
+        }
+    }
+
+    pub fn into_catalog_type(self) -> CatalogType {
+        CatalogType {
+            type_name: self.type_name,
+            type_hash: self.type_hash,
+            definition: self.definition,
+        }
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CatalogError> {
+        Self::check(bytes)?;
+        serde_json::from_slice(bytes).map_err(CatalogError::InvalidJson)
+    }
+
+    fn check(bytes: &[u8]) -> Result<(), CatalogError> {
+        use ros_catalog::CatalogStatus;
+        match ros_catalog::type_status(bytes) {
+            CatalogStatus::Valid => Ok(()),
+            CatalogStatus::TooLarge => Err(CatalogError::TooLarge),
+            CatalogStatus::TooManyEntries => Err(CatalogError::TooManyEntries),
+            CatalogStatus::Invalid => {
+                Err(CatalogError::InvalidValue("invalid ros-type v1 document"))
+            }
+        }
+    }
+
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, CatalogError> {
+        let bytes = write_bounded_json(self, MAX_SCHEMA_BYTES)?;
+        Self::check(&bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn validate(&self) -> Result<(), CatalogError> {
+        self.to_json_bytes().map(drop)
     }
 }
 
@@ -140,8 +205,8 @@ pub enum CatalogError {
 impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLarge => f.write_str("ros/catalog exceeds the 1 MiB bound"),
-            Self::InvalidJson(error) => write!(f, "invalid ros/catalog JSON: {error}"),
+            Self::TooLarge => f.write_str("ROS wire document exceeds its byte bound"),
+            Self::InvalidJson(error) => write!(f, "invalid ROS wire JSON: {error}"),
             Self::TooManyEntries => f.write_str("ros/catalog collection limit exceeded"),
             Self::InvalidValue(message) => f.write_str(message),
         }
@@ -149,6 +214,41 @@ impl fmt::Display for CatalogError {
 }
 
 impl std::error::Error for CatalogError {}
+
+fn write_bounded_json<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, CatalogError> {
+    // Stop serde before it can allocate an oversized local projection.
+    struct Projection {
+        buf: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Projection {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.buf.len()) {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            self.buf
+                .try_reserve(bytes.len())
+                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+            self.buf.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Projection {
+        buf: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut out, value).map_err(|error| {
+        if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+            CatalogError::TooLarge
+        } else {
+            CatalogError::InvalidJson(error)
+        }
+    })?;
+    Ok(out.buf)
+}
 
 impl CatalogDocument {
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CatalogError> {
@@ -169,34 +269,9 @@ impl CatalogDocument {
     }
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, CatalogError> {
-        // Stop serde before it can allocate an oversized local projection.
-        #[derive(Default)]
-        struct Projection(Vec<u8>);
-        impl std::io::Write for Projection {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if bytes.len() > MAX_CATALOG_BYTES.saturating_sub(self.0.len()) {
-                    return Err(std::io::ErrorKind::FileTooLarge.into());
-                }
-                self.0
-                    .try_reserve(bytes.len())
-                    .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
-                self.0.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut out = Projection::default();
-        serde_json::to_writer(&mut out, self).map_err(|error| {
-            if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
-                CatalogError::TooLarge
-            } else {
-                CatalogError::InvalidJson(error)
-            }
-        })?;
-        Self::check(&out.0)?;
-        Ok(out.0)
+        let bytes = write_bounded_json(self, MAX_CATALOG_BYTES)?;
+        Self::check(&bytes)?;
+        Ok(bytes)
     }
 
     pub fn validate(&self) -> Result<(), CatalogError> {
@@ -214,7 +289,7 @@ mod tests {
     const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
     #[test]
-    fn validates_golden_catalog() {
+    fn validates_golden_catalog_and_type() {
         let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/valid.json");
         let doc = CatalogDocument::from_json_bytes(bytes).unwrap();
         assert_eq!(
@@ -222,7 +297,15 @@ mod tests {
             include_bytes!("../../../tests/fixtures/ros_catalog/encoded.bin")
         );
         assert_eq!(ros_catalog::catalog_bytes(), MAX_CATALOG_BYTES);
+        assert_eq!(ros_catalog::schema_bytes(), MAX_SCHEMA_BYTES);
         assert_eq!(ros_catalog::catalog_entries(), MAX_CATALOG_ENTRIES);
+
+        let type_bytes = include_bytes!("../../../tests/fixtures/ros_type/valid.json");
+        let type_doc = TypeDocument::from_json_bytes(type_bytes).unwrap();
+        assert_eq!(
+            type_doc.to_json_bytes().unwrap(),
+            include_bytes!("../../../tests/fixtures/ros_type/encoded.bin")
+        );
     }
 
     #[test]
@@ -276,11 +359,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_catalog_before_use() {
+    fn rejects_malformed_catalog_and_type_before_use() {
         for bytes in [
             include_bytes!("../../../tests/fixtures/ros_catalog/malformed.json").as_slice(),
             include_bytes!("../../../tests/fixtures/ros_catalog/unknown-clock-field.json"),
             include_bytes!("../../../tests/fixtures/ros_catalog/unknown-root-field.json"),
+            br#"{"version":1,"types":[],"topics":[],"services":[],"actions":[],"cameras":[],"qos_profiles":[]}"#,
         ] {
             assert!(CatalogDocument::from_json_bytes(bytes).is_err());
         }
@@ -288,23 +372,36 @@ mod tests {
             CatalogDocument::from_json_bytes(&vec![b' '; MAX_CATALOG_BYTES + 1]),
             Err(CatalogError::TooLarge)
         ));
+
+        for bytes in [
+            include_bytes!("../../../tests/fixtures/ros_type/malformed.json").as_slice(),
+            include_bytes!("../../../tests/fixtures/ros_type/uppercase-hash.json"),
+            include_bytes!("../../../tests/fixtures/ros_type/unknown-root-field.json"),
+            include_bytes!("../../../tests/fixtures/ros_type/missing-version.json"),
+        ] {
+            assert!(TypeDocument::from_json_bytes(bytes).is_err());
+        }
+        assert!(matches!(
+            TypeDocument::from_json_bytes(&vec![b' '; MAX_SCHEMA_BYTES + 1]),
+            Err(CatalogError::TooLarge)
+        ));
     }
 
     #[test]
     fn capacity_bounds_match_safe_integer_maximum() {
-        let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/valid.json");
+        let bytes = include_bytes!("../../../tests/fixtures/ros_type/valid.json");
         for field in ["capacity", "string_capacity"] {
             let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-            document["types"][0]["definition"]["type_description"]["fields"][0]["type"][field] =
+            document["definition"]["type_description"]["fields"][0]["type"][field] =
                 MAX_SAFE_INTEGER.into();
             assert!(
-                CatalogDocument::from_json_bytes(&serde_json::to_vec(&document).unwrap()).is_ok(),
+                TypeDocument::from_json_bytes(&serde_json::to_vec(&document).unwrap()).is_ok(),
                 "{field} at MAX_SAFE_INTEGER"
             );
-            document["types"][0]["definition"]["type_description"]["fields"][0]["type"][field] =
+            document["definition"]["type_description"]["fields"][0]["type"][field] =
                 (MAX_SAFE_INTEGER + 1).into();
             assert!(
-                CatalogDocument::from_json_bytes(&serde_json::to_vec(&document).unwrap()).is_err(),
+                TypeDocument::from_json_bytes(&serde_json::to_vec(&document).unwrap()).is_err(),
                 "{field} above MAX_SAFE_INTEGER"
             );
         }

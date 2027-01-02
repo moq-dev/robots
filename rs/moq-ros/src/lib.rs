@@ -63,6 +63,7 @@ mod motion;
 mod relay;
 mod retained;
 pub mod rpc;
+mod schema_store;
 #[cfg(test)]
 #[path = "../tests/common/dds.rs"]
 pub(crate) mod test_dds;
@@ -1135,7 +1136,6 @@ fn initial_catalog(
     CatalogDocument {
         version: 1,
         clock,
-        types: Vec::new(),
         topics: Vec::new(),
         services: Vec::new(),
         actions: Vec::new(),
@@ -1177,33 +1177,15 @@ fn publish_catalog(
 
 // The wire document is capped at 1 MiB. Keep the discovered set separate
 // from the published subset so an oversized graph does not churn every tick.
-fn fit_rpc_catalog(
-    document: &mut CatalogDocument,
-    schemas: &SchemaCatalog,
-) -> Result<(), CliError> {
+fn fit_rpc_catalog(document: &mut CatalogDocument) -> Result<(), CliError> {
     use moq_ros_dds::CatalogError;
-    let topic_types = document.types.len();
     let mut omitted_parameters = false;
     loop {
-        let roots = document
-            .services
-            .iter()
-            .flat_map(|s| [&s.request_type, &s.response_type])
-            .chain(
-                document
-                    .actions
-                    .iter()
-                    .flat_map(|a| [&a.goal_type, &a.result_type, &a.feedback_type]),
-            )
-            .cloned()
-            .collect::<Vec<_>>();
-        document.types.truncate(topic_types);
-        document
-            .types
-            .extend(schemas.catalog_rpc_types_for(&roots)?);
         match document.to_json_bytes() {
             Ok(_) => return Ok(()),
-            Err(CatalogError::TooLarge | CatalogError::TooManyEntries) if !roots.is_empty() => {
+            Err(CatalogError::TooLarge | CatalogError::TooManyEntries)
+                if !document.services.is_empty() || !document.actions.is_empty() =>
+            {
                 if !omitted_parameters {
                     omitted_parameters = true;
                     let before = document.services.len();
@@ -3478,8 +3460,10 @@ async fn run_up(
     route.announce().map_err(session_error)?;
     let shared_media_clock = moq_mux::Clock::new();
     let mut catalog_clock = MonotonicTimestamp::with_clock(shared_media_clock.clone());
+    let mut schema_clock = MonotonicTimestamp::with_clock(shared_media_clock.clone());
     let mut lease_clock = MonotonicTimestamp::with_clock(shared_media_clock.clone());
     let mut catalog = snapshot_producer(catalog_track);
+    let mut published_schemas = BTreeMap::<String, moq_net::track::Finished>::new();
     let mut live_topics = BTreeMap::<String, Arc<tokio::sync::Notify>>::new();
     let mut latched = Vec::<Arc<tokio::sync::Notify>>::new();
     let mut topics = futures_util::stream::FuturesUnordered::new();
@@ -3660,12 +3644,9 @@ async fn run_up(
                     .chain(&catalog_inputs)
                     .cloned()
                     .collect();
-                let topic_types = schemas
-                    .catalog_types_for(topics.iter().map(|topic| topic.type_name.as_str()))?;
                 let mut document = CatalogDocument {
                     version: 1,
                     clock: clock_origin,
-                    types: topic_types,
                     services: catalog_services.clone(),
                     actions: catalog_actions.clone(),
                     cameras: catalog_cameras.clone(),
@@ -3678,12 +3659,21 @@ async fn run_up(
                         .collect(),
                     topics,
                 };
-                fit_rpc_catalog(&mut document, &schemas)?;
+                fit_rpc_catalog(&mut document)?;
+                schema_store::publish_schema_tracks(
+                    route.broadcast(),
+                    &track_info(),
+                    &mut schema_clock,
+                    &schemas,
+                    &document,
+                    &mut published_schemas,
+                )?;
+                let action_types = schema_store::action_result_types(&schemas, &document.actions);
                 let paths = dispatch.replace(
                     &document.services,
                     &document.actions,
                     &document.topics,
-                    &document.types,
+                    &action_types,
                 )?;
                 rpc_server.update(paths).map_err(session_error)?;
                 publish_catalog(&mut catalog, &mut catalog_clock, &document)?;
@@ -4111,6 +4101,8 @@ impl JoinSession {
             self.transport.clone(),
             self.prefix.clone(),
             &self.schemas,
+            Some(broadcast.clone()),
+            schema_store::SchemaStore::shared(),
         );
         // Keep ownership even when a catalog removes a task and drops its
         // abort handle. A cancelled task may still be disposing its writer.

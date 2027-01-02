@@ -1,14 +1,16 @@
-//! v1 is a closed, acyclic grammar. A single scratch buffer holds one
-//! decoded key or value. No DOM, peer-sized stack or per-field allocations.
+//! v1 catalog and type documents are closed, acyclic grammars. A single scratch
+//! buffer holds one decoded key or value. No DOM, peer-sized stack or per-field allocations.
 use ros_cdr::json::{decode_string, expect, integer, literal, peek, skip_space};
 use ros_cdr::error::CdrError;
 
 const BYTES: usize = 1048576;
+const SCHEMA_BYTES: usize = 262144;
 const ENTRIES: usize = 4096;
 const TEXT: usize = 4096;
 const FIELDS: usize = 512;
 
 pub fn catalog_bytes() -> usize { BYTES }
+pub fn schema_bytes() -> usize { SCHEMA_BYTES }
 pub fn catalog_entries() -> usize { ENTRIES }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,17 +21,16 @@ enum Object {
 
 #[derive(Clone, Copy)]
 enum Rule {
-    Record(Object), List(Object), Profiles, Version, Flag, Safe, Short, Text, Name, Hash,
+    Record(Object), List(Object), Profiles, Version, Flag, Safe, Short, Text, Name, Hash, CanonicalHash,
 }
 
 // Each property has one bit in the object's presence mask. The low
 // bits are mandatory. Aliases (including escaped keys) share a bit.
 fn required(object: Object) -> u16 {
     match object {
-        Object::Catalog => 127,
+        Object::Catalog => 63,
         Object::Clock => 1,
-        Object::Type => 7,
-        Object::Topic | Object::FieldType => 15,
+        Object::Type | Object::Topic | Object::FieldType => 15,
         Object::Service => 31,
         Object::Action => 127,
         _ => 3,
@@ -41,18 +42,18 @@ fn property(object: Object, key: &str) -> Option<(u16, Rule)> {
     use Rule::*;
     Some(match (object, key) {
         (Catalog, "version") => (1, Version),
-        (Catalog, "types") => (2, List(Type)),
-        (Catalog, "topics") => (4, List(Topic)),
-        (Catalog, "services") => (8, List(Service)),
-        (Catalog, "actions") => (16, List(Action)),
-        (Catalog, "cameras") => (32, List(Media)),
-        (Catalog, "qos_profiles") => (64, Profiles),
-        (Catalog, "clock") => (128, Record(Clock)),
-        (Catalog, "audio") => (256, List(Media)),
+        (Catalog, "topics") => (2, List(Topic)),
+        (Catalog, "services") => (4, List(Service)),
+        (Catalog, "actions") => (8, List(Action)),
+        (Catalog, "cameras") => (16, List(Media)),
+        (Catalog, "qos_profiles") => (32, Profiles),
+        (Catalog, "clock") => (64, Record(Clock)),
+        (Catalog, "audio") => (128, List(Media)),
         (Clock, "unix_origin_us") => (1, Safe),
-        (Type, "type_name") => (1, Name),
-        (Type, "type_hash") => (2, Hash),
-        (Type, "definition") => (4, Record(Definition)),
+        (Type, "version") => (1, Version),
+        (Type, "type_name") => (2, Name),
+        (Type, "type_hash") => (4, CanonicalHash),
+        (Type, "definition") => (8, Record(Definition)),
         (Topic, "name") => (1, Name),
         (Topic, "type_name") => (2, Name),
         (Topic, "type_hash") => (4, Hash),
@@ -142,7 +143,7 @@ pub(crate) fn unsigned(b: &[u8], start: usize, max: u64) -> Result<(u64, usize),
 }
 
 fn value(b: &[u8], start: usize, rule: Rule, scratch: &mut Vec<u8>, depth: usize) -> Result<usize, CdrError> {
-    // Longest path: catalog/types/type/definition/references/description/fields/field/type/scalar.
+    // Longest path: type/definition/references/description/fields/field/type/scalar.
     if depth >= 10 { return Err(CdrError::InvalidJson); }
     match rule {
         Rule::Record(object) => record(b, start, object, scratch, depth + 1),
@@ -162,6 +163,7 @@ fn value(b: &[u8], start: usize, rule: Rule, scratch: &mut Vec<u8>, depth: usize
             let end = read_text(b, start, scratch)?;
             if matches!(rule, Rule::Name) && scratch.is_empty() { return Err(CdrError::InvalidJson); }
             if matches!(rule, Rule::Hash) && !ros_bridge::mrpc::valid_hash(scratch) { return Err(CdrError::InvalidJson); }
+            if matches!(rule, Rule::CanonicalHash) && !ros_bridge::paths::valid_canonical_hash(scratch) { return Err(CdrError::InvalidJson); }
             Ok(end)
         }
     }
@@ -188,12 +190,26 @@ pub fn decode_catalog(b: &[u8]) -> bool
     ensures { result ≡ true → length b.now ≤ 1048576 }
 { matches!(catalog_status(b), CatalogStatus::Valid) }
 
-/// Encode the host's JSON projection compactly without changing member
-/// order, escapes or integer tokens. Only a complete v1 value can leave.
-pub fn encode_catalog(b: &[u8]) -> Option<Vec<u8>>
-    ensures { (out : _) → result ≡ Some out → length out ≤ 1048576 }
+pub fn type_status(b: &[u8]) -> CatalogStatus
+    ensures { result ≡ Valid → length b.now ≤ 262144 }
 {
-    if !decode_catalog(b) { return None; }
+    if b.len() > SCHEMA_BYTES { return CatalogStatus::TooLarge; }
+    if core::str::from_utf8(b).is_err() { return CatalogStatus::Invalid; }
+    let mut scratch = Vec::new();
+    match value(b, skip_space(b, 0), Rule::Record(Object::Type), &mut scratch, 0) {
+        Ok(end) if skip_space(b, end) == b.len() => CatalogStatus::Valid,
+        Err(CdrError::PayloadTooLarge) => CatalogStatus::TooManyEntries,
+        _ => CatalogStatus::Invalid,
+    }
+}
+
+pub fn decode_type(b: &[u8]) -> bool
+    ensures { result ≡ true → length b.now ≤ 262144 }
+{ matches!(type_status(b), CatalogStatus::Valid) }
+
+fn compact_json(b: &[u8], limit: usize) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out ≤ limit }
+{
     let mut out = Vec::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -204,5 +220,22 @@ pub fn encode_catalog(b: &[u8]) -> Option<Vec<u8>>
         else if *byte == b'\\' { escaped = true; }
         else if *byte == b'"' { quoted = !quoted; }
     }
-    if out.len() > BYTES { None } else { Some(out) }
+    if out.len() > limit { None } else { Some(out) }
+}
+
+/// Encode the host's JSON projection compactly without changing member
+/// order, escapes or integer tokens. Only a complete v1 value can leave.
+pub fn encode_catalog(b: &[u8]) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out ≤ 1048576 }
+{
+    if !decode_catalog(b) { return None; }
+    compact_json(b, BYTES)
+}
+
+/// Encode a standalone v1 type document compactly within the 256 KiB bound.
+pub fn encode_type(b: &[u8]) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out ≤ 262144 }
+{
+    if !decode_type(b) { return None; }
+    compact_json(b, SCHEMA_BYTES)
 }

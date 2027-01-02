@@ -1,7 +1,243 @@
 //! Foxglove caches schemas by ID. Keep an ID across DDS discovery updates
 //! only while its route and wire contract stay the same.
 use super::*;
+use crate::schema_store::{ResolvedSchema, SchemaError, SchemaStore};
+use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use moq_ros_dds::{CatalogCamera, CatalogClock, CatalogDocument, CatalogService, CatalogTopic};
+use std::collections::{BTreeSet, VecDeque};
+
+pub(super) type ResolvedMap = HashMap<(String, String), Result<Arc<ResolvedSchema>>>;
+
+const MAX_SCHEMA_CONCURRENCY: usize = 8;
+const COALESCE_WINDOW: Duration = Duration::from_millis(50);
+const RETRY_BASE: Duration = Duration::from_millis(500);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+
+type FetchFuture = BoxFuture<
+    'static,
+    (
+        (String, String),
+        std::result::Result<Arc<ResolvedSchema>, SchemaError>,
+    ),
+>;
+
+/// Incremental, bounded-concurrency schema resolver for one Foxglove session.
+///
+/// Advertises ready channels without waiting for slow schemas, keeps in-flight fetches
+/// across rapid catalog updates, and retries transient failures with capped backoff
+/// while the catalog remains unchanged.
+pub(super) struct Resolver {
+    store: SchemaStore,
+    ros: broadcast::Consumer,
+    write: bool,
+    doc: Option<CatalogDocument>,
+    wanted: BTreeSet<(String, String)>,
+    resolved: ResolvedMap,
+    in_flight: HashSet<(String, String)>,
+    queue: VecDeque<(String, String)>,
+    retries: HashMap<(String, String), (tokio::time::Instant, Duration)>,
+    tasks: FuturesUnordered<FetchFuture>,
+    dirty: bool,
+    flush_at: Option<tokio::time::Instant>,
+}
+
+impl Resolver {
+    pub(super) fn new(store: SchemaStore, ros: broadcast::Consumer, write: bool) -> Self {
+        Self {
+            store,
+            ros,
+            write,
+            doc: None,
+            wanted: BTreeSet::new(),
+            resolved: HashMap::new(),
+            in_flight: HashSet::new(),
+            queue: VecDeque::new(),
+            retries: HashMap::new(),
+            tasks: FuturesUnordered::new(),
+            dirty: false,
+            flush_at: None,
+        }
+    }
+
+    pub(super) fn set_catalog(&mut self, doc: CatalogDocument) {
+        let mut keys = BTreeSet::<(String, String)>::new();
+        for topic in &doc.topics {
+            keys.insert((topic.type_name.clone(), topic.type_hash.clone()));
+        }
+        if self.write {
+            for service in &doc.services {
+                keys.insert((service.request_type.clone(), service.request_hash.clone()));
+                keys.insert((service.response_type.clone(), service.response_hash.clone()));
+            }
+        }
+        self.resolved.retain(|k, _| keys.contains(k));
+        self.retries.retain(|k, _| keys.contains(k));
+        self.queue.retain(|k| keys.contains(k));
+        self.wanted = keys;
+        for key in &self.wanted {
+            if matches!(self.resolved.get(key), Some(Ok(_))) {
+                continue;
+            }
+            match self.store.get_cached(&key.0, &key.1) {
+                Ok(Some(schema)) => {
+                    self.retries.remove(key);
+                    self.resolved.insert(key.clone(), Ok(schema));
+                }
+                Err(error) => {
+                    self.retries.remove(key);
+                    self.resolved.insert(key.clone(), Err(error));
+                }
+                Ok(None) => {
+                    if !self.resolved.contains_key(key)
+                        && !self.in_flight.contains(key)
+                        && !self.retries.contains_key(key)
+                        && !self.queue.contains(key)
+                    {
+                        self.queue.push_back(key.clone());
+                    }
+                }
+            }
+        }
+        self.pump();
+        self.doc = Some(doc);
+        self.dirty = true;
+        self.flush_at
+            .get_or_insert_with(|| tokio::time::Instant::now() + COALESCE_WINDOW);
+    }
+
+    pub(super) fn has_initial_pending(&self) -> bool {
+        self.dirty || !self.tasks.is_empty() || !self.queue.is_empty()
+    }
+
+    fn pump(&mut self) {
+        while self.tasks.len() < MAX_SCHEMA_CONCURRENCY {
+            let Some(key) = self.queue.pop_front() else {
+                break;
+            };
+            if !self.wanted.contains(&key) || !self.in_flight.insert(key.clone()) {
+                continue;
+            }
+            let store = self.store.clone();
+            let ros = self.ros.clone();
+            let (name, hash) = key.clone();
+            self.tasks.push(Box::pin(async move {
+                let result = store.resolve_classified(&ros, &name, &hash).await;
+                (key, result)
+            }));
+        }
+    }
+
+    fn pending_keys(&self) -> HashSet<(String, String)> {
+        self.in_flight
+            .iter()
+            .chain(self.queue.iter())
+            .filter(|k| !self.resolved.contains_key(*k))
+            .cloned()
+            .collect()
+    }
+
+    fn next_retry_at(&self) -> Option<tokio::time::Instant> {
+        self.retries.values().map(|(at, _)| *at).min()
+    }
+
+    fn take_snapshot(&mut self) -> (CatalogDocument, ResolvedMap, HashSet<(String, String)>) {
+        self.dirty = false;
+        self.flush_at = None;
+        let doc = self.doc.clone().expect("dirty implies catalog present");
+        let resolved = self
+            .resolved
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    match v {
+                        Ok(s) => Ok(s.clone()),
+                        Err(e) => Err(CliError::Session(e.to_string())),
+                    },
+                )
+            })
+            .collect();
+        (doc, resolved, self.pending_keys())
+    }
+
+    /// Wait for the next ready catalog update (coalesced briefly while fast schemas
+    /// finish, never blocked by slow schemas, and retrying transient failures).
+    pub(super) async fn next_ready(
+        &mut self,
+    ) -> (CatalogDocument, ResolvedMap, HashSet<(String, String)>) {
+        loop {
+            if self.dirty && self.tasks.is_empty() && self.queue.is_empty() {
+                return self.take_snapshot();
+            }
+            let flush_at = if self.dirty { self.flush_at } else { None };
+            let retry_at = self.next_retry_at();
+            tokio::select! {
+                Some((key, result)) = self.tasks.next(), if !self.tasks.is_empty() => {
+                    self.in_flight.remove(&key);
+                    if self.wanted.contains(&key) {
+                        match result {
+                            Ok(schema) => {
+                                self.retries.remove(&key);
+                                self.resolved.insert(key, Ok(schema));
+                            }
+                            Err(SchemaError::Transient(msg)) => {
+                                let backoff = self
+                                    .retries
+                                    .get(&key)
+                                    .map(|(_, prev)| (*prev * 2).min(RETRY_MAX))
+                                    .unwrap_or(RETRY_BASE);
+                                self.retries
+                                    .insert(key.clone(), (tokio::time::Instant::now() + backoff, backoff));
+                                self.resolved.insert(key, Err(CliError::Session(msg)));
+                            }
+                            Err(error) => {
+                                self.retries.remove(&key);
+                                self.resolved.insert(key, Err(error.into_cli()));
+                            }
+                        }
+                        self.dirty = true;
+                        self.flush_at
+                            .get_or_insert_with(|| tokio::time::Instant::now() + COALESCE_WINDOW);
+                    }
+                    self.pump();
+                }
+                _ = async {
+                    match flush_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    return self.take_snapshot();
+                }
+                _ = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let now = tokio::time::Instant::now();
+                    let due: Vec<(String, String)> = self
+                        .retries
+                        .iter()
+                        .filter(|(_, (at, _))| *at <= now)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in due {
+                        if let Some((at, backoff)) = self.retries.get_mut(&key) {
+                            // Keep backoff state until fetch succeeds, disarming timer while in flight.
+                            *at = now + Duration::from_secs(3600);
+                            let _ = backoff;
+                        }
+                        if !self.in_flight.contains(&key) && !self.queue.contains(&key) {
+                            self.queue.push_back(key);
+                        }
+                    }
+                    self.pump();
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Source {
@@ -25,6 +261,7 @@ pub(super) struct Graph {
     pub channels: HashMap<u32, Source>,
     pub services: HashMap<u32, CatalogService>,
     pub document: Option<CatalogDocument>,
+    pub schemas: HashMap<(String, String), Arc<ResolvedSchema>>,
     /// Entries this bridge can't describe, each reported once.
     skipped: HashSet<String>,
 }
@@ -39,22 +276,24 @@ fn ros2msg(root: &str, refs: &str) -> String {
 }
 
 struct Schemas<'a> {
-    doc: &'a CatalogDocument,
-    verified: HashMap<(&'a str, &'a str), String>,
+    resolved: &'a ResolvedMap,
+    verified: HashMap<(String, String), String>,
     remaining: usize,
 }
 
 impl Schemas<'_> {
     fn describe(&mut self, name: &str, hash: &str) -> Result<Value> {
-        let entry = self
-            .doc
-            .types
-            .iter()
-            .find(|entry| entry.type_name == name && entry.type_hash == hash)
-            .ok_or_else(|| session_error("missing ROS catalog definition"))?;
-        let key = (entry.type_name.as_str(), entry.type_hash.as_str());
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.verified.entry(key) {
-            slot.insert(cli::verified_ros2msg(entry)?);
+        let key = (name.to_owned(), hash.to_owned());
+        if !self.verified.contains_key(&key) {
+            let entry = self
+                .resolved
+                .get(&key)
+                .ok_or_else(|| session_error("missing ROS schema definition"))?;
+            let schema = match entry {
+                Ok(schema) => schema,
+                Err(error) => return Err(CliError::Session(error.to_string())),
+            };
+            self.verified.insert(key.clone(), schema.ros2msg()?);
         }
         self.message(name, &self.verified[&key])
     }
@@ -112,11 +351,27 @@ impl Graph {
         Ok(self.next)
     }
 
-    pub fn update(&mut self, doc: CatalogDocument, write: bool) -> Result<Vec<Message>> {
+    #[cfg(test)]
+    pub fn update(
+        &mut self,
+        doc: CatalogDocument,
+        resolved: ResolvedMap,
+        write: bool,
+    ) -> Result<Vec<Message>> {
+        self.update_with_pending(doc, resolved, &HashSet::new(), write)
+    }
+
+    pub fn update_with_pending(
+        &mut self,
+        doc: CatalogDocument,
+        resolved: ResolvedMap,
+        pending: &HashSet<(String, String)>,
+        write: bool,
+    ) -> Result<Vec<Message>> {
         let initial = self.document.is_none();
         let mut messages = Vec::new();
         let mut schemas = Schemas {
-            doc: &doc,
+            resolved: &resolved,
             verified: HashMap::new(),
             remaining: MAX_CDR,
         };
@@ -152,6 +407,11 @@ impl Graph {
                 if let Some((id, old)) = previous.remove(&name) {
                     self.channels.insert(id, old);
                 }
+                continue;
+            }
+            if let Source::Topic(t) = &source
+                && pending.contains(&(t.type_name.clone(), t.type_hash.clone()))
+            {
                 continue;
             }
             let described = match &source {
@@ -201,6 +461,12 @@ impl Graph {
                     }
                     continue;
                 }
+                if pending.contains(&(service.request_type.clone(), service.request_hash.clone()))
+                    || pending
+                        .contains(&(service.response_type.clone(), service.response_hash.clone()))
+                {
+                    continue;
+                }
                 let described = schemas
                     .describe(&service.request_type, &service.request_hash)
                     .and_then(|request| {
@@ -243,6 +509,10 @@ impl Graph {
         self.skipped = skipped.into_keys().collect();
         self.clock = doc.clock;
         self.document = Some(doc);
+        self.schemas = resolved
+            .into_iter()
+            .filter_map(|(k, v)| v.ok().map(|s| (k, s)))
+            .collect();
         Ok(messages)
     }
 }

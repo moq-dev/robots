@@ -35,7 +35,6 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
 - [Harden @moq/ros framing and WASM init, cockpit E-stop preemption, and moq-ros mcp bounds](/quest/m2/js-cockpit-estop-and-mcp-hardening.md) - fixes cockpit E-stop stall during release and removes `@moq/ros` top-level-await WASM init before the first npm publish
 - [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - changes the publish wire format, which would break clients after `v0.1.0`
 - [Fix MoQ track compression, max_age expiry, timed group batching, datagram policy, 32 MiB cap, and unlisted raw media](/quest/m1/moq-track-policy-compression-and-batching.md) - adds optional `datagram` topic metadata in `ros-catalog.v1.schema.json` and fixes MoQ track framing/caps before `v0.1.0`
-- [Move REP-2011 TypeDescriptions out of ros/catalog onto content-addressed schema tracks](/quest/m1/content-addressed-schema-tracks.md) - splits REP-2011 `TypeDescription` trees out of `ros/catalog` onto `schema/<RIHS01>` tracks before `v0.1.0`
 - [Consolidate robot cameras and audio into the single ros broadcast as named Hang catalog tracks](/quest/m1/single-broadcast-media-catalog-tracks.md) - locks the 1-broadcast-per-robot `cam/*.hang.json` / `audio/*.hang.json` wire model before `v0.1.0`
 
 ## Waiting

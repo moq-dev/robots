@@ -178,6 +178,23 @@ fn flushed_tracks(dir: &Path) -> usize {
     count
 }
 
+fn flushed_schema_tracks(ros_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(ros_dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if entry.path().is_dir()
+            && name.to_string_lossy().starts_with("schema%2F")
+            && flushed_tracks(&entry.path()) > 0
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_recorder() {
     // The ring itself sets the deadline for retrieving the initial state.
@@ -428,11 +445,13 @@ async fn round_trip() {
             "60s",
         ],
     );
-    // Wait for the archive's own flush of every ROS and camera track before
-    // requesting a clean shutdown. No assumptions about object upload latency.
-    // Three topics plus catalog and lease. The mux emits Hang and MSF
-    // catalogs alongside the single video track.
-    while flushed_tracks(&root.join("ros")) < samples.len() + 2
+    // Wait for the archive's own flush of every ROS topic, schema track, catalog,
+    // lease, and camera track before requesting a clean shutdown. No assumptions
+    // about object upload latency. Three topics plus three unique `schema/<RIHS01>`
+    // tracks plus catalog and lease. The mux emits Hang and MSF catalogs alongside
+    // the single video track.
+    while flushed_tracks(&root.join("ros")) < samples.len() + 2 + 3
+        || flushed_schema_tracks(&root.join("ros")) < 3
         || flushed_tracks(&root.join("cam")) < 3
     {
         assert!(record.0.try_wait().unwrap().is_none());

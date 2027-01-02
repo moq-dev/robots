@@ -44,6 +44,5 @@ Implementation guidance:
 ## Related
 
 - [Fix MoQ track compression, max_age expiry, timed group batching, datagram policy, 32 MiB cap, and unlisted raw media](/quest/m1/moq-track-policy-compression-and-batching.md) - ensures raw `Image` CDR tracks stay unlisted on `<prefix>/ros` while encoded camera tracks are archived
-- [Move REP-2011 TypeDescriptions out of ros/catalog onto content-addressed schema tracks](/quest/m1/content-addressed-schema-tracks.md) - co-updates `schemas/ros-catalog.v1.schema.json` before `v0.1.0`
 - [Unify join live/replay typestate and shared discovery, offload media work, and bound archive RAM](/quest/m1/join-typestate-and-media-bag-offload.md) - overlaps `join`, `foxglove`, and `bag` media handling
 - [Build native Rattle MoQ client, media hardware seam, and cloud archive drivers](/quest/m4/native-moq-media-and-archive-drivers.md) - inherits the single-broadcast robot model in native Rattle

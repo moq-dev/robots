@@ -9,6 +9,7 @@ async fn watch_waits_for_topic_discovery_only_on_rebind() {
         remote: origin.consume(),
         prefix: String::new(),
         ros: route.broadcast().consume(),
+        schemas: crate::schema_store::SchemaStore::new(),
     };
     let info = track::Info::default().with_timescale(Timescale::MICRO);
     let mut catalogs = crate::snapshot_producer(

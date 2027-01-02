@@ -35,6 +35,24 @@ fn paths_are_bounded_and_fail_closed() {
     assert_eq!(broadcast_path(b""), "ros");
     assert_eq!(track_path(b"", b"/scan"), "ros/t/%2Fscan");
     assert_eq!(track_path(b"/bad", b"/scan"), "");
+    let canonical = b"RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18";
+    assert!(valid_canonical_hash(canonical));
+    assert_eq!(
+        schema_track_name(canonical),
+        "schema/RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18"
+    );
+    assert!(!valid_canonical_hash(
+        b"RIHS01_DF668C740482BBD48FB39D76A70DFD4BD59DB1288021743503259E948F6B1A18"
+    ));
+    assert_eq!(
+        schema_track_name(
+            b"RIHS01_DF668C740482BBD48FB39D76A70DFD4BD59DB1288021743503259E948F6B1A18"
+        ),
+        ""
+    );
+    assert_eq!(schema_track_name(b"RIHS01_1234"), "");
+    assert_eq!(schema_track_name(b"../etc/passwd"), "");
+    assert_eq!(schema_track_name(b""), "");
     assert_eq!(service_path(b"", b"/srv"), ".ros/srv/%2Fsrv");
     assert_eq!(camera_path(b"", b"front"), "cam/front.hang");
     assert_eq!(
@@ -68,6 +86,12 @@ fn allocating_paths_fail_closed_on_oom() {
     assert_eq!(escape_topic(b"/scan"), "");
     assert_eq!(unescape_topic(b"%2Fscan"), "");
     assert_eq!(track_path(b"fleet", b"/scan"), "");
+    assert_eq!(
+        schema_track_name(
+            b"RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18"
+        ),
+        ""
+    );
     assert_eq!(camera_path(b"fleet", b"front"), "");
     FAIL_ALLOCATIONS.with(|flag| flag.set(false));
 }

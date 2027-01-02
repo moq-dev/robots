@@ -5,6 +5,8 @@ exports = [
   "ros_bridge::paths::unescape_topic",
   "ros_bridge::paths::broadcast_path",
   "ros_bridge::paths::track_path",
+  "ros_bridge::paths::valid_canonical_hash",
+  "ros_bridge::paths::schema_track_name",
   "ros_bridge::paths::service_path",
   "ros_bridge::paths::action_path",
   "ros_bridge::paths::publish_path",

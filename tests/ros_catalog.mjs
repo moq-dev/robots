@@ -18,11 +18,22 @@ const lines = (name) => fixture(name).toString().trim().split("\n");
 const commands = lines("ros_command/valid.jsonl");
 const leases = lines("ros_lease/valid.jsonl");
 const compact = fixture("ros_catalog/encoded.bin");
+const typeCompact = fixture("ros_type/encoded.bin");
 const stop = fixture("ros_command/stop.bin");
 api.arena(() => {
+	assert.equal(r.schema_bytes(), 262144n);
 	assert.deepEqual(bytes(r.encode_catalog(input(fixture("ros_catalog/valid.json")))), new Uint8Array(compact));
+	assert.deepEqual(bytes(r.encode_type(input(fixture("ros_type/valid.json")))), new Uint8Array(typeCompact));
 	for (const bad of ["malformed", "unknown-root-field", "unknown-clock-field"])
 		assert.equal(r.decode_catalog(input(fixture(`ros_catalog/${bad}.json`))), false);
+	assert.equal(
+		r.decode_catalog(
+			input('{"version":1,"types":[],"topics":[],"services":[],"actions":[],"cameras":[],"qos_profiles":[]}'),
+		),
+		false,
+	);
+	for (const bad of ["malformed", "uppercase-hash", "unknown-root-field", "missing-version"])
+		assert.equal(r.decode_type(input(fixture(`ros_type/${bad}.json`))), false);
 	for (const line of lines("ros_command/invalid.jsonl")) assert.equal(cmd(line), undefined, line);
 	for (const line of commands) assert.equal(r.valid_command(input(line)), true, line);
 	const takeover = r.CommandMessage.split(cmd(commands[3])).fields;
@@ -56,6 +67,7 @@ const parity = readFileSync(".tmp/crates/ros_catalog/mutations.bin");
 let offset = 0;
 for (const [sample, limit, check] of [
 	[compact, 1048576, (b) => r.decode_catalog(input(b))],
+	[typeCompact, 262144, (b) => r.decode_type(input(b))],
 	[Buffer.from(commands[0]), 1048576, (b) => r.valid_command(input(b))],
 	[Buffer.from(leases[0]), 1048576, (b) => lease(b) !== undefined],
 ]) {
@@ -174,6 +186,7 @@ api.arena(() => {
 for (const extra of [0, 1])
 	api.arena(() => {
 		const doc = JSON.parse(compact);
+		const typeDoc = JSON.parse(typeCompact);
 		const valid = extra === 0;
 		assert.equal(
 			r.decode_catalog(input(JSON.stringify({ ...doc, qos_profiles: Array(4096 + extra).fill("q") }))),
@@ -183,11 +196,13 @@ for (const extra of [0, 1])
 			r.decode_catalog(input(compact.toString().replace("/chatter", "é".repeat(2048) + "a".repeat(extra)))),
 			valid,
 		);
-		const def = doc.types[0].definition;
+		const def = typeDoc.definition;
 		def.referenced_type_descriptions = [
 			{ type_name: "p/msg/B", fields: Array(512 + extra).fill(def.type_description.fields[0]) },
 		];
-		assert.equal(r.decode_catalog(input(JSON.stringify(doc))), valid);
+		assert.equal(r.decode_type(input(JSON.stringify(typeDoc))), valid);
+		def.referenced_type_descriptions = Array(512 + extra).fill({ type_name: "p/msg/B", fields: [] });
+		assert.equal(r.decode_type(input(JSON.stringify(typeDoc))), valid);
 		const text = `${leases[0].slice(0, -1)},"future":${"[".repeat(126 + extra)}0${"]".repeat(126 + extra)}}`;
 		assert.equal(lease(text) !== undefined, valid);
 	});

@@ -7,6 +7,9 @@ type Crates = {
 /** The JSON Schema that every peer's `ros/catalog` has to satisfy. */
 export const catalogSchema = core.catalogSchema;
 
+/** The JSON Schema that every peer's `schema/<RIHS01>` track has to satisfy. */
+export const typeSchema = core.typeSchema;
+
 /** The names of `ros_cdr::CdrError`. */
 export type CdrErrorCode = ReturnType<Crates["ros_cdr"]["ros_cdr"]["CdrError"]["split"]>["tag"];
 
@@ -204,6 +207,11 @@ export class Core {
 	/** The track of a topic in {@link broadcastPath}. */
 	topicTrack(topic: string): string {
 		return this.#path(topic, (api) => api.ros_bridge.track_path(lend(api, ""), lend(api, topic))).slice("ros/".length);
+	}
+
+	/** The listed content-addressed schema track `schema/<RIHS01>` for a canonical RIHS01 hash. */
+	schemaTrack(hash: string): string {
+		return this.#path(hash, (api) => api.ros_bridge.schema_track_name(lend(api, hash)));
 	}
 
 	/** The endpoint that a service's `moq-socket` roles rendezvous under. */

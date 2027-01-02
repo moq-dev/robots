@@ -62,14 +62,13 @@ impl Robot {
         } else {
             let doc = cli::read_catalog(&self.ros).await?;
             let t = tools::topic(&doc, text(args, "topic")?)?;
-            let ty = doc
-                .types
-                .iter()
-                .find(|v| v.type_name == t.type_name && v.type_hash == t.type_hash)
-                .context("topic hash mismatch")?;
+            let resolved = self
+                .schemas
+                .resolve(&self.ros, &t.type_name, &t.type_hash)
+                .await?;
             (
                 self.ros.track(&crate::topic_track_name(&t.name))?,
-                Some(cli::catalog_schema(ty)?),
+                Some(resolved.compiled.clone()),
                 t.qos_profile.contains("transient_local"),
             )
         };

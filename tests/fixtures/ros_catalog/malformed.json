@@ -1,29 +1,13 @@
 {
 	"version": 1,
-	"types": [
+	"topics": [
 		{
+			"name": "/chatter",
 			"type_name": "std_msgs/msg/String",
 			"type_hash": "RIHS01_000000000000000000000000000000000000000000000000000000000000000g",
-			"definition": {
-				"type_description": {
-					"type_name": "std_msgs/msg/String",
-					"fields": [
-						{
-							"name": "data",
-							"type": {
-								"type_id": 17,
-								"capacity": 0,
-								"string_capacity": 0,
-								"nested_type_name": ""
-							}
-						}
-					]
-				},
-				"referenced_type_descriptions": []
-			}
+			"qos_profile": "reliable"
 		}
 	],
-	"topics": [],
 	"services": [],
 	"actions": [],
 	"cameras": [],

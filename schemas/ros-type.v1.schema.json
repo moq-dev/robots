@@ -1,0 +1,106 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://moq.dev/schemas/ros-type.v1.schema.json",
+	"title": "ROS type v1",
+	"type": "object",
+	"additionalProperties": false,
+	"required": ["version", "type_name", "type_hash", "definition"],
+	"properties": {
+		"version": {
+			"const": 1
+		},
+		"type_name": {
+			"$ref": "#/$defs/name"
+		},
+		"type_hash": {
+			"$ref": "#/$defs/hash"
+		},
+		"definition": {
+			"$ref": "#/$defs/definition"
+		}
+	},
+	"$defs": {
+		"hash": {
+			"type": "string",
+			"pattern": "^RIHS01_[0-9a-f]{64}$"
+		},
+		"name": {
+			"type": "string",
+			"minLength": 1,
+			"maxLength": 4096
+		},
+		"field_type": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["type_id", "capacity", "string_capacity", "nested_type_name"],
+			"properties": {
+				"type_id": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 65535
+				},
+				"capacity": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 9007199254740991
+				},
+				"string_capacity": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 9007199254740991
+				},
+				"nested_type_name": {
+					"type": "string",
+					"maxLength": 4096
+				}
+			}
+		},
+		"field": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["name", "type"],
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/name"
+				},
+				"type": {
+					"$ref": "#/$defs/field_type"
+				}
+			}
+		},
+		"description": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["type_name", "fields"],
+			"properties": {
+				"type_name": {
+					"$ref": "#/$defs/name"
+				},
+				"fields": {
+					"type": "array",
+					"maxItems": 512,
+					"items": {
+						"$ref": "#/$defs/field"
+					}
+				}
+			}
+		},
+		"definition": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["type_description", "referenced_type_descriptions"],
+			"properties": {
+				"type_description": {
+					"$ref": "#/$defs/description"
+				},
+				"referenced_type_descriptions": {
+					"type": "array",
+					"maxItems": 512,
+					"items": {
+						"$ref": "#/$defs/description"
+					}
+				}
+			}
+		}
+	}
+}

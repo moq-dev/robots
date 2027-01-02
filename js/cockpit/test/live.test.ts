@@ -203,7 +203,7 @@ test("the packaged cockpit against moq-relay, moq-ros up and a ROS node", async 
 		await host.locator("aside pre").filter({ hasText: "hello" }).waitFor();
 		await host.locator("summary").click();
 		const select = host.locator("select");
-		expect(witness.jsonSchema("std_srvs/srv/SetBool_Request")).toMatchObject({ required: ["data"] });
+		expect(await witness.jsonSchema("std_srvs/srv/SetBool_Request")).toMatchObject({ required: ["data"] });
 		await select.selectOption({ label: "Service · /arm" });
 		expect(await button("Cancel").count()).toBe(0);
 		await host.getByRole("checkbox").check();

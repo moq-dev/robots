@@ -444,6 +444,7 @@ async fn catalog(
     (
         moq_tokio::Connection,
         moq_net::origin::Consumer,
+        moq_net::broadcast::Consumer,
         CatalogDocument,
     ),
     CliError,
@@ -454,7 +455,7 @@ async fn catalog(
         .await
         .map_err(session_error)?;
     let document = read_catalog(&b).await?;
-    Ok((conn, consumer, document))
+    Ok((conn, consumer, b, document))
 }
 
 pub async fn run(command: Command) -> Result<(), CliError> {
@@ -468,12 +469,9 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             qos,
             json,
         } => {
-            let (_c, _consumer, doc) = catalog(&url, token).await?;
+            let (_c, _consumer, _broadcast, doc) = catalog(&url, token).await?;
             if json {
                 let mut v = serde_json::to_value(&doc).map_err(session_error)?;
-                if !types {
-                    v.as_object_mut().unwrap().remove("types");
-                }
                 if !qos {
                     v.as_object_mut().unwrap().remove("qos_profiles");
                 }
@@ -497,31 +495,23 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             topic,
             json,
         } => {
-            let (_c, consumer, doc) = catalog(&url, token).await?;
+            let (_c, _consumer, broadcast, doc) = catalog(&url, token).await?;
             let t = doc
                 .topics
                 .iter()
                 .find(|t| t.name == topic)
                 .ok_or_else(|| CliError::Session(format!("topic not found: {topic}")))?;
             let track = topic_track_name(&topic);
-            let broadcast = consumer
-                .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-                .await
-                .map_err(session_error)?;
             let track_info = broadcast
                 .track(&track)
                 .map_err(session_error)?
                 .info()
                 .await
                 .map_err(session_error)?;
-            let json_schema = doc
-                .types
-                .iter()
-                .find(|x| x.type_name == t.type_name && x.type_hash == t.type_hash)
-                .and_then(|x| verified_json_schema(x).ok())
-                .ok_or_else(|| {
-                    CliError::Session(format!("invalid catalog schema for {}", t.type_name))
-                })?;
+            let resolved = crate::schema_store::SchemaStore::shared()
+                .resolve(&broadcast, &t.type_name, &t.type_hash)
+                .await?;
+            let json_schema = resolved.json_schema()?;
             let value = serde_json::json!({"name":t.name,"type_name":t.type_name,"type_hash":t.type_hash,"qos_profile":t.qos_profile,"track":track,"priority":track_info.priority,"mode":"reliable","json_schema":json_schema});
             if json {
                 println!("{value}")
@@ -702,6 +692,7 @@ pub(super) fn verified_type_description_json(entry: &CatalogType) -> Result<Stri
 }
 
 /// Verify RIHS01 and render `ros2msg` schema text (root + sorted `MSG:` definitions) via Rattle.
+#[cfg(test)]
 pub(super) fn verified_ros2msg(entry: &CatalogType) -> Result<String, CliError> {
     let json = verified_type_description_json(entry)?;
     moq_ros_rattle::ros_cdr::ros2msg_from_type_description(&json).map_err(|error| {
@@ -713,6 +704,7 @@ pub(super) fn verified_ros2msg(entry: &CatalogType) -> Result<String, CliError> 
 }
 
 /// Verify RIHS01 and render Draft 2020-12 JSON Schema directly from Rattle.
+#[cfg(test)]
 pub(super) fn verified_json_schema(entry: &CatalogType) -> Result<serde_json::Value, CliError> {
     let json = verified_type_description_json(entry)?;
     let text =
@@ -742,6 +734,7 @@ pub(super) fn catalog_schema(entry: &CatalogType) -> Result<CompiledSchema, CliE
 }
 
 /// Find a catalog type by name and expected RIHS01 hash, verify its description, and compile it.
+#[cfg(test)]
 pub(super) fn catalog_type_schema(
     types: &[CatalogType],
     type_name: &str,
@@ -762,29 +755,11 @@ pub(super) fn catalog_type_schema(
     catalog_schema(entry)
 }
 
-fn schema_for_topic(
-    doc: &CatalogDocument,
+async fn schema_for_topic(
+    broadcast: &moq_net::broadcast::Consumer,
     topic: &CatalogTopic,
     paths: &[PathBuf],
 ) -> Result<CompiledSchema, CliError> {
-    let catalog_type = doc
-        .types
-        .iter()
-        .find(|value| value.type_name == topic.type_name && value.type_hash == topic.type_hash)
-        .ok_or_else(|| {
-            if doc
-                .types
-                .iter()
-                .any(|value| value.type_name == topic.type_name)
-            {
-                CliError::Session(format!(
-                    "catalog topic/type RIHS01 hash mismatch for {}",
-                    topic.name
-                ))
-            } else {
-                CliError::Session(format!("catalog has no type {}", topic.type_name))
-            }
-        })?;
     // An explicit --msg-path workspace is an override when it contains this
     // root.  It is still checked against the catalog hash before it can reach
     // the codec.  Ambient AMENT_PREFIX_PATH remains isolated from the remote
@@ -795,10 +770,13 @@ fn schema_for_topic(
             return compiled(&local, &topic.type_name, &topic.type_hash);
         }
     }
-    // Direct REP-2011 TypeDescription compilation is the zero-ROS default. A
-    // malformed or hash-inconsistent catalog is an error, rather than a silent
-    // decode with a different wire layout.
-    catalog_schema(catalog_type)
+    // Fetch and RIHS01-verify from `schema/<RIHS01>` (or cache hit). A missing,
+    // malformed, or hash-inconsistent schema fails closed rather than decoding
+    // with a different wire layout.
+    let resolved = crate::schema_store::SchemaStore::shared()
+        .resolve(broadcast, &topic.type_name, &topic.type_hash)
+        .await?;
+    Ok(resolved.compiled.clone())
 }
 
 fn print_line(line: &str) -> Result<bool, CliError> {
@@ -946,7 +924,7 @@ async fn run_echo(
     _json: bool,
     paths: Vec<PathBuf>,
 ) -> Result<(), CliError> {
-    let (_connection, consumer, doc) = catalog(&url, token).await?;
+    let (_connection, _consumer, broadcast, doc) = catalog(&url, token).await?;
     let entry = doc
         .topics
         .iter()
@@ -955,12 +933,8 @@ async fn run_echo(
     let schema = if raw {
         None
     } else {
-        Some(schema_for_topic(&doc, entry, &paths)?)
+        Some(schema_for_topic(&broadcast, entry, &paths).await?)
     };
-    let broadcast = consumer
-        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-        .await
-        .map_err(session_error)?;
     let track = broadcast
         .track(&topic_track_name(&topic))
         .map_err(session_error)?;
@@ -1058,7 +1032,7 @@ async fn run_hz(
     window: usize,
     json: bool,
 ) -> Result<(), CliError> {
-    let (_c, consumer, doc) = catalog(&url, token).await?;
+    let (_c, _consumer, broadcast, doc) = catalog(&url, token).await?;
     let entry = doc
         .topics
         .iter()
@@ -1067,10 +1041,6 @@ async fn run_hz(
     // A transient_local group resends every retained sample, so only the group
     // itself is an arrival.
     let transient_local = entry.qos_profile.contains("transient_local");
-    let broadcast = consumer
-        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-        .await
-        .map_err(session_error)?;
     let subscription =
         moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
             moq_net::track::Start::Live {
@@ -1225,7 +1195,7 @@ async fn run_pub(
         if target.type_name != type_name {
             return Err(session_error("topic type mismatch"));
         }
-        schema_for_topic(&doc, target, &paths)?
+        schema_for_topic(&ros, target, &paths).await?
     } else if motion {
         let local = load_schemas(&paths)?;
         let entry = local
@@ -1515,7 +1485,7 @@ mod tests {
 
     use moq_ros_dds::{CatalogDefinition, CatalogDescription, CatalogFieldType};
 
-    fn test_catalog() -> (CatalogDocument, String, Vec<u8>) {
+    fn test_catalog() -> (CatalogDocument, moq_ros_dds::TypeDocument, String, Vec<u8>) {
         let definition = CatalogDefinition {
             type_description: CatalogDescription {
                 type_name: "geometry_msgs/msg/Twist".into(),
@@ -1584,14 +1554,15 @@ mod tests {
         let cdr = schema
             .encode(r#"{"linear":{"x":0.25,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.1}}"#)
             .unwrap();
+        let type_doc = moq_ros_dds::TypeDocument {
+            version: 1,
+            type_name: "geometry_msgs/msg/Twist".into(),
+            type_hash: hash.clone(),
+            definition,
+        };
         let document = CatalogDocument {
             version: 1,
             clock: None,
-            types: vec![CatalogType {
-                type_name: "geometry_msgs/msg/Twist".into(),
-                type_hash: hash.clone(),
-                definition,
-            }],
             topics: vec![
                 CatalogTopic {
                     name: "/chatter".into(),
@@ -1614,19 +1585,21 @@ mod tests {
             audio: vec![],
             qos_profiles: vec!["default".into()],
         };
-        (document, hash, cdr)
+        (document, type_doc, hash, cdr)
     }
 
     fn test_robot_route(
         origin: &moq_net::origin::Producer,
         prefix: &str,
         document: &CatalogDocument,
+        type_doc: &moq_ros_dds::TypeDocument,
         cdr: &[u8],
     ) -> (
         moq_net::origin::Route,
         moq_json::snapshot::Producer<serde_json::Value>,
         moq_json::snapshot::Producer<serde_json::Value>,
         moq_net::track::Producer,
+        moq_net::track::Finished,
     ) {
         let route = origin
             .route(
@@ -1637,6 +1610,15 @@ mod tests {
         let info = moq_net::track::Info::default()
             .with_timescale(moq_net::Timescale::MICRO)
             .with_max_age(None);
+        let mut schema_clock = crate::MonotonicTimestamp::default();
+        let schema_track = crate::schema_store::publish_type_document_track(
+            route.broadcast(),
+            &info,
+            &mut schema_clock,
+            type_doc,
+        )
+        .unwrap()
+        .unwrap();
         let catalog_track = route
             .broadcast()
             .create_track("catalog", info.clone())
@@ -1655,7 +1637,6 @@ mod tests {
         // Like the real robot, start with an empty catalog and fill it in later.
         let mut empty = document.clone();
         empty.topics.clear();
-        empty.types.clear();
         let empty = serde_json::to_value(empty).unwrap();
         for (at, value) in [(1, &empty), (2, &value)] {
             catalog
@@ -1680,15 +1661,15 @@ mod tests {
                 .unwrap();
             group.finish().unwrap();
         }
-        (route, catalog, lease, topic_track)
+        (route, catalog, lease, topic_track, schema_track)
     }
 
     #[tokio::test]
     async fn remote_cli_commands_use_a_live_moq_session() {
-        let (document, type_hash, cdr) = test_catalog();
+        let (document, type_doc, type_hash, cdr) = test_catalog();
         let robot_origin = moq_tokio::origin::spawn();
-        let (_robot_route, _robot_catalog, robot_lease, robot_topic) =
-            test_robot_route(&robot_origin, "ros", &document, &cdr);
+        let (_robot_route, _robot_catalog, robot_lease, robot_topic, _robot_schema) =
+            test_robot_route(&robot_origin, "ros", &document, &type_doc, &cdr);
 
         let mut listen = moq_tokio::listen::Config::default();
         listen.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -2207,8 +2188,8 @@ mod tests {
         assert!(catalog_schema(&entry).is_ok());
     }
 
-    #[test]
-    fn idl_char_type_description_verifies_compiles_and_renders_ros2msg() {
+    #[tokio::test]
+    async fn idl_char_type_description_verifies_compiles_and_renders_ros2msg() {
         let idl = "module example { struct CharPacket { char single; char fixed[3]; sequence<char, 4> bounded; sequence<char> stream; }; };";
         let canonical =
             moq_ros_dds::ros_schema::idl_canonical_json_text("example/msg/CharPacket", idl, "")
@@ -2227,8 +2208,8 @@ mod tests {
             type_hash: idl_hash.clone(),
             definition: serde_json::from_str(&canonical).unwrap(),
         };
+        let type_doc = moq_ros_dds::TypeDocument::from_catalog_type(entry.clone());
         let mut doc = crate::initial_catalog(None, Vec::new());
-        doc.types.push(entry.clone());
         doc.topics.push(CatalogTopic {
             name: "/char_packet".into(),
             type_name: "example/msg/CharPacket".into(),
@@ -2238,15 +2219,28 @@ mod tests {
         });
         let wire_catalog = doc.to_json_bytes().unwrap();
         let remote = CatalogDocument::from_json_bytes(&wire_catalog).unwrap();
-        let schema = schema_for_topic(&remote, &remote.topics[0], &[]).unwrap();
+        let broadcast = moq_net::broadcast::Info::new().produce();
+        let info = moq_net::track::Info::default()
+            .with_timescale(moq_net::Timescale::MICRO)
+            .with_max_age(None);
+        let mut clock = crate::MonotonicTimestamp::default();
+        let _schema_track = crate::schema_store::publish_type_document_track(
+            &broadcast, &info, &mut clock, &type_doc,
+        )
+        .unwrap()
+        .unwrap();
+        let consumer = broadcast.consume();
+        let schema = schema_for_topic(&consumer, &remote.topics[0], &[])
+            .await
+            .unwrap();
         let json = r#"{"single":65,"fixed":[66,67,68],"bounded":[69,70],"stream":[71,72]}"#;
         let frame = schema.encode(json).unwrap();
         assert_eq!(schema.decode(&frame).unwrap(), json);
         assert_eq!(
-            verified_ros2msg(&remote.types[0]).unwrap(),
+            verified_ros2msg(&entry).unwrap(),
             "char single\nchar[3] fixed\nchar[<=4] bounded\nchar[] stream\n"
         );
-        assert!(verified_json_schema(&remote.types[0]).is_ok());
+        assert!(verified_json_schema(&entry).is_ok());
 
         // A tampered hash (including the `.msg` type_id = 3 hash) must fail closed.
         let mut tampered = entry.clone();

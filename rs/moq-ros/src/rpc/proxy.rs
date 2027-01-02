@@ -73,6 +73,9 @@ pub(crate) struct Proxies {
     graph: ProxyGraph,
     local_services: Vec<moq_ros_dds::CatalogService>,
     local_actions: Vec<moq_ros_dds::CatalogAction>,
+    local_action_types: BTreeMap<(String, String), moq_ros_dds::CatalogType>,
+    broadcast: Option<moq_net::broadcast::Consumer>,
+    schema_store: crate::schema_store::SchemaStore,
     transport: ProxyTransport,
     prefix: String,
     lease: Lease,
@@ -86,6 +89,8 @@ impl Proxies {
         transport: rpc::MoqSocketTransport,
         prefix: String,
         schemas: &SchemaCatalog,
+        broadcast: Option<moq_net::broadcast::Consumer>,
+        schema_store: crate::schema_store::SchemaStore,
     ) -> Self {
         let mut tasks = tokio::task::JoinSet::new();
         let graph = match graph {
@@ -96,11 +101,19 @@ impl Proxies {
             }
             RpcGraph::Zenoh(g) => ProxyGraph::Zenoh(g),
         };
+        let local_actions = schemas.actions();
+        let local_action_types = crate::schema_store::action_result_types(schemas, &local_actions)
+            .into_iter()
+            .map(|ty| ((ty.type_name.clone(), ty.type_hash.clone()), ty))
+            .collect();
         Self {
             tasks,
             graph,
             local_services: schemas.services(),
-            local_actions: schemas.actions(),
+            local_actions,
+            local_action_types,
+            broadcast,
+            schema_store,
             transport: ProxyTransport {
                 socket: transport,
                 exchanges: Default::default(),
@@ -186,22 +199,6 @@ impl Proxies {
             if self.actions.contains_key(name) {
                 continue;
             }
-            let spec = ActionResultCodec::compile(&catalog.types, action).and_then(|codec| {
-                let default_payload =
-                    action_result_default_payload(&catalog.types, action, &codec)?;
-                Ok(ActionResultSpec {
-                    codec,
-                    default_payload,
-                    retain: || tokio::time::sleep(MAX_DDS_RPC_WAIT),
-                })
-            });
-            let spec = match spec {
-                Ok(spec) => spec,
-                Err(error) => {
-                    eprintln!("moq-ros: skipping unsupported action {name}: {error}");
-                    continue;
-                }
-            };
             let graph = self.graph.clone();
             let transport = self.transport.clone();
             let prefix = self.prefix.clone();
@@ -219,7 +216,73 @@ impl Proxies {
             {
                 continue;
             }
+            // Prefer local $AMENT_PREFIX_PATH schema when hash matches; otherwise resolve
+            // asynchronously from the remote broadcast's `schema/<RIHS01>` track so a slow or
+            // bad schema never blocks the join catalog/lease loop.
+            let local_result = self
+                .local_action_types
+                .get(&(def.result_type.clone(), def.result_hash.clone()))
+                .cloned();
+            let broadcast = self.broadcast.clone();
+            let schema_store = self.schema_store.clone();
+            let action_name = name.clone();
             let task = spawn_proxy(&mut self.tasks, name, async move {
+                let result_type = match local_result {
+                    Some(ty) => ty,
+                    None => {
+                        let Some(broadcast) = broadcast else {
+                            eprintln!(
+                                "moq-ros: skipping unsupported action {action_name}: action result schema unavailable"
+                            );
+                            return Ok(());
+                        };
+                        let mut backoff = Duration::from_millis(250);
+                        let mut warned = false;
+                        loop {
+                            match schema_store
+                                .resolve_classified(&broadcast, &def.result_type, &def.result_hash)
+                                .await
+                            {
+                                Ok(resolved) => break resolved.catalog_type(),
+                                Err(crate::schema_store::SchemaError::Transient(msg)) => {
+                                    if !warned {
+                                        eprintln!(
+                                            "moq-ros: delaying action {action_name} until schema resolves: {msg}"
+                                        );
+                                        warned = true;
+                                    }
+                                    tokio::time::sleep(backoff).await;
+                                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                                }
+                                Err(
+                                    crate::schema_store::SchemaError::Invalid(msg)
+                                    | crate::schema_store::SchemaError::Absent(msg),
+                                ) => {
+                                    eprintln!(
+                                        "moq-ros: skipping unsupported action {action_name}: {msg}"
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                };
+                let types = [result_type];
+                let spec = ActionResultCodec::compile(&types, &def).and_then(|codec| {
+                    let default_payload = action_result_default_payload(&types, &def, &codec)?;
+                    Ok(ActionResultSpec {
+                        codec,
+                        default_payload,
+                        retain: || tokio::time::sleep(MAX_DDS_RPC_WAIT),
+                    })
+                });
+                let spec = match spec {
+                    Ok(spec) => spec,
+                    Err(error) => {
+                        eprintln!("moq-ros: skipping unsupported action {action_name}: {error}");
+                        return Ok(());
+                    }
+                };
                 match graph {
                     ProxyGraph::Dds(p, Some(marker)) => {
                         forward_local_action_proxy(p, transport, prefix, def, spec, lease, marker)

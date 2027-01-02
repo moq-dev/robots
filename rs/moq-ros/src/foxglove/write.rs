@@ -336,14 +336,13 @@ impl Publication {
                 topic.name
             )));
         }
-        let entry = doc
-            .types
-            .iter()
-            .find(|t| t.type_name == topic.type_name && t.type_hash == topic.type_hash)
+        let resolved = graph
+            .schemas
+            .get(&(topic.type_name.clone(), topic.type_hash.clone()))
             .ok_or_else(|| session_error("missing publication schema"))?;
         Ok(Self {
             topic: Some(topic.clone()),
-            schema: cli::catalog_schema(entry)?,
+            schema: resolved.compiled.clone(),
         })
     }
 }
@@ -781,16 +780,12 @@ impl State<'_> {
             .services
             .get(&id)
             .ok_or_else(|| session_error("unknown service"))?;
-        let entry = graph
-            .document
-            .as_ref()
-            .and_then(|doc| {
-                doc.types.iter().find(|t| {
-                    t.type_name == service.request_type && t.type_hash == service.request_hash
-                })
-            })
+        let resolved = graph
+            .schemas
+            .get(&(service.request_type.clone(), service.request_hash.clone()))
             .ok_or_else(|| session_error("missing service request type"))?;
-        cli::catalog_schema(entry)?
+        resolved
+            .compiled
             .decode_metadata(&data)
             .map_err(session_error)?;
         let fence = CausalFence::new(&self.lease.broadcast_identity, self.lease.lease_epoch)

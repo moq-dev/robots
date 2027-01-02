@@ -1246,12 +1246,13 @@ async fn joined_services_share_discovery_until_generation_shutdown() {
         transport,
         String::new(),
         &move_schemas(),
+        None,
+        crate::schema_store::SchemaStore::new(),
     );
     let mut catalog = CatalogDocument {
         version: 1,
         clock: None,
         topics: vec![],
-        types: vec![],
         actions: vec![],
         cameras: vec![],
         audio: vec![],

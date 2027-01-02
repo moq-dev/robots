@@ -14,7 +14,6 @@ const twist = new MessageType(core, TWIST);
 const frame = (x: number) => twist.encode({ linear: { x, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } });
 const catalog = (qos_profile: string, type_hash = TWIST.type_hash) =>
 	catalogOf({
-		types: [TWIST],
 		topics: [{ name: "/odom", type_name: TWIST.type_name, type_hash, qos_profile }],
 		clock: { unix_origin_us: 1_000_000 },
 	});
@@ -36,7 +35,7 @@ afterEach(async () => {
 
 async function setup(qos = "reliable") {
 	const { origin, table } = connection();
-	const fake = new FakeRobot(core, table, { catalog: catalog(qos) });
+	const fake = new FakeRobot(core, table, { catalog: catalog(qos), schemas: [TWIST] });
 	const robot = await Robot.connect({ connection: { origin } });
 	cleanup.push(
 		() => fake.stop(),
@@ -147,7 +146,7 @@ test("a topic can appear later, and follows the robot through a restart", async 
 	expect(robot.catalog.peek()).toBeUndefined();
 
 	// The new process counts its clock from zero again, so older stamps are new samples.
-	const next = new FakeRobot(core, table, { identity: "robot-2", catalog: catalog("reliable") });
+	const next = new FakeRobot(core, table, { identity: "robot-2", catalog: catalog("reliable"), schemas: [TWIST] });
 	cleanup.push(() => next.stop());
 	write(next.topic(core, "/odom"), 1_000, 2);
 	await clock.advance(Duration.secs(2));
@@ -276,7 +275,9 @@ test("a malformed frame throws, and a catalog that lies about a type never decod
 	const error = await clock.drive(broken.done.catch((error) => error));
 	expect(String(error)).toContain("InvalidFrame");
 
-	fake.publishCatalog(catalog("reliable", `RIHS01_${"0".repeat(64)}`));
+	const lyingHash = `RIHS01_${"0".repeat(64)}`;
+	fake.publishSchema(core, { ...TWIST, type_hash: lyingHash }, lyingHash);
+	fake.publishCatalog(catalog("reliable", lyingHash));
 	await settle();
 	const lying = collect(robot.subscribe("/odom"));
 	expect(String(await clock.drive(lying.done.catch((error) => error)))).toContain("MessageTypeError");
@@ -347,7 +348,7 @@ test("a restart is noticed while the old process's catalog is stalled", async ()
 	const { table, fake, robot, settle } = await setup();
 	fake.stallCatalog();
 	await settle();
-	const next = new FakeRobot(core, table, { identity: "robot-2", catalog: catalog("best_effort") });
+	const next = new FakeRobot(core, table, { identity: "robot-2", catalog: catalog("best_effort"), schemas: [TWIST] });
 	cleanup.push(() => next.stop());
 	await clock.advance(Duration.secs(2));
 	expect(robot.catalog.peek()?.topics[0].qos_profile).toBe("best_effort");

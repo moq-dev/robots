@@ -4,6 +4,7 @@ pub const ROS_BROADCAST: &str = "ros";
 pub const CATALOG_TRACK: &str = "catalog";
 pub const LEASE_TRACK: &str = "lease";
 pub const TOPIC_TRACK_PREFIX: &str = "t";
+pub const SCHEMA_TRACK_PREFIX: &str = "schema";
 pub const CAMERA_BROADCAST_PREFIX: &str = "cam";
 pub const SERVICE_PREFIX: &str = ".ros/srv";
 pub const ACTION_PREFIX: &str = ".ros/act";
@@ -27,6 +28,21 @@ fn result(valid: bool, segments: u64, bytes: u64, error: PathError) -> PathCheck
 
 fn is_upper_hex(byte: u8) -> bool {
     (byte >= b'0' && byte <= b'9') || (byte >= b'A' && byte <= b'F')
+}
+
+fn is_lower_hex(byte: u8) -> bool {
+    (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f')
+}
+
+/// Validate a canonical REP-2011 RIHS01 hash (`RIHS01_` followed by 64 lowercase hex digits).
+pub fn valid_canonical_hash(hash: &[u8]) -> bool
+    ensures { result ≡ true → length hash.now ≡ 71 }
+{
+    if hash.len() != 71 || !hash.starts_with(b"RIHS01_") { return false; }
+    for byte in &hash[7..] {
+        if !is_lower_hex(*byte) { return false; }
+    }
+    true
 }
 
 /// Incremental UTF-8 validator. `left` continuation bytes are pending, the next one within `low..=high`, and all of them
@@ -264,6 +280,22 @@ pub fn track_path(prefix: &[u8], topic: &[u8]) -> String {
     let escaped = escape_topic(topic); if escaped.is_empty() { return String::new(); }
     let out = match start_path(prefix, b"ros/t") { Some(value) => value, None => return String::new() };
     finish_path(out, escaped, true, b"")
+}
+
+/// Build the listed content-addressed schema track name `schema/<RIHS01>` for a canonical RIHS01 hash.
+/// Returns empty on an invalid hash or OOM.
+pub fn schema_track_name(hash: &[u8]) -> String
+    ensures { length result ≤ 78 }
+{
+    if !valid_canonical_hash(hash) { return String::new(); }
+    let mut out = String::new();
+    if out.try_push_str(SCHEMA_TRACK_PREFIX).is_err()
+        || out.try_push('/').is_err()
+        || !push_bytes(&mut out, hash)
+    {
+        return String::new();
+    }
+    if out.len() != 78 || !check_path(out.as_bytes()).valid { String::new() } else { out }
 }
 
 pub fn service_path(prefix: &[u8], service: &[u8]) -> String {
