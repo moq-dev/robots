@@ -147,6 +147,7 @@ paths = [
   "rattle/ros_bridge/**",
   "tests/ros_bridge.*",
   "tests/fixtures/ros_rpc/**",
+  "tests/fixtures/ros_publish/**",
   "snek.toml",
 ]
 run = "just test-crate ros_bridge"
@@ -236,6 +237,7 @@ paths = [
   "tests/fixtures/ros_command/**",
   "tests/fixtures/ros_lease/**",
   "tests/fixtures/ros_rpc/**",
+  "tests/fixtures/ros_publish/**",
   "tests/fixtures/ros_mcap/**",
   "tests/fixtures/ros_peer/**",
   "tests/fixtures/ros_schema/**",

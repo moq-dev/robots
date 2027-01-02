@@ -1,0 +1,176 @@
+//! Publish v1. All integers are little endian. Decode borrows the frame
+//! through checked offsets, leaving the CDR opaque after its encapsulation.
+use core::slice::copy_chunk_at;
+use crate::mrpc::{FrameError, MAX_RPC_FRAME_BYTES, append, valid_identity};
+use crate::paths::MAX_PATH_BYTES;
+use crate::publish::{valid_topic, PublishCode, PublishRange, SampleHeader};
+
+const VERSION: u8 = 1;
+const IDENTITY: usize = 35; // version, 32-byte digest, u16 length
+const FIXED: usize = IDENTITY + 16; // epoch and deadline
+const ENCAPSULATION: usize = 4;
+
+#[derive(Clone, Copy)]
+pub struct Sample {
+    pub header: SampleHeader,
+    pub digest_start: usize,
+    pub identity_start: usize,
+    pub identity_end: usize,
+    pub payload_start: usize,
+}
+
+pub fn encode_sample(digest: &[u8], identity: &[u8], header: SampleHeader, payload: &[u8]) -> Result<Vec<u8>, FrameError>
+    ensures { (out : _) → result ≡ Ok out → length out ≤ 4194304 }
+{
+    if digest.len() != 32 { return Err(FrameError::InvalidHash); }
+    if !valid_identity(identity) { return Err(FrameError::InvalidFence); }
+    if payload.len() < ENCAPSULATION { return Err(FrameError::Truncated); }
+    if payload.len() > MAX_RPC_FRAME_BYTES - FIXED - identity.len() { return Err(FrameError::TooLarge); }
+    let mut out = Vec::new();
+    append(&mut out, &[VERSION])?;
+    append(&mut out, digest)?;
+    append(&mut out, &(identity.len() as u16).to_le_bytes())?;
+    append(&mut out, identity)?;
+    append(&mut out, &header.epoch.to_le_bytes())?;
+    append(&mut out, &header.deadline.to_le_bytes())?;
+    append(&mut out, payload)?;
+    if out.len() != FIXED + identity.len() + payload.len() { return Err(FrameError::Invalid); }
+    Ok(out)
+}
+
+pub fn decode_sample(bytes: &[u8]) -> Result<Sample, FrameError>
+    ensures { (s : _) → result ≡ Ok s → (length bytes.now ≤ 4194304) × (s.payload_start + 4 ≤ length bytes.now) }
+    ensures { (s : _) → result ≡ Ok s → (s.digest_start ≡ 1) × (s.identity_start ≡ 35) × (s.identity_start < s.identity_end) × (s.identity_end ≤ 291) × (s.identity_end + 16 ≡ s.payload_start) }
+{
+    if bytes.len() > MAX_RPC_FRAME_BYTES { return Err(FrameError::TooLarge); }
+    if bytes.len() < FIXED { return Err(FrameError::Truncated); }
+    if bytes[0] != VERSION { return Err(FrameError::Invalid); }
+    let n = u16::from_le_bytes(copy_chunk_at(bytes, 33)) as usize;
+    if n == 0 || n > 256 { return Err(FrameError::InvalidFence); }
+    if FIXED + n + ENCAPSULATION > bytes.len() { return Err(FrameError::Truncated); }
+    let end = IDENTITY + n;
+    if !valid_identity(&bytes[IDENTITY..end]) { return Err(FrameError::InvalidFence); }
+    let epoch = u64::from_le_bytes(copy_chunk_at(bytes, end));
+    let deadline = u64::from_le_bytes(copy_chunk_at(bytes, end + 8));
+    Ok(Sample { header: SampleHeader { epoch, deadline }, digest_start: 1,
+        identity_start: IDENTITY, identity_end: end, payload_start: FIXED + n })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Readiness { Ready, NotPublishable, NoReader, StaleFence, Estop }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Record { Clock, Opening(u64, Readiness), Outcome(PublishRange) }
+
+#[derive(Clone, Copy)]
+pub struct DecodedRecord {
+    pub stamp: u64,
+    pub record: Record,
+    pub topic_start: usize,
+}
+
+// The topic comes last. Its explicit length catches truncation even when
+// the shorter name would be another valid topic. Clocks are sender-wide.
+const CLOCK: usize = 10;
+const OPENING: usize = CLOCK + 2 + 1 + 8;
+const OUTCOME: usize = OPENING + 8;
+const MAX_RECORD: usize = OUTCOME + MAX_PATH_BYTES as usize;
+
+fn code_byte(code: PublishCode) -> u8 {
+    match code {
+        PublishCode::Written => 1, PublishCode::Acknowledged => 2,
+        PublishCode::Unacknowledged => 3, PublishCode::Skipped => 4,
+        PublishCode::NotPublishable => 5, PublishCode::TypeMismatch => 6,
+        PublishCode::StaleFence => 7, PublishCode::Estop => 8,
+        PublishCode::Expired => 9, PublishCode::DeadlineTooFar => 10,
+        PublishCode::Duplicate => 11, PublishCode::NoReader => 12,
+    }
+}
+
+fn parse_code(byte: u8) -> Result<PublishCode, FrameError> {
+    Ok(match byte {
+        1 => PublishCode::Written, 2 => PublishCode::Acknowledged,
+        3 => PublishCode::Unacknowledged, 4 => PublishCode::Skipped,
+        5 => PublishCode::NotPublishable, 6 => PublishCode::TypeMismatch,
+        7 => PublishCode::StaleFence, 8 => PublishCode::Estop,
+        9 => PublishCode::Expired, 10 => PublishCode::DeadlineTooFar,
+        11 => PublishCode::Duplicate, 12 => PublishCode::NoReader,
+        _ => return Err(FrameError::Invalid),
+    })
+}
+
+pub fn encode_record(stamp: u64, record: Record, topic: &[u8]) -> Result<Vec<u8>, FrameError>
+    ensures { (out : _) → result ≡ Ok out → length out ≤ 4125 }
+{
+    let tag = match record {
+        Record::Clock => 0,
+        Record::Opening(_, _) => 1,
+        Record::Outcome(_) => 2,
+    };
+    let mut out = Vec::new();
+    append(&mut out, &[VERSION, tag])?;
+    append(&mut out, &stamp.to_le_bytes())?;
+    if tag == 0 {
+        if !topic.is_empty() || out.len() != CLOCK { return Err(FrameError::Invalid); }
+        return Ok(out);
+    }
+    if !valid_topic(topic) { return Err(FrameError::Invalid); }
+    append(&mut out, &(topic.len() as u16).to_le_bytes())?;
+    match record {
+        Record::Clock => return Err(FrameError::Invalid),
+        Record::Opening(limit, state) => {
+            if limit == 0 { return Err(FrameError::Invalid); }
+            let byte = match state {
+                Readiness::Ready => 0, Readiness::NotPublishable => 5,
+                Readiness::StaleFence => 7, Readiness::Estop => 8, Readiness::NoReader => 12,
+            };
+            append(&mut out, &[byte])?;
+            append(&mut out, &limit.to_le_bytes())?;
+        }
+        Record::Outcome(range) => {
+            if range.first > range.last { return Err(FrameError::Invalid); }
+            append(&mut out, &[code_byte(range.code)])?;
+            append(&mut out, &range.first.to_le_bytes())?;
+            append(&mut out, &range.last.to_le_bytes())?;
+        }
+    }
+    append(&mut out, topic)?;
+    if out.len() > MAX_RECORD { return Err(FrameError::TooLarge); }
+    Ok(out)
+}
+
+pub fn decode_record(bytes: &[u8]) -> Result<DecodedRecord, FrameError>
+    ensures { (r : _) → result ≡ Ok r → (r.topic_start ≤ length bytes.now) × (length bytes.now ≤ 4125) × (length bytes.now ≤ r.topic_start + 4096) }
+{
+    if bytes.len() > MAX_RECORD { return Err(FrameError::TooLarge); }
+    if bytes.len() < CLOCK { return Err(FrameError::Truncated); }
+    if bytes[0] != VERSION { return Err(FrameError::Invalid); }
+    let stamp = u64::from_le_bytes(copy_chunk_at(bytes, 2));
+    let start = match bytes[1] {
+        0 => {
+            if bytes.len() != CLOCK { return Err(FrameError::Invalid); }
+            return Ok(DecodedRecord { stamp, record: Record::Clock, topic_start: CLOCK });
+        }
+        1 => OPENING,
+        2 => OUTCOME,
+        _ => return Err(FrameError::Invalid),
+    };
+    if bytes.len() < start { return Err(FrameError::Truncated); }
+    let n = u16::from_le_bytes(copy_chunk_at(bytes, CLOCK)) as usize;
+    if n as u64 > MAX_PATH_BYTES || bytes.len() != start + n || !valid_topic(&bytes[start..]) { return Err(FrameError::Invalid); }
+    let value = u64::from_le_bytes(copy_chunk_at(bytes, 13));
+    let record = if start == OPENING {
+        if value == 0 { return Err(FrameError::Invalid); }
+        let state = match bytes[12] {
+            0 => Readiness::Ready, 5 => Readiness::NotPublishable,
+            7 => Readiness::StaleFence, 8 => Readiness::Estop, 12 => Readiness::NoReader,
+            _ => return Err(FrameError::Invalid),
+        };
+        Record::Opening(value, state)
+    } else {
+        let last = u64::from_le_bytes(copy_chunk_at(bytes, OPENING));
+        if value > last { return Err(FrameError::Invalid); }
+        Record::Outcome(PublishRange { first: value, last, code: parse_code(bytes[12])? })
+    };
+    Ok(DecodedRecord { stamp, record, topic_start: start })
+}

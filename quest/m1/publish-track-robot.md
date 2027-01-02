@@ -2,13 +2,13 @@
 
 ## Goal
 
-`moq-ros up` accepts the publish tracks from `/quest/m1/publish-track-core.md` on DDS and `rmw_zenoh`, reports every message's outcome on the sender's results track, and `moq-ros topic pub` uses them. Foxglove and MCP keep the `TopicPublish` request until the next quest.
+`moq-ros up` accepts topic publish tracks on DDS and `rmw_zenoh`, reports every message's outcome on the sender's results track, and `moq-ros topic pub` uses them. Foxglove and MCP keep the `TopicPublish` request until the next quest.
 
 Non-goals: changes to `/cmd_vel`, its lease, Services or Actions.
 
 ## Plan
 
-The design is settled in `/quest/m1/publish-track-core.md`. Guidance:
+Follow [the publish track design](/rattle/ros_bridge/README.md#topic-publish-tracks-v1). Guidance:
 
 1. **Robot receiver.**
    - Discover senders the way command paths are discovered today, including route handover and restart. Take the operator from the announced path only.
@@ -32,7 +32,3 @@ The design is settled in `/quest/m1/publish-track-core.md`. Guidance:
    - A matched reader that never acknowledges gives `unacknowledged`, not a hang.
    - A sender asking for more than the robot's limit gets the robot's limit.
    - Measure `topic pub --rate` throughput with 100 ms added round trip against the current request path, and the results track's share of the uplink.
-
-## Required
-
-- [Prove the wire format and admission rules for topic publish tracks](/quest/m1/publish-track-core.md) - supplies the codecs and admission rules

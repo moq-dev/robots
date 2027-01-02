@@ -1,6 +1,6 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as default_tactic
 
 from Rattle.ros_bridge.specs use escape, StructureFree
 from Rattle.ros_bridge.crate.needs use paths-decode_escape-returns-goal, paths-prefix_escapes-returns-goal

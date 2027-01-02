@@ -2,7 +2,7 @@
 //! the hosts deserialize the status JSON before calling decode_status.
 use core::slice::copy_chunk_at;
 
-const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const ACTION_RESULT: u8 = 6;
 const ACTION_CANCEL: u8 = 7;
 const STATUS: u8 = 9;
@@ -57,7 +57,7 @@ pub fn decode_status(kind: u8, has_status: bool, code: &str) -> bool {
     else { (kind == STATUS || kind == ACTION_CANCEL) && !code.is_empty() }
 }
 
-fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), FrameError> {
+pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), FrameError> {
     if out.len() > MAX_RPC_FRAME_BYTES + 4 || bytes.len() > MAX_RPC_FRAME_BYTES + 4 - out.len() { return Err(FrameError::TooLarge); }
     match out.try_extend_from_copies(bytes) { Ok(()) => Ok(()), Err(_) => Err(FrameError::OutOfMemory) }
 }

@@ -4,4 +4,6 @@
 pub mod paths;
 pub mod mrpc;
 pub mod qos;
+pub mod publish;
+pub mod publish_wire;
 pub mod lease;

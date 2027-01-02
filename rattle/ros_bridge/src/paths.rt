@@ -363,3 +363,50 @@ pub fn parse_command_path(bytes: &[u8]) -> CommandPath {
         else { CommandPath { valid: true, rank: 0, ranked: false, operator_bytes: operator.bytes, error: PathError::Empty } }
     } else { CommandPath { valid: false, rank: 0, ranked: rank_prefix(bytes), operator_bytes: 0, error: PathError::EmptySegment } }
 }
+
+/// Sender IDs use exactly 32 lowercase hex digits, retaining leading zeros.
+fn valid_sender(sender: &[u8]) -> bool {
+    if sender.len() != 32 { return false; }
+    for byte in sender {
+        if !(*byte >= b'0' && *byte <= b'9' || *byte >= b'a' && *byte <= b'f') { return false; }
+    }
+    true
+}
+
+fn sender_path(mut base: String, operator: &[u8], sender: &[u8]) -> String {
+    if base.is_empty() || operator.starts_with(b".") || !valid_sender(sender) { return String::new(); }
+    let name = escape_topic(operator);
+    if name.is_empty() || base.try_push('/').is_err() || base.try_push_str(name.as_str()).is_err()
+        || base.try_push('/').is_err() || !push_bytes(&mut base, sender) { return String::new(); }
+    match bounded_path(base) { Some(path) => path, None => String::new() }
+}
+
+pub fn samples_path(prefix: &[u8], topic: &[u8], operator: &[u8], sender: &[u8]) -> String {
+    if !crate::publish::valid_topic(topic) { return String::new(); }
+    sender_path(publish_path(prefix, topic), operator, sender)
+}
+
+pub fn results_path(prefix: &[u8], operator: &[u8], sender: &[u8]) -> String {
+    match start_path(prefix, b".ros/pub/.results") {
+        Some(base) => sender_path(base, operator, sender),
+        None => String::new(),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SenderPath { pub results: bool, pub operator_start: usize, pub sender_start: usize }
+
+/// Parse the suffix after the trusted prefix and ".ros/pub/". Only canonical
+/// segments are accepted. Unescape the topic and operator using unescape_topic.
+pub fn parse_sender_path(suffix: &str) -> Option<SenderPath> {
+    if suffix.len() as u64 > MAX_PATH_BYTES - 9 || !check_path(suffix.as_bytes()).valid { return None; }
+    let (topic, rest) = suffix.split_once('/')?;
+    let (operator, sender) = rest.split_once('/')?;
+    if !valid_sender(sender.as_bytes()) || operator.starts_with("%2E") || !canonical_topic(operator.as_bytes()).valid { return None; }
+    let results = topic == ".results";
+    if !results {
+        let name = unescape_topic(topic.as_bytes());
+        if !crate::publish::valid_topic(name.as_bytes()) { return None; }
+    }
+    Some(SenderPath { results, operator_start: topic.len().saturating_add(1), sender_start: suffix.len().saturating_sub(32) })
+}

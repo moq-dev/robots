@@ -1,0 +1,103 @@
+//! One cursor per (operator, sender, topic), retained across track reopens.
+//! All times are microseconds. The group number travels outside the frame.
+use crate::mrpc::valid_identity;
+use crate::paths::MAX_PATH_BYTES;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PublishCode {
+    Written, Acknowledged, Unacknowledged, Skipped, NotPublishable, TypeMismatch,
+    StaleFence, Estop, Expired, DeadlineTooFar, Duplicate, NoReader,
+}
+
+#[derive(Clone, Copy)]
+pub struct PublishLease { pub epoch: u64, pub owner: u64, pub estop: bool }
+
+#[derive(Clone, Copy)]
+pub struct PublishPolicy { pub publishable: bool, pub limit: u64 }
+
+#[derive(Clone, Copy)]
+pub struct SampleHeader { pub epoch: u64, pub deadline: u64 }
+
+pub(crate) fn valid_topic(topic: &[u8]) -> bool
+    ensures { result ≡ true → (2 ≤ length topic.now) × (length topic.now ≤ 4096) }
+{
+    if topic.len() < 2 || topic.len() as u64 > MAX_PATH_BYTES || topic[0] != b'/'
+        || topic[topic.len() - 1] == b'/' || core::str::from_utf8(topic).is_err() { return false; }
+    let mut slash = false;
+    for byte in topic {
+        if *byte < 32 || *byte == 127 || (slash && *byte == b'/') { return false; }
+        slash = *byte == b'/';
+    }
+    true
+}
+
+/// Also used before subscribing. A trailing slash cannot hide a motion topic.
+pub fn publishable_topic(topic: &str, type_name: &str, policy: PublishPolicy) -> bool
+    ensures { result ≡ true → policy.publishable ≡ true }
+{
+    policy.publishable && policy.limit > 0 && valid_topic(topic.as_bytes()) && !topic.ends_with("/cmd_vel")
+        && !type_name.is_empty() && type_name != "geometry_msgs/msg/Twist"
+        && type_name != "geometry_msgs/msg/TwistStamped"
+}
+
+/// Supply the path operator's key and the decoded slices from the same sample.
+/// Commit Ok(number) only when enqueue succeeds under the fence lock.
+pub fn admit_publish(now: u64, lease: PublishLease, robot: &[u8], operator: u64,
+    topic: &str, type_name: &str, expected: &[u8], policy: PublishPolicy,
+    last: Option<u64>, number: u64, header: SampleHeader, identity: &[u8], digest: &[u8]) -> Result<u64, PublishCode>
+    ensures { (n : _) → result ≡ Ok n → (n ≡ number) × ((prior : _) → last ≡ Some prior → prior < n) }
+    ensures { (n : _) → result ≡ Ok n → (now < header.deadline) × (header.deadline ≤ now + policy.limit) }
+    ensures { (n : _) → result ≡ Ok n → (lease.estop ≡ false) × (lease.epoch ≡ header.epoch) × (robot.now ≡ identity.now) }
+    ensures { (n : _) → result ≡ Ok n → (0 < operator) × ((lease.owner ≡ 0) ⊎ (lease.owner ≡ operator)) }
+    ensures { (n : _) → result ≡ Ok n → (expected.now ≡ digest.now) × (policy.publishable ≡ true) }
+{
+    if !publishable_topic(topic, type_name, policy) { return Err(PublishCode::NotPublishable); }
+    if digest.len() != 32 || digest != expected { return Err(PublishCode::TypeMismatch); }
+    if lease.estop { return Err(PublishCode::Estop); }
+    if operator == 0 || (lease.owner != 0 && lease.owner != operator) || header.epoch != lease.epoch
+        || !valid_identity(identity) || identity != robot { return Err(PublishCode::StaleFence); }
+    if header.deadline <= now { return Err(PublishCode::Expired); }
+    if header.deadline - now > policy.limit { return Err(PublishCode::DeadlineTooFar); }
+    if let Some(prior) = last { if number <= prior { return Err(PublishCode::Duplicate); } }
+    Ok(number)
+}
+
+/// The stamp cannot be later than the robot at receipt. Relative drift of at
+/// most 1000 ppm gives the robot at least 999 ticks per 1000 local ticks.
+pub fn estimate_clock(stamp: u64, elapsed: u64) -> u64
+    ensures { (robot : ℕ) → stamp * 1000 + elapsed * 999 ≤ robot * 1000 → result ≤ robot }
+{
+    stamp.saturating_add(((elapsed as u128 * 999) / 1000) as u64)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeadlineError { InvalidLimit, RoundTripTooLong, Overflow }
+
+pub fn publish_deadline(stamp: u64, elapsed: u64, limit: u64, delay: u64, round_trip: u64) -> Result<u64, DeadlineError>
+    ensures { (d : _) → result ≡ Ok d → (0 < limit) × (round_trip ≤ limit) }
+    ensures { (d robot : ℕ) → result ≡ Ok d → stamp * 1000 + elapsed * 999 ≤ robot * 1000 → d ≤ robot + limit }
+{
+    if limit == 0 { return Err(DeadlineError::InvalidLimit); }
+    if round_trip > limit { return Err(DeadlineError::RoundTripTooLong); }
+    let budget = if delay == 0 || delay >= limit - round_trip { limit } else { delay + round_trip };
+    estimate_clock(stamp, elapsed).checked_add(budget).ok_or(DeadlineError::Overflow)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PublishRange { pub first: u64, pub last: u64, pub code: PublishCode }
+
+#[derive(Clone, Copy)]
+pub struct RangeUpdate { pub flush: bool, pub pending: PublishRange }
+
+/// A single ordered stream of outcomes for one topic. Flush the previous
+/// range on a gap or code change. None refuses overlap or inverted ranges.
+pub fn append_range(previous: PublishRange, next: PublishRange) -> Option<RangeUpdate>
+    ensures { (u : _) → result ≡ Some u → (previous.first ≤ previous.last) × (previous.last < next.first) × (next.first ≤ next.last) }
+    ensures { (u : _) → result ≡ Some u → u.flush ≡ true → u.pending ≡ next }
+    ensures { (u : _) → result ≡ Some u → u.flush ≡ false → (previous.last + 1 ≡ next.first) × (u.pending.first ≡ previous.first) × (u.pending.last ≡ next.last) × (u.pending.code ≡ previous.code) × (u.pending.code ≡ next.code) }
+{
+    if previous.first > previous.last || previous.last >= next.first || next.first > next.last { return None; }
+    if previous.last + 1 == next.first && previous.code == next.code {
+        Some(RangeUpdate { flush: false, pending: PublishRange { first: previous.first, ..next } })
+    } else { Some(RangeUpdate { flush: true, pending: next }) }
+}

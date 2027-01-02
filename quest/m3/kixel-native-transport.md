@@ -14,7 +14,7 @@ Decided 2026-12-30 with the maintainer (`/quest-plan`, trimmed 2027-01-01 in mai
 
 Implementation guidance:
 
-- Implement the `RpcTransport` backend over `kixel_net::stream` (`DIAL` / `ACCEPT` on `<prefix>/.ros/srv/...` and `<prefix>/.ros/act/...`) reusing the exact same Service/Action CDR framing and cancellation semantics from `rs/moq-ros/src/rpc/` (0 extra setup RTT, no per-client `.client/<id>` announce churn). Topic publishes stay on MoQ tracks (`/quest/m1/publish-track-core.md`), since a second path would need its own allowlist and fence checks.
+- Implement the `RpcTransport` backend over `kixel_net::stream` (`DIAL` / `ACCEPT` on `<prefix>/.ros/srv/...` and `<prefix>/.ros/act/...`) reusing the exact same Service/Action CDR framing and cancellation semantics from `rs/moq-ros/src/rpc/` (0 extra setup RTT, no per-client `.client/<id>` announce churn). Topic publishes stay on MoQ tracks ([the publish track design](/rattle/ros_bridge/README.md#topic-publish-tracks-v1)), since a second path would need its own allowlist and fence checks.
 - Route prioritized `cmd_vel` velocity setpoints over `kixel_net::datagram` flows when both ends advertise `Service::Datagram`, while keeping lease/E-stop transitions on a reliable `Service::Stream` / stream track and binding operator identity + rank ceiling to relay-verified metadata / auth grants (falling back to operator broadcasts on plain `moq-lite-07`).
 - Verify seamless protocol negotiation: `moq-ros` automatically uses `kixel-00` when the local `kixel` daemon/relay offers it and falls back cleanly to `moq-lite-07` + `moq-socket` against standard relays.
 

@@ -22,7 +22,7 @@ Implementation guidance:
    - When `--allow-write` or `--allow-teleop` is enabled on `join`, open the DDS bridge-marker reader (matching `up` and `merge_discovered_rpc_catalog`), continuously drain `graph.observe(&mut discovery)` so `discovery.ignored` tracks **every** participant publishing the bridge marker topic in the domain, and filter writers from **all** bridge participants—not only `join`'s own—before reading or claiming a lease (Zenoh already drops every bridge endpoint in `Inbox::push`).
 3. **Allowlisted local-to-remote topic forwarding (`--allow-write`):**
    - For each remote catalog topic marked `publishable: true` (excluding `/cmd_vel` and `geometry_msgs/msg/Twist`, which remain teleop-only), watch non-bridge local writers on `<prefix><topic>` via `graph::Graph`.
-   - Subscribe locally only when a non-bridge local writer exists (zero idle overhead), and forward raw CDR samples to the robot over one publish track per topic (`/quest/m1/publish-track-core.md`) using the active `(broadcast_identity, lease_epoch)` fence.
+   - Subscribe locally only when a non-bridge local writer exists (zero idle overhead), and forward raw CDR samples to the robot over one publish track per topic ([the publish track design](/rattle/ros_bridge/README.md#topic-publish-tracks-v1)) using the active `(broadcast_identity, lease_epoch)` fence.
    - Let the track's max delay skip stale samples, so a 50 Hz `/joy` never builds a backlog. Use the robot's limit by default, and newest only for best-effort volatile writers. Do not add a queue in front of the track.
    - Log refused samples from the results track once per topic and reason.
    - Reset all local-to-remote forwarders atomically on `join_broadcast` generation transitions.

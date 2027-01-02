@@ -1057,3 +1057,326 @@ fn mrpc_length_excludes_only_the_length_word() {
     assert_eq!(decode_frame(&bytes).unwrap().epoch, u64::MAX);
     assert_eq!(encode(available + 1), Err(FrameError::TooLarge));
 }
+
+fn hex_bytes(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn publish_v1_goldens() {
+    const STAMP: u64 = (1 << 55) + 123;
+    let digest = hex_bytes("df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18");
+    let payload = hex_bytes("000100000600000068656c6c6f00");
+    for row in include_str!("fixtures/ros_publish/v1.tsv").lines() {
+        let (kind, hex) = row.split_once('\t').unwrap();
+        let b = hex_bytes(hex);
+        match kind.split('/').next().unwrap() {
+            "BadSample" => assert!(decode_sample(&b).is_err(), "{kind}"),
+            "BadRecord" => assert!(decode_record(&b).is_err(), "{kind}"),
+            "Sample" => {
+                for end in 0..b.len() - payload.len() + 4 {
+                    assert!(decode_sample(&b[..end]).is_err(), "{end}");
+                }
+                FAIL_ALLOCATIONS.set(true);
+                let decoded = decode_sample(&b);
+                FAIL_ALLOCATIONS.set(false);
+                let s = decoded.unwrap();
+                assert_eq!(&b[s.digest_start..s.digest_start + 32], digest);
+                assert_eq!(&b[s.identity_start..s.identity_end], b"robot-1");
+                assert_eq!(&b[s.payload_start..], payload);
+                assert_eq!((s.header.epoch, s.header.deadline), (7, STAMP + 5_000_000));
+                let encode = || encode_sample(&digest, b"robot-1", s.header, &payload);
+                assert_eq!(encode().unwrap(), b);
+                FAIL_ALLOCATIONS.set(true);
+                let failed = encode();
+                FAIL_ALLOCATIONS.set(false);
+                assert_eq!(failed, Err(FrameError::OutOfMemory));
+            }
+            _ => {
+                for end in 0..b.len() {
+                    assert!(decode_record(&b[..end]).is_err(), "{kind} {end}");
+                }
+                FAIL_ALLOCATIONS.set(true);
+                let decoded = decode_record(&b);
+                FAIL_ALLOCATIONS.set(false);
+                let r = decoded.unwrap();
+                assert_eq!(r.stamp, STAMP);
+                let topic = &b[r.topic_start..];
+                assert_eq!(topic, if kind == "Clock" { &b""[..] } else { b"/lamp" });
+                match r.record {
+                    Record::Clock => assert_eq!(kind, "Clock"),
+                    Record::Opening(limit, state) => {
+                        assert_eq!(limit, 5_000_000);
+                        assert_eq!(kind, format!("Opening/{state:?}"));
+                    }
+                    Record::Outcome(range) => {
+                        assert_eq!((range.first, range.last), ((1 << 53) + 1, u64::MAX));
+                        assert_eq!(kind, format!("Outcome/{:?}", range.code));
+                    }
+                }
+                let encode = || encode_record(STAMP, r.record, topic);
+                assert_eq!(encode().unwrap(), b);
+                FAIL_ALLOCATIONS.set(true);
+                let failed = encode();
+                FAIL_ALLOCATIONS.set(false);
+                assert_eq!(failed, Err(FrameError::OutOfMemory));
+            }
+        }
+    }
+}
+
+#[test]
+fn publish_maxima_and_overflow() {
+    let header = SampleHeader {
+        epoch: u64::MAX,
+        deadline: u64::MAX,
+    };
+    let max = 4 * 1024 * 1024;
+    let payload = vec![0; max];
+    let encode = |n| encode_sample(&[1; 32], &[b'r'; 256], header, &payload[..n]);
+    let available = max - 51 - 256;
+    let mut full = encode(available).unwrap();
+    assert_eq!(full.len(), max);
+    assert_eq!(decode_sample(&full).unwrap().payload_start, 307);
+    full.push(0);
+    assert!(matches!(decode_sample(&full), Err(FrameError::TooLarge)));
+    assert_eq!(encode(available + 1), Err(FrameError::TooLarge));
+    assert_eq!(
+        encode_sample(&[0; 32], &[b'r'; 257], header, &payload),
+        Err(FrameError::InvalidFence)
+    );
+    assert_eq!(
+        encode_sample(&[0; 31], b"r", header, &payload),
+        Err(FrameError::InvalidHash)
+    );
+    assert_eq!(
+        encode_record(0, Record::Opening(0, Readiness::Ready), b"/lamp"),
+        Err(FrameError::Invalid)
+    );
+    assert_eq!(
+        encode_record(0, Record::Clock, b"/lamp"),
+        Err(FrameError::Invalid)
+    );
+    assert_eq!(
+        publish_deadline(1, 0, 0, 0, 0),
+        Err(DeadlineError::InvalidLimit)
+    );
+    assert_eq!(
+        publish_deadline(1, 0, 1, 0, 2),
+        Err(DeadlineError::RoundTripTooLong)
+    );
+    assert_eq!(
+        publish_deadline(u64::MAX, 0, 1, 0, 0),
+        Err(DeadlineError::Overflow)
+    );
+    assert_eq!(publish_deadline(0, 0, 50, u64::MAX, 50), Ok(50));
+    assert_eq!(
+        estimate_clock(0, u64::MAX),
+        ((u64::MAX as u128) * 999 / 1000) as u64
+    );
+    assert_eq!(estimate_clock(u64::MAX, 1000), u64::MAX);
+}
+
+#[test]
+fn publish_discovery_uses_canonical_grant_segments() {
+    let id = "0123456789abcdef0123456789abcdef";
+    let sender = id.as_bytes();
+    for (path, segment, results) in [
+        (
+            samples_path(b"robot", b"/a/b", b"x/y", sender),
+            "%2Fa%2Fb",
+            false,
+        ),
+        (results_path(b"robot", b"x/y", sender), ".results", true),
+    ] {
+        let suffix = format!("{segment}/x%2Fy/{id}");
+        assert_eq!(path, format!("robot/.ros/pub/{suffix}"));
+        let p = parse_sender_path(&suffix).unwrap();
+        assert_eq!(p.results, results);
+        assert_eq!(&suffix[p.operator_start..p.sender_start - 1], "x%2Fy");
+        assert_eq!(&suffix[p.sender_start..], id);
+    }
+    for prefix in [
+        "%2Fa/%2Eop",
+        ".results/.op",
+        "%2fa/op",
+        "%2Fa/%6Fp",
+        "extra/%2Fa/op",
+        ".results/op/a",
+        "%2Fa/%FF",
+    ] {
+        assert!(parse_sender_path(&format!("{prefix}/{id}")).is_none());
+    }
+    for (prefix, op, s) in [
+        ("", "op", "a"),
+        ("", ".hidden", id),
+        ("a%2fb", "op", id),
+        ("", "op", "0123456789ABCDEF0123456789ABCDEF"),
+    ] {
+        assert_eq!(
+            samples_path(prefix.as_bytes(), b"/lamp", op.as_bytes(), s.as_bytes()),
+            ""
+        );
+        assert_eq!(
+            results_path(prefix.as_bytes(), op.as_bytes(), s.as_bytes()),
+            ""
+        );
+    }
+    FAIL_ALLOCATIONS.set(true);
+    let path = samples_path(b"", b"/a", b"op", sender);
+    let results = results_path(b"", b"op", sender);
+    FAIL_ALLOCATIONS.set(false);
+    assert_eq!(path, "");
+    assert_eq!(results, "");
+}
+
+#[test]
+fn publish_ranges_conserve_numbers_and_codes() {
+    use PublishCode::*;
+    let range = |first, last, code| PublishRange { first, last, code };
+    let mut pending = range(0, 0, Written);
+    let mut expected = vec![(0, Written)];
+    let mut actual = Vec::new();
+    let mut seed = 9841;
+    for _ in 0..1000 {
+        let first = pending.last + 1 + next(&mut seed) % 2;
+        let last = first + next(&mut seed) % 5;
+        let code = if next(&mut seed) % 2 == 0 {
+            Written
+        } else {
+            Skipped
+        };
+        let update = append_range(pending, range(first, last, code)).unwrap();
+        assert_eq!(
+            update.flush,
+            first > pending.last + 1 || code != pending.code
+        );
+        if update.flush {
+            actual.extend((pending.first..=pending.last).map(|n| (n, pending.code)));
+        }
+        expected.extend((first..=last).map(|n| (n, code)));
+        pending = update.pending;
+    }
+    actual.extend((pending.first..=pending.last).map(|n| (n, pending.code)));
+    assert_eq!(actual, expected);
+    let max = range(u64::MAX, u64::MAX, Written);
+    assert!(append_range(max, max).is_none());
+    assert!(append_range(max, range(0, 1, Skipped)).is_none());
+    assert!(append_range(range(1, 2, Skipped), range(2, 3, Written)).is_none());
+    assert!(append_range(range(1, 2, Skipped), range(5, 4, Written)).is_none());
+}
+
+#[test]
+fn publish_stream_matches_oracle() {
+    use PublishCode::*;
+    let mut seed = 0xbeef;
+    let mut last = None;
+    let mut lease = PublishLease {
+        epoch: 0,
+        owner: 0,
+        estop: false,
+    };
+    let mut dispatched = 0;
+    let policy = PublishPolicy {
+        publishable: true,
+        limit: 5_000_000,
+    };
+    for (name, ty) in [
+        ("/cmd_vel", "T"),
+        ("/bot/cmd_vel", "T"),
+        ("/bot/cmd_vel///", "T"),
+        ("/x", "geometry_msgs/msg/Twist"),
+        ("/x", "geometry_msgs/msg/TwistStamped"),
+    ] {
+        assert!(!publishable_topic(name, ty, policy));
+    }
+    for i in 0..10000 {
+        let mut random = || next(&mut seed);
+        if random() % 7 == 0 {
+            lease.epoch += 1;
+            lease.estop = random() % 4 == 0;
+            lease.owner = random() % 3;
+        }
+        let stamp = random() >> 4;
+        let elapsed = random() % 600_000_001;
+        let ppm = random() % 2001;
+        let robot = stamp + elapsed * (999_000 + ppm) / 1_000_000 + random() % 1000;
+        let estimate = stamp + elapsed * 999 / 1000;
+        assert_eq!(estimate_clock(stamp, elapsed), estimate);
+        assert!(estimate <= robot);
+        let delay = if random() % 4 == 0 {
+            0
+        } else {
+            random() % 7_000_000
+        };
+        let rtt = random() % 5_000_001;
+        let budget = if delay == 0 {
+            policy.limit
+        } else {
+            (delay + rtt).min(policy.limit)
+        };
+        assert_eq!(
+            publish_deadline(stamp, elapsed, policy.limit, delay, rtt),
+            Ok(estimate + budget)
+        );
+        let deadline = match random() % 6 {
+            0 => robot,
+            1 => robot + policy.limit + 1,
+            2 => robot + policy.limit,
+            _ => estimate + budget,
+        };
+        let header = SampleHeader {
+            deadline,
+            epoch: lease.epoch + random() % 2,
+        };
+        let identity = if random() % 6 == 0 { b"old" } else { b"bot" };
+        let digest = [(random() % 7 == 0) as u8; 32];
+        let policy = PublishPolicy {
+            publishable: random() % 8 != 0,
+            ..policy
+        };
+        let number = (i + random() % 16).saturating_sub(8);
+        let expected = if !policy.publishable {
+            Err(NotPublishable)
+        } else if digest != [0; 32] {
+            Err(TypeMismatch)
+        } else if lease.estop {
+            Err(Estop)
+        } else if lease.owner == 2 || identity != b"bot" || lease.epoch != header.epoch {
+            Err(StaleFence)
+        } else if deadline <= robot {
+            Err(Expired)
+        } else if deadline > robot + policy.limit {
+            Err(DeadlineTooFar)
+        } else if last.is_some_and(|n| n >= number) {
+            Err(Duplicate)
+        } else {
+            Ok(number)
+        };
+        let result = admit_publish(
+            robot,
+            lease,
+            b"bot",
+            1,
+            "/lamp",
+            "std_msgs/msg/String",
+            &[0; 32],
+            policy,
+            last,
+            number,
+            header,
+            identity,
+            &digest,
+        );
+        assert_eq!(result, expected);
+        if let Ok(n) = result {
+            assert!(last.is_none_or(|prev| prev < n));
+            dispatched += 1;
+            last = Some(n);
+        }
+    }
+    assert!(dispatched > 0);
+}
