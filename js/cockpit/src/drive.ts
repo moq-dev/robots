@@ -56,6 +56,8 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		try {
 			const previous = session.peek();
 			const echo = view.estop();
+			// Prevent unhandled rejection if a synchronous sync step throws before awaiting echo.
+			echo.catch(() => {});
 			if (previous?.status.peek() === "closed") {
 				// Wait for the preempted close microtask so session tracks the new active handle immediately.
 				await previous.close().catch(() => {});
@@ -242,8 +244,12 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		if (editing(event.composedPath()[0]) && (active() || claim)) void giveBack();
 		update();
 	});
+	const scheduleUpdate = () =>
+		queueMicrotask(() => {
+			if (!scope.abort.aborted) update();
+		});
 	scope.event(root, "focusout", (event) => {
-		if (!(event as FocusEvent).relatedTarget) queueMicrotask(update);
+		if (!(event as FocusEvent).relatedTarget) scheduleUpdate();
 	});
 	scope.event(window, "focusin", (event) => {
 		const target = event.composedPath()[0];
@@ -253,7 +259,7 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		update();
 	});
 	scope.event(window, "focusout", (event) => {
-		if (!(event as FocusEvent).relatedTarget) queueMicrotask(update);
+		if (!(event as FocusEvent).relatedTarget) scheduleUpdate();
 	});
 	function send() {
 		const handle = session.peek();
