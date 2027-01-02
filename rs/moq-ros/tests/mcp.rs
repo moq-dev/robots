@@ -1,3 +1,5 @@
+#[path = "common/dds.rs"]
+mod dds;
 #[path = "mcp/http.rs"]
 mod http;
 #[path = "../../moq-ros-dds/examples/ros_peer/node.rs"]
@@ -7,7 +9,7 @@ mod node;
 #[path = "common/process.rs"]
 mod process;
 use futures_util::StreamExt;
-use moq_ros_dds::{DdsConfig, RawCdrAdapter, SchemaCatalog, open_rtps_participant};
+use moq_ros_dds::{RawCdrAdapter, SchemaCatalog, open_rtps_participant};
 use process::{Process, start};
 use rustdds::{StatusEvented, dds::statusevents::DataWriterStatus};
 use serde_json::{Value, json};
@@ -151,14 +153,10 @@ async fn samples_and_commands() {
         .unwrap();
 }
 async fn live() {
+    let domain = dds::claim_dds_domain();
     let (_relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}/bot");
-    let node = open_rtps_participant(&DdsConfig {
-        domain_id: 101,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
     let schemas = SchemaCatalog::from_prefixes([SCHEMAS]).unwrap();
     let qos = rustdds::QosPolicyBuilder::new()
         .reliable(Duration::from_millis(100).into())
@@ -220,7 +218,7 @@ async fn live() {
                 "--config",
                 config.path().to_str().unwrap(),
             ])
-            .env("ROS_DOMAIN_ID", "101")
+            .env("ROS_DOMAIN_ID", domain.id().to_string())
             .env("ROS_LOCALHOST_ONLY", "1"),
         "up connected",
     )

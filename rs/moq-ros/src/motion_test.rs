@@ -94,8 +94,9 @@ fn received(reader: &mut Reader) -> Vec<Vec<u8>> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_stops_the_robot_and_cancels_its_actions() {
-    let (mut motion, _graph, route) = motion(110).await;
-    let (mut reader, _node) = reader(110, &motion).await;
+    let domain = crate::test_dds::claim_dds_domain();
+    let (mut motion, _graph, route) = motion(domain.id()).await;
+    let (mut reader, _node) = reader(domain.id(), &motion).await;
     claim(&mut motion);
     let lease = motion.gate.snapshot();
     let fence = rpc::CausalFence {
@@ -127,8 +128,9 @@ async fn shutdown_stops_the_robot_and_cancels_its_actions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unfenced_retained_clear_cannot_release_disconnect_estop() {
-    let (mut motion, _graph, _route) = motion(118).await;
-    let (_reader, _node) = reader(118, &motion).await;
+    let domain = crate::test_dds::claim_dds_domain();
+    let (mut motion, _graph, _route) = motion(domain.id()).await;
+    let (_reader, _node) = reader(domain.id(), &motion).await;
     claim(&mut motion);
     motion.shutdown().await;
     let mut clear =
@@ -143,8 +145,9 @@ async fn an_unfenced_retained_clear_cannot_release_disconnect_estop() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_without_a_lease_writes_only_a_stop_that_failed() {
-    let (mut motion, _graph, _route) = motion(111).await;
-    let (mut reader, _node) = reader(111, &motion).await;
+    let domain = crate::test_dds::claim_dds_domain();
+    let (mut motion, _graph, _route) = motion(domain.id()).await;
+    let (mut reader, _node) = reader(domain.id(), &motion).await;
     motion.shutdown().await;
     assert!(received(&mut reader).is_empty());
 
@@ -157,7 +160,8 @@ async fn shutdown_without_a_lease_writes_only_a_stop_that_failed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_does_not_wait_without_a_reader() {
-    let (mut motion, _graph, _route) = motion(112).await;
+    let domain = crate::test_dds::claim_dds_domain();
+    let (mut motion, _graph, _route) = motion(domain.id()).await;
     claim(&mut motion);
     let writer = motion.writer.as_ref().unwrap();
     writer.write(moq_ros_dds::zero_twist_payload()).unwrap();
@@ -185,8 +189,9 @@ fn claim_again(motion: &mut Motion) {
 async fn coalesced_reconnect_stops_before_a_queued_release() {
     use moq_tokio::connection::Phase;
     let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
-    let (mut motion, _graph, _route) = motion(116).await;
-    let (mut reader, _node) = reader(116, &motion).await;
+    let domain = crate::test_dds::claim_dds_domain();
+    let (mut motion, _graph, _route) = motion(domain.id()).await;
+    let (mut reader, _node) = reader(domain.id(), &motion).await;
     let mut listen = moq_tokio::listen::Config::default();
     listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
     let mut server = listen
@@ -250,8 +255,9 @@ async fn coalesced_reconnect_stops_before_a_queued_release() {
 #[tokio::test]
 async fn late_datagrams_and_estop_write_without_a_timer_tick() {
     use futures_util::FutureExt;
-    let (mut motion, _graph, _route) = motion(113).await;
-    let (mut reader, _node) = reader(113, &motion).await;
+    let domain = crate::test_dds::claim_dds_domain();
+    let (mut motion, _graph, _route) = motion(domain.id()).await;
+    let (mut reader, _node) = reader(domain.id(), &motion).await;
     claim(&mut motion);
     let path = ".ros/cmd/rank-3/driver";
     let broadcast = moq_net::broadcast::Info::new().produce();
@@ -337,8 +343,9 @@ async fn late_datagrams_and_estop_write_without_a_timer_tick() {
 async fn heartbeat_moves_the_exact_stop_deadline() {
     use futures_util::FutureExt;
     use kio::clock::sim;
-    let (mut motion, _graph, _route) = motion(114).await;
-    let (mut reader, _node) = reader(114, &motion).await;
+    let domain = crate::test_dds::claim_dds_domain();
+    let (mut motion, _graph, _route) = motion(domain.id()).await;
+    let (mut reader, _node) = reader(domain.id(), &motion).await;
     sim::run(async {
         motion.clock = moq_mux::Clock::new();
         assert_eq!(motion.bridge.expires_at_ms(), None);

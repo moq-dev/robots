@@ -108,11 +108,8 @@ fn frames_reach_dds_without_a_copy_and_count_until_it_drops_them() {
 
 #[test]
 fn video_goes_on_at_a_keyframe_after_a_skipped_frame() {
-    let config = moq_ros_dds::DdsConfig {
-        domain_id: 95,
-        localhost_only: true,
-        ..Default::default()
-    };
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
     let participant = moq_ros_dds::open_rtps_participant(&config).unwrap();
     let publisher = participant.create_publisher(&media_qos(64)).unwrap();
     let name = format!("rt/gap_{}", std::process::id());
@@ -141,16 +138,12 @@ fn video_goes_on_at_a_keyframe_after_a_skipped_frame() {
 fn readers_of_mixed_reliability_do_not_pin_frames() {
     use moq_ros_dds::RawCdrAdapter;
 
-    let config = moq_ros_dds::DdsConfig {
-        domain_id: 95,
-        localhost_only: true,
-        ..Default::default()
-    };
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
     let (ours, theirs) = (
         moq_ros_dds::open_rtps_participant(&config).unwrap(),
         moq_ros_dds::open_rtps_participant(&config).unwrap(),
     );
-    // Other runs on this host share the domain.
     let name = &*format!("rt/mixed_{}", std::process::id());
     let ty = "sensor_msgs::msg::dds_::Image_";
     let publisher = ours.create_publisher(&media_qos(1)).unwrap();

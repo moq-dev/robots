@@ -1,5 +1,5 @@
 //! Drive the real Streamable HTTP binary, relay and loopback DDS robot.
-use super::{BIN, Process, SCHEMAS, node, process, start};
+use super::{BIN, Process, SCHEMAS, dds, node, process, start};
 use futures_util::{StreamExt, stream::BoxStream};
 use moq_ros_dds::SchemaCatalog;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
@@ -10,7 +10,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const SESSION: &str = "mcp-session-id";
 const ORIGIN: &str = "https://example.org";
 const PEER: &str = "../../tests/fixtures/ros_peer";
-const DOMAIN: u32 = 100;
 
 fn rpc(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params})
@@ -311,11 +310,11 @@ async fn incomplete_body_expires() {
     server.open().await.close().await;
 }
 
-async fn up(url: &str) -> Process {
+async fn up(url: &str, domain: u32) -> Process {
     start(
         Command::new(BIN)
             .args(["up", url, "--msg-path", SCHEMAS, "--msg-path", PEER])
-            .env("ROS_DOMAIN_ID", DOMAIN.to_string())
+            .env("ROS_DOMAIN_ID", domain.to_string())
             .env("ROS_LOCALHOST_ONLY", "1"),
         "up connected",
     )
@@ -325,20 +324,34 @@ async fn up(url: &str) -> Process {
 
 struct Peer {
     events: tokio::sync::mpsc::UnboundedReceiver<Value>,
-    _stop: std::sync::mpsc::Sender<()>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Peer {
-    async fn start() -> Self {
+    async fn start(domain: u32) -> Self {
         let (send, events) = tokio::sync::mpsc::unbounded_channel();
-        let (_stop, closed) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let (stop, closed) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
             let schemas = SchemaCatalog::from_prefixes([SCHEMAS, PEER]).unwrap();
-            node::run(DOMAIN, schemas, closed, |event| {
+            node::run(domain, schemas, closed, |event| {
                 let _ = send.send(event);
             });
         });
-        let mut peer = Self { events, _stop };
+        let mut peer = Self {
+            events,
+            stop: Some(stop),
+            thread: Some(thread),
+        };
         assert_eq!(peer.events.recv().await.unwrap()["ready"], true);
         peer
     }
@@ -432,10 +445,11 @@ async fn fleet_and_fencing() {
 }
 
 async fn fleet() {
+    let domain = dds::claim_dds_domain();
     let (_relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}/bot");
-    let mut peer = Peer::start().await;
-    let bridge = up(&url).await;
+    let mut peer = Peer::start(domain.id()).await;
+    let bridge = up(&url, domain.id()).await;
     let server = Server::start(&addr).await;
     let a = server.open().await;
     let b = server.open().await;
@@ -640,7 +654,7 @@ async fn fleet() {
     // The process log doesn't tell us when the relay withdrew the old
     // broadcast. A catalog watch bound to that identity ends on withdrawal.
     assert!(robots.available().await.unwrap().is_none());
-    let _restart = up(&url).await;
+    let _restart = up(&url, domain.id()).await;
     let restarted = robots.available().await.unwrap().unwrap();
     assert_ne!(restarted.info().identity, original.info().identity);
     d.ready(&mut updates).await;

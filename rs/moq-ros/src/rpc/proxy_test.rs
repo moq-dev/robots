@@ -633,7 +633,12 @@ impl ActionClient {
 
 #[tokio::test]
 async fn sequential_join_mid_goal_stays_passive_then_promotes() {
-    let (node, first, second) = (participant(91), participant(91), participant(91));
+    let domain = crate::test_dds::claim_dds_domain();
+    let (node, first, second) = (
+        participant(domain.id()),
+        participant(domain.id()),
+        participant(domain.id()),
+    );
     let robot = Robot::default();
     let mut client = ActionClient::new(&node);
     let owner = join(&first, &robot);
@@ -665,8 +670,9 @@ async fn sequential_join_mid_goal_stays_passive_then_promotes() {
 
 #[tokio::test]
 async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
-    let node = participant(92);
-    let mut joins = [participant(92), participant(92)];
+    let domain = crate::test_dds::claim_dds_domain();
+    let node = participant(domain.id());
+    let mut joins = [participant(domain.id()), participant(domain.id())];
     joins.sort_by_key(|p| p.guid());
     let [low, high] = joins;
     let robot = Robot::default();
@@ -743,8 +749,9 @@ async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
 
 #[tokio::test]
 async fn draining_proxy_flushes_terminal_reply_without_waiting_for_retention() {
-    let node = participant(95);
-    let mut pair = [participant(95), participant(95)];
+    let domain = crate::test_dds::claim_dds_domain();
+    let node = participant(domain.id());
+    let mut pair = [participant(domain.id()), participant(domain.id())];
     pair.sort_by_key(|p| p.guid());
     let [peer, bridge] = pair;
     let action = action();
@@ -808,8 +815,9 @@ async fn draining_proxy_flushes_terminal_reply_without_waiting_for_retention() {
 
 #[tokio::test]
 async fn native_action_preempts_then_leaves_during_drain() {
-    let node = participant(93);
-    let mut pair = [participant(93), participant(93)];
+    let domain = crate::test_dds::claim_dds_domain();
+    let node = participant(domain.id());
+    let mut pair = [participant(domain.id()), participant(domain.id())];
     pair.sort_by_key(|p| p.guid());
     let [bridge, native] = pair;
     let action = action();
@@ -872,8 +880,9 @@ async fn native_action_preempts_then_leaves_during_drain() {
 
 #[tokio::test]
 async fn service_holds_for_marker_and_flushes_accepted_call_before_withdrawal() {
-    let node = participant(94);
-    let mut pair = [participant(94), participant(94)];
+    let domain = crate::test_dds::claim_dds_domain();
+    let node = participant(domain.id());
+    let mut pair = [participant(domain.id()), participant(domain.id())];
     pair.sort_by_key(|p| p.guid());
     let [bridge, peer] = pair;
     let name = format!("/set_{}", std::process::id());
@@ -955,7 +964,8 @@ async fn cached_unsupported_encoding_does_not_block_promotion() {
             Ok(Bytes::copy_from_slice(&value.to_be_bytes()))
         }
     }
-    let (node, bridge) = (participant(90), participant(90));
+    let domain = crate::test_dds::claim_dds_domain();
+    let (node, bridge) = (participant(domain.id()), participant(domain.id()));
     let name = format!("rq/set_{}Request", std::process::id());
     let ty = "demo::srv::dds_::Set_Request_";
     let qos = rpc_qos();
@@ -1188,8 +1198,9 @@ pub(in crate::rpc) async fn immediate_feedback(
 
 #[tokio::test]
 async fn joined_services_share_discovery_until_generation_shutdown() {
-    let bridge = participant(104);
-    let node = participant(104);
+    let domain = crate::test_dds::claim_dds_domain();
+    let bridge = participant(domain.id());
+    let node = participant(domain.id());
     let origin = moq_tokio::origin::spawn();
     let transport =
         rpc::MoqSocketTransport::new(origin.clone(), origin.consume(), "operator").unwrap();

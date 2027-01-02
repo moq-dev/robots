@@ -250,12 +250,8 @@ async fn stalled_goals_evict_oldest_without_blocking_a_sibling() {
 
 #[tokio::test]
 async fn catalog_diff_preserves_registrations_and_closes_retired_readers() {
-    let dds = moq_ros_dds::open_rtps_participant(&moq_ros_dds::DdsConfig {
-        domain_id: 103,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let domain = crate::test_dds::claim_dds_domain();
+    let dds = moq_ros_dds::open_rtps_participant(&domain.dds_config()).unwrap();
     let dispatch = Dispatch::new(dds);
     let mut action = action();
     let types = move_schemas()
