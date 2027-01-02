@@ -573,7 +573,11 @@ async fn same_operator_same_rank_race_rejects_loser_motion_and_release() {
         .encode()
         .unwrap();
     let loser_twist = CommandMessage::from_cmd_vel_frame(path, &loser_wire).unwrap();
-    assert!(motion.apply(&loser_twist).is_err());
+    assert!(matches!(
+        motion.apply(&loser_twist),
+        Err(moq_ros_dds::BridgeError::Unauthorized)
+    ));
+    motion.command(Ok(loser_twist)).unwrap();
 
     // The loser's release must not end the winner's grant or emit a zero Twist.
     let loser_release = CommandMessage::from_relay_path(path, CommandKind::Release, [])
@@ -590,7 +594,7 @@ async fn same_operator_same_rank_race_rejects_loser_motion_and_release() {
         .encode()
         .unwrap();
     let winner_twist = CommandMessage::from_cmd_vel_frame(path, &winner_wire).unwrap();
-    assert!(motion.apply(&winner_twist).unwrap().accepted);
+    motion.command(Ok(winner_twist)).unwrap();
     assert!(
         motion
             .writer
@@ -604,7 +608,16 @@ async fn same_operator_same_rank_race_rejects_loser_motion_and_release() {
     // E-stop never requires a grant or a lease.
     let estop =
         CommandMessage::from_relay_path(".ros/cmd/bystander", CommandKind::Estop, []).unwrap();
-    let stopped = motion.apply(&estop).unwrap();
-    assert!(stopped.accepted && stopped.emitted_zero_twist && stopped.state.estop);
-    assert_eq!(stopped.state.grant_id, 0);
+    motion.command(Ok(estop)).unwrap();
+    let stopped = motion.gate.snapshot();
+    assert!(stopped.estop && stopped.owner == 0 && stopped.grant_id == 0);
+    assert!(
+        motion
+            .writer
+            .as_ref()
+            .unwrap()
+            .wait_for_ack(ACK_TIMEOUT)
+            .await
+    );
+    assert_eq!(received(&mut reader), [moq_ros_dds::zero_twist_payload()]);
 }
