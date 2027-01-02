@@ -121,6 +121,7 @@ impl Options {
 }
 
 struct Bridge {
+    monitor: moq_tokio::connection::Monitor,
     options: Options,
     remote: origin::Consumer,
     outbound: origin::Producer,
@@ -310,6 +311,7 @@ async fn serve(mut options: Options) -> Result<()> {
         .await?;
     let listen = options.listen;
     let bridge = Arc::new(Bridge {
+        monitor: connection.monitor(),
         tools: tools::list(&options)?,
         options,
         remote,

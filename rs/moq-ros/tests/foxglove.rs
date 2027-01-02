@@ -652,3 +652,78 @@ async fn contract() {
     ws.send(publish(new)).await.unwrap();
     assert_eq!(commands.next().await.unwrap().unwrap(), new);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_restart_retires_the_panel_and_serves_topics_and_video_again() {
+    tokio::time::timeout(Duration::from_secs(60), restart())
+        .await
+        .unwrap();
+}
+
+async fn restart() {
+    let (relay, addr) = process::relay().await;
+    let url = format!("tcp://{addr}");
+    let node = open_rtps_participant(&DdsConfig {
+        domain_id: 222,
+        localhost_only: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let qos = rustdds::QosPolicyBuilder::new()
+        .reliable(Duration::from_millis(100).into())
+        .build();
+    let publisher = node.create_publisher(&qos).unwrap();
+    let writer = |name: &str, ty: &str| {
+        let topic = node
+            .create_topic(
+                format!("rt/restart/{name}"),
+                moq_ros_dds::dds_type_name(ty).unwrap(),
+                &qos,
+                rustdds::TopicKind::NoKey,
+            )
+            .unwrap();
+        publisher
+            .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos.clone()))
+            .unwrap()
+    };
+    let chatter = writer("chatter", "std_msgs/msg/String");
+    let camera = writer("image", "sensor_msgs/msg/Image");
+    let (_up, _) = start(
+        Command::new(BIN)
+            .args(["up", &url, "--rmw", "dds", "--msg-path", SCHEMAS])
+            .env("ROS_DOMAIN_ID", "222")
+            .env("ROS_LOCALHOST_ONLY", "1"),
+        "up connected",
+    )
+    .await;
+    let (_bridge, address) = bridge(&url, &[]).await;
+    let protocol = "foxglove.sdk.v1";
+    let mut panel = connect(&address, protocol, "").await.unwrap();
+    assert_eq!(control(&mut panel).await["op"], "serverInfo");
+    loop {
+        let ad = control(&mut panel).await;
+        if let Some(channel) = ad["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["topic"] == "/restart/chatter")
+        {
+            send(
+                &mut panel,
+                json!({"op":"subscribe","subscriptions":[{"id":42,"channelId":channel["id"]}]}),
+            )
+            .await;
+            break;
+        }
+    }
+    matched(&chatter, 1).await;
+    drop(relay);
+    matched(&chatter, 0).await;
+    while let Some(Ok(message)) = panel.next().await {
+        if message.is_close() {
+            break;
+        }
+    }
+    let (_relay, _) = process::relay_at(&addr).await;
+    read_only(&address, protocol, "restart", &chatter, &camera).await;
+}

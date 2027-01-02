@@ -430,3 +430,6 @@ async fn live() {
         assert!(client.process.0.wait().unwrap().success());
     }
 }
+
+#[path = "mcp/restart.rs"]
+mod restart;

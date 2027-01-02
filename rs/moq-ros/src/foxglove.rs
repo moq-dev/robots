@@ -203,9 +203,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
         .connect(url::Url::parse(options.url.as_str()).map_err(session_error)?)
         .await
         .map_err(session_error)?;
-    let mut robots = remote
-        .follow(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-        .map_err(session_error)?;
+    let mut robots = crate::relay::Robots::new(remote.clone(), connection.monitor());
     let mut bridge: Option<Arc<Bridge>> = None;
     let origins = Arc::new(options.origins);
     let mut clients = tokio::task::JoinSet::new();
@@ -218,6 +216,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => break,
             result = connection.closed() => return result.map_err(session_error),
             robot = robots.available() => {

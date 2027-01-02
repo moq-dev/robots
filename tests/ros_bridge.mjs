@@ -153,6 +153,13 @@ api.arena(() => {
 	assert.equal(supervisorFields.emit_zero_twist, true);
 	const supervisorStopped = supervisorFields.state;
 	const supervisorEpoch = r.Lease.split(api.duplicate(supervisorStopped)).fields.lease_epoch;
+	for (const epoch of [none(), api.types.Option_u64.make("Some", { _0: supervisorEpoch - 1n })]) {
+		const refused = r.LeaseResult.split(r.clear_estop(api.duplicate(supervisorStopped), 99n, 10, epoch, 21n)).fields;
+		assert.equal(refused.accepted, false);
+		assert.equal(refused.state_changed, false);
+		assert.equal(refused.emit_zero_twist, false);
+		assert.deepEqual(r.Lease.split(refused.state).fields, r.Lease.split(api.duplicate(supervisorStopped)).fields);
+	}
 	const cleared = r.clear_estop(
 		supervisorStopped,
 		99n,
@@ -161,6 +168,7 @@ api.arena(() => {
 		21n,
 	);
 	const clearedFields = r.LeaseResult.split(cleared).fields;
+	assert.equal(clearedFields.accepted, true);
 	const clearedState = clearedFields.state;
 	const clearedInfo = r.Lease.split(clearedState);
 	assert.equal(clearedInfo.fields.owner, 0n);

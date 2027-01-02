@@ -8,6 +8,9 @@ use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 use tokio::time::timeout;
 
+#[path = "common/process.rs"]
+mod process;
+
 // One ordinary ROS RPC deadline, well inside the 50 s participant lease.
 const DEADLINE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
@@ -173,23 +176,29 @@ impl Rig {
 
     fn spawn(&self) -> Join {
         let url = format!("tcp://{}", self.server.tcp_local_addr().unwrap());
-        Join(
-            Command::new(env!("CARGO_BIN_EXE_moq-ros"))
-                .args([
-                    "join",
-                    &url,
-                    "--rmw",
-                    "dds",
-                    "--prefix",
-                    &self.prefix,
-                    "--msg-path",
-                ])
-                .arg(self.schemas.path())
-                .env("ROS_DOMAIN_ID", self.domain.to_string())
-                .env("ROS_LOCALHOST_ONLY", "1")
-                .spawn()
-                .unwrap(),
-        )
+        self.join_at(&url)
+    }
+
+    fn join_at(&self, url: &str) -> Join {
+        Join(self.command(url).spawn().unwrap())
+    }
+
+    fn command(&self, url: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moq-ros"));
+        command
+            .args([
+                "join",
+                url,
+                "--rmw",
+                "dds",
+                "--prefix",
+                &self.prefix,
+                "--msg-path",
+            ])
+            .arg(self.schemas.path())
+            .env("ROS_DOMAIN_ID", self.domain.to_string())
+            .env("ROS_LOCALHOST_ONLY", "1");
+        command
     }
 
     async fn join(&mut self) -> (Join, moq_net::Session) {
@@ -314,6 +323,86 @@ impl Rig {
                 fence,
                 rpc::CausalFence::new(id.as_str(), generation).unwrap()
             );
+        })
+        .await
+        .expect("service request did not pass the robot's fence");
+    }
+
+    fn serve(
+        &self,
+        remote: moq_net::origin::Consumer,
+        gate: rpc::FenceGate,
+    ) -> (
+        rpc::RpcServer,
+        tokio::sync::mpsc::Receiver<rpc::CausalFence>,
+    ) {
+        let (sent, received) = tokio::sync::mpsc::channel(1);
+        let mut server = rpc::RpcServer::new(
+            self.origin.clone(),
+            remote,
+            gate,
+            std::sync::Arc::new(move |request, reply, _| {
+                let sent = sent.clone();
+                Box::pin(async move {
+                    sent.try_send(request.frame.fence.clone())
+                        .map_err(|_| rpc::RpcError::Busy)?;
+                    reply
+                        .try_send(rpc::RpcFrame {
+                            kind: rpc::RpcKind::ServiceResponse,
+                            payload: vec![0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+                            ..request.frame
+                        })
+                        .map_err(|_| rpc::RpcError::Closed)
+                })
+            }),
+        )
+        .unwrap();
+        server
+            .update([rpc::service_track_path("", "/set").unwrap()].into())
+            .unwrap();
+        (server, received)
+    }
+
+    async fn check_remote_fence(
+        &self,
+        gate: &rpc::FenceGate,
+        received: &mut tokio::sync::mpsc::Receiver<rpc::CausalFence>,
+    ) {
+        use futures_util::StreamExt;
+        use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
+
+        let snapshot = gate.snapshot();
+        let expected =
+            rpc::CausalFence::new(&snapshot.broadcast_identity, snapshot.lease_epoch).unwrap();
+        let qos = rustdds::QosPolicyBuilder::new()
+            .reliable(DEADLINE.into())
+            .build();
+        let topic = self
+            .observer
+            .create_topic(
+                format!("rq{}/setRequest", self.prefix),
+                "std_srvs::srv::dds_::SetBool_Request_".to_owned(),
+                &qos,
+                rustdds::TopicKind::NoKey,
+            )
+            .unwrap();
+        let writer = self
+            .observer
+            .create_publisher(&qos)
+            .unwrap()
+            .create_datawriter_no_key::<Vec<u8>, moq_ros_dds::rpc::RpcCdr>(&topic, Some(qos))
+            .unwrap();
+        timeout(DEADLINE, async {
+            let mut status = writer.as_async_status_stream();
+            while let Some(event) = status.next().await {
+                if let DataWriterStatus::PublicationMatched { current, .. } = event
+                    && current.count() > 0
+                {
+                    break;
+                }
+            }
+            writer.write(vec![0, 1, 0, 0, 1], None).unwrap();
+            assert_eq!(received.recv().await.unwrap(), expected);
         })
         .await
         .expect("service request did not pass the robot's fence");
@@ -579,13 +668,89 @@ async fn finite_recording_replays_from_start_then_yields_to_live_robot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_disconnect_interrupts_initial_lease() {
     let mut rig = Rig::new(101).await;
-    let robot = rig.robot();
+    let mut robot = rig.robot();
     robot.route.announce().unwrap();
     let (mut join, session) = rig.join().await;
     observe(|| robot.lease.demand().wanted().then_some(())).await;
     drop(session);
-    let exit = join.exit().await;
-    assert!(exit.success(), "{exit}");
+    let _next = rig.accept().await;
+    robot.start(1);
+    rig.elected().await;
+    join.terminate().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_relay_error_fails_join() {
+    let mut rig = Rig::new(119).await;
+    let url = format!("tcp://{}", rig.server.tcp_local_addr().unwrap());
+    let mut join = Join(
+        rig.command(&url)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let session = rig.accept().await;
+    let mut robot = rig.robot();
+    robot.start(1);
+    rig.elected().await;
+    session
+        .goaway(moq_net::goaway::Goaway::redirect(
+            "tcp://relay.invalid:4443",
+        ))
+        .unwrap();
+    let status = join.exit().await;
+    let log = std::io::read_to_string(join.0.stderr.take().unwrap()).unwrap();
+    assert_eq!(status.code(), Some(2), "{log}");
+    assert!(
+        log.lines().any(|line| line
+            == "moq-ros: GOAWAY redirect refused: the GOAWAY redirect leaves the current host"),
+        "{log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_restart_replaces_topic_and_rpc_writers() {
+    let rig = Rig::new(117).await;
+    let (relay, addr) = process::relay().await;
+    let url = format!("tcp://{addr}");
+    let inbound = moq_tokio::origin::spawn();
+    let _connection = moq_tokio::connect::Config::default()
+        .init(Default::default())
+        .unwrap()
+        .with_publisher(rig.origin.consume().with_hidden(true))
+        .with_subscriber(inbound.clone())
+        .connect(url.parse::<url::Url>().unwrap())
+        .await
+        .unwrap();
+    let mut robot = rig.robot();
+    robot.start(1);
+    let gate = rpc::FenceGate::new(
+        serde_json::from_value(lease(robot.route.identity().as_str(), 1)).unwrap(),
+    );
+    let (_server, mut received) = rig.serve(inbound.consume(), gate.clone());
+    let mut reader = rig.reader();
+    let mut join = rig.join_at(&url);
+    let before = rig.elected().await;
+    let ms = deliver(&mut reader, &mut robot.track, 1, b'a').await;
+    rig.check_remote_fence(&gate, &mut received).await;
+
+    drop(relay);
+    rig.withdrawn().await;
+    let updated = lease(robot.route.identity().as_str(), 2);
+    gate.update(serde_json::from_value(updated.clone()).unwrap());
+    robot
+        .lease
+        .update(&updated, moq_net::Timestamp::from_micros(2).unwrap())
+        .unwrap();
+    let (_relay, _) = process::relay_at(&addr).await;
+    let after = rig.elected().await;
+    for (old, new) in before.into_iter().zip(after) {
+        assert_ne!(old, new);
+        assert_eq!(old.prefix, new.prefix);
+    }
+    deliver(&mut reader, &mut robot.track, ms, b'b').await;
+    rig.check_remote_fence(&gate, &mut received).await;
+    join.terminate().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

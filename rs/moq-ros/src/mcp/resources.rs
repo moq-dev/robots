@@ -2,6 +2,8 @@
 //! resource reads go through exactly the same bounded paths as tool calls.
 mod camera;
 mod sample;
+#[cfg(test)]
+mod test;
 use super::*;
 pub(super) use camera::subscribe_camera;
 use tools::{Output, number, text};
@@ -61,10 +63,7 @@ impl Session {
             .context("invalid ros URI")?;
         let robot = unescape(robot)?;
         ensure!(self.bridge.options.fleet || robot == "robot", "wrong robot");
-        let robot = self
-            .bridge
-            .robot(self.bridge.prefix(&json!({"robot":robot}))?)
-            .await?;
+        let prefix = self.bridge.prefix(&json!({"robot":robot}))?;
         let (tool, args) = match resource.split_once('/') {
             None if resource == "catalog" => ("topic_list", json!({})),
             None if resource == "lease" => ("lease_status", json!({})),
@@ -73,6 +72,7 @@ impl Session {
             _ => bail!("unknown resource"),
         };
         if method == "resources/read" {
+            let robot = self.bridge.robot(prefix).await?;
             let mut output = robot.read(tool, &args).await?;
             output.data["untrusted"] = json!(true);
             let mut contents = vec![
@@ -84,57 +84,54 @@ impl Session {
             return Ok(json!({"contents":contents}));
         }
         let permit = self.bridge.subscriptions.clone().try_acquire_owned()?;
-        let (subscriber, mut generation) = match tool {
-            "topic_sample" => {
-                let catalog = cli::read_catalog(&robot.ros).await?;
-                let topic = tools::topic(&catalog, text(&args, "topic")?)?;
-                let track = robot.ros.track(&crate::topic_track_name(&topic.name))?;
-                (track.subscribe(None).await?, None)
-            }
-            "camera_snapshot" => {
-                let camera = robot.camera(text(&args, "camera")?, false).await?;
-                let selection =
-                    crate::open_camera_catalog(&camera.broadcast, &camera.source, None).await?;
-                let (selected, catalogs, subscriber) =
-                    subscribe_camera(&camera.broadcast, &camera.source, selection).await?;
-                (subscriber, Some((camera, catalogs, selected.name)))
-            }
-            _ => (robot.ros.track(resource)?.subscribe(None).await?, None),
+        let remote = self
+            .bridge
+            .remote
+            .scope(prefix.as_str(), &moq_net::Prefixes::all())?;
+        let mut robots = crate::relay::Robots::new(remote.clone(), self.bridge.monitor.clone());
+        let robot = move |ros| Robot {
+            ros,
+            remote: remote.clone(),
+            prefix: prefix.clone(),
         };
-        let mut reader = subscriber.ordered();
+        let first = robots.current().await?.context("robot offline")?;
+        let initial = robot(first).subscribe(tool, &args, false).await?;
         let event = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}});
         let events = self.events.clone();
         let mut resources = self.resources.lock();
         ensure!(!self.closed.is_cancelled(), "session closed");
         let task = tokio::spawn(async move {
-            let _hold = (permit, robot);
+            let _hold = permit;
             // Drain the track while a notification is pending. A single
             // dirty bit coalesces bursts, including while the host is slow.
             let dirty = tokio::sync::Notify::new();
+            // A route change interrupts even a pending camera lookup.
+            // If a track ends, wait for a new route before subscribing again.
             let drain = async {
+                use futures_util::FutureExt;
+                let mut current = Some(std::future::ready(Ok(initial)).left_future());
                 loop {
-                    while let Some(mut group) = reader.next_group().await? {
-                        while let Some(mut frame) = group.next_frame().await? {
-                            ensure!(frame.size <= cli::MAX_CDR as u64, "oversized frame");
-                            while frame.read_chunk().await?.is_some() {}
-                            dirty.notify_one();
+                    tokio::select! {
+                        biased;
+                        next = robots.available() => {
+                            match next {
+                                Ok(ros) => current = ros.map(|ros| robot(ros).subscribe(tool, &args, true).right_future()),
+                                Err(error) => {
+                                    eprintln!("MCP resource watch ended: {error}");
+                                    return;
+                                }
+                            }
+                        },
+                        result = async {
+                            let watch = current.take().unwrap().await?;
+                            watch.drain(&dirty).await
+                        }, if current.is_some() => {
+                            if let Err(error) = result {
+                                eprintln!("MCP resource interrupted: {error}");
+                            }
                         }
                     }
-                    let Some((camera, catalogs, last)) = generation.take() else {
-                        break;
-                    };
-                    let selection =
-                        crate::next_camera_catalog(catalogs, &camera.source, None, Some(&last))
-                            .await?;
-                    if selection.is_none() {
-                        break;
-                    }
-                    let (next, catalogs, subscriber) =
-                        subscribe_camera(&camera.broadcast, &camera.source, selection).await?;
-                    reader = subscriber.ordered();
-                    generation = Some((camera, catalogs, next.name));
                 }
-                Ok::<_, anyhow::Error>(())
             };
             let send = async {
                 loop {
@@ -146,13 +143,123 @@ impl Session {
                 }
             };
             tokio::select! {
-                result=drain=>if let Err(e)=result{eprintln!("MCP resource watch ended: {e}")},
+                _=drain=>{},
                 _=send=>{}
             }
         });
         resources.retain(|_, v| !v.0.is_finished());
         resources.insert(uri.to_owned(), Watch(task));
         Ok(json!({}))
+    }
+}
+
+struct Subscription {
+    _robot: Robot,
+    reader: track::Ordered,
+    generation: Option<(camera::Camera, crate::MediaCatalogs, String)>,
+}
+
+async fn subscribe_topic(
+    ros: &broadcast::Consumer,
+    name: &str,
+) -> Result<track::Subscriber, moq_net::Error> {
+    // A track handle is lazy. The relay may first report its absence on
+    // subscribe. Keep one listing so each retry consumes a fresh Added.
+    let mut tracks = ros.tracks()?;
+    loop {
+        let subscribe = async { ros.track(name)?.subscribe(None).await };
+        match subscribe.await {
+            Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => {
+                crate::track_added(&mut tracks, name, broadcast::Kind::Track).await?;
+            }
+            result => return result,
+        }
+    }
+}
+
+impl Robot {
+    // A replacement robot announces before DDS discovery finishes. Only an
+    // established watch waits for a missing resource to enter the catalog.
+    async fn watch_catalog(
+        &self,
+        rebind: bool,
+        listed: impl Fn(&CatalogDocument) -> bool,
+    ) -> Result<CatalogDocument> {
+        let mut catalogs = fence::snapshots(self, "catalog")?;
+        while let Some(snapshot) = catalogs.next().await? {
+            let catalog = crate::decode_remote_catalog(snapshot.value)?;
+            if !rebind || listed(&catalog) {
+                return Ok(catalog);
+            }
+        }
+        bail!("catalog ended")
+    }
+
+    async fn subscribe(self, tool: &str, args: &Value, rebind: bool) -> Result<Subscription> {
+        let (subscriber, generation) = match tool {
+            "topic_sample" => {
+                let name = text(args, "topic")?;
+                let catalog = self
+                    .watch_catalog(rebind, |doc| tools::topic(doc, name).is_ok())
+                    .await?;
+                let topic = tools::topic(&catalog, name)?;
+                let track_name = crate::topic_track_name(&topic.name);
+                (subscribe_topic(&self.ros, &track_name).await?, None)
+            }
+            "camera_snapshot" => {
+                let name = text(args, "camera")?;
+                let catalog = self
+                    .watch_catalog(rebind, |doc| doc.cameras.iter().any(|c| c.name == name))
+                    .await?;
+                let camera = self.open_camera(&catalog, name, false).await?;
+                let selection =
+                    crate::open_camera_catalog(&camera.broadcast, &camera.source, None).await?;
+                let (selected, catalogs, subscriber) =
+                    subscribe_camera(&camera.broadcast, &camera.source, selection).await?;
+                (subscriber, Some((camera, catalogs, selected.name)))
+            }
+            "topic_list" => (self.ros.track("catalog")?.subscribe(None).await?, None),
+            "lease_status" => (self.ros.track("lease")?.subscribe(None).await?, None),
+            _ => bail!("unknown resource"),
+        };
+
+        Ok(Subscription {
+            _robot: self,
+            reader: subscriber.ordered(),
+            generation,
+        })
+    }
+}
+
+impl Subscription {
+    async fn drain(self, dirty: &tokio::sync::Notify) -> Result<()> {
+        let Self {
+            _robot,
+            mut reader,
+            mut generation,
+        } = self;
+        loop {
+            while let Some(mut group) = reader.next_group().await? {
+                while let Some(mut frame) = group.next_frame().await? {
+                    ensure!(frame.size <= cli::MAX_CDR as u64, "oversized frame");
+                    while frame.read_chunk().await?.is_some() {}
+                    dirty.notify_one();
+                }
+            }
+            let Some((camera, catalogs, last)) = generation.take() else {
+                break;
+            };
+            let selection =
+                crate::next_camera_catalog(catalogs, &camera.source, None, Some(&last)).await?;
+            if selection.is_none() {
+                break;
+            }
+            let (next, catalogs, subscriber) =
+                subscribe_camera(&camera.broadcast, &camera.source, selection).await?;
+            reader = subscriber.ordered();
+            generation = Some((camera, catalogs, next.name));
+        }
+        Ok(())
     }
 }
 

@@ -18,6 +18,7 @@
 			"maxLength": 256
 		},
 		"expected_lease_epoch": {
+			"description": "The robot accepts clear_estop only when this field contains the current lease epoch. Missing, null and stale epochs leave the stop latched.",
 			"type": ["integer", "null"],
 			"minimum": 0,
 			"maximum": 18446744073709551615
