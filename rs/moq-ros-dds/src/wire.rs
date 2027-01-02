@@ -3,7 +3,7 @@
 //! The bridge never decodes a message without a schema.  It carries the CDR
 //! payload unchanged and verifies the ROS RIHS01 hash at each edge.
 
-use crate::dds::DdsSample;
+use crate::dds::{DdsSample, valid_type_hash};
 use std::fmt;
 
 const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
@@ -162,13 +162,6 @@ impl RtpsData {
     }
 }
 
-fn valid_type_hash(value: &str) -> bool {
-    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        || (value.len() == 71
-            && value.starts_with("RIHS01_")
-            && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
 fn take<'a>(bytes: &'a [u8], offset: &mut usize, length: usize) -> Result<&'a [u8], WireError> {
     let end = offset.checked_add(length).ok_or(WireError::TooLarge)?;
     if end > bytes.len() {
@@ -206,6 +199,13 @@ mod tests {
                 bytes: vec![0, 1, 0, 0, 9],
             },
         };
-        assert_eq!(RtpsData::decode(&packet.encode().unwrap()).unwrap(), packet);
+        let mut encoded = packet.encode().unwrap();
+        assert_eq!(RtpsData::decode(&encoded).unwrap(), packet);
+        let hash = encoded
+            .windows(64)
+            .position(|w| w == packet.type_hash.as_bytes())
+            .unwrap();
+        encoded[hash] = b'A';
+        assert_eq!(RtpsData::decode(&encoded), Err(WireError::InvalidTypeHash));
     }
 }

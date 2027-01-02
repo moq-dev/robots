@@ -561,3 +561,58 @@ fn oversized_fragment_run_releases_its_lane() {
     assert_eq!(c.phase, Phase::Active);
     assert_eq!(c.held, 0);
 }
+
+#[test]
+fn mixed_transport_dispatch_and_terminal_fragment_disposition() {
+    let tx = batches(STREAMS[4]).collect::<Vec<_>>();
+    let rx = batches(STREAMS[5]).collect::<Vec<_>>();
+    let (keep, close) = (tx[11], tx[12]);
+    let join = |messages: &[&[u8]]| {
+        let mut bytes = vec![0; 2];
+        for m in messages {
+            bytes.extend_from_slice(&m[2..]);
+        }
+        let len = u16::try_from(bytes.len() - 2).unwrap();
+        bytes[..2].copy_from_slice(&len.to_le_bytes());
+        bytes
+    };
+    let mut c = client(65480);
+    let mut parts = buffers();
+    for b in &rx[..2] {
+        ingest(&mut c, b, 0, &mut parts).unwrap();
+    }
+    // Put the captured Delete on the other reliability lane, so the
+    // continuation can still complete the original reliable Put.
+    let delete = decode_batch(rx[4]).unwrap();
+    let mut h = delete.header;
+    h.reliable = false;
+    let frame = encode_batch(h, &[], &[], &rx[4][delete.body.start..delete.end]).unwrap();
+    let mixed = join(&[keep, &frame, rx[3]]);
+    let mut lost = c;
+    let first = ingest(&mut lost, &mixed, 1, &mut parts).unwrap();
+    assert!(first.discarded);
+    assert_eq!(lost.held, 0);
+    assert_eq!(lost.next[lane_index(h)], h.sn + 1);
+    ingest(&mut c, rx[2], 1, &mut parts).unwrap();
+    let first = ingest(&mut c, &mixed, 2, &mut parts).unwrap();
+    assert!(!first.discarded);
+    assert_eq!(first.header.kind, Kind::KeepAlive);
+    let second = transport_at(&mixed, first.end).unwrap();
+    assert_eq!(second.header.kind, Kind::Frame);
+    let last = transport_at(&mixed, second.end).unwrap();
+    assert_eq!((last.header.kind, last.end), (Kind::Fragment, mixed.len()));
+    let put = take_completed(&mut parts, last).unwrap();
+    let payload = decode_message(&put, 0).unwrap().payload;
+    assert_eq!(&put[payload.start..payload.end], vec![42; 65536]);
+    assert_eq!((c.held, c.last_rx), (0, 2));
+    let mut malformed = c;
+    assert_eq!(
+        ingest(&mut malformed, &join(&[keep, &close[..3]]), 3, &mut parts),
+        Err(Error::Truncated)
+    );
+    assert_eq!(malformed.phase, Phase::Closed);
+    let end = join(&[rx[4], keep, rx[5], close]);
+    ingest(&mut c, &end, 3, &mut parts).unwrap();
+    assert_eq!(c.next[lane_index(delete.header)], delete.header.sn + 2);
+    assert_eq!(c.phase, Phase::Closed);
+}

@@ -47,7 +47,9 @@ pub(crate) fn z(b: &[u8], at: &mut usize, max: u64) -> Result<u64, Error>
     Err(Error::Invalid)
 }
 
-pub(crate) fn blob(b: &[u8], at: &mut usize, max: usize) -> Result<Span, Error> {
+pub(crate) fn blob(b: &[u8], at: &mut usize, max: usize) -> Result<Span, Error>
+    ensures { (s : _) → result ≡ Ok s → (s.start ≤ s.end) × (s.end ≤ length b.now) }
+{
     let size = z(b, at, max as u64)? as usize;
     take(b, at, size)
 }

@@ -2,43 +2,13 @@
 //! beside the test's binary, which `ros_cdr.mjs` replays to check that WASM gives the same results.
 
 use ros_cdr::CdrError::{self, *};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+mod fail_alloc;
+use fail_alloc::{LIVE, PEAK};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::sync::{LazyLock, Mutex};
-
-struct TestAlloc;
-
-thread_local! {
-    static FAIL_AT: Cell<usize> = const { Cell::new(usize::MAX) };
-    static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
-    static LIVE: Cell<isize> = const { Cell::new(0) };
-    static PEAK: Cell<isize> = const { Cell::new(0) };
-}
-
-unsafe impl GlobalAlloc for TestAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let attempt = ATTEMPTS.get();
-        ATTEMPTS.set(attempt.saturating_add(1));
-        if attempt == FAIL_AT.get() {
-            return std::ptr::null_mut();
-        }
-        LIVE.set(LIVE.get() + layout.size() as isize);
-        PEAK.set(PEAK.get().max(LIVE.get()));
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        LIVE.set(LIVE.get() - layout.size() as isize);
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: TestAlloc = TestAlloc;
 
 /// Larger calls aren't replayed, to keep the file small.
 const MAX_REPLAYED: usize = 16 * 1024;
@@ -1699,19 +1669,10 @@ fn mutated_json_never_panics_and_stays_strict() {
 
 /// Fail each allocation of a call in turn. None may panic, abort or give a wrong result.
 fn sweep<T: PartialEq + std::fmt::Debug>(name: &str, call: impl Fn() -> Result<T, CdrError>) {
-    ATTEMPTS.set(0);
-    let expected = call();
-    let attempts = ATTEMPTS.get();
-    assert!(expected.is_ok() && attempts > 0, "{name}");
-    let live = LIVE.get();
-    for fail_at in 0..attempts {
-        ATTEMPTS.set(0);
-        FAIL_AT.set(fail_at);
-        let result = call();
-        FAIL_AT.set(usize::MAX);
-        assert_eq!(result, Err(OutOfMemory), "{name} allocation {fail_at}");
-        assert_eq!(LIVE.get(), live, "{name} leaked at allocation {fail_at}");
-    }
+    assert!(
+        fail_alloc::sweep(name, call, Err(OutOfMemory)).is_ok(),
+        "{name}"
+    );
 }
 
 #[test]

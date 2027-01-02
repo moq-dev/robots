@@ -1,3 +1,5 @@
+ghost { from native.List use get_elem? as at };
+
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Reliability { BestEffort, Reliable }
@@ -49,8 +51,13 @@ pub struct PolicyOverride {
 /// while it does not match `/scanner`. An empty prefix matches nothing, and `/` is the explicit grant of every topic.
 pub fn prefix_matches(topic: &[u8], prefix: &[u8]) -> bool
     ensures { length prefix.now ≡ 0 → result ≡ false }
+    ensures { (prefix.now ≡ [ 47 ]) × (at topic.now 0 ≡ Some 47) → result ≡ true }
+    ensures { result ≡ true → (1 ≤ length prefix.now) × (length prefix.now ≤ length topic.now) }
+    ensures { result ≡ true → (length topic.now ≡ length prefix.now) ⊎ (at prefix.now (length prefix.now - 1) ≡ Some 47) ⊎ (at topic.now (length prefix.now) ≡ Some 47) }
 {
-    !prefix.is_empty() && (topic == prefix || (prefix[prefix.len().saturating_sub(1)] == b'/' && topic.starts_with(prefix)) || (topic.starts_with(prefix) && topic.len() > prefix.len() && topic[prefix.len()] == b'/'))
+    if prefix.is_empty() || topic.len() < prefix.len() { return false; }
+    if prefix.len() == 1 && prefix[0] == b'/' { return topic[0] == b'/'; }
+    topic.starts_with(prefix) && (topic.len() == prefix.len() || prefix[prefix.len() - 1] == b'/' || topic[prefix.len()] == b'/')
 }
 
 pub fn policy_with_override(base: TrackPolicy, override_policy: PolicyOverride) -> TrackPolicy
@@ -120,15 +127,13 @@ pub fn snapshot_replace(snapshot: SnapshotBounds, old_frames: u64, old_bytes: u6
     else { SnapshotResult { snapshot: SnapshotBounds { writers: base.writers, frames: base.frames + frames, bytes: base.bytes + bytes }, accepted: true } }
 }
 
-pub fn snapshot_remove(snapshot: SnapshotBounds, frames: u64, bytes: u64) -> SnapshotBounds
-    ensures { result.writers ≤ snapshot.writers }
-    ensures { result.frames ≤ snapshot.frames }
-    ensures { result.bytes ≤ snapshot.bytes }
-    ensures { 1 ≤ snapshot.writers → result.writers + 1 ≡ snapshot.writers }
-    ensures { frames ≤ snapshot.frames → result.frames + frames ≡ snapshot.frames }
-    ensures { bytes ≤ snapshot.bytes → result.bytes + bytes ≡ snapshot.bytes }
+pub fn snapshot_remove(snapshot: SnapshotBounds, frames: u64, bytes: u64) -> SnapshotResult
+    ensures { result.accepted ≡ true → (result.snapshot.writers + 1 ≡ snapshot.writers) × (result.snapshot.frames + frames ≡ snapshot.frames) × (result.snapshot.bytes + bytes ≡ snapshot.bytes) }
+    ensures { result.accepted ≡ false → result.snapshot ≡ snapshot }
+    ensures { (1 ≤ snapshot.writers) × (frames ≤ snapshot.frames) × (bytes ≤ snapshot.bytes) → result.accepted ≡ true }
 {
-    SnapshotBounds { writers: snapshot.writers.saturating_sub(1), frames: snapshot.frames.saturating_sub(frames), bytes: snapshot.bytes.saturating_sub(bytes) }
+    if snapshot.writers == 0 || frames > snapshot.frames || bytes > snapshot.bytes { return SnapshotResult { snapshot, accepted: false }; }
+    SnapshotResult { snapshot: SnapshotBounds { writers: snapshot.writers - 1, frames: snapshot.frames - frames, bytes: snapshot.bytes - bytes }, accepted: true }
 }
 
 pub fn snapshot_upsert(snapshot: SnapshotBounds, existing_gid: u64, gid: u64, old_frames: u64, old_bytes: u64, frames: u64, bytes: u64, writer_depth: u64, max_writers: u64, max_frames: u64, max_bytes: u64) -> SnapshotResult

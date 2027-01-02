@@ -31,7 +31,7 @@ pub fn valid_hash(hash: &[u8]) -> bool
     if hash.len() != 71 || !hash.starts_with(b"RIHS01_") { return false; }
     for byte in &hash[7..] {
         let b = *byte;
-        if !(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F') { return false; }
+        if !(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f') { return false; }
     }
     true
 }
@@ -68,6 +68,7 @@ pub fn encode_frame(kind: u8, hash: &[u8], identity: &[u8], epoch: u64, payload:
     if !valid_hash(hash) { return Err(FrameError::InvalidHash); }
     if !valid_identity(identity) { return Err(FrameError::InvalidFence); }
     let has_status = !code.is_empty();
+    if has_status == (status.is_empty() || status == b"null") { return Err(FrameError::Invalid); }
     if !valid_kind(kind, payload.len(), has_status) || !decode_status(kind, has_status, code) { return Err(FrameError::Invalid); }
     // Magic, version/kind/flags, two u16 lengths, epoch and two u32 lengths.
     let body = 28usize.saturating_add(hash.len()).saturating_add(identity.len()).saturating_add(payload.len()).saturating_add(status.len());
@@ -91,6 +92,7 @@ pub fn encode_frame(kind: u8, hash: &[u8], identity: &[u8], epoch: u64, payload:
 
 fn take<'a>(bytes: &'a [u8], at: &mut usize, count: usize) -> Result<&'a [u8], FrameError>
     ensures { (part : _) → result ≡ Ok part → length part.now ≡ count }
+    ensures { (part : _) → result ≡ Ok part → (at.new ≡ at.old + count) × (at.new ≤ length bytes.now) }
 {
     let start = *at;
     if start > bytes.len() || count > bytes.len() - start { return Err(FrameError::Truncated); }
@@ -100,11 +102,16 @@ fn take<'a>(bytes: &'a [u8], at: &mut usize, count: usize) -> Result<&'a [u8], F
 
 pub fn decode_frame(bytes: &[u8]) -> Result<Frame, FrameError>
     ensures { (frame : _) → result ≡ Ok frame → length bytes.now ≤ 4194308 }
+    ensures { (f : _) → result ≡ Ok f → (f.hash_start ≤ f.hash_end) × (f.hash_end ≤ length bytes.now) }
+    ensures { (f : _) → result ≡ Ok f → (f.identity_start ≤ f.identity_end) × (f.identity_end ≤ length bytes.now) }
+    ensures { (f : _) → result ≡ Ok f → (f.payload_start ≤ f.payload_end) × (f.payload_end ≤ length bytes.now) }
+    ensures { (f : _) → result ≡ Ok f → f.status_start ≤ length bytes.now }
 {
-    if bytes.len() > MAX_RPC_FRAME_BYTES + 4 { return Err(FrameError::TooLarge); }
     let mut at = 0usize;
     let body = u32::from_be_bytes(copy_chunk_at(take(bytes, &mut at, 4)?, 0)) as usize;
-    if body > MAX_RPC_FRAME_BYTES || body + 4 != bytes.len() { return Err(FrameError::TooLarge); }
+    if body > MAX_RPC_FRAME_BYTES { return Err(FrameError::TooLarge); }
+    if bytes.len() < body + 4 { return Err(FrameError::Truncated); }
+    if bytes.len() > body + 4 { return Err(FrameError::Invalid); }
     if take(bytes, &mut at, 4)? != b"MRPC" { return Err(FrameError::Invalid); }
     let header = take(bytes, &mut at, 4)?;
     if header[0] != 1 || header[2] > 1 || header[3] != 0 { return Err(FrameError::Invalid); }

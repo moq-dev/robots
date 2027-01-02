@@ -184,24 +184,28 @@ fn advance(c: &mut Client, b: &[u8], now: u64, parts: &mut Buffers) -> Result<Ba
     }
     if c.phase != Phase::Active { return Err(Error::Sequence); }
     if b.len() > c.batch_size as usize { return Err(Error::Limit); }
-    if h.kind == Kind::KeepAlive { return Ok(batch); }
-    if h.kind != Kind::Frame && h.kind != Kind::Fragment { return Err(Error::Sequence); }
     let mut first = batch;
-    if !lane_step(c, b, batch, parts)? { first.discarded = true; }
-    let mut at = batch.end;
-    if at > b.len() { return Err(Error::Invalid); }
-    'frames: while at < b.len() {
-        let next = transport_at(b, at)?;
-        if next.end <= at || next.end > b.len() || next.header.kind != Kind::Frame { return Err(Error::Invalid); }
-        lane_step(c, b, next, parts)?;
-        at = next.end;
+    let mut current = batch;
+    let mut at = 2usize;
+    'messages: while at < b.len() {
+        if current.end <= at || current.end > b.len() { return Err(Error::Invalid); }
+        match current.header.kind {
+            Kind::KeepAlive => {},
+            Kind::Close => { c.phase = Phase::Closed; }
+            Kind::Frame | Kind::Fragment => {
+                if !lane_step(c, b, current, parts)? { first.discarded = true; }
+            }
+            _ => return Err(Error::Sequence),
+        }
+        at = current.end;
+        if at < b.len() { current = transport_at(b, at)?; }
     }
     Ok(first)
 }
 
-/// Advance every lane in the batch before dispatch. Iterate additional
-/// Frames with transport_at(b, previous.end). For a non-discarded final
-/// Fragment call take_completed before the next ingest.
+/// Advance every lane before dispatch. Iterate with transport_at(b, previous.end).
+/// Only a terminal Fragment can be discarded. Check the ingest result's
+/// discarded flag before calling take_completed on that Fragment.
 pub fn ingest(c: &mut Client, b: &[u8], now: u64, parts: &mut Buffers) -> Result<Batch, Error> {
     match advance(c, b, now, parts) {
         Ok(batch) => Ok(batch),

@@ -14,12 +14,15 @@ this profile are unsupported.
    even when the peer is silent. Enforce a local deadline on establishment.
 2. Give `ingest` the batch and the 16 empty lanes returned by
    `buffers()`. On error or Close discard the session, buffers, declarations,
-   calls and history. Dispatch the first returned Frame and use `transport_at`
-   at each returned end until the batch is consumed. Iterate `decode_message`
-   from each body start to its end. Skip messages marked `skipped` and any
-   references to skipped mappings. For a completed Fragment call `take_completed`
-   to extract the assembled message and decode at
-   zero. Incomplete or discarded fragments deliver nothing. A forward gap,
+   calls and history. Dispatch the first returned transport message and use
+   `transport_at` at each returned end until the batch is consumed. Frames
+   and KeepAlives may interleave. Close and Fragment are terminal. Iterate
+   `decode_message` from each Frame body start to its end. Skip messages marked
+   `skipped` and any references to skipped mappings. The `discarded` flag on
+   the **ingest result** refers to the batch's sole possible Fragment, even
+   when it follows a Frame. For a complete, non-discarded Fragment call
+   `take_completed` with that Fragment and decode the assembled message at
+   zero. A forward gap,
    new First, Drop or reassembly overflow discards the old partial on that lane.
 3. Resolve scoped keys with `resolve` before delivery. Select the sender or
    receiver key table according to the mapping bit. Create one table per
@@ -57,7 +60,8 @@ fallible operations. An allocation failure returns an error.
 | --- | --- |
 | Both entry points terminate without panic on MIR. | **Proven** by `total`, `never_panics` and the fail-closed allowance list. |
 | Accepted batch sizes are between 3 and 65,537 bytes. Scalar reads respect their supplied maximum and successful span reads fit the input. | **Proven** by `decode_batch`, `z` and `take` postconditions. |
-| Each accepted network message advances the cursor and keeps key and payload spans inside the message and within 65,535 bytes and 64 MiB respectively. | **Proven** by `decode_message` postconditions. |
+| Each accepted network message advances the cursor. All seven spans end within the message. Key and payload lengths are at most 65,535 bytes and 64 MiB respectively. | **Proven** by `decode_message` postconditions. |
+| Transport decoding advances within the input and returns ordered, in-bounds ZID, cookie and body spans. | **Proven** by `transport_at` postconditions. |
 | A successful reservation replaces exactly the old count and bytes within both limits. Rejection preserves the previous budget. | **Proven** by `charge` postconditions. |
 | Contiguous receive steps bound the accumulated length and reset it on completion. | **Proven** by `receive` postconditions. |
 | Handshake, message contents, fragmentation, half-range sequence and forward-gap handling, declaration lifetimes, ring eviction, lease expiry and allocation failures match the driver contract. | **Tested** with [TCP captures](../../tests/fixtures/zenoh/README.md), independent Rust codec comparisons, Rust and WASM replay, fault injection and seeded simulation. |

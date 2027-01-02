@@ -33,9 +33,12 @@ pub fn decode_batch(b: &[u8]) -> Result<Batch, Error>
     transport_at(b, at)
 }
 
-/// Frames of different reliability can share one TCP batch. A Fragment
+/// Frames and KeepAlives may precede any active message. A Fragment
 /// consumes the entire remainder. Only scan each network message once.
 pub fn transport_at(b: &[u8], start: usize) -> Result<Batch, Error>
+    ensures { (v : _) → result ≡ Ok v → (v.zid.start ≤ v.zid.end) × (v.zid.end ≤ length b.now) }
+    ensures { (v : _) → result ≡ Ok v → (v.cookie.start ≤ v.cookie.end) × (v.cookie.end ≤ length b.now) }
+    ensures { (v : _) → result ≡ Ok v → (v.body.start ≤ v.body.end) × (v.body.end ≤ length b.now) }
     ensures { (v : _) → result ≡ Ok v → (start < v.end) × (v.end ≤ length b.now) }
 {
     if start < 2 || b.len() > 65537 { return Err(Error::Invalid); }
@@ -107,19 +110,20 @@ pub fn transport_at(b: &[u8], start: usize) -> Result<Batch, Error>
             } else {
                 if header.first || header.more || header.drop { return Err(Error::Invalid); }
                 'frame: while at < b.len() {
-                    if b[at] & 31 == 5 { break; }
+                    let tag = b[at] & 31;
+                    if tag >= 3 && tag <= 6 { break; }
                     let m = decode_message(b, at)?;
                     if m.end <= at || m.end > b.len() { return Err(Error::Invalid); }
                     at = m.end;
                 }
-                if begin == at { return Err(Error::Invalid); }
+                if begin >= at { return Err(Error::Invalid); }
             }
             body = Span { start: begin, end: at };
         }
         _ => return Err(Error::Unsupported),
     }
     if (header.kind == Kind::InitAck || header.kind == Kind::OpenSyn) && cookie.start == cookie.end { return Err(Error::Invalid); }
-    if at <= start || at > b.len() || (header.kind != Kind::Frame && at != b.len()) { return Err(Error::Invalid); }
+    if at <= start || at > b.len() || (header.kind != Kind::Frame && header.kind != Kind::KeepAlive && at != b.len()) { return Err(Error::Invalid); }
     Ok(Batch { header, zid, cookie, body, end: at, discarded: false })
 }
 

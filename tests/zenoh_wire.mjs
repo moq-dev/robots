@@ -127,3 +127,50 @@ for (const name of ["rust-rx", "ros-rx", "edges-rx", "mixed-rx"])
 		assert.equal(count, name === "edges-rx" ? 1 : 0);
 		assert.equal(w.Client.split(state).fields.held, 0n);
 	});
+
+// Rebatch captured messages across control, frame and fragment boundaries.
+api.arena(() => {
+	const messages = (name) => {
+		const stream = readFileSync(new URL(`fixtures/zenoh/edges-${name}.bin`, import.meta.url));
+		const out = [];
+		for (let pos = 0; pos < stream.length; ) {
+			const end = pos + 2 + stream.readUInt16LE(pos);
+			out.push(stream.subarray(pos + 2, end));
+			pos = end;
+		}
+		return out;
+	};
+	const rx = messages("rx");
+	const tx = messages("tx");
+	const state = w.client(65480);
+	const parts = w.buffers();
+	const ingest = (...messages) => {
+		const batch = Buffer.concat([Buffer.alloc(2), ...messages]);
+		batch.writeUInt16LE(batch.length - 2);
+		const input = api.copy(batch);
+		let current = ok("zenoh_wire_transport_Batch", w.ingest(state, input, 1n, parts));
+		let start = 2n;
+		const kinds = [];
+		for (;;) {
+			const parsed = w.Batch.split(current).fields;
+			kinds.push(w.Kind.split(w.Header.split(parsed.header).fields.kind).tag);
+			if (parsed.end === BigInt(batch.length)) break;
+			start = parsed.end;
+			current = ok("zenoh_wire_transport_Batch", w.transport_at(input, start));
+		}
+		return { kinds, input, start };
+	};
+	ingest(rx[0]);
+	ingest(rx[1]);
+	ingest(rx[2]);
+	const final = ingest(tx[11], rx[3]);
+	assert.deepEqual(final.kinds, ["KeepAlive", "Fragment"]);
+	const put = encoded(
+		w.take_completed(parts, ok("zenoh_wire_transport_Batch", w.transport_at(final.input, final.start))),
+	);
+	const m = w.Message.split(ok("zenoh_wire_network_Message", w.decode_message(api.copy(put), 0n))).fields;
+	const payload = w.Span.split(m.payload).fields;
+	assert.deepEqual(put.slice(Number(payload.start), Number(payload.end)), new Uint8Array(65536).fill(42));
+	assert.deepEqual(ingest(rx[4], tx[11], rx[5], tx[12]).kinds, ["Frame", "KeepAlive", "Frame", "Close"]);
+	assert.equal(w.Phase.split(w.Client.split(state).fields.phase).tag, "Closed");
+});

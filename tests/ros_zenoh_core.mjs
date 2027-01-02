@@ -61,8 +61,20 @@ api.arena(() => {
 	const g = r.discovery();
 	const ms = pub.replace("/MP/", "/MS/");
 	const observe = (s, put) =>
-		ok("unit", r.observe(g, input(s), 1, input(`78/robot/chat/std_msgs::msg::dds_::String_/${hash}`), put));
+		ok(
+			"unit",
+			r.observe(
+				g,
+				input(s),
+				1,
+				input(`78/robot/chat/std_msgs::msg::dds_::String_/${hash}`),
+				input("custom_bridge"),
+				put,
+			),
+		);
 	observe(pub, true);
+	const dataKey = input(`78/robot/chat/std_msgs::msg::dds_::String_/${hash}`);
+	assert.equal(result("unit", r.observe(g, input(pub), 2, dataKey, input("custom_bridge"), true)).tag, "Err");
 	assert.equal(r.writer(g, gid(pub), 1, 14n), true);
 	assert.equal(r.writer(g, gid(pub), 1, 67108865n), false);
 	observe(ms, true);
@@ -74,7 +86,7 @@ api.arena(() => {
 	const client = pub.replace("/MP/", "/SC/");
 	observe(client, true);
 	const zid = "5c095e59d812be7f870b535676d4118e";
-	const bridge = client.replace("/SC/", "/SS/").replace("zenoh_robot", "moq_ros_bridge");
+	const bridge = client.replace("/SC/", "/SS/").replace("zenoh_robot", "custom_bridge");
 	observe(bridge.replace(zid, "2"), true);
 	observe(bridge.replace(zid, "3"), true);
 	const route = (local) =>
@@ -106,8 +118,11 @@ for (const [name, ty, hash] of [
 			assert.equal(api.copyText(ok("String", r.format_token(parse(s)))), s);
 			const key = `0${name.replaceAll("%", "/")}/${ty}/${hash}`;
 			const g = r.discovery();
-			assert.equal(result("unit", r.observe(g, input(s), 5, input(key.slice(0, -1)), true)).tag, "Err");
-			ok("unit", r.observe(g, input(s), 5, input(key), true));
+			assert.equal(
+				result("unit", r.observe(g, input(s), 5, input(key.slice(0, -1)), input("custom_bridge"), true)).tag,
+				"Err",
+			);
+			ok("unit", r.observe(g, input(s), 5, input(key), input("custom_bridge"), true));
 		}
 	});
 api.arena(() => {
@@ -117,6 +132,6 @@ api.arena(() => {
 		overflow: false,
 	});
 	const key = input(`78/robot/chat/std_msgs::msg::dds_::String_/${hash}`);
-	assert.equal(result("unit", r.observe(g, input(pub), 1, key, true)).tag, "Err");
+	assert.equal(result("unit", r.observe(g, input(pub), 1, key, input("custom_bridge"), true)).tag, "Err");
 	assert.equal(r.Discovery.split(g).fields.overflow, true);
 });

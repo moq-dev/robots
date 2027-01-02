@@ -217,10 +217,19 @@ fn sample(b: &[u8], at: &mut usize, reply: bool, m: &mut Message) -> Result<(), 
     Ok(())
 }
 
+fn within(span: Span, end: usize) -> bool
+    ensures { result ≡ true → (span.start ≤ span.end) × (span.end ≤ end) }
+{ span.start <= span.end && span.end <= end }
+
 /// Start at zero in a reassembled message, or at Batch.body.start in a frame.
 /// Advance to end on success. Reject the frame on any error.
 pub fn decode_message(b: &[u8], start: usize) -> Result<Message, Error>
     ensures { (m : _) → result ≡ Ok m → (start < m.end) × (m.end ≤ length b.now) }
+    ensures { (m : _) → result ≡ Ok m → (m.parameters.start ≤ m.parameters.end) × (m.parameters.end ≤ m.end) }
+    ensures { (m : _) → result ≡ Ok m → (m.attachment.start ≤ m.attachment.end) × (m.attachment.end ≤ m.end) }
+    ensures { (m : _) → result ≡ Ok m → (m.timestamp.start ≤ m.timestamp.end) × (m.timestamp.end ≤ m.end) }
+    ensures { (m : _) → result ≡ Ok m → (m.source.start ≤ m.source.end) × (m.source.end ≤ m.end) }
+    ensures { (m : _) → result ≡ Ok m → (m.responder.start ≤ m.responder.end) × (m.responder.end ≤ m.end) }
     ensures { (m : _) → result ≡ Ok m → (m.key.start ≤ m.key.end) × (m.key.end ≤ m.end) × (m.key.end - m.key.start ≤ 65535) }
     ensures { (m : _) → result ≡ Ok m → (m.payload.start ≤ m.payload.end) × (m.payload.end ≤ m.end) × (m.payload.end - m.payload.start ≤ 67108864) }
 {
@@ -261,6 +270,8 @@ pub fn decode_message(b: &[u8], start: usize) -> Result<Message, Error>
         _ => return Err(Error::Unsupported),
     }
     if at <= start || at > b.len() { return Err(Error::Invalid); }
+    if !within(m.parameters, at) || !within(m.attachment, at) || !within(m.timestamp, at)
+        || !within(m.source, at) || !within(m.responder, at) { return Err(Error::Invalid); }
     if !ascii(b, m.parameters) { m.skipped = true; }
     if m.payload.start > m.payload.end || m.payload.end > at || m.payload.end - m.payload.start > CDR
         || m.key.start > m.key.end || m.key.end > at || m.key.end - m.key.start > KEY { return Err(Error::Limit); }

@@ -41,8 +41,19 @@ impl Retained {
                 return true;
             }
             let bytes = samples.iter().map(|(_, b)| b.len() as u64).sum();
-            self.bounds = snapshot_remove(self.bounds, samples.len() as u64, bytes);
-            *graph_bytes -= bytes;
+            let removed = snapshot_remove(self.bounds, samples.len() as u64, bytes);
+            if removed.accepted
+                && *graph_bytes <= BYTES
+                && let Some(other) = graph_bytes.checked_sub(self.bounds.bytes)
+            {
+                self.bounds = removed.snapshot;
+                *graph_bytes = other + removed.snapshot.bytes;
+            } else {
+                // Still evict departed writers. A corrupt total must never free
+                // capacity anywhere on this graph, even on a later prune.
+                *graph_bytes = u64::MAX;
+                eprintln!("inconsistent retained history accounting");
+            }
             false
         });
     }
@@ -60,7 +71,15 @@ impl Retained {
         prepare: impl FnOnce(u64) -> Result<(), super::CliError>,
     ) -> Result<bool, super::CliError> {
         let size = payload.len() as u64;
-        let available = BYTES - (*graph_bytes - self.bounds.bytes);
+        let invalid =
+            || super::CliError::Session("inconsistent retained history accounting".into());
+        let other = graph_bytes
+            .checked_sub(self.bounds.bytes)
+            .ok_or_else(invalid)?;
+        let available = BYTES.checked_sub(other).ok_or_else(invalid)?;
+        if self.bounds.bytes > available {
+            return Err(invalid());
+        }
         let full = || super::CliError::Session("transient history full".into());
         let mut drop_count = 0;
         let next = if let Some(samples) = self.writers.get(&writer) {
@@ -101,7 +120,7 @@ impl Retained {
         samples.drain(..drop_count);
         let pos = samples.partition_point(|(sn, _)| *sn < sequence);
         samples.insert(pos, (sequence, payload));
-        *graph_bytes = *graph_bytes - self.bounds.bytes + next.bytes;
+        *graph_bytes = other + next.bytes;
         self.bounds = next;
         Ok(true)
     }

@@ -83,3 +83,45 @@ fn rejected_ring_preparation_does_not_evict_the_previous_group() {
     assert_eq!(used, 3);
     assert!(topic.contains(&writer, 1));
 }
+
+#[test]
+fn corrupt_totals_never_create_capacity_or_replay_departed_samples() {
+    let mut topic = Retained::new();
+    let mut used = 0;
+    let writer = [1; 16];
+    topic
+        .insert(&mut used, writer, 1, 1, Bytes::from_static(b"old"), |_| {
+            Ok(())
+        })
+        .unwrap();
+    for mut corrupt in [2, BYTES + 1, u64::MAX] {
+        assert!(
+            topic
+                .insert(
+                    &mut corrupt,
+                    writer,
+                    1,
+                    2,
+                    Bytes::from_static(b"x"),
+                    |_| unreachable!()
+                )
+                .is_err()
+        );
+        assert!(topic.contains(&writer, 1));
+    }
+    used = 2;
+    topic.prune(&BTreeSet::new(), &mut used);
+    assert_eq!(topic.samples().count(), 0);
+    assert!(
+        Retained::new()
+            .insert(
+                &mut used,
+                writer,
+                1,
+                1,
+                Bytes::from_static(b"x"),
+                |_| unreachable!()
+            )
+            .is_err()
+    );
+}
