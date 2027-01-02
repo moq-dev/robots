@@ -180,7 +180,7 @@ pub(crate) async fn run_service_call(
             c.services.iter().any(|s| s.name == service)
         })
         .await?;
-    let result = async {
+    let result = Box::pin(async {
         let definition = catalog
             .services
             .iter()
@@ -232,7 +232,7 @@ pub(crate) async fn run_service_call(
         })?;
         println!("{value}");
         Ok(())
-    }
+    })
     .await;
     session.close().await;
     result
@@ -251,7 +251,7 @@ pub(crate) async fn run_action_send_goal(
             c.actions.iter().any(|a| a.name == action)
         })
         .await?;
-    let result = async {
+    let result = Box::pin(async {
         let definition = catalog
             .actions
             .iter()
@@ -353,7 +353,7 @@ pub(crate) async fn run_action_send_goal(
             }
         }
         Ok(())
-    }
+    })
     .await;
     session.close().await;
     result

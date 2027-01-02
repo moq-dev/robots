@@ -519,8 +519,8 @@ async fn catalog(
 
 pub async fn run(command: Command) -> Result<(), CliError> {
     match command {
-        Command::Mcp(options) => crate::mcp::run(options).await?,
-        Command::Foxglove(options) => crate::foxglove::run(options).await?,
+        Command::Mcp(options) => Box::pin(crate::mcp::run(options)).await?,
+        Command::Foxglove(options) => Box::pin(crate::foxglove::run(options)).await?,
         Command::TopicList {
             url,
             token,
@@ -529,33 +529,36 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             qos,
             json,
         } => {
-            let (session, _consumer, doc) = catalog(&url, token, token_file).await?;
-            let result = (|| -> Result<(), CliError> {
-                if json {
-                    let mut v = serde_json::to_value(&doc).map_err(session_error)?;
-                    if !types {
-                        v.as_object_mut().unwrap().remove("types");
-                    }
-                    if !qos {
-                        v.as_object_mut().unwrap().remove("qos_profiles");
-                    }
-                    println!("{v}");
-                } else {
-                    for t in &doc.topics {
-                        print!("{}", t.name);
-                        if types {
-                            print!(" {}", t.type_name);
+            Box::pin(async move {
+                let (session, _consumer, doc) = catalog(&url, token, token_file).await?;
+                let result = (|| -> Result<(), CliError> {
+                    if json {
+                        let mut v = serde_json::to_value(&doc).map_err(session_error)?;
+                        if !types {
+                            v.as_object_mut().unwrap().remove("types");
                         }
-                        if qos {
-                            print!(" {}", t.qos_profile);
+                        if !qos {
+                            v.as_object_mut().unwrap().remove("qos_profiles");
                         }
-                        println!();
+                        println!("{v}");
+                    } else {
+                        for t in &doc.topics {
+                            print!("{}", t.name);
+                            if types {
+                                print!(" {}", t.type_name);
+                            }
+                            if qos {
+                                print!(" {}", t.qos_profile);
+                            }
+                            println!();
+                        }
                     }
-                }
-                Ok(())
-            })();
-            session.close().await;
-            result?;
+                    Ok(())
+                })();
+                session.close().await;
+                result
+            })
+            .await?;
         }
         Command::TopicInfo {
             url,
@@ -564,52 +567,55 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             topic,
             json,
         } => {
-            let (session, consumer, doc) = catalog(&url, token, token_file).await?;
-            let result = async {
-                let t = doc
-                    .topics
-                    .iter()
-                    .find(|t| t.name == topic)
-                    .ok_or_else(|| CliError::Session(format!("topic not found: {topic}")))?;
-                let track = topic_track_name(&topic);
-                let broadcast = consumer
-                    .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-                    .await
-                    .map_err(session_error)?;
-                let track_info = broadcast
-                    .track(&track)
-                    .map_err(session_error)?
-                    .info()
-                    .await
-                    .map_err(session_error)?;
-                let json_schema = doc
-                    .types
-                    .iter()
-                    .find(|x| x.type_name == t.type_name && x.type_hash == t.type_hash)
-                    .and_then(|x| verified_json_schema(x).ok())
-                    .ok_or_else(|| {
-                        CliError::Session(format!("invalid catalog schema for {}", t.type_name))
-                    })?;
-                let value = serde_json::json!({"name":t.name,"type_name":t.type_name,"type_hash":t.type_hash,"qos_profile":t.qos_profile,"track":track,"priority":track_info.priority,"mode":"reliable","json_schema":json_schema});
-                if json {
-                    println!("{value}")
-                } else {
-                    println!(
-                        "{} {} {} {} track={} priority={} mode=reliable json_schema={}",
-                        t.name,
-                        t.type_name,
-                        t.type_hash,
-                        t.qos_profile,
-                        track,
-                        track_info.priority,
-                        json_schema
-                    );
+            Box::pin(async move {
+                let (session, consumer, doc) = catalog(&url, token, token_file).await?;
+                let result = async {
+                    let t = doc
+                        .topics
+                        .iter()
+                        .find(|t| t.name == topic)
+                        .ok_or_else(|| CliError::Session(format!("topic not found: {topic}")))?;
+                    let track = topic_track_name(&topic);
+                    let broadcast = consumer
+                        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+                        .await
+                        .map_err(session_error)?;
+                    let track_info = broadcast
+                        .track(&track)
+                        .map_err(session_error)?
+                        .info()
+                        .await
+                        .map_err(session_error)?;
+                    let json_schema = doc
+                        .types
+                        .iter()
+                        .find(|x| x.type_name == t.type_name && x.type_hash == t.type_hash)
+                        .and_then(|x| verified_json_schema(x).ok())
+                        .ok_or_else(|| {
+                            CliError::Session(format!("invalid catalog schema for {}", t.type_name))
+                        })?;
+                    let value = serde_json::json!({"name":t.name,"type_name":t.type_name,"type_hash":t.type_hash,"qos_profile":t.qos_profile,"track":track,"priority":track_info.priority,"mode":"reliable","json_schema":json_schema});
+                    if json {
+                        println!("{value}")
+                    } else {
+                        println!(
+                            "{} {} {} {} track={} priority={} mode=reliable json_schema={}",
+                            t.name,
+                            t.type_name,
+                            t.type_hash,
+                            t.qos_profile,
+                            track,
+                            track_info.priority,
+                            json_schema
+                        );
+                    }
+                    Ok::<(), CliError>(())
                 }
-                Ok::<(), CliError>(())
-            }
-            .await;
-            session.close().await;
-            result?;
+                .await;
+                session.close().await;
+                result
+            })
+            .await?;
         }
         Command::TopicEcho {
             url,
@@ -623,9 +629,9 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             json,
             msg_paths,
         } => {
-            run_echo(
+            Box::pin(run_echo(
                 url, token, token_file, topic, once, raw_cdr, pretty, max_delay, json, msg_paths,
-            )
+            ))
             .await?
         }
         Command::TopicHz {
@@ -635,7 +641,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             topic,
             window,
             json,
-        } => run_hz(url, token, token_file, topic, window, json).await?,
+        } => Box::pin(run_hz(url, token, token_file, topic, window, json)).await?,
         Command::TopicPub {
             url,
             token,
@@ -650,7 +656,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             msg_paths,
             json,
         } => {
-            run_pub(
+            Box::pin(run_pub(
                 url,
                 token,
                 token_file,
@@ -663,7 +669,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 command_path,
                 msg_paths,
                 json,
-            )
+            ))
             .await?
         }
         Command::Graph {
@@ -672,71 +678,78 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             token_file,
             json,
         } => {
-            let (session, consumer) = connect(&url, token, token_file).await?;
-            let result = async {
-                let mut announced = consumer.clone().announced();
-                let mut paths = std::collections::BTreeSet::new();
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    kio::wait(|waiter| {
-                        loop {
-                            match announced.poll_next(waiter) {
-                                std::task::Poll::Ready(Some(event)) => {
-                                    if let moq_net::announce::Event::Present(announce) = event {
-                                        let path = announce.prefix.as_str();
-                                        if path == "ros" || path.ends_with("/ros") {
-                                            paths.insert(path.to_owned());
+            Box::pin(async move {
+                let (session, consumer) = connect(&url, token, token_file).await?;
+                let result = async {
+                    let mut announced = consumer.clone().announced();
+                    let mut paths = std::collections::BTreeSet::new();
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        kio::wait(|waiter| {
+                            loop {
+                                match announced.poll_next(waiter) {
+                                    std::task::Poll::Ready(Some(event)) => {
+                                        if let moq_net::announce::Event::Present(announce) = event {
+                                            let path = announce.prefix.as_str();
+                                            if path == "ros" || path.ends_with("/ros") {
+                                                paths.insert(path.to_owned());
+                                            }
                                         }
                                     }
+                                    std::task::Poll::Ready(None) => {
+                                        return std::task::Poll::Ready(());
+                                    }
+                                    std::task::Poll::Pending => {
+                                        return announced.poll_synced(waiter);
+                                    }
                                 }
-                                std::task::Poll::Ready(None) => return std::task::Poll::Ready(()),
-                                std::task::Poll::Pending => return announced.poll_synced(waiter),
+                            }
+                        }),
+                    )
+                    .await
+                    .map_err(|_| CliError::Session("fleet announcement sync timed out".into()))?;
+                    let mut robots = Vec::new();
+                    for path in paths {
+                        let result = tokio::time::timeout(Duration::from_secs(5), async {
+                            let broadcast = consumer
+                                .request(path.as_str(), None)
+                                .await
+                                .map_err(session_error)?;
+                            read_catalog(&broadcast).await
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(document)) => robots.push(serde_json::json!({"prefix":path,"topics":document.topics.len(),"catalog":document})),
+                            Ok(Err(error)) => robots.push(serde_json::json!({"prefix":path,"error":error.to_string()})),
+                            Err(_) => robots.push(serde_json::json!({"prefix":path,"error":"catalog request timed out"})),
+                        }
+                    }
+                    let value = serde_json::json!({"url":url.redacted(),"robots":robots});
+                    if json {
+                        println!("{value}")
+                    } else {
+                        for robot in value["robots"].as_array().into_iter().flatten() {
+                            if let Some(error) = robot["error"].as_str() {
+                                println!(
+                                    "{}: error: {error}",
+                                    robot["prefix"].as_str().unwrap_or("?")
+                                );
+                            } else {
+                                println!(
+                                    "{}: {} topics",
+                                    robot["prefix"].as_str().unwrap_or("?"),
+                                    robot["topics"]
+                                );
                             }
                         }
-                    }),
-                )
-                .await
-                .map_err(|_| CliError::Session("fleet announcement sync timed out".into()))?;
-                let mut robots = Vec::new();
-                for path in paths {
-                    let result = tokio::time::timeout(Duration::from_secs(5), async {
-                        let broadcast = consumer
-                            .request(path.as_str(), None)
-                            .await
-                            .map_err(session_error)?;
-                        read_catalog(&broadcast).await
-                    })
-                    .await;
-                    match result {
-                        Ok(Ok(document)) => robots.push(serde_json::json!({"prefix":path,"topics":document.topics.len(),"catalog":document})),
-                        Ok(Err(error)) => robots.push(serde_json::json!({"prefix":path,"error":error.to_string()})),
-                        Err(_) => robots.push(serde_json::json!({"prefix":path,"error":"catalog request timed out"})),
                     }
+                    Ok::<(), CliError>(())
                 }
-                let value = serde_json::json!({"url":url.redacted(),"robots":robots});
-                if json {
-                    println!("{value}")
-                } else {
-                    for robot in value["robots"].as_array().into_iter().flatten() {
-                        if let Some(error) = robot["error"].as_str() {
-                            println!(
-                                "{}: error: {error}",
-                                robot["prefix"].as_str().unwrap_or("?")
-                            );
-                        } else {
-                            println!(
-                                "{}: {} topics",
-                                robot["prefix"].as_str().unwrap_or("?"),
-                                robot["topics"]
-                            );
-                        }
-                    }
-                }
-                Ok::<(), CliError>(())
-            }
-            .await;
-            session.close().await;
-            result?;
+                .await;
+                session.close().await;
+                result
+            })
+            .await?;
         }
     }
     Ok(())
@@ -1323,7 +1336,7 @@ async fn run_pub(
         })
         .await?;
     let mut session = Some(session);
-    let result = async {
+    let result = Box::pin(async {
         if !live_robot(&ros, &initial) {
             return Err(session_error(
                 "cannot publish to a recording or a different robot",
@@ -1421,7 +1434,7 @@ async fn run_pub(
             println!("{result}");
         }
         Ok::<(), CliError>(())
-    }
+    })
     .await;
     if let Some(session) = session {
         session.close().await;
