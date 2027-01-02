@@ -12,7 +12,7 @@ import "@moq/ros-cockpit/element";
 <moq-ros url="https://relay.example.org/bot" archive="https://replay.example.org/bot" compact></moq-ros>
 ```
 
-Set `element.connection` to lend a configured `@moq/net` connection. It takes precedence over `url`. For owned connections, set `element.tokens` (property-only, never an HTML attribute) to a `readonly string[]` or a `Signal<readonly string[]>` to rotate bearer tokens in band without reconnecting. Set `prefix` if the robot is below the connection root. The cockpit leaves credentials and connection lifetime to the caller when `connection` is lent. Set `paused` to idle it. Hidden, offscreen and detached elements also drop subscriptions. Override the Midnight Tide defaults with inherited `--color-bg`, `--color-surface`, `--color-ink` and `--color-accent-ink`.
+Set `element.connection` to lend a configured `@moq/net` connection. It takes precedence over `url`. For owned connections, set `element.tokens` (property-only, never an HTML attribute) to a `readonly string[]` or a `Signal<readonly string[]>` to rotate bearer tokens in band without reconnecting; tokens are sent only to the live endpoint's origin, never to a separate archive origin. Set `prefix` if the robot is below the connection root. The cockpit leaves credentials and connection lifetime to the caller when `connection` is lent. Set `paused` to idle it. Hidden, offscreen and detached elements also drop subscriptions. Override the Midnight Tide defaults with inherited `--color-bg`, `--color-surface`, `--color-ink` and `--color-accent-ink`.
 
 - Click a topic to inspect decoded JSON, click it again to unsubscribe. Large messages show a bounded preview. The first twelve numeric fields have rolling sparklines.
 - Open **Services & actions** and choose a call to load its request or goal form. Enter arrays as JSON and 64-bit integers as decimal strings. Cancel an action to send cancellation to the server.
@@ -30,13 +30,20 @@ const view = await cockpit.play(); // or play(5_000_000n) at robot time 5 s
 if (view) {
 	const topic = view.robot.subscribe("/odom", { fromTime: view.fromTime });
 	const detach = topic.latest.watch((sample) => console.log(sample?.value));
-	view.signal.addEventListener("abort", detach, { once: true });
+	view.signal.addEventListener(
+		"abort",
+		() => {
+			detach();
+			topic.close();
+		},
+		{ once: true },
+	);
 }
 await cockpit.pause();
 await cockpit.close();
 ```
 
-Scope external resources to the view's signal. Use `view.control()` for managed teleop and `view.estop()` for a stop that also works during release. A new play, pause or close aborts the previous view. The host supplies visibility and input handling.
+Scope external resources—including topic subscriptions—to the view's signal, since the live `view.robot` stays open across live↔replay switches until `pause()` or `close()`. Use `view.control()` for managed teleop and `view.estop()` for a stop that also works during release or replay. A new play, pause or close aborts the previous view. The host supplies visibility and input handling.
 
 ## Build
 

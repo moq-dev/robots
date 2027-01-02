@@ -168,33 +168,45 @@ impl TokenReloader {
             #[cfg(unix)]
             let mut hup =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+            let mut last_error: Option<String> = None;
             loop {
                 #[cfg(unix)]
-                {
+                let forced = {
                     if let Some(signal) = hup.as_mut() {
                         tokio::select! {
-                            _ = interval.tick() => {}
-                            _ = signal.recv() => {}
+                            _ = interval.tick() => false,
+                            _ = signal.recv() => true,
                         }
                     } else {
                         interval.tick().await;
+                        false
                     }
-                }
+                };
                 #[cfg(not(unix))]
-                {
+                let forced = {
                     interval.tick().await;
-                }
+                    false
+                };
                 let read_path = path.clone();
                 let read = tokio::task::spawn_blocking(move || read_token_file(&read_path)).await;
                 match read {
                     Ok(Ok(next)) => {
+                        last_error = None;
                         let _ = apply_tokens(&tokens, &mut current, next);
                     }
                     Ok(Err(error)) => {
-                        eprintln!("moq-ros: token reload failed: {error}");
+                        let text = error.to_string();
+                        if forced || last_error.as_deref() != Some(text.as_str()) {
+                            eprintln!("moq-ros: token reload failed: {text}");
+                            last_error = Some(text);
+                        }
                     }
                     Err(error) => {
-                        eprintln!("moq-ros: token reload task failed: {error}");
+                        let text = error.to_string();
+                        if forced || last_error.as_deref() != Some(text.as_str()) {
+                            eprintln!("moq-ros: token reload task failed: {text}");
+                            last_error = Some(text);
+                        }
                     }
                 }
             }

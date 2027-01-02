@@ -106,11 +106,19 @@ impl Options {
             } else {
                 let path = path.ok_or(CliError::MissingValue("--command-path"))?;
                 let url = url::Url::parse(options.url.as_str()).map_err(session_error)?;
-                let prefix = url.path().trim_matches('/');
+                let prefix = if url.scheme() == "unix" {
+                    url.query_pairs()
+                        .find_map(|(k, v)| (k == "path").then(|| v.trim_matches('/').to_owned()))
+                        .unwrap_or_default()
+                } else {
+                    url.path().trim_matches('/').to_owned()
+                };
                 if path.starts_with(".ros/cmd/") {
                     path
                 } else {
-                    path.strip_prefix(prefix)
+                    (!prefix.is_empty())
+                        .then(|| path.strip_prefix(prefix.as_str()))
+                        .flatten()
                         .and_then(|s| s.strip_prefix('/'))
                         .filter(|s| s.starts_with(".ros/cmd/"))
                         .ok_or_else(|| session_error("command path outside robot URL"))?
@@ -361,17 +369,25 @@ async fn serve(mut options: Options) -> Result<()> {
     if bridge.options.write {
         // Wait for every request guard (notably Motion::drop) before closing
         // the reliable stream carrying the release.
-        let drain = async {
+        let finish = async {
             let _drained = bridge.operations.acquire_many(LIMIT as u32).await?;
             let commands = std::mem::take(&mut *bridge.commands.lock());
-            let _finished = commands
+            commands
                 .values()
                 .map(|c| c.finish())
-                .collect::<Result<Vec<_>>>()?;
-            connection.drain(crate::MAX_DDS_RPC_WAIT).await?;
-            Ok::<(), anyhow::Error>(())
+                .collect::<Result<Vec<_>>>()
         }
         .await;
+        let drain = match finish {
+            Ok(_finished) => connection
+                .drain(crate::MAX_DDS_RPC_WAIT)
+                .await
+                .map_err(anyhow::Error::from),
+            Err(error) => {
+                let _ = connection.close().await;
+                Err(error)
+            }
+        };
         client_close.close().await;
         drain?;
     } else {

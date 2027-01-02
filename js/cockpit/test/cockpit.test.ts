@@ -300,9 +300,18 @@ test("replay holds zero motion for keyboard and gamepad, requires fresh input on
 			await Promise.resolve();
 			const estopsAfterButton = estops;
 
-			// Space key triggers E-stop during replay even when unclaimed.
+			// Space key triggers E-stop during replay even when unclaimed when focused inside cockpit.
 			lease.set({ ...(lease.peek() ?? baseLease), estop: false, owner: 0n });
 			status.set("idle");
+			// Unclaimed Space on document.body (page scroll) or a checkbox must NOT trigger E-stop.
+			document.body.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+			const checkbox = document.createElement("input");
+			checkbox.type = "checkbox";
+			shadow.append(checkbox);
+			checkbox.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+			await Promise.resolve();
+			const estopsAfterIgnoredSpace = estops;
+
 			bar.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
 			await Promise.resolve();
 			const estopsAfterSpace = estops;
@@ -321,6 +330,7 @@ test("replay holds zero motion for keyboard and gamepad, requires fresh input on
 				padStaleAfterReturn,
 				padFreshSpeed,
 				estopsAfterButton,
+				estopsAfterIgnoredSpace,
 				estopsAfterSpace,
 			};
 		}, url);
@@ -338,9 +348,70 @@ test("replay holds zero motion for keyboard and gamepad, requires fresh input on
 		expect(result.padStaleAfterReturn.every((v) => v === 0)).toBe(true);
 		expect(result.padFreshSpeed).toBe(0.2);
 		expect(result.estopsAfterButton).toBe(1);
+		expect(result.estopsAfterIgnoredSpace).toBe(1);
 		expect(result.estopsAfterSpace).toBe(2);
 	} finally {
 		await browser.close();
+	}
+});
+
+test("cockpit replaces dead owned connections, isolates cross-origin archive tokens, and survives release-then-live", async () => {
+	// 1. Dead owned live and archive connections are replaced on the next play().
+	const owned = new Cockpit({
+		url: "https://relay.example.invalid/bot",
+		archive: "https://replay.vendor.invalid/bot",
+		tokens: new Signal<readonly string[]>(["live-only-token"]),
+	});
+	try {
+		const live1 = await owned.play();
+		expect(live1).toBeDefined();
+		live1?.connection.close();
+		const live2 = await owned.play();
+		expect(live2).toBeDefined();
+		expect(live2?.connection).not.toBe(live1?.connection);
+
+		// 2. Separate cross-origin archive connection must NOT receive live bearer tokens.
+		const replay1 = await owned.play(10n);
+		expect(replay1).toBeDefined();
+		expect(replay1?.connection).not.toBe(live2?.connection);
+		// A @moq/net connection with no tokens answers immediately without dialing, while a tokened live connection waits or rejects.
+		await expect(replay1?.connection.answered()).resolves.toBeUndefined();
+		const liveAnswer = await Promise.race([
+			live2?.connection.answered().then(
+				() => "answered",
+				() => "rejected",
+			),
+			new Promise<string>((resolve) => setTimeout(() => resolve("pending"), 30)),
+		]);
+		expect(liveAnswer).not.toBe("answered");
+		replay1?.connection.close();
+		const replay2 = await owned.play(20n);
+		expect(replay2).toBeDefined();
+		expect(replay2?.connection).not.toBe(replay1?.connection);
+	} finally {
+		await owned.close();
+	}
+
+	// 3. Returning to live while a prior Teleop.close() still reserves commandPath must NOT destroy #live.
+	const borrowed = new Connection({ url: new URL("https://example.invalid/bot"), enabled: false });
+	const cmdCockpit = new Cockpit({ connection: borrowed, commandPath: ".ros/cmd/alice" });
+	try {
+		const live1 = await cmdCockpit.play();
+		const teleop = live1?.control();
+		expect(teleop).toBeDefined();
+		const replay = await cmdCockpit.play(5n);
+		expect(replay).toBeDefined();
+		// Release while in replay: teleop.status is immediately "closed" while release echo is pending.
+		const releasing = teleop?.close();
+		expect(teleop?.status.peek()).toBe("closed");
+		// Returning to live must succeed and reuse live1.robot without throwing "is already open".
+		const live2 = await cmdCockpit.play();
+		expect(live2?.robot).toBe(live1?.robot);
+		await cmdCockpit.pause();
+		await releasing?.catch(() => {});
+	} finally {
+		await cmdCockpit.close();
+		borrowed.close();
 	}
 });
 

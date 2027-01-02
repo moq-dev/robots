@@ -39,7 +39,12 @@ interface ArchiveSession {
 interface LiveSession extends LiveControl {
 	readonly owned: boolean;
 	readonly abort: AbortController;
+	commandPathValidated: boolean;
 	release(): Promise<void>;
+}
+
+function isDeadConnection(connection: Connection): boolean {
+	return connection.error.peek() !== undefined || connection.closed.peek() !== undefined;
 }
 
 function resolveUrl(value: URL | string): URL {
@@ -85,8 +90,8 @@ export class Cockpit {
 			const [{ Connection, Path }, { Robot }] = await Promise.all([import("@moq/net"), import("@moq/ros")]);
 			if (signal.aborted) return;
 
-			const openConnection = (target: URL) =>
-				new Connection({ url: target, ...(tokens === undefined ? {} : { tokens }) });
+			const openConnection = (target: URL, allowTokens: boolean) =>
+				new Connection({ url: target, ...(allowTokens && tokens !== undefined ? { tokens } : {}) });
 
 			const closeArchive = async () => {
 				const existing = this.#archive;
@@ -95,11 +100,19 @@ export class Cockpit {
 				await existing.robot.close().finally(() => existing.connection.close());
 			};
 
-			// Keep the live connection, robot, and teleop session warm across live<->replay scrubbing.
+			// Keep the live connection, robot, and teleop session warm across live<->replay scrubbing,
+			// but replace an owned session whose connection failed or closed so retries can recover.
 			let live = this.#live;
+			if (live?.owned && isDeadConnection(live.connection)) {
+				liveControls.delete(this);
+				this.#live = undefined;
+				await live.release();
+				live = undefined;
+				if (signal.aborted) return;
+			}
 			if (!live && (borrowed || url)) {
 				const owned = !borrowed;
-				const connection = borrowed ?? openConnection(resolveUrl(url ?? ""));
+				const connection = borrowed ?? openConnection(resolveUrl(url ?? ""), true);
 				let robot: Robot;
 				try {
 					robot = await Robot.connect({ connection, prefix });
@@ -140,6 +153,7 @@ export class Cockpit {
 					signal: abort.signal,
 					abort,
 					owned,
+					commandPathValidated: false,
 					connection,
 					robot,
 					teleop: teleopSignal,
@@ -164,10 +178,11 @@ export class Cockpit {
 				if (signal.aborted) return;
 			}
 
-			// Let the SDK validate the grant and adopt its RPC identity before any calls.
-			if (live && commandPath !== undefined && fromTime === undefined) {
+			// Let the SDK validate the grant and adopt its RPC identity once per live session.
+			if (live && commandPath !== undefined && !live.commandPathValidated && fromTime === undefined) {
 				try {
 					live.control();
+					live.commandPathValidated = true;
 				} catch (error) {
 					liveControls.delete(this);
 					this.#live = undefined;
@@ -180,10 +195,11 @@ export class Cockpit {
 			let viewRobot: Robot;
 			if (separateArchive) {
 				let arch = this.#archive;
-				if (!arch || arch.href !== archiveUrl.href) {
+				if (!arch || arch.href !== archiveUrl.href || isDeadConnection(arch.connection)) {
 					await closeArchive();
 					if (signal.aborted) return;
-					const archiveConnection = openConnection(archiveUrl);
+					const sameOrigin = liveUrl !== undefined && archiveUrl.origin === liveUrl.origin;
+					const archiveConnection = openConnection(archiveUrl, sameOrigin);
 					let archiveRobot: Robot;
 					try {
 						archiveRobot = await Robot.connect({ connection: archiveConnection, prefix });

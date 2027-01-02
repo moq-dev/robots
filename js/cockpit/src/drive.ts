@@ -217,20 +217,14 @@ export function drive(scope: Effect, bar: HTMLElement, view: DriveTarget, replay
 		const target = event.composedPath()[0];
 		const local = target instanceof Node && target.getRootNode() === bar.getRootNode();
 		if (event.metaKey || event.key === "Meta") clearKeys();
-		const freeForSpace =
-			!editing(target) &&
-			!(target instanceof HTMLButtonElement && target !== emergency) &&
-			!(target instanceof HTMLElement && (target.tagName === "SUMMARY" || target.tagName === "DETAILS")) &&
-			robot.lease.peek() !== undefined;
-		if (
-			event.code === "Space" &&
-			(active() ||
-				claim ||
-				releasing ||
-				stopping ||
-				(local && freeForSpace) ||
-				(!local && target === document.body && freeForSpace))
-		) {
+		const interactiveForSpace =
+			editing(target) ||
+			(target instanceof HTMLInputElement && target.type !== "range") ||
+			(target instanceof HTMLButtonElement && target !== emergency) ||
+			target instanceof HTMLAnchorElement ||
+			(target instanceof HTMLElement && (target.tagName === "SUMMARY" || target.tagName === "DETAILS"));
+		const freeForSpace = !interactiveForSpace && robot.lease.peek() !== undefined;
+		if (event.code === "Space" && (active() || claim || releasing || stopping || (local && freeForSpace))) {
 			event.preventDefault();
 			stop();
 			return;

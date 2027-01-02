@@ -5,7 +5,7 @@ import { button, message, node } from "./dom.js";
 import { drive } from "./drive.js";
 import { Cockpit, type View } from "./embed.js";
 import { scrubber } from "./scrubber.js";
-import { liveControls } from "./session.js";
+import { type LiveControl, liveControls } from "./session.js";
 import { style } from "./style.js";
 import { Timeline } from "./timeline.js";
 
@@ -17,8 +17,8 @@ export class MoqRos extends HTMLElement {
 	#tokensSignal?: Signal<readonly string[]>;
 	#mount?: Effect;
 	#cockpit?: Cockpit;
-	#sessionScope?: Effect;
-	#driveMounted = false;
+	#driveScope?: Effect;
+	#driveControl?: LiveControl;
 	#replay = new Signal(false);
 	#visible = false;
 	#away = false;
@@ -58,6 +58,8 @@ export class MoqRos extends HTMLElement {
 		if (Array.isArray(value) && this.#tokensSignal) {
 			this.#tokens = value;
 			this.#tokensSignal.set(value);
+			const live = this.#cockpit ? liveControls.get(this.#cockpit) : undefined;
+			if (live?.connection.error.peek() !== undefined) this.#reset();
 			return;
 		}
 		this.#tokens = value;
@@ -128,9 +130,9 @@ export class MoqRos extends HTMLElement {
 	#stop() {
 		if (this.#timeline) this.#cursor = this.#timeline.now();
 		this.#timeline = undefined;
-		this.#sessionScope?.close();
-		this.#sessionScope = undefined;
-		this.#driveMounted = false;
+		this.#driveScope?.close();
+		this.#driveScope = undefined;
+		this.#driveControl = undefined;
 		this.#replay.set(false);
 		if (this.#cockpit) this.#drained = Promise.all([this.#drained, this.#cockpit.close()]).then(() => {});
 		this.#cockpit = undefined;
@@ -146,7 +148,7 @@ export class MoqRos extends HTMLElement {
 			return;
 		}
 		if (this.#cockpit) return;
-		const tokens = this.#tokensSignal ?? (this.#tokens instanceof Signal ? this.#tokens : undefined);
+		const tokens = this.#tokensSignal ?? this.#tokens;
 		const cockpit = new Cockpit({
 			connection: this.connection,
 			url: this.url,
@@ -156,8 +158,9 @@ export class MoqRos extends HTMLElement {
 			commandPath: this.getAttribute("command-path") ?? undefined,
 		});
 		this.#cockpit = cockpit;
-		this.#sessionScope = new Effect();
-		this.#driveMounted = false;
+		this.#driveScope?.close();
+		this.#driveScope = undefined;
+		this.#driveControl = undefined;
 		this.#bar.tabIndex = -1;
 		this.#content.replaceChildren(this.#stage, this.#bar);
 		this.#status.textContent = "Connecting…";
@@ -181,12 +184,13 @@ export class MoqRos extends HTMLElement {
 		try {
 			const view = await cockpit.play(fromTime);
 			if (!view || view.signal.aborted) return;
-			if (!this.#driveMounted && this.#sessionScope) {
-				const live = liveControls.get(cockpit);
-				if (live) {
-					this.#driveMounted = true;
-					drive(this.#sessionScope, this.#bar, live, this.#replay);
-				}
+			const live = liveControls.get(cockpit);
+			if (live && live !== this.#driveControl) {
+				this.#driveScope?.close();
+				const driveScope = new Effect();
+				this.#driveScope = driveScope;
+				this.#driveControl = live;
+				drive(driveScope, this.#bar, live, this.#replay);
 			}
 			const scope = new Effect();
 			view.signal.addEventListener("abort", () => scope.close(), { once: true });

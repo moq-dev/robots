@@ -251,3 +251,39 @@ async fn clear_rechecks_the_lease_after_waiting_for_command_demand() {
         item = subscription.next_group() => panic!("stale clear was dispatched: {}", item.is_ok()),
     }
 }
+
+#[test]
+fn unix_url_command_path_uses_path_query_not_socket_path() {
+    let url = crate::RelayUrl::parse("unix:///run/kixel/relay.sock?path=/bot").unwrap();
+    let ok = Options::parse(
+        url.clone(),
+        [
+            "--allow-teleop",
+            "--command-path",
+            "bot/.ros/cmd/rank-1/agent",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .expect("unix ?path=/bot prefix should validate");
+    assert_eq!(
+        ok.command.as_ref().unwrap().path.as_str(),
+        ".ros/cmd/rank-1/agent"
+    );
+
+    let err = Options::parse(
+        url,
+        [
+            "--allow-teleop",
+            "--command-path",
+            "run/kixel/relay.sock/.ros/cmd/rank-1/agent",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("command path outside robot URL"),
+        "unexpected error: {err}"
+    );
+}

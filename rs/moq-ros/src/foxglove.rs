@@ -735,9 +735,17 @@ fn panel(
                 }
             }
             Source::Video(camera, _) => {
+                // Pin named identities so sibling broadcasts cannot spoof a camera panel,
+                // while leaving legacy transports with per-path minted identities unpinned.
+                let identity = bridge
+                    .ros
+                    .info()
+                    .identity
+                    .clone()
+                    .filter(|id| !id.is_minted());
                 let mut cameras = bridge
                     .remote
-                    .follow(camera.track.clone(), bridge.ros.info().identity.clone())
+                    .follow(camera.track.clone(), identity)
                     .map_err(session_error)?;
                 loop {
                     let Some(broadcast) = cameras.available().await.map_err(session_error)? else {continue};

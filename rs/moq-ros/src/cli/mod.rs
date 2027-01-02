@@ -1211,8 +1211,15 @@ async fn run_hz(
         // The first group may be retained from long before this subscription, so its
         // arrival says nothing about cadence. Dropping a live one costs one period.
         let mut warm = false;
-        while arrivals.len() < window {
-            let mut group = match reader.next_group().await {
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+        'hz: while arrivals.len() < window {
+            let group_res = tokio::select! {
+                biased;
+                _ = &mut shutdown => break 'hz,
+                res = reader.next_group() => res,
+            };
+            let mut group = match group_res {
                 Ok(Some(group)) => group,
                 Ok(None) => break,
                 Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
@@ -1223,7 +1230,12 @@ async fn run_hz(
             }
             let mut frames = 0usize;
             while arrivals.len() < window || (transient_local && frames > 0) {
-                match group.next_header().await {
+                let header_res = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break 'hz,
+                    res = group.next_header() => res,
+                };
+                match header_res {
                     Ok(Some(header)) => {
                         frames += 1;
                         if frames > MAX_RETAINED_FRAMES {

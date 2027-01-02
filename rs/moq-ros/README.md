@@ -6,7 +6,7 @@ Both `moq-ros up <url>` and `moq-ros join <url>` accept `--rmw auto|dds|zenoh`. 
 
 Relay commands accept every transport scheme supported by `moq-tokio`: `http`, `https`, `moql`, `moqt`, `ws`, `wss`, `tcp`, `tls`, and `unix` (for local `kixel` daemons). Every relay client tags its `SETUP` `implementation` parameter as `moq-ros/<version>` and explicitly closes its MoQ session and transport on exit so peers do not wait for an idle timeout.
 
-Pass `--token <jwt>` (or `MOQ_TOKEN`), or `--token-file <path>` (mutually exclusive with `--token`) to load one or more newline-separated tokens from disk. Reads are bounded (64 KiB) and fail closed on missing, empty, invalid, or oversized files without printing any token. Long-lived commands (`up`, `join`, `record`, `replay`, `foxglove`, `mcp`) watch `--token-file` and reload it on `SIGHUP` (Unix) or periodically, pushing updated tokens over the in-band MoQ auth stream without reconnecting or latching E-stop.
+Pass `--token <jwt>`, or `--token-file <path>` (mutually exclusive with `--token`) to load one or more newline-separated tokens from disk; `topic`, `graph`, `mcp`, `foxglove`, `record`, `dump`, and `replay` also fall back to `MOQ_TOKEN` when neither flag is set, while `up`, `join`, `service`, and `action` take credentials explicitly. Reads are bounded (64 KiB) and fail closed on missing, empty, invalid, or oversized files without printing any token. Long-lived commands (`up`, `join`, `record`, `replay`, `foxglove`, `mcp`) watch `--token-file` and reload it on `SIGHUP` (Unix) or periodically, pushing updated tokens over the in-band MoQ auth stream without reconnecting or latching E-stop.
 
 ## Publishing a robot to `join`
 
