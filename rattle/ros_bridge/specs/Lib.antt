@@ -26,7 +26,7 @@ EpochMatches state none = Unit
 EpochMatches state (some epoch) = state.lease_epoch ≡ epoch
 
 abbrev pub GrantMatches : lease-Lease → Option ℕ → Type 0
-GrantMatches state none = state.grant_id ≡ 0
+GrantMatches state none = ⊥
 GrantMatches state (some g) = (g ≡ 0 → ⊥) × (state.grant_id ≡ g)
 
 abbrev pub Expired : lease-Lease → ℕ → Type 0

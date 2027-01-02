@@ -162,8 +162,9 @@ fn lease_is_reliable_when_datagrams_are_lost_and_zero_twist_is_emitted() {
     bridge
         .register_cmd_vel(topic("/cmd_vel", Durability::Volatile))
         .unwrap();
-    let claim =
-        CommandMessage::new("robot/.ros/cmd/rank-4/operator", CommandKind::Claim, []).unwrap();
+    let claim = CommandMessage::new("robot/.ros/cmd/rank-4/operator", CommandKind::Claim, [])
+        .unwrap()
+        .with_grant_id(1);
     relay.publish_command(claim).unwrap();
     assert!(bridge.process_pending(10).unwrap()[0].accepted);
     let epoch = bridge.lease().lease_epoch;
@@ -173,7 +174,8 @@ fn lease_is_reliable_when_datagrams_are_lost_and_zero_twist_is_emitted() {
         vec![1],
     )
     .unwrap()
-    .with_expected_epoch(epoch);
+    .with_expected_epoch(epoch)
+    .with_grant_id(1);
     relay.publish_command(twist).unwrap();
     assert!(bridge.process_pending(11).unwrap().is_empty());
     let estop =
@@ -181,8 +183,9 @@ fn lease_is_reliable_when_datagrams_are_lost_and_zero_twist_is_emitted() {
     relay.publish_command(estop).unwrap();
     let estop_result = bridge.process_pending(12).unwrap()[0].clone();
     assert!(estop_result.accepted && estop_result.emitted_zero_twist);
-    let release =
-        CommandMessage::new("robot/.ros/cmd/rank-4/operator", CommandKind::Release, []).unwrap();
+    let release = CommandMessage::new("robot/.ros/cmd/rank-4/operator", CommandKind::Release, [])
+        .unwrap()
+        .with_grant_id(1);
     relay.publish_command(release).unwrap();
     let result = bridge.process_pending(13).unwrap()[0].clone();
     assert!(!result.accepted);
@@ -203,14 +206,18 @@ fn epoch_and_rank_fences_reject_stale_or_escalated_commands() {
             .authorize_operator("low", 2)
             .authorize_operator("high", 7),
     );
-    let escalated =
-        CommandMessage::new("robot/.ros/cmd/rank-7/low", CommandKind::Claim, []).unwrap();
+    let escalated = CommandMessage::new("robot/.ros/cmd/rank-7/low", CommandKind::Claim, [])
+        .unwrap()
+        .with_grant_id(1);
     assert!(bridge.apply(escalated, 1).is_err());
-    let claim = CommandMessage::new("robot/.ros/cmd/rank-2/low", CommandKind::Claim, []).unwrap();
+    let claim = CommandMessage::new("robot/.ros/cmd/rank-2/low", CommandKind::Claim, [])
+        .unwrap()
+        .with_grant_id(1);
     let first = bridge.apply(claim, 2).unwrap();
     let stale = CommandMessage::new("robot/.ros/cmd/rank-2/low", CommandKind::Claim, [])
         .unwrap()
-        .with_expected_epoch(first.state.lease_epoch - 1);
+        .with_expected_epoch(first.state.lease_epoch - 1)
+        .with_grant_id(2);
     assert!(!bridge.apply(stale, 3).unwrap().accepted);
 }
 
@@ -230,8 +237,9 @@ fn dead_man_timeout_gates_twist_and_emits_zero() {
     bridge
         .register_cmd_vel(topic("/cmd_vel", Durability::Volatile))
         .unwrap();
-    let claim =
-        CommandMessage::new("robot/.ros/cmd/rank-3/operator", CommandKind::Claim, []).unwrap();
+    let claim = CommandMessage::new("robot/.ros/cmd/rank-3/operator", CommandKind::Claim, [])
+        .unwrap()
+        .with_grant_id(1);
     bridge.apply(claim, 10).unwrap();
     let timeout = bridge.tick(21).unwrap();
     assert!(timeout.accepted && timeout.emitted_zero_twist);
@@ -240,12 +248,13 @@ fn dead_man_timeout_gates_twist_and_emits_zero() {
         CommandKind::Twist,
         vec![1],
     )
-    .unwrap();
+    .unwrap()
+    .with_grant_id(1);
     assert!(bridge.apply(twist, 22).is_err());
 }
 
 #[test]
-fn twist_requires_an_explicit_lease_epoch() {
+fn twist_requires_an_explicit_lease_epoch_and_grant() {
     let relay = MockRelay::new();
     let mut bridge = CommandBridge::new(
         DdsParticipant::new(DdsConfig::default()),
@@ -254,17 +263,37 @@ fn twist_requires_an_explicit_lease_epoch() {
     );
     bridge
         .apply(
-            CommandMessage::new("robot/.ros/cmd/rank-3/operator", CommandKind::Claim, []).unwrap(),
+            CommandMessage::new("robot/.ros/cmd/rank-3/operator", CommandKind::Claim, [])
+                .unwrap()
+                .with_grant_id(7),
             1,
         )
         .unwrap();
-    let twist = CommandMessage::new(
+    let no_epoch = CommandMessage::new(
         "robot/.ros/cmd/rank-3/operator",
         CommandKind::Twist,
-        vec![1],
+        zero_twist_payload(),
     )
-    .unwrap();
-    assert!(bridge.apply(twist, 2).is_err());
+    .unwrap()
+    .with_grant_id(7);
+    assert!(bridge.apply(no_epoch, 2).is_err());
+    let no_grant = CommandMessage::new(
+        "robot/.ros/cmd/rank-3/operator",
+        CommandKind::Twist,
+        zero_twist_payload(),
+    )
+    .unwrap()
+    .with_expected_epoch(1);
+    assert!(bridge.apply(no_grant, 2).is_err());
+    let zero_grant = CommandMessage::new(
+        "robot/.ros/cmd/rank-3/operator",
+        CommandKind::Twist,
+        zero_twist_payload(),
+    )
+    .unwrap()
+    .with_expected_epoch(1)
+    .with_grant_id(0);
+    assert!(bridge.apply(zero_grant, 2).is_err());
 }
 
 #[test]
@@ -272,15 +301,18 @@ fn relay_authorized_cmd_vel_frame_reaches_live_bridge() {
     let mut bridge = LiveCommandBridge::new(BridgeConfig::default());
     let claim =
         CommandMessage::from_relay_path("robot/.ros/cmd/rank-3/operator", CommandKind::Claim, [])
-            .unwrap();
+            .unwrap()
+            .with_grant_id(9);
     let claimed = bridge.apply(&claim, 1).unwrap();
+    assert_eq!(claimed.state.grant_id, 9);
     let frame = CommandMessage::from_relay_path(
         "robot/.ros/cmd/rank-3/operator",
         CommandKind::Twist,
         [0, 1, 0, 0, 9],
     )
     .unwrap()
-    .with_expected_epoch(claimed.state.lease_epoch);
+    .with_expected_epoch(claimed.state.lease_epoch)
+    .with_grant_id(9);
     assert!(bridge.apply(&frame, 2).unwrap().accepted);
 }
 
@@ -296,7 +328,9 @@ fn rejected_pending_command_does_not_drop_following_estop() {
     );
     relay
         .publish_command(
-            CommandMessage::new("robot/.ros/cmd/rank-7/low", CommandKind::Claim, []).unwrap(),
+            CommandMessage::new("robot/.ros/cmd/rank-7/low", CommandKind::Claim, [])
+                .unwrap()
+                .with_grant_id(1),
         )
         .unwrap();
     relay
@@ -312,8 +346,10 @@ fn rejected_pending_command_does_not_drop_following_estop() {
 fn a_stale_session_cannot_release_or_renew_a_reclaimed_lease() {
     let path = "robot/.ros/cmd/rank-3/operator";
     let config = || BridgeConfig::default().authorize_operator("operator", 3);
-    let command = |kind, epoch: Option<u64>| {
-        let command = CommandMessage::new(path, kind, []).unwrap();
+    let command = |kind, epoch: Option<u64>, grant: u64| {
+        let command = CommandMessage::new(path, kind, [])
+            .unwrap()
+            .with_grant_id(grant);
         match epoch {
             Some(epoch) => command.with_expected_epoch(epoch),
             None => command,
@@ -330,16 +366,16 @@ fn a_stale_session_cannot_release_or_renew_a_reclaimed_lease() {
         assert_eq!(result, mock.apply(command, now).unwrap());
         result
     };
-    let old = apply(command(CommandKind::Claim, None), 1).state;
-    let new = apply(command(CommandKind::Claim, None), 2).state;
+    let old = apply(command(CommandKind::Claim, None, 1), 1).state;
+    let new = apply(command(CommandKind::Claim, None, 2), 2).state;
     for kind in [CommandKind::Heartbeat, CommandKind::Release] {
-        let result = apply(command(kind, Some(old.lease_epoch)), 3);
+        let result = apply(command(kind, Some(old.lease_epoch), 1), 3);
         assert!(!result.accepted && !result.emitted_zero_twist);
         assert_eq!(result.state, new);
     }
-    assert!(apply(command(CommandKind::Heartbeat, Some(new.lease_epoch)), 4).accepted);
-    assert!(apply(command(CommandKind::Heartbeat, None), 5).accepted);
-    assert!(apply(command(CommandKind::Release, Some(new.lease_epoch)), 6).accepted);
+    assert!(apply(command(CommandKind::Heartbeat, Some(new.lease_epoch), 2), 4).accepted);
+    assert!(apply(command(CommandKind::Heartbeat, None, 2), 5).accepted);
+    assert!(apply(command(CommandKind::Release, Some(new.lease_epoch), 2), 6).accepted);
 }
 
 #[test]
@@ -388,16 +424,43 @@ fn competing_claims_of_one_operator_only_release_their_own_grant() {
                 assert!(!denied.accepted && !denied.emitted_zero_twist);
                 assert_eq!(denied.state, winner.state);
             }
+            // Even when another rank reads the winning grant_id from ros/lease,
+            // it must not renew or release the owning rank's lease.
+            if losing_rank != 5 {
+                let cmd = command(losing_rank, kind)
+                    .with_expected_epoch(epoch)
+                    .with_grant_id(11);
+                let denied = apply(cmd).unwrap();
+                assert!(!denied.accepted && !denied.emitted_zero_twist);
+                assert_eq!(denied.state, winner.state);
+            }
         }
+        assert!(
+            apply(
+                command(losing_rank, CommandKind::Twist)
+                    .with_expected_epoch(epoch)
+                    .with_grant_id(12)
+            )
+            .is_err()
+        );
         if losing_rank != 5 {
             assert!(
-                apply(command(losing_rank, CommandKind::Twist).with_expected_epoch(epoch)).is_err()
+                apply(
+                    command(losing_rank, CommandKind::Twist)
+                        .with_expected_epoch(epoch)
+                        .with_grant_id(11)
+                )
+                .is_err()
             );
         }
         assert!(
-            apply(command(5, CommandKind::Twist).with_expected_epoch(epoch))
-                .unwrap()
-                .accepted
+            apply(
+                command(5, CommandKind::Twist)
+                    .with_expected_epoch(epoch)
+                    .with_grant_id(11)
+            )
+            .unwrap()
+            .accepted
         );
         let release = command(5, CommandKind::Release).with_grant_id(11);
         let stopped = apply(release.clone()).unwrap();
@@ -418,19 +481,24 @@ fn shutdown_revokes_an_active_lease_once() {
     assert_eq!(bridge.lease(), idle);
 
     let path = "robot/.ros/cmd/rank-3/operator";
-    let claim = CommandMessage::from_relay_path(path, CommandKind::Claim, []).unwrap();
+    let claim = CommandMessage::from_relay_path(path, CommandKind::Claim, [])
+        .unwrap()
+        .with_grant_id(1);
     let held = bridge.apply(&claim, 10).unwrap().state;
     assert_ne!(held.owner, 0);
+    assert_eq!(held.grant_id, 1);
     // Even a clock that went backward must not keep the robot moving.
     let result = bridge.shutdown(5);
     assert!(result.accepted && result.emitted_zero_twist);
     assert!(result.state.estop);
     assert_eq!(result.state.owner, 0);
+    assert_eq!(result.state.grant_id, 0);
     assert!(result.state.lease_epoch > held.lease_epoch);
     assert_eq!(bridge.lease(), result.state);
     let twist = CommandMessage::from_relay_path(path, CommandKind::Twist, zero_twist_payload())
         .unwrap()
-        .with_expected_epoch(held.lease_epoch);
+        .with_expected_epoch(held.lease_epoch)
+        .with_grant_id(1);
     assert!(bridge.apply(&twist, 11).is_err());
 
     let again = bridge.shutdown(12);

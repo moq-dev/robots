@@ -45,7 +45,8 @@ fn golden_bytes() {
     for line in LEASES.lines() {
         let lease = decode_lease(line.as_bytes()).unwrap();
         assert_eq!(lease.changed_at, u64::MAX);
-        assert_eq!(lease.owner, 5803779529149266183);
+        assert_eq!(lease.grant_id, 9007199254740994);
+        assert_eq!(lease.owner, 3159282601090220207);
         assert_eq!(
             status_lease(format!(r#"{{"lease":{line}}}"#).as_bytes()),
             Some(lease)
@@ -55,8 +56,16 @@ fn golden_bytes() {
     assert_eq!(encode_lease(&decode_lease(line).unwrap()).unwrap(), line);
     let stop = decode_motion(STOP).unwrap();
     assert_eq!(stop.lease_epoch, 0x0102030405060708);
+    assert_eq!(stop.grant_id, 0x090a0b0c0d0e0f10);
     assert_eq!(stop.cdr, zero_twist_payload());
-    assert_eq!(encode_motion(stop.lease_epoch, &stop.cdr).unwrap(), STOP);
+    assert_eq!(
+        encode_motion(stop.lease_epoch, stop.grant_id, &stop.cdr).unwrap(),
+        STOP
+    );
+    assert_eq!(encode_motion(stop.lease_epoch, 0, &stop.cdr), None);
+    let mut zero_grant = STOP.to_vec();
+    zero_grant[8..16].fill(0);
+    assert_eq!(decode_motion(&zero_grant), None);
 }
 
 #[test]
@@ -114,10 +123,10 @@ fn limits_and_mutations() {
         assert_eq!(decode_lease(text.as_bytes()), None);
     }
     assert!(!valid_command(br#"{"kind":"claim","ki\u006ed":"estop"}"#));
-    for n in 0..13 {
+    for n in 0..21 {
         assert_eq!(decode_motion(&STOP[..n]), None);
     }
-    assert_eq!(decode_motion(&vec![0; 65545]), None);
+    assert_eq!(decode_motion(&vec![0; 65553]), None);
 }
 
 #[test]
@@ -294,10 +303,10 @@ fn rpc_and_names() {
     assert!(!matches_reply(&identity, &identity[..23]));
     assert!(in_band_header(&[1, 16]));
     assert!(!in_band_header(&[1, 15]));
-    let wire = encapsulate(&STOP[8..], &guid).unwrap();
-    assert_eq!(wire, [&STOP[8..12], &guid, &STOP[12..]].concat());
+    let wire = encapsulate(&STOP[16..], &guid).unwrap();
+    assert_eq!(wire, [&STOP[16..20], &guid, &STOP[20..]].concat());
     assert_eq!(request_header(&wire), Some(guid));
-    assert_eq!(strip_header(&wire, &guid).unwrap(), &STOP[8..]);
+    assert_eq!(strip_header(&wire, &guid).unwrap(), &STOP[16..]);
     for i in 0..20 {
         assert_eq!(request_header(&wire[..i]), None);
     }
@@ -325,9 +334,14 @@ fn jazzy_twist() {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
-    let frame = [&STOP[..8], &cdr].concat();
-    assert_eq!(encode_motion(0x0102030405060708, &cdr).unwrap(), frame);
-    assert_eq!(decode_motion(&frame).unwrap().cdr, cdr);
+    let frame = [&STOP[..16], &cdr].concat();
+    assert_eq!(
+        encode_motion(0x0102030405060708, 0x090a0b0c0d0e0f10, &cdr).unwrap(),
+        frame
+    );
+    let decoded = decode_motion(&frame).unwrap();
+    assert_eq!(decoded.grant_id, 0x090a0b0c0d0e0f10);
+    assert_eq!(decoded.cdr, cdr);
 }
 
 #[test]
@@ -428,4 +442,69 @@ fn clear_estop_requires_current_epoch() {
     )
     .unwrap();
     assert!(cleared.accepted && cleared.state_changed && !cleared.state.estop);
+}
+
+#[test]
+fn heartbeat_and_release_require_owning_rank_even_with_winning_grant() {
+    let held = apply(
+        initial(5000),
+        CommandKind::Claim,
+        "driver",
+        5,
+        Some(7),
+        true,
+        Some(0),
+        Some(11),
+        &[],
+        10,
+    )
+    .unwrap();
+    assert!(held.accepted && held.state.owner_rank == 5 && held.state.grant_id == 11);
+    for other_rank in [3u8, 7u8] {
+        for kind in [CommandKind::Heartbeat, CommandKind::Release] {
+            let refused = apply(
+                held.state,
+                kind,
+                "driver",
+                other_rank,
+                Some(7),
+                true,
+                Some(held.state.lease_epoch),
+                Some(11),
+                &[],
+                20,
+            )
+            .unwrap();
+            assert!(!refused.accepted && !refused.state_changed && !refused.emit_zero_twist);
+            assert!(refused.state == held.state);
+        }
+    }
+    let renewed = apply(
+        held.state,
+        CommandKind::Heartbeat,
+        "driver",
+        5,
+        Some(7),
+        true,
+        Some(held.state.lease_epoch),
+        Some(11),
+        &[],
+        20,
+    )
+    .unwrap();
+    assert!(renewed.accepted && renewed.state.last_heartbeat == 20);
+    let released = apply(
+        renewed.state,
+        CommandKind::Release,
+        "driver",
+        5,
+        Some(7),
+        true,
+        Some(renewed.state.lease_epoch),
+        Some(11),
+        &[],
+        25,
+    )
+    .unwrap();
+    assert!(released.accepted && released.emit_zero_twist && released.state.owner == 0);
 }

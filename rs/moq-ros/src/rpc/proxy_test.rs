@@ -313,6 +313,7 @@ fn lease() -> Lease {
     Arc::new(std::sync::Mutex::new(Some(rpc::LeaseSnapshot {
         broadcast_identity: "test".into(),
         lease_epoch: 1,
+        grant_id: 0,
         owner: 0,
         rank: 0,
         estop_rank: 0,

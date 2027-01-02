@@ -1,3 +1,5 @@
+deps = ["sha256"]
+
 [rs]
 exports = [
   "ros_bridge::paths::check_path",

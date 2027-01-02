@@ -75,6 +75,7 @@ struct Commands {
 #[derive(Clone, Copy)]
 struct Release {
     epoch: u64,
+    grant_id: u64,
     /// A refused or lost claim may never be echoed, so stop waiting then.
     expires: Instant,
 }
@@ -129,11 +130,11 @@ impl Commands {
             .map_err(session_error)
     }
 
-    fn twist(&mut self, epoch: u64, cdr: &[u8]) -> Result<()> {
+    fn twist(&mut self, epoch: u64, grant_id: u64, cdr: &[u8]) -> Result<()> {
         if self.velocity.priority().is_none() {
             return Err(session_error("robot is not listening to cmd_vel"));
         }
-        let payload = CmdVelFrame::new(epoch, cdr)
+        let payload = CmdVelFrame::new(epoch, grant_id, cdr)
             .and_then(|f| f.encode())
             .map_err(session_error)?;
         self.velocity
@@ -184,6 +185,7 @@ impl Drop for Motion<'_> {
             Ok(()) => {
                 self.commands.released = Some(Release {
                     epoch,
+                    grant_id: self.grant_id,
                     expires: Instant::now() + self.heartbeat * 3,
                 })
             }
@@ -209,7 +211,8 @@ impl Motion<'_> {
             Some(last)
                 if lease.lease_epoch == last.epoch
                     && lease.owner == owner
-                    && lease.rank == self.rank =>
+                    && lease.rank == self.rank
+                    && lease.grant_id == last.grant_id =>
             {
                 last.epoch.checked_add(1)
             }
@@ -234,7 +237,8 @@ impl Motion<'_> {
                 if !lease.estop
                     && lease.lease_epoch == epoch
                     && lease.owner == owner
-                    && lease.rank == self.rank =>
+                    && lease.rank == self.rank
+                    && lease.grant_id == self.grant_id =>
             {
                 epoch
             }
@@ -248,7 +252,7 @@ impl Motion<'_> {
             self.stage = Stage::Granted(epoch);
         }
         if let Some(cdr) = self.latest.take() {
-            self.commands.twist(epoch, &cdr)?;
+            self.commands.twist(epoch, self.grant_id, &cdr)?;
         }
         Ok(())
     }
@@ -764,7 +768,7 @@ impl State<'_> {
                 .as_mut()
                 .ok_or_else(|| session_error("no active motion channel"))?;
             if let Stage::Granted(epoch) = motion.stage {
-                motion.commands.twist(epoch, &data)?;
+                motion.commands.twist(epoch, motion.grant_id, &data)?;
             } else {
                 motion.latest = Some(data);
             }

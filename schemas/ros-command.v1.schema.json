@@ -2,7 +2,7 @@
 	"$schema": "https://json-schema.org/draft/2020-12/schema",
 	"$id": "https://moq.dev/schemas/ros-command.v1.schema.json",
 	"title": "ROS command v1",
-	"description": "JSON is the canonical payload for the reliable ordered lease track. It carries claim, heartbeat, release, takeover, estop, and clear_estop commands. Motion is deliberately absent from this schema. The separate cmd_vel track uses a binary frame consisting of an 8-byte little-endian unsigned lease_epoch followed directly by bounded raw CDR geometry_msgs/msg/Twist bytes, with no JSON wrapper. cmd_vel frames use newest-first datagram semantics and max_age=0.",
+	"description": "JSON is the canonical payload for the reliable ordered lease track. It carries claim, heartbeat, release, takeover, estop, and clear_estop commands. Motion is deliberately absent from this schema. The separate cmd_vel track uses a binary frame consisting of a 16-byte little-endian header (8-byte unsigned lease_epoch followed by 8-byte non-zero unsigned grant_id) followed directly by bounded raw CDR geometry_msgs/msg/Twist bytes, with no JSON wrapper. cmd_vel frames use newest-first datagram semantics and max_age=0.",
 	"type": "object",
 	"additionalProperties": false,
 	"required": ["kind"],
@@ -24,10 +24,28 @@
 			"maximum": 18446744073709551615
 		},
 		"grant_id": {
-			"description": "Optional non-zero per-claim nonce binding a claim or takeover to its matching heartbeats and release.",
+			"description": "Mandatory non-zero per-claim nonce on claim, takeover, heartbeat, and release; optional or null on estop and clear_estop.",
 			"type": ["integer", "null"],
 			"minimum": 1,
 			"maximum": 18446744073709551615
+		}
+	},
+	"if": {
+		"properties": {
+			"kind": {
+				"enum": ["claim", "takeover", "heartbeat", "release"]
+			}
+		},
+		"required": ["kind"]
+	},
+	"then": {
+		"required": ["grant_id"],
+		"properties": {
+			"grant_id": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 18446744073709551615
+			}
 		}
 	}
 }

@@ -81,7 +81,9 @@ async fn reader(domain_id: u32, motion: &Motion) -> (Reader, rustdds::DomainPart
 
 fn claim(motion: &mut Motion) {
     let path = ".ros/cmd/rank-3/driver";
-    let claim = CommandMessage::from_relay_path(path, CommandKind::Claim, []).unwrap();
+    let claim = CommandMessage::from_relay_path(path, CommandKind::Claim, [])
+        .unwrap()
+        .with_grant_id(1);
     assert!(motion.apply(&claim).unwrap().accepted);
 }
 
@@ -221,7 +223,8 @@ async fn coalesced_reconnect_stops_before_a_queued_release() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let release =
         CommandMessage::from_relay_path(".ros/cmd/rank-3/driver", CommandKind::Release, [])
-            .unwrap();
+            .unwrap()
+            .with_grant_id(1);
     tx.try_send(Ok(release)).unwrap();
 
     // A second observer waits for the real redial. Motion's cursor still
@@ -276,10 +279,14 @@ async fn late_datagrams_and_estop_write_without_a_timer_tick() {
     let zero = moq_ros_dds::zero_twist_payload();
     let mut moving = zero.clone();
     moving[4..12].copy_from_slice(&1.0f64.to_le_bytes());
-    let frame = CmdVelFrame::new(motion.bridge.lease().lease_epoch, moving.clone())
-        .unwrap()
-        .encode()
-        .unwrap();
+    let frame = CmdVelFrame::new(
+        motion.bridge.lease().lease_epoch,
+        motion.bridge.lease().grant_id,
+        moving.clone(),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
     tokio::time::pause();
     let now = tokio::time::Instant::now();
     // First poll finds no track. A late track and its replacement both wake the
@@ -356,7 +363,8 @@ async fn heartbeat_moves_the_exact_stop_deadline() {
         assert!(motion.expired().now_or_never().is_none());
         let beat =
             CommandMessage::from_relay_path(".ros/cmd/rank-3/driver", CommandKind::Heartbeat, [])
-                .unwrap();
+                .unwrap()
+                .with_grant_id(1);
         assert!(motion.apply(&beat).unwrap().accepted);
         let renewed = kio::clock::now();
         motion.expired().await;
@@ -419,7 +427,7 @@ async fn velocity_rejoins_unchanged_listings_across_source_handovers() {
         while velocity.priority().is_none() {
             velocity.priority_changed().await;
         }
-        let payload = CmdVelFrame::new(1, moq_ros_dds::zero_twist_payload())
+        let payload = CmdVelFrame::new(1, 1, moq_ros_dds::zero_twist_payload())
             .unwrap()
             .encode()
             .unwrap();
@@ -519,7 +527,7 @@ async fn relay_route_update_wakes_unlisted_velocity_after_unroutable() {
     };
     let mut velocity = request
         .accept(moq_net::datagram::Info::default().with_timescale(moq_net::Timescale::MICRO));
-    let frame = CmdVelFrame::new(1, moq_ros_dds::zero_twist_payload())
+    let frame = CmdVelFrame::new(1, 1, moq_ros_dds::zero_twist_payload())
         .unwrap()
         .encode()
         .unwrap();
@@ -531,4 +539,85 @@ async fn relay_route_update_wakes_unlisted_velocity_after_unroutable() {
         .unwrap();
     assert!(read.as_mut().now_or_never().is_none());
     assert_eq!(rx.try_recv().unwrap().unwrap().kind, CommandKind::Twist);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_operator_same_rank_race_rejects_loser_motion_and_release() {
+    let domain = crate::test_dds::claim_dds_domain();
+    let (mut motion, _graph, _route) = motion(domain.id()).await;
+    let (mut reader, _node) = reader(domain.id(), &motion).await;
+    let path = ".ros/cmd/rank-3/driver";
+    let winner_claim = CommandMessage::from_relay_path(path, CommandKind::Claim, [])
+        .unwrap()
+        .with_expected_epoch(0)
+        .with_grant_id(11);
+    let loser_claim = CommandMessage::from_relay_path(path, CommandKind::Claim, [])
+        .unwrap()
+        .with_expected_epoch(0)
+        .with_grant_id(12);
+    assert!(motion.apply(&winner_claim).unwrap().accepted);
+    assert!(!motion.apply(&loser_claim).unwrap().accepted);
+
+    let echoed = motion.gate.snapshot();
+    assert_eq!(echoed.lease_epoch, 1);
+    assert_eq!(echoed.grant_id, 11);
+    assert_eq!(echoed.owner, moq_ros_dds::operator_key("driver"));
+    assert_eq!(echoed.rank, 3);
+
+    // A spoofed CmdVelFrame carrying the loser's grant_id must be rejected at
+    // admit_cmd_at and never publish to DDS /cmd_vel.
+    let mut moving = moq_ros_dds::zero_twist_payload();
+    moving[4..12].copy_from_slice(&0.5f64.to_le_bytes());
+    let loser_wire = CmdVelFrame::new(1, 12, moving.clone())
+        .unwrap()
+        .encode()
+        .unwrap();
+    let loser_twist = CommandMessage::from_cmd_vel_frame(path, &loser_wire).unwrap();
+    assert!(matches!(
+        motion.apply(&loser_twist),
+        Err(moq_ros_dds::BridgeError::Unauthorized)
+    ));
+    motion.command(Ok(loser_twist)).unwrap();
+
+    // The loser's release must not end the winner's grant or emit a zero Twist.
+    let loser_release = CommandMessage::from_relay_path(path, CommandKind::Release, [])
+        .unwrap()
+        .with_grant_id(12);
+    let rejected_release = motion.apply(&loser_release).unwrap();
+    assert!(!rejected_release.accepted && !rejected_release.emitted_zero_twist);
+    assert_eq!(motion.gate.snapshot(), echoed);
+    assert!(received(&mut reader).is_empty());
+
+    // The winner's own CmdVelFrame carrying grant_id 11 IS admitted and reaches DDS.
+    let winner_wire = CmdVelFrame::new(1, 11, moving.clone())
+        .unwrap()
+        .encode()
+        .unwrap();
+    let winner_twist = CommandMessage::from_cmd_vel_frame(path, &winner_wire).unwrap();
+    motion.command(Ok(winner_twist)).unwrap();
+    assert!(
+        motion
+            .writer
+            .as_ref()
+            .unwrap()
+            .wait_for_ack(ACK_TIMEOUT)
+            .await
+    );
+    assert_eq!(received(&mut reader), [moving]);
+
+    // E-stop never requires a grant or a lease.
+    let estop =
+        CommandMessage::from_relay_path(".ros/cmd/bystander", CommandKind::Estop, []).unwrap();
+    motion.command(Ok(estop)).unwrap();
+    let stopped = motion.gate.snapshot();
+    assert!(stopped.estop && stopped.owner == 0 && stopped.grant_id == 0);
+    assert!(
+        motion
+            .writer
+            .as_ref()
+            .unwrap()
+            .wait_for_ack(ACK_TIMEOUT)
+            .await
+    );
+    assert_eq!(received(&mut reader), [moq_ros_dds::zero_twist_payload()]);
 }

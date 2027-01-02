@@ -24,14 +24,15 @@ pub fn empty_lease(ttl_ms: u64) -> Lease
     ensures { result.grant_id ≡ 0 }
 { Lease { lease_epoch: 0, grant_id: 0, owner: 0, owner_rank: 0, verified_owner_rank: 0, estop: false, estop_rank: 0, changed_at: 0, ttl_ms, last_heartbeat: 0 } }
 
-/// FNV-1a over UTF-8. Zero is reserved for an unowned lease.
+/// Truncated SHA-256 (big-endian first 8 bytes) over UTF-8. Zero is reserved for an unowned lease.
 pub fn operator_key(operator: &str) -> u64
     ensures { 1 ≤ result }
 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in operator.as_bytes() {
-        hash = (hash ^ (*byte as u64)).wrapping_mul(0x100000001b3);
-    }
+    let digest = sha256::sha256(operator.as_bytes());
+    let hash = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+    ]);
     if hash == 0 { 1 } else { hash }
 }
 
@@ -89,7 +90,7 @@ fn grant_matches(state: Lease, grant_id: Option<u64>) -> bool
     ensures { result ≡ true → specs.GrantMatches state grant_id }
     ensures { result ≡ false → ¬ (specs.GrantMatches state grant_id) }
 {
-    match grant_id { None => state.grant_id == 0, Some(g) => g != 0 && state.grant_id == g }
+    match grant_id { None => false, Some(g) => g != 0 && state.grant_id == g }
 }
 
 fn claim_eligible(state: Lease, operator: u64, verified_rank: u8, payload_rank: u8, grant_id: u64, now: u64) -> LeaseResult
@@ -118,7 +119,8 @@ fn claim_eligible(state: Lease, operator: u64, verified_rank: u8, payload_rank: 
 
 pub fn claim(state: Lease, operator: u64, verified_rank: u8, payload_rank: u8, expected_epoch: Option<u64>, grant_id: Option<u64>, now: u64) -> LeaseResult
     ensures { result.accepted ≡ true → specs.GrantMatches result.state grant_id }
-    ensures { grant_id ≡ Some 0 → (result.accepted ≡ false) × (result.state ≡ state) × (result.emit_zero_twist ≡ false) }
+    ensures { grant_id ≡ None → (result.accepted ≡ false) × (result.state ≡ state) × (result.emit_zero_twist ≡ false) × (result.state_changed ≡ false) }
+    ensures { grant_id ≡ Some 0 → (result.accepted ≡ false) × (result.state ≡ state) × (result.emit_zero_twist ≡ false) × (result.state_changed ≡ false) }
     ensures { result.accepted ≡ true → result.state.owner_rank ≤ verified_rank }
     ensures { ¬ (specs.EpochMatches state expected_epoch) → result.state ≡ state }
     ensures { ¬ (specs.EpochMatches state expected_epoch) → result.accepted ≡ false }
@@ -129,7 +131,7 @@ pub fn claim(state: Lease, operator: u64, verified_rank: u8, payload_rank: u8, e
 {
     if !epoch_matches(state, expected_epoch) { rejected(state) }
     else { match grant_id {
-        None => claim_eligible(state, operator, verified_rank, payload_rank, 0, now),
+        None => rejected(state),
         Some(g) => if g == 0 { rejected(state) } else { claim_eligible(state, operator, verified_rank, payload_rank, g, now) },
     } }
 }
@@ -245,14 +247,16 @@ pub fn disconnect(state: Lease, operator: u64, now: u64) -> LeaseResult
     }
 }
 
-pub fn admit_cmd_at(state: Lease, operator: u64, rank: u8, epoch: u64, now: u64) -> bool
+pub fn admit_cmd_at(state: Lease, operator: u64, rank: u8, epoch: u64, grant_id: u64, now: u64) -> bool
     ensures { ¬ (state.owner ≡ operator) → result ≡ false }
     ensures { ¬ (state.owner_rank ≡ rank) → result ≡ false }
     ensures { state.estop ≡ true → result ≡ false }
     ensures { state.owner ≡ 0 → result ≡ false }
     ensures { ¬ (state.lease_epoch ≡ epoch) → result ≡ false }
+    ensures { grant_id ≡ 0 → result ≡ false }
+    ensures { ¬ (state.grant_id ≡ grant_id) → result ≡ false }
     ensures { specs.Expired state now → result ≡ false }
     ensures { now < state.last_heartbeat → result ≡ false }
 {
-    state.owner != 0 && state.owner == operator && state.owner_rank == rank && state.lease_epoch == epoch && !state.estop && now >= state.last_heartbeat && now.saturating_sub(state.last_heartbeat) <= state.ttl_ms
+    state.owner != 0 && state.owner == operator && state.owner_rank == rank && state.lease_epoch == epoch && grant_id != 0 && state.grant_id == grant_id && !state.estop && now >= state.last_heartbeat && now.saturating_sub(state.last_heartbeat) <= state.ttl_ms
 }

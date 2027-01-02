@@ -15,7 +15,7 @@ const MAX_TOPICS: usize = 4096;
 const MAX_FRAMES_PER_TOPIC: usize = 4096;
 /// Maximum raw CDR payload accepted on the newest-first cmd_vel track.
 pub const MAX_CMD_VEL_CDR_BYTES: usize = 64 * 1024;
-pub const CMD_VEL_FRAME_HEADER_BYTES: usize = 8;
+pub const CMD_VEL_FRAME_HEADER_BYTES: usize = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogEntry {
@@ -43,6 +43,7 @@ pub struct TopicFrame {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LeaseSnapshot {
     pub lease_epoch: u64,
+    pub grant_id: u64,
     pub owner: u64,
     pub rank: u8,
     pub estop: bool,
@@ -55,6 +56,7 @@ impl From<Lease> for LeaseSnapshot {
     fn from(value: Lease) -> Self {
         Self {
             lease_epoch: value.lease_epoch,
+            grant_id: value.grant_id,
             owner: value.owner,
             rank: value.owner_rank,
             estop: value.estop,
@@ -70,7 +72,7 @@ impl From<Lease> for LeaseSnapshot {
 pub enum CommandTrack {
     /// Reliable ordered JSON commands described by ros-command.v1.schema.json.
     Lease,
-    /// Newest-first datagram frames containing lease_epoch || raw CDR Twist.
+    /// Newest-first datagram frames containing lease_epoch || grant_id || raw CDR Twist.
     CmdVel,
 }
 
@@ -95,27 +97,43 @@ pub fn command_track_path(command_path: &str, track: CommandTrack) -> String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CmdVelFrame {
     pub lease_epoch: u64,
+    pub grant_id: u64,
     pub cdr: Vec<u8>,
 }
 
 impl CmdVelFrame {
-    pub fn new(lease_epoch: u64, cdr: impl Into<Vec<u8>>) -> Result<Self, RelayError> {
+    pub fn new(
+        lease_epoch: u64,
+        grant_id: u64,
+        cdr: impl Into<Vec<u8>>,
+    ) -> Result<Self, RelayError> {
         let cdr = cdr.into();
-        if !ros_catalog::valid_twist(&cdr) {
+        if grant_id == 0 || !ros_catalog::valid_twist(&cdr) {
             return Err(RelayError::InvalidCmdVelFrame);
         }
-        Ok(Self { lease_epoch, cdr })
+        Ok(Self {
+            lease_epoch,
+            grant_id,
+            cdr,
+        })
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, RelayError> {
-        ros_catalog::encode_motion(self.lease_epoch, &self.cdr)
+        ros_catalog::encode_motion(self.lease_epoch, self.grant_id, &self.cdr)
             .ok_or(RelayError::InvalidCmdVelFrame)
     }
 
     pub fn decode(frame: &[u8]) -> Result<Self, RelayError> {
-        let ros_catalog::CmdVelFrame { lease_epoch, cdr } =
-            ros_catalog::decode_motion(frame).ok_or(RelayError::InvalidCmdVelFrame)?;
-        Ok(Self { lease_epoch, cdr })
+        let ros_catalog::CmdVelFrame {
+            lease_epoch,
+            grant_id,
+            cdr,
+        } = ros_catalog::decode_motion(frame).ok_or(RelayError::InvalidCmdVelFrame)?;
+        Ok(Self {
+            lease_epoch,
+            grant_id,
+            cdr,
+        })
     }
 }
 
@@ -210,14 +228,18 @@ impl CommandMessage {
         CmdVelFrame::new(
             self.expected_lease_epoch
                 .ok_or(RelayError::InvalidCmdVelFrame)?,
+            self.grant_id.ok_or(RelayError::InvalidCmdVelFrame)?,
             self.payload.clone(),
         )
     }
 
     pub fn from_cmd_vel_frame(path: impl Into<String>, frame: &[u8]) -> Result<Self, RelayError> {
         let parsed = CmdVelFrame::decode(frame)?;
-        Self::from_relay_path(path, CommandKind::Twist, parsed.cdr)
-            .map(|command| command.with_expected_epoch(parsed.lease_epoch))
+        Self::from_relay_path(path, CommandKind::Twist, parsed.cdr).map(|command| {
+            command
+                .with_expected_epoch(parsed.lease_epoch)
+                .with_grant_id(parsed.grant_id)
+        })
     }
 }
 
@@ -554,17 +576,28 @@ mod tests {
 
     #[test]
     fn cmd_vel_frame_is_epoch_prefixed_and_bounded() {
-        let frame = CmdVelFrame::new(0x0102_0304_0506_0708, [0, 1, 0, 0, 9]).unwrap();
+        let frame = CmdVelFrame::new(
+            0x0102_0304_0506_0708,
+            0x090a_0b0c_0d0e_0f10,
+            [0, 1, 0, 0, 9],
+        )
+        .unwrap();
         assert_eq!(
             frame.encode().unwrap(),
-            [8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 0, 0, 9]
+            [
+                8, 7, 6, 5, 4, 3, 2, 1, 16, 15, 14, 13, 12, 11, 10, 9, 0, 1, 0, 0, 9
+            ]
         );
         assert_eq!(
             CmdVelFrame::decode(&frame.encode().unwrap()).unwrap(),
             frame
         );
         assert_eq!(
-            CmdVelFrame::decode(&[0; 8]),
+            CmdVelFrame::new(1, 0, [0, 1, 0, 0, 9]),
+            Err(RelayError::InvalidCmdVelFrame)
+        );
+        assert_eq!(
+            CmdVelFrame::decode(&[0; 20]),
             Err(RelayError::InvalidCmdVelFrame)
         );
     }
@@ -574,20 +607,26 @@ mod tests {
         let relay = MockRelay::new();
         let path = "robot/.ros/cmd/rank-3/operator";
         relay
-            .publish_command(CommandMessage::new(path, CommandKind::Claim, []).unwrap())
+            .publish_command(
+                CommandMessage::new(path, CommandKind::Claim, [])
+                    .unwrap()
+                    .with_grant_id(1),
+            )
             .unwrap();
         relay
             .publish_command(
                 CommandMessage::new(path, CommandKind::Twist, [0, 1, 0, 0, 1])
                     .unwrap()
-                    .with_expected_epoch(1),
+                    .with_expected_epoch(1)
+                    .with_grant_id(1),
             )
             .unwrap();
         relay
             .publish_command(
                 CommandMessage::new(path, CommandKind::Twist, [0, 1, 0, 0, 2])
                     .unwrap()
-                    .with_expected_epoch(1),
+                    .with_expected_epoch(1)
+                    .with_grant_id(1),
             )
             .unwrap();
         assert_eq!(relay.take_commands().unwrap().len(), 1);

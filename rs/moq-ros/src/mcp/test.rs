@@ -51,8 +51,7 @@ async fn missing_lease_group_is_an_explicit_history_gap() {
 fn delayed_claim_after_handback_cannot_move_the_robot() {
     let mut reducer = moq_ros_dds::LiveCommandBridge::new(Default::default());
     let command = |operator: &str, kind, epoch| {
-        let wire =
-            json!({"kind":kind,"expected_lease_epoch":epoch,"expected_broadcast_identity":"run"});
+        let wire = json!({"kind":kind,"expected_lease_epoch":epoch,"grant_id":1,"expected_broadcast_identity":"run"});
         crate::decode_command(
             wire.to_string().as_bytes(),
             &format!(".ros/cmd/{operator}"),

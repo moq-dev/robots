@@ -2,6 +2,7 @@
 use crate::catalog::unsigned;
 use ros_cdr::json::{decode_string, emit, quoted, emit_u64, expect, literal, number_end, peek, skip_space};
 use ros_bridge::mrpc::valid_identity;
+ghost { from Rattle.ros_catalog.types use Claim, Takeover, Heartbeat, Release };
 
 // The largest full snapshot reader is bag export. Live transports may
 // admit smaller frames before buffering them.
@@ -20,7 +21,7 @@ pub struct CommandMessage {
 
 #[derive(PartialEq, Eq, Drop)]
 pub struct LeaseSnapshot {
-    pub broadcast_identity: String, pub lease_epoch: u64, pub owner: u64, pub rank: u8,
+    pub broadcast_identity: String, pub lease_epoch: u64, pub grant_id: u64, pub owner: u64, pub rank: u8,
     pub estop: bool, pub estop_rank: u8, pub changed_at: u64, pub ttl_ms: u64,
 }
 
@@ -37,9 +38,9 @@ fn slot(schema: Schema, key: &str) -> Option<usize> {
             "expected_lease_epoch" => Some(2), "grant_id" => Some(3), _ => None,
         },
         Schema::Lease => match key {
-            "broadcast_identity" => Some(0), "lease_epoch" => Some(1), "owner" => Some(2),
-            "rank" => Some(3), "estop" => Some(4), "estop_rank" => Some(5),
-            "changed_at" => Some(6), "ttl_ms" => Some(7), _ => None,
+            "broadcast_identity" => Some(0), "lease_epoch" => Some(1), "grant_id" => Some(2),
+            "owner" => Some(3), "rank" => Some(4), "estop" => Some(5), "estop_rank" => Some(6),
+            "changed_at" => Some(7), "ttl_ms" => Some(8), _ => None,
         },
         Schema::Status => if key == "lease" { Some(0) } else { None },
     }
@@ -82,10 +83,10 @@ fn any(b: &[u8], start: usize, scratch: &mut Vec<u8>, depth: usize) -> Option<us
 
 // A command is a closed struct. Snapshot maps keep the last occurrence
 // of a decoded key, as JSON.parse does.
-fn fields(b: &[u8], schema: Schema) -> Option<[Span; 8]> {
+fn fields(b: &[u8], schema: Schema) -> Option<[Span; 9]> {
     if core::str::from_utf8(b).is_err() { return None; }
     let limit = if schema == Schema::Command { 4096 } else { lease_bytes() };
-    let mut found = [Span { start: 0, end: 0 }; 8];
+    let mut found = [Span { start: 0, end: 0 }; 9];
     let mut scratch = Vec::new();
     let mut at = skip_space(b, expect(b, skip_space(b, 0), b'{').ok()?);
     'members: while at < b.len() {
@@ -140,6 +141,10 @@ fn nullable(b: &[u8], span: Span) -> Option<Option<u64>> {
 pub fn decode_command(b: &[u8]) -> Option<CommandMessage>
     ensures { (cmd : _) → result ≡ Some cmd → length b.now ≤ 1048576 }
     ensures { (cmd : _) → result ≡ Some cmd → (id : _) → cmd.grant_id ≡ Some id → 0 < id }
+    ensures { (cmd : _) → result ≡ Some cmd → cmd.kind ≡ Claim → ¬ (cmd.grant_id ≡ None) }
+    ensures { (cmd : _) → result ≡ Some cmd → cmd.kind ≡ Takeover → ¬ (cmd.grant_id ≡ None) }
+    ensures { (cmd : _) → result ≡ Some cmd → cmd.kind ≡ Heartbeat → ¬ (cmd.grant_id ≡ None) }
+    ensures { (cmd : _) → result ≡ Some cmd → cmd.kind ≡ Release → ¬ (cmd.grant_id ≡ None) }
 {
     if b.len() > 1048576 { return None; }
     let f = fields(b, Schema::Command)?;
@@ -157,6 +162,11 @@ pub fn decode_command(b: &[u8]) -> Option<CommandMessage>
     let epoch = nullable(b, f[2])?;
     let grant_id = nullable(b, f[3])?;
     if let Some(0) = grant_id { return None; }
+    if matches!(kind, CommandKind::Claim | CommandKind::Takeover | CommandKind::Heartbeat | CommandKind::Release)
+        && grant_id.is_none()
+    {
+        return None;
+    }
     Some(CommandMessage { kind, expected_broadcast_identity: identity, expected_lease_epoch: epoch, grant_id })
 }
 
@@ -195,14 +205,15 @@ pub fn decode_lease(b: &[u8]) -> Option<LeaseSnapshot>
     let f = fields(b, Schema::Lease)?;
     let identity = string(b, f[0])?;
     if !valid_identity(identity.as_bytes()) { return None; }
-    let estop = if literal(b, f[4].start, b"true") == Some(f[4].end) { true }
-        else if literal(b, f[4].start, b"false") == Some(f[4].end) { false }
+    let estop = if literal(b, f[5].start, b"true") == Some(f[5].end) { true }
+        else if literal(b, f[5].start, b"false") == Some(f[5].end) { false }
         else { return None; };
     Some(LeaseSnapshot {
         broadcast_identity: identity, lease_epoch: number(b, f[1], u64::MAX)?,
-        owner: number(b, f[2], u64::MAX)?, rank: number(b, f[3], 255)? as u8,
-        estop, estop_rank: number(b, f[5], 255)? as u8,
-        changed_at: number(b, f[6], u64::MAX)?, ttl_ms: number(b, f[7], u64::MAX)?,
+        grant_id: number(b, f[2], u64::MAX)?,
+        owner: number(b, f[3], u64::MAX)?, rank: number(b, f[4], 255)? as u8,
+        estop, estop_rank: number(b, f[6], 255)? as u8,
+        changed_at: number(b, f[7], u64::MAX)?, ttl_ms: number(b, f[8], u64::MAX)?,
     })
 }
 
@@ -222,6 +233,8 @@ pub fn encode_lease(s: &LeaseSnapshot) -> Option<Vec<u8>>
     quoted(&mut out, s.broadcast_identity.as_bytes(), true).ok()?;
     emit(&mut out, b",\"lease_epoch\":").ok()?;
     emit_u64(&mut out, s.lease_epoch).ok()?;
+    emit(&mut out, b",\"grant_id\":").ok()?;
+    emit_u64(&mut out, s.grant_id).ok()?;
     emit(&mut out, b",\"owner\":").ok()?;
     emit_u64(&mut out, s.owner).ok()?;
     emit(&mut out, b",\"rank\":").ok()?;

@@ -217,12 +217,12 @@ impl Commands {
     fn answered_stop(&self, time: moq_net::Timestamp, identity: &str) -> Result<()> {
         let mut w = self.writer.lock();
         if w.last_control == Some(time) {
-            w.send(json!({"kind":"heartbeat","expected_broadcast_identity":identity,"expected_lease_epoch":0}))?;
+            w.send(json!({"kind":"heartbeat","expected_broadcast_identity":identity,"expected_lease_epoch":0,"grant_id":1}))?;
         }
         Ok(())
     }
-    fn twist(&self, epoch: u64, payload: &[u8]) -> Result<()> {
-        let frame = CmdVelFrame::new(epoch, payload)?.encode()?;
+    fn twist(&self, epoch: u64, grant_id: u64, payload: &[u8]) -> Result<()> {
+        let frame = CmdVelFrame::new(epoch, grant_id, payload)?.encode()?;
         let mut w = self.writer.lock();
         ensure!(w.velocity.priority().is_some(), "velocity subscriber lost");
         let time = w.clock.next()?;
@@ -244,7 +244,7 @@ impl Motion<'_> {
     fn stop(&mut self) -> Result<()> {
         let zero = self.epoch.map_or(Ok(()), |epoch| {
             self.commands
-                .twist(epoch, &moq_ros_dds::zero_twist_payload())
+                .twist(epoch, self.grant_id, &moq_ros_dds::zero_twist_payload())
         });
         self.commands
             .control("release", self.identity, self.epoch, Some(self.grant_id))?;
@@ -401,6 +401,7 @@ pub(super) async fn control(
         if granted.lease_epoch != epoch
             || granted.owner != operator_key(&command.operator)
             || granted.rank != command.rank
+            || granted.grant_id != grant_id
             || granted.estop
         {
             return Err(lost(&granted));
@@ -415,12 +416,13 @@ pub(super) async fn control(
                 biased;
                 current=changed(&mut reader,&granted)=>return Err(lost(&current?)),
                 _=tokio::time::sleep_until(deadline)=>break,
-                _=tick.tick()=>commands.twist(epoch,&payload)?
+                _=tick.tick()=>commands.twist(epoch,grant_id,&payload)?
             }
         }
         movement.stop()?;
         let released = changed(&mut reader, &granted).await?;
         if released.owner != 0
+            || released.grant_id != 0
             || released.estop
             || Some(released.lease_epoch) != epoch.checked_add(1)
         {

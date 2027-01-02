@@ -115,58 +115,37 @@ api.arena(() => {
 	assert.equal(removed.bytes, 20n);
 
 	const none = () => api.types.Option_u64.make("None", {});
-	const expiredBase = r.claim(r.empty_lease(100n), 7n, 5, 5, api.types.Option_u64.make("Some", { _0: 0n }), none(), 0n);
+	const some = (n) => api.types.Option_u64.make("Some", { _0: n });
+	const expiredBase = r.claim(r.empty_lease(100n), 7n, 5, 5, some(0n), some(1n), 0n);
 	const expiredClaim = r.LeaseResult.split(
-		r.claim(
-			r.LeaseResult.split(expiredBase).fields.state,
-			8n,
-			9,
-			9,
-			api.types.Option_u64.make("Some", { _0: 1n }),
-			none(),
-			101n,
-		),
+		r.claim(r.LeaseResult.split(expiredBase).fields.state, 8n, 9, 9, some(1n), some(2n), 101n),
 	).fields;
 	assert.equal(expiredClaim.accepted, false);
 	assert.equal(expiredClaim.state_changed, true);
 	assert.equal(r.Lease.split(expiredClaim.state).fields.estop, true);
 	const lease = r.empty_lease(100n);
-	let result = r.claim(lease, 7n, 5, 9, api.types.Option_u64.make("Some", { _0: 0n }), none(), 10n);
+	let result = r.claim(lease, 7n, 5, 9, some(0n), some(1n), 10n);
 	const state = r.LeaseResult.split(result).fields.state;
 	result = r.timeout(state, 121n);
 	const stopped = r.LeaseResult.split(result).fields;
 	assert.equal(stopped.accepted, true);
 	assert.equal(stopped.emit_zero_twist, true);
 	assert.equal(r.Lease.split(stopped.state).fields.estop, true);
-	const supervisorBase = r.claim(
-		r.empty_lease(100n),
-		7n,
-		5,
-		5,
-		api.types.Option_u64.make("Some", { _0: 0n }),
-		none(),
-		10n,
-	);
+	const supervisorBase = r.claim(r.empty_lease(100n), 7n, 5, 5, some(0n), some(1n), 10n);
 	const supervisorState = r.LeaseResult.split(supervisorBase).fields.state;
 	const supervisor = r.estop(supervisorState, 99n, 10, 20n);
 	const supervisorFields = r.LeaseResult.split(supervisor).fields;
 	assert.equal(supervisorFields.emit_zero_twist, true);
 	const supervisorStopped = supervisorFields.state;
 	const supervisorEpoch = r.Lease.split(api.duplicate(supervisorStopped)).fields.lease_epoch;
-	for (const epoch of [none(), api.types.Option_u64.make("Some", { _0: supervisorEpoch - 1n })]) {
+	for (const epoch of [none(), some(supervisorEpoch - 1n)]) {
 		const refused = r.LeaseResult.split(r.clear_estop(api.duplicate(supervisorStopped), 99n, 10, epoch, 21n)).fields;
 		assert.equal(refused.accepted, false);
 		assert.equal(refused.state_changed, false);
 		assert.equal(refused.emit_zero_twist, false);
 		assert.deepEqual(r.Lease.split(refused.state).fields, r.Lease.split(api.duplicate(supervisorStopped)).fields);
 	}
-	const cleared = r.clear_estop(
-		supervisorStopped,
-		99n,
-		10,
-		api.types.Option_u64.make("Some", { _0: supervisorEpoch }),
-		21n,
-	);
+	const cleared = r.clear_estop(supervisorStopped, 99n, 10, some(supervisorEpoch), 21n);
 	const clearedFields = r.LeaseResult.split(cleared).fields;
 	assert.equal(clearedFields.accepted, true);
 	const clearedState = clearedFields.state;
@@ -184,6 +163,7 @@ api.arena(() => {
 		value ^= info.lease_epoch;
 		value = rotateLeft(value, 11);
 		value ^= info.owner;
+		value ^= rotateLeft(info.grant_id, 5);
 		value = BigInt.asUintN(64, value + BigInt(info.owner_rank) * 256n);
 		value = BigInt.asUintN(64, value + BigInt(info.verified_owner_rank) * 65536n);
 		value = BigInt.asUintN(64, value + BigInt(info.estop_rank) * 16777216n);
@@ -193,30 +173,36 @@ api.arena(() => {
 
 	let sequenceState = r.empty_lease(17n);
 	let digest = 0x0123456789abcdefn;
-	let sequenceResult = r.claim(
-		api.duplicate(sequenceState),
-		1n,
-		5,
-		5,
-		api.types.Option_u64.make("Some", { _0: 0n }),
-		none(),
-		0n,
-	);
+	let sequenceResult = r.claim(api.duplicate(sequenceState), 1n, 5, 5, some(0n), some(1n), 0n);
 	let sequenceFields = r.LeaseResult.split(sequenceResult).fields;
 	let sequenceInfo = r.Lease.split(api.duplicate(sequenceFields.state)).fields;
 	digest = foldDigest(
 		digest,
 		sequenceFields,
-		r.admit_cmd_at(api.duplicate(sequenceFields.state), 1n, sequenceInfo.owner_rank, sequenceInfo.lease_epoch, 0n),
+		r.admit_cmd_at(
+			api.duplicate(sequenceFields.state),
+			1n,
+			sequenceInfo.owner_rank,
+			sequenceInfo.lease_epoch,
+			sequenceInfo.grant_id,
+			0n,
+		),
 	);
 	sequenceState = sequenceFields.state;
-	sequenceResult = r.heartbeat(api.duplicate(sequenceState), 1n, none(), none(), 1n);
+	sequenceResult = r.heartbeat(api.duplicate(sequenceState), 1n, none(), some(sequenceInfo.grant_id), 1n);
 	sequenceFields = r.LeaseResult.split(sequenceResult).fields;
 	sequenceInfo = r.Lease.split(api.duplicate(sequenceFields.state)).fields;
 	digest = foldDigest(
 		digest,
 		sequenceFields,
-		r.admit_cmd_at(api.duplicate(sequenceFields.state), 1n, sequenceInfo.owner_rank, sequenceInfo.lease_epoch, 1n),
+		r.admit_cmd_at(
+			api.duplicate(sequenceFields.state),
+			1n,
+			sequenceInfo.owner_rank,
+			sequenceInfo.lease_epoch,
+			sequenceInfo.grant_id,
+			1n,
+		),
 	);
 	sequenceState = sequenceFields.state;
 	sequenceResult = r.disconnect(api.duplicate(sequenceState), 1n, 2n);
@@ -225,7 +211,14 @@ api.arena(() => {
 	digest = foldDigest(
 		digest,
 		sequenceFields,
-		r.admit_cmd_at(api.duplicate(sequenceFields.state), 1n, sequenceInfo.owner_rank, sequenceInfo.lease_epoch, 2n),
+		r.admit_cmd_at(
+			api.duplicate(sequenceFields.state),
+			1n,
+			sequenceInfo.owner_rank,
+			sequenceInfo.lease_epoch,
+			sequenceInfo.grant_id,
+			2n,
+		),
 	);
 	sequenceState = sequenceFields.state;
 
@@ -235,6 +228,8 @@ api.arena(() => {
 		const operator = Number(((seed >> 32n) % 4n) + 1n);
 		const rank = Number((seed >> 8n) & 0xffn);
 		const current = api.duplicate(sequenceState);
+		const currentInfo = r.Lease.split(api.duplicate(sequenceState)).fields;
+		const grant = some(currentInfo.grant_id === 0n ? now + 1n : currentInfo.grant_id);
 		switch (Number((seed >> 16n) % 6n)) {
 			case 0:
 				sequenceResult = r.claim(
@@ -242,13 +237,13 @@ api.arena(() => {
 					BigInt(operator),
 					rank,
 					rank,
-					api.types.Option_u64.make("Some", { _0: r.Lease.split(api.duplicate(sequenceState)).fields.lease_epoch }),
-					none(),
+					some(currentInfo.lease_epoch),
+					some(now + 1n),
 					now,
 				);
 				break;
 			case 1:
-				sequenceResult = r.heartbeat(current, BigInt(operator), none(), none(), now);
+				sequenceResult = r.heartbeat(current, BigInt(operator), none(), grant, now);
 				break;
 			case 2:
 				sequenceResult = r.estop(current, BigInt(operator), rank, now);
@@ -257,16 +252,9 @@ api.arena(() => {
 				sequenceResult = r.timeout(current, now);
 				break;
 			case 4: {
-				const currentInfo = r.Lease.split(api.duplicate(sequenceState)).fields;
 				sequenceResult = currentInfo.estop
-					? r.clear_estop(
-							current,
-							BigInt(operator),
-							currentInfo.estop_rank,
-							api.types.Option_u64.make("Some", { _0: currentInfo.lease_epoch }),
-							now,
-						)
-					: r.release(current, BigInt(operator), none(), none(), now);
+					? r.clear_estop(current, BigInt(operator), currentInfo.estop_rank, some(currentInfo.lease_epoch), now)
+					: r.release(current, BigInt(operator), none(), grant, now);
 				break;
 			}
 			default:
@@ -279,13 +267,14 @@ api.arena(() => {
 			BigInt(operator),
 			sequenceInfo.owner_rank,
 			sequenceInfo.lease_epoch,
+			sequenceInfo.grant_id,
 			now,
 		);
 		digest = foldDigest(digest, sequenceFields, admitted);
 		if (sequenceFields.accepted || sequenceFields.state_changed) sequenceState = sequenceFields.state;
 		if (sequenceInfo.estop) assert.equal(admitted, false);
 	}
-	assert.equal(digest, 0x989bb723d4a16818n);
+	assert.equal(digest, 0xcda7d84b250335ddn);
 });
 
 // Mirrors the hardening cases of ros_bridge.rs at the wasm32 boundary.
@@ -389,8 +378,10 @@ api.arena(() => {
 	const held = () => r.LeaseResult.split(r.claim(r.empty_lease(10n), 7n, 5, 5, some(0n), some(max), 1n)).fields.state;
 	const snapshot = r.Lease.split(held()).fields;
 	assert.equal(snapshot.grant_id, max);
-	assert.equal(r.admit_cmd_at(held(), 7n, 3, 1n, 2n), false);
-	assert.equal(r.admit_cmd_at(held(), 7n, 5, 1n, 2n), true);
+	assert.equal(r.admit_cmd_at(held(), 7n, 3, 1n, max, 2n), false);
+	assert.equal(r.admit_cmd_at(held(), 7n, 5, 1n, 0n, 2n), false);
+	assert.equal(r.admit_cmd_at(held(), 7n, 5, 1n, 1n, 2n), false);
+	assert.equal(r.admit_cmd_at(held(), 7n, 5, 1n, max, 2n), true);
 	const noChange = (result, expected) => {
 		const fields = r.LeaseResult.split(result).fields;
 		assert.equal(fields.accepted, false);
@@ -398,6 +389,7 @@ api.arena(() => {
 		assert.equal(fields.emit_zero_twist, false);
 		assert.deepEqual({ ...r.Lease.split(fields.state).fields }, { ...expected });
 	};
+	noChange(r.claim(held(), 7n, 5, 5, none(), none(), 12n), snapshot);
 	noChange(r.claim(held(), 7n, 5, 5, none(), some(0n), 12n), snapshot);
 	for (const grant of [none, () => some(0n), () => some(1n)]) {
 		noChange(r.heartbeat(held(), 7n, some(1n), grant(), 2n), snapshot);
@@ -415,10 +407,11 @@ api.arena(() => {
 	assert.equal(free.lease_epoch, 2n);
 	noChange(r.release(r.Lease.make(free), 7n, none(), some(max), 3n), free);
 
-	const claimed = () => r.LeaseResult.split(r.claim(r.empty_lease(100n), 7n, 5, 5, none(), none(), 1050n)).fields.state;
+	const claimed = () =>
+		r.LeaseResult.split(r.claim(r.empty_lease(100n), 7n, 5, 5, none(), some(1n), 1050n)).fields.state;
 	for (const result of [
-		r.heartbeat(claimed(), 7n, none(), none(), 1049n),
-		r.claim(claimed(), 8n, 9, 9, some(1n), none(), 1049n),
+		r.heartbeat(claimed(), 7n, none(), some(1n), 1049n),
+		r.claim(claimed(), 8n, 9, 9, some(1n), some(2n), 1049n),
 		r.timeout(claimed(), 0n),
 	]) {
 		const fields = r.LeaseResult.split(result).fields;
@@ -426,12 +419,12 @@ api.arena(() => {
 		assert.equal(fields.state_changed, false);
 		assert.equal(r.Lease.split(fields.state).fields.last_heartbeat, 1050n);
 	}
-	assert.equal(r.admit_cmd_at(claimed(), 7n, 5, 1n, 1049n), false);
-	assert.equal(r.admit_cmd_at(claimed(), 7n, 5, 1n, 1050n), true);
+	assert.equal(r.admit_cmd_at(claimed(), 7n, 5, 1n, 1n, 1049n), false);
+	assert.equal(r.admit_cmd_at(claimed(), 7n, 5, 1n, 1n, 1050n), true);
 	for (const [result, estop] of [
 		[r.disconnect(claimed(), 7n, 0n), true],
 		[r.estop(claimed(), 9n, 9, 0n), true],
-		[r.release(claimed(), 7n, none(), none(), 0n), false],
+		[r.release(claimed(), 7n, none(), some(1n), 0n), false],
 	]) {
 		const fields = r.LeaseResult.split(result).fields;
 		assert.equal(fields.accepted, true);
@@ -452,9 +445,10 @@ function lend(value) {
 }
 const r = api.ros_bridge;
 api.arena(() => {
-	assert.equal(r.operator_key(lend("")), 0xcbf29ce484222325n);
-	assert.equal(r.operator_key(lend("foobar")), 0x85944171f73967e8n);
-	assert.equal(r.operator_key(lend("robot-é")), 0x27ae41bd015e07d2n);
+	assert.equal(r.operator_key(lend("")), 0xe3b0c44298fc1c14n);
+	assert.equal(r.operator_key(lend("foobar")), 0xc3ab8ff13720e8adn);
+	assert.equal(r.operator_key(lend("robot-é")), 0x0eea798492e9dacfn);
+	assert.equal(r.operator_key(lend("alice")), 0x2bd806c97f0e00afn);
 	assert.equal(api.copyText(r.broadcast_path(lend("a".repeat(4092)))), `${"a".repeat(4092)}/ros`);
 	assert.equal(api.copyText(r.broadcast_path(lend("a".repeat(4093)))), "");
 });

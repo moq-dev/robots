@@ -5,7 +5,17 @@
 	"description": "The ros/lease snapshot is a UTF-8 JSON object. Unsigned integer fields are unquoted decimal tokens without sign, fraction or exponent. Unknown members are extensions.",
 	"type": "object",
 	"additionalProperties": true,
-	"required": ["broadcast_identity", "lease_epoch", "owner", "rank", "estop", "estop_rank", "changed_at", "ttl_ms"],
+	"required": [
+		"broadcast_identity",
+		"lease_epoch",
+		"grant_id",
+		"owner",
+		"rank",
+		"estop",
+		"estop_rank",
+		"changed_at",
+		"ttl_ms"
+	],
 	"properties": {
 		"broadcast_identity": {
 			"description": "The causal fence identity occupies 1 through 256 UTF-8 bytes and contains no NUL.",
@@ -15,6 +25,7 @@
 			"pattern": "^[^\\u0000]+$"
 		},
 		"lease_epoch": { "$ref": "#/$defs/u64" },
+		"grant_id": { "$ref": "#/$defs/u64" },
 		"owner": { "$ref": "#/$defs/u64" },
 		"rank": { "$ref": "#/$defs/u8" },
 		"estop": { "type": "boolean" },
