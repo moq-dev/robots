@@ -8,6 +8,7 @@ fn lease() -> LeaseSnapshot {
     LeaseSnapshot {
         broadcast_identity: "robot-1".into(),
         lease_epoch: 7,
+        grant_id: 0,
         owner: 0,
         rank: 0,
         estop_rank: 0,

@@ -12,6 +12,8 @@ export interface Lease {
 	broadcast_identity: string;
 	/** Goes up by one on every transition. Motion, calls, and goals carry it as their fence. */
 	lease_epoch: bigint;
+	/** The active claim's non-zero nonce, or zero when unowned, released, or E-stopped. */
+	grant_id: bigint;
 	/** The {@link operatorKey} of the operator in control, or zero for none. */
 	owner: bigint;
 	/** The rank that the owner claimed with. */
@@ -71,7 +73,7 @@ export function parseLease(bytes: Uint8Array): Lease {
 	return readLease(bytes, false);
 }
 
-/** The lease `owner` of an operator ID: its FNV-1a hash, never zero. */
+/** The lease `owner` of an operator ID: truncated SHA-256 (big-endian first 8 bytes), never zero. */
 export function operatorKey(operator: string): bigint {
 	const bridge = loadedBridge();
 	return bridge.arena(() => bridge.ros_bridge.operator_key(lend(bridge, operator)));

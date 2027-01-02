@@ -39,4 +39,3 @@ Implementation guidance:
 ## Related
 
 - [Build native Rattle RTPS/DDS and rmw_zenoh I/O drivers](/quest/m4/native-dds-and-zenoh-drivers.md) - consumes `rattle/zenoh_wire` and `rattle/ros_zenoh_core`
-- [Echo grant_id in LeaseSnapshot and CmdVelFrame and switch operator_key to SHA-256](/quest/m0/rattle-lease-grant-and-sha256-keys.md) - also edits `rattle/ros_bridge`

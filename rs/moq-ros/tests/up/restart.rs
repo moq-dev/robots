@@ -98,10 +98,11 @@ impl Operator {
         let granted = self.lease().await;
         assert_eq!(granted.owner, moq_ros_dds::operator_key("driver"));
         assert_eq!(granted.lease_epoch, expected.lease_epoch + 1);
+        assert_eq!(granted.grant_id, sequence);
         assert!(!granted.estop);
         let mut moving = zero_twist_payload();
         moving[4..12].copy_from_slice(&0.25f64.to_le_bytes());
-        let frame = CmdVelFrame::new(granted.lease_epoch, moving)
+        let frame = CmdVelFrame::new(granted.lease_epoch, granted.grant_id, moving)
             .unwrap()
             .encode()
             .unwrap();

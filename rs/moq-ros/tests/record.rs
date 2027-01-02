@@ -379,10 +379,15 @@ async fn round_trip() {
         )
         .unwrap();
     for (n, kind) in ["claim", "estop"].into_iter().enumerate() {
+        let payload = if kind == "claim" {
+            json!({"kind": kind, "grant_id": 1})
+        } else {
+            json!({"kind": kind})
+        };
         control
             .write_frame(moq_net::frame::Frame::new(
                 moq_net::Timestamp::from_micros(n as u64 + 1).unwrap(),
-                serde_json::to_vec(&json!({"kind":kind})).unwrap(),
+                serde_json::to_vec(&payload).unwrap(),
             ))
             .unwrap();
         let event = lease.next().await.unwrap().unwrap();

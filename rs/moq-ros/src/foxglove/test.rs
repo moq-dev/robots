@@ -340,7 +340,7 @@ fn command_fences_reject_a_retained_group_from_another_robot() {
     for kind in ["claim", "heartbeat", "release"] {
         let mut wire = serde_json::json!({
             "kind":kind, "expected_broadcast_identity":"test",
-            "expected_lease_epoch":0,
+            "expected_lease_epoch":0, "grant_id":1,
         });
         let decode = |wire: &serde_json::Value| {
             crate::decode_command(wire.to_string().as_bytes(), ".ros/cmd/operator", "test")
@@ -635,39 +635,41 @@ async fn a_claim_that_is_never_echoed_holds_the_next_one_only_for_a_lease() {
 }
 
 #[tokio::test]
-async fn cross_rank_winner_survives_panel_close_before_or_after_echo() {
-    for close_first in [false, true] {
-        let (mut robot, bridge) = Robot::new(60_000).await;
-        let mut writer = Writer::new(&bridge).await.unwrap();
-        open_teleop(&mut writer);
-        let pending =
-            crate::decode_command(&robot.read().await, ".ros/cmd/driver", "test").unwrap();
-        assert_eq!(pending.expected_lease_epoch, Some(0));
-        let other = moq_ros_dds::CommandMessage::from_relay_path(
-            ".ros/cmd/rank-5/driver",
-            moq_ros_dds::CommandKind::Claim,
-            [],
-        )
-        .unwrap()
-        .with_expected_epoch(0)
-        .with_grant_id(if pending.grant_id == Some(1) { 2 } else { 1 });
-        let winner = robot.kernel.apply(&other, 0).unwrap();
-        assert!(winner.accepted);
-        assert!(!robot.kernel.apply(&pending, 0).unwrap().accepted);
-        if close_first {
-            writer.unadvertise(vec![9]).unwrap();
-            assert_eq!(robot.apply().await, ("release".into(), None, false));
-        } else {
-            robot.echo();
-            let status = writer.event().await.unwrap().unwrap();
-            let status: Value = serde_json::from_str(status.to_text().unwrap()).unwrap();
-            assert_eq!(status["level"], 2);
-            assert_eq!(
-                status["message"],
-                crate::session_error("motion lease lost").to_string()
-            );
+async fn cross_rank_and_same_rank_winners_survive_panel_close_before_or_after_echo() {
+    for winner_path in [".ros/cmd/rank-5/driver", ".ros/cmd/driver"] {
+        for close_first in [false, true] {
+            let (mut robot, bridge) = Robot::new(60_000).await;
+            let mut writer = Writer::new(&bridge).await.unwrap();
+            open_teleop(&mut writer);
+            let pending =
+                crate::decode_command(&robot.read().await, ".ros/cmd/driver", "test").unwrap();
+            assert_eq!(pending.expected_lease_epoch, Some(0));
+            let other = moq_ros_dds::CommandMessage::from_relay_path(
+                winner_path,
+                moq_ros_dds::CommandKind::Claim,
+                [],
+            )
+            .unwrap()
+            .with_expected_epoch(0)
+            .with_grant_id(if pending.grant_id == Some(1) { 2 } else { 1 });
+            let winner = robot.kernel.apply(&other, 0).unwrap();
+            assert!(winner.accepted);
+            assert!(!robot.kernel.apply(&pending, 0).unwrap().accepted);
+            if close_first {
+                writer.unadvertise(vec![9]).unwrap();
+                assert_eq!(robot.apply().await, ("release".into(), None, false));
+            } else {
+                robot.echo();
+                let status = writer.event().await.unwrap().unwrap();
+                let status: Value = serde_json::from_str(status.to_text().unwrap()).unwrap();
+                assert_eq!(status["level"], 2);
+                assert_eq!(
+                    status["message"],
+                    crate::session_error("motion lease lost").to_string()
+                );
+            }
+            assert_eq!(robot.kernel.lease(), winner.state);
         }
-        assert_eq!(robot.kernel.lease(), winner.state);
     }
 }
 

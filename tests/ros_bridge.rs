@@ -257,11 +257,14 @@ fn qos_preserves_control_priority_and_latching() {
 #[test]
 fn lease_fences_rank_epoch_and_dead_man() {
     let empty = empty_lease(100);
-    let first = claim(empty, 7, 5, 9, Some(0), None, 10);
+    assert!(!claim(empty, 7, 5, 9, Some(0), None, 10).accepted);
+    assert!(!claim(empty, 7, 5, 9, Some(0), Some(0), 10).accepted);
+    let first = claim(empty, 7, 5, 9, Some(0), Some(1), 10);
     assert!(first.accepted);
     assert_eq!(first.state.owner_rank, 5);
     assert_eq!(first.state.lease_epoch, 1);
-    let lowered = claim(empty_lease(100), 8, 5, 2, None, None, 10);
+    assert_eq!(first.state.grant_id, 1);
+    let lowered = claim(empty_lease(100), 8, 5, 2, None, Some(2), 10);
     assert!(lowered.accepted);
     assert_eq!(lowered.state.owner_rank, 2);
     let fenced_again = claim(
@@ -270,28 +273,29 @@ fn lease_fences_rank_epoch_and_dead_man() {
         5,
         1,
         Some(first.state.lease_epoch),
-        None,
+        Some(3),
         20,
     );
     assert!(fenced_again.accepted && fenced_again.emit_zero_twist);
     assert_eq!(fenced_again.event, LeaseEvent::Claim);
     assert_eq!(fenced_again.state.lease_epoch, first.state.lease_epoch + 1);
+    assert_eq!(fenced_again.state.grant_id, 3);
     let expired_takeover = claim(
         first.state,
         8,
         9,
         9,
         Some(first.state.lease_epoch),
-        None,
+        Some(4),
         111,
     );
     assert!(!expired_takeover.accepted && expired_takeover.state.estop);
     assert_eq!(expired_takeover.event, LeaseEvent::Timeout);
-    let low_payload = claim(empty_lease(100), 11, 9, 2, Some(0), None, 1);
+    let low_payload = claim(empty_lease(100), 11, 9, 2, Some(0), Some(5), 1);
     let low_payload_timeout = timeout(low_payload.state, 102);
     assert_eq!(low_payload_timeout.state.estop_rank, 9);
-    assert!(!claim(first.state, 8, 4, 4, Some(0), None, 11).accepted);
-    assert!(!claim(first.state, 8, 9, 9, Some(0), None, 11).accepted);
+    assert!(!claim(first.state, 8, 4, 4, Some(0), Some(6), 11).accepted);
+    assert!(!claim(first.state, 8, 9, 9, Some(0), Some(6), 11).accepted);
     assert!(
         !claim(
             first.state,
@@ -299,12 +303,13 @@ fn lease_fences_rank_epoch_and_dead_man() {
             9,
             9,
             Some(first.state.lease_epoch + 1),
-            None,
+            Some(6),
             11
         )
         .accepted
     );
-    let beat = heartbeat(first.state, 7, None, None, 20);
+    let beat = heartbeat(first.state, 7, None, Some(1), 20);
+    assert!(beat.accepted);
     assert_eq!(beat.state.lease_epoch, 1);
     let supervisor = estop(beat.state, 99, 10, 21);
     assert!(supervisor.accepted && supervisor.emit_zero_twist);
@@ -313,6 +318,7 @@ fn lease_fences_rank_epoch_and_dead_man() {
         7,
         5,
         supervisor.state.lease_epoch,
+        1,
         21
     ));
     let repeated = estop(supervisor.state, 99, 10, 22);
@@ -326,23 +332,24 @@ fn lease_fences_rank_epoch_and_dead_man() {
     assert!(clear.accepted && !clear.state.estop);
     assert_eq!(clear.state.owner, 0);
     assert_eq!(clear.state.estop_rank, 0);
-    let held = claim(clear.state, 9, 3, 1, None, None, 124);
+    let held = claim(clear.state, 9, 3, 1, None, Some(7), 124);
     assert!(held.accepted);
-    let released = release(held.state, 9, None, None, 125);
+    let released = release(held.state, 9, None, Some(7), 125);
     assert!(released.accepted && released.emit_zero_twist);
     assert!(!admit_cmd_at(
         released.state,
         9,
         1,
         released.state.lease_epoch,
+        7,
         125
     ));
-    assert!(!claim(released.state, 0, 9, 9, None, None, 126).accepted);
+    assert!(!claim(released.state, 0, 9, 9, None, Some(8), 126).accepted);
 }
 
 #[test]
 fn disconnect_latches_owner_rank() {
-    let first = claim(empty_lease(100), 4, 7, 7, Some(0), None, 1);
+    let first = claim(empty_lease(100), 4, 7, 7, Some(0), Some(1), 1);
     let lost = disconnect(first.state, 4, 2);
     assert!(lost.accepted && lost.emit_zero_twist);
     assert_eq!(lost.state.estop_rank, 7);
@@ -365,6 +372,7 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
         value ^= result.state.lease_epoch;
         value = value.rotate_left(11);
         value ^= result.state.owner;
+        value ^= result.state.grant_id.rotate_left(5);
         value = value.wrapping_add((result.state.owner_rank as u64) << 8);
         value = value.wrapping_add((result.state.verified_owner_rank as u64) << 16);
         value = value.wrapping_add((result.state.estop_rank as u64) << 24);
@@ -374,7 +382,7 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
 
     let mut state = empty_lease(17);
     let mut digest = 0x0123_4567_89ab_cdefu64;
-    let first = claim(state, 1, 5, 5, Some(0), None, 0);
+    let first = claim(state, 1, 5, 5, Some(0), Some(1), 0);
     digest = fold_digest(
         digest,
         first,
@@ -383,11 +391,12 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             1,
             first.state.owner_rank,
             first.state.lease_epoch,
+            first.state.grant_id,
             0,
         ),
     );
     state = first.state;
-    let beat = heartbeat(state, 1, None, None, 1);
+    let beat = heartbeat(state, 1, None, Some(state.grant_id), 1);
     digest = fold_digest(
         digest,
         beat,
@@ -396,6 +405,7 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             1,
             beat.state.owner_rank,
             beat.state.lease_epoch,
+            beat.state.grant_id,
             1,
         ),
     );
@@ -409,6 +419,7 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             1,
             lost.state.owner_rank,
             lost.state.lease_epoch,
+            lost.state.grant_id,
             2,
         ),
     );
@@ -418,6 +429,11 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let operator = ((seed >> 32) % 4) + 1;
         let rank = ((seed >> 8) & 0xff) as u8;
+        let grant = Some(if state.grant_id == 0 {
+            now + 1
+        } else {
+            state.grant_id
+        });
         let result = match (seed >> 16) % 6 {
             0 => claim(
                 state,
@@ -425,10 +441,10 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
                 rank,
                 rank,
                 Some(state.lease_epoch),
-                None,
+                Some(now + 1),
                 now,
             ),
-            1 => heartbeat(state, operator, None, None, now),
+            1 => heartbeat(state, operator, None, grant, now),
             2 => estop(state, operator, rank, now),
             3 => timeout(state, now),
             4 => {
@@ -441,7 +457,7 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
                         now,
                     )
                 } else {
-                    release(state, operator, None, None, now)
+                    release(state, operator, None, grant, now)
                 }
             }
             _ => disconnect(state, operator, now),
@@ -451,6 +467,7 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             operator,
             result.state.owner_rank,
             result.state.lease_epoch,
+            result.state.grant_id,
             now,
         );
         digest = fold_digest(digest, result, admitted);
@@ -464,20 +481,29 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             state = result.state;
         }
         assert!(
-            !admit_cmd_at(state, operator, rank, state.lease_epoch, now)
-                || (!state.estop && state.owner == operator)
+            !admit_cmd_at(state, operator, rank, state.lease_epoch, state.grant_id, now)
+                || (!state.estop && state.owner == operator && state.grant_id != 0)
         );
+        assert!(!admit_cmd_at(
+            state,
+            operator,
+            state.owner_rank,
+            state.lease_epoch,
+            state.grant_id.wrapping_add(1),
+            now
+        ));
         if state.estop {
             assert!(!admit_cmd_at(
                 state,
                 state.owner,
                 state.owner_rank,
                 state.lease_epoch,
+                state.grant_id,
                 now
             ));
         }
     }
-    assert_eq!(digest, 0x989b_b723_d4a1_6818);
+    assert_eq!(digest, 0xcda7_d84b_2503_35dd);
 }
 
 const PREFIX_BUILDERS: [fn(&[u8]) -> String; 8] = [
@@ -751,24 +777,24 @@ fn snapshot_accounting_rejects_underflow() {
 
 #[test]
 fn regressed_clocks_never_rewind_or_suppress_a_stop() {
-    let claimed = claim(empty_lease(100), 7, 5, 5, None, None, 1000).state;
-    let state = heartbeat(claimed, 7, None, None, 1050).state;
+    let claimed = claim(empty_lease(100), 7, 5, 5, None, Some(1), 1000).state;
+    let state = heartbeat(claimed, 7, None, Some(1), 1050).state;
     let epoch = state.lease_epoch;
     for now in [0, 1000, 1049] {
         for result in [
-            heartbeat(state, 7, None, None, now),
-            claim(state, 7, 5, 5, None, None, now),
-            claim(state, 8, 9, 9, Some(epoch), None, now),
+            heartbeat(state, 7, None, Some(1), now),
+            claim(state, 7, 5, 5, None, Some(2), now),
+            claim(state, 8, 9, 9, Some(epoch), Some(3), now),
             timeout(state, now),
         ] {
             assert!(!result.accepted && !result.state_changed && result.state == state);
         }
-        assert!(!admit_cmd_at(state, 7, 5, epoch, now));
+        assert!(!admit_cmd_at(state, 7, 5, epoch, 1, now));
         for (result, event, latched) in [
             (disconnect(state, 7, now), LeaseEvent::Disconnect, true),
             (estop(state, 9, 9, now), LeaseEvent::Estop, true),
             (
-                release(state, 7, None, None, now),
+                release(state, 7, None, Some(1), now),
                 LeaseEvent::Release,
                 false,
             ),
@@ -782,11 +808,12 @@ fn regressed_clocks_never_rewind_or_suppress_a_stop() {
                 7,
                 5,
                 result.state.lease_epoch,
+                1,
                 now
             ));
         }
     }
-    assert!(admit_cmd_at(state, 7, 5, epoch, 1050));
+    assert!(admit_cmd_at(state, 7, 5, epoch, 1, 1050));
     let stopped = disconnect(state, 7, 1060).state;
     let epoch = Some(stopped.lease_epoch);
     assert!(!clear_estop(stopped, 9, 9, epoch, 1059).accepted);
@@ -798,7 +825,7 @@ fn randomized_clocks_keep_leases_monotonic() {
     let mut seed = 0x0dd0_5eed_0dd0_5eedu64;
     let (mut state, mut now) = (empty_lease(17), 100u64);
     let (mut admissions, mut regressions, mut clamped) = (0, 0, 0);
-    for _ in 0..200_000 {
+    for step in 0..200_000u64 {
         let roll = next(&mut seed);
         now = if roll & 15 == 0 {
             now.saturating_sub((roll >> 4) % 40)
@@ -808,13 +835,18 @@ fn randomized_clocks_keep_leases_monotonic() {
         let operator = (roll >> 20) % 3 + 1;
         let rank = ((roll >> 24) % 8) as u8;
         let kind = (roll >> 32) % 8;
+        let grant = Some(if state.grant_id == 0 {
+            step + 1
+        } else {
+            state.grant_id
+        });
         let result = match kind {
-            0 | 1 => claim(state, operator, rank, rank, None, None, now),
-            2 | 3 => heartbeat(state, operator, None, None, now),
+            0 | 1 => claim(state, operator, rank, rank, None, Some(step + 1), now),
+            2 | 3 => heartbeat(state, operator, None, grant, now),
             4 => estop(state, operator, rank, now),
             5 => timeout(state, now),
             6 if state.estop => clear_estop(state, operator, 255, Some(state.lease_epoch), now),
-            6 => release(state, operator, None, None, now),
+            6 => release(state, operator, None, grant, now),
             _ => disconnect(state, operator, now),
         };
         assert!(result.state.last_heartbeat >= state.last_heartbeat);
@@ -830,10 +862,21 @@ fn randomized_clocks_keep_leases_monotonic() {
             assert_eq!(result.state.last_heartbeat, now.max(state.last_heartbeat));
         }
         state = result.state;
-        let admitted = admit_cmd_at(state, operator, state.owner_rank, state.lease_epoch, now);
+        let admitted = admit_cmd_at(
+            state,
+            operator,
+            state.owner_rank,
+            state.lease_epoch,
+            state.grant_id,
+            now,
+        );
         admissions += admitted as u32;
         assert!(
-            !admitted || (!state.estop && state.owner == operator && now >= state.last_heartbeat)
+            !admitted
+                || (!state.estop
+                    && state.owner == operator
+                    && state.grant_id != 0
+                    && now >= state.last_heartbeat)
         );
     }
     assert!(
@@ -874,11 +917,14 @@ fn grant_and_epoch_fences_precede_expiry_and_survive_reordering() {
     }
     let empty = empty_lease(10);
     let id = Some(u64::MAX);
+    rejected(empty, claim(empty, 7, 5, 5, None, None, 0));
     rejected(empty, claim(empty, 7, 5, 5, None, Some(0), 0));
     let held = claim(empty, 7, 5, 5, Some(0), id, 1).state;
     assert_eq!(held.grant_id, u64::MAX);
-    assert!(admit_cmd_at(held, 7, 5, 1, 2));
-    assert!(!admit_cmd_at(held, 7, 6, 1, 2));
+    assert!(admit_cmd_at(held, 7, 5, 1, u64::MAX, 2));
+    assert!(!admit_cmd_at(held, 7, 5, 1, 0, 2));
+    assert!(!admit_cmd_at(held, 7, 5, 1, 1, 2));
+    assert!(!admit_cmd_at(held, 7, 6, 1, u64::MAX, 2));
     for now in [2, 12] {
         for (epoch, grant) in [
             (None, None),
@@ -966,17 +1012,23 @@ fn every_rank_and_the_last_broadcast_byte_fit() {
 }
 
 #[test]
-fn operator_keys_use_standard_fnv1a_without_allocating() {
+fn operator_keys_use_truncated_sha256_without_allocating() {
     FAIL_ALLOCATIONS.with(|flag| flag.set(true));
     let keys = [
         operator_key(""),
         operator_key("foobar"),
         operator_key("robot-é"),
+        operator_key("alice"),
     ];
     FAIL_ALLOCATIONS.with(|flag| flag.set(false));
     assert_eq!(
         keys,
-        [0xcbf29ce484222325, 0x85944171f73967e8, 0x27ae41bd015e07d2]
+        [
+            0xe3b0c44298fc1c14,
+            0xc3ab8ff13720e8ad,
+            0x0eea798492e9dacf,
+            0x2bd806c97f0e00af
+        ]
     );
 }
 

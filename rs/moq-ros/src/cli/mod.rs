@@ -1265,7 +1265,7 @@ async fn run_pub(
                 ticks.tick().await;
             }
             if let Some(datagrams) = &mut velocity {
-                let frame = CmdVelFrame::new(lease.lease_epoch, cdr.clone())
+                let frame = CmdVelFrame::new(lease.lease_epoch, lease.grant_id, cdr.clone())
                     .and_then(|f| f.encode())
                     .map_err(session_error)?;
                 datagrams
@@ -1422,7 +1422,7 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
                     return Err(session_error("robot restarted or E-stop latched"));
                 }
                 if snapshot.lease_epoch > initial.lease_epoch {
-                    if !lease_matches(&snapshot, owner, command.rank, epoch) {
+                    if !lease_matches(&snapshot, owner, command.rank, epoch, grant_id) {
                         return Err(session_error("another session won the lease"));
                     }
                     return Ok(snapshot);
@@ -1444,7 +1444,9 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
                     if snapshot.estop {
                         return Err(session_error("lease was lost because the robot is e-stopped"));
                     }
-                    if snapshot.broadcast_identity != initial.broadcast_identity || !lease_matches(&snapshot, owner, command.rank, epoch) {
+                    if snapshot.broadcast_identity != initial.broadcast_identity
+                        || !lease_matches(&snapshot, owner, command.rank, epoch, grant_id)
+                    {
                         return Err(session_error("motion lease lost"));
                     }
                 }
@@ -1475,10 +1477,18 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
     Ok(interrupted)
 }
 
-fn lease_matches(snapshot: &rpc::LeaseSnapshot, owner: u64, rank: u8, epoch: u64) -> bool {
-    snapshot.owner == owner
+fn lease_matches(
+    snapshot: &rpc::LeaseSnapshot,
+    owner: u64,
+    rank: u8,
+    epoch: u64,
+    grant_id: u64,
+) -> bool {
+    grant_id != 0
+        && snapshot.owner == owner
         && snapshot.rank == rank
         && snapshot.lease_epoch == epoch
+        && snapshot.grant_id == grant_id
         && !snapshot.estop
 }
 
@@ -1487,12 +1497,13 @@ mod tests {
     use super::*;
 
     /// The owner id the robot derives for operator `alice`.
-    const ALICE: u64 = 5803779529149266183;
+    const ALICE: u64 = 3159282601090220207;
 
     fn snapshot(epoch: u64, owner: u64) -> rpc::LeaseSnapshot {
         rpc::LeaseSnapshot {
             broadcast_identity: "robot".into(),
             lease_epoch: epoch,
+            grant_id: 0,
             owner,
             rank: 0,
             estop: false,
@@ -1503,11 +1514,14 @@ mod tests {
     }
 
     #[test]
-    fn claim_and_active_echo_require_the_command_rank() {
+    fn claim_and_active_echo_require_the_command_rank_and_grant() {
         let mut snapshot = snapshot(3, ALICE);
         snapshot.rank = 7;
-        assert!(lease_matches(&snapshot, ALICE, 7, 3));
-        assert!(!lease_matches(&snapshot, ALICE, 3, 3));
+        snapshot.grant_id = 42;
+        assert!(lease_matches(&snapshot, ALICE, 7, 3, 42));
+        assert!(!lease_matches(&snapshot, ALICE, 3, 3, 42));
+        assert!(!lease_matches(&snapshot, ALICE, 7, 3, 43));
+        assert!(!lease_matches(&snapshot, ALICE, 7, 3, 0));
         let mut malformed = serde_json::json!(snapshot);
         malformed["rank"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<rpc::LeaseSnapshot>(malformed).is_err());
@@ -1762,9 +1776,11 @@ mod tests {
                             assert_eq!(value["expected_lease_epoch"], 2);
                             grant = value["grant_id"].as_u64();
                             assert!(grant.unwrap() > 0);
+                            let mut granted = snapshot(3, ALICE);
+                            granted.grant_id = grant.unwrap();
                             command_lease
                                 .update(
-                                    &serde_json::json!(snapshot(3, ALICE)),
+                                    &serde_json::json!(granted),
                                     moq_net::Timestamp::from_millis(4).unwrap(),
                                 )
                                 .unwrap();
@@ -1782,6 +1798,7 @@ mod tests {
                         };
                         let frame = moq_ros_dds::CmdVelFrame::decode(&datagram.payload).unwrap();
                         assert_eq!(frame.lease_epoch, 3);
+                        assert_eq!(Some(frame.grant_id), grant);
                         got_datagram = true;
                     }
                 }

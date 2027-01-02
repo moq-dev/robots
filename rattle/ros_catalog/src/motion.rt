@@ -34,25 +34,28 @@ pub fn valid_twist(cdr: &[u8]) -> bool
 }
 
 #[derive(Drop)]
-pub struct CmdVelFrame { pub lease_epoch: u64, pub cdr: Vec<u8> }
+pub struct CmdVelFrame { pub lease_epoch: u64, pub grant_id: u64, pub cdr: Vec<u8> }
 
 pub fn decode_motion(b: &[u8]) -> Option<CmdVelFrame>
-    ensures { (frame : _) → result ≡ Some frame → (13 ≤ length b.now) × (length b.now ≤ 65544) }
+    ensures { (frame : _) → result ≡ Some frame → (21 ≤ length b.now) × (length b.now ≤ 65552) × (0 < frame.grant_id) }
 {
-    if b.len() < 13 || b.len() > 65544 || !valid_twist(&b[8..]) { return None; }
+    if b.len() < 21 || b.len() > 65552 || !valid_twist(&b[16..]) { return None; }
+    let grant_id = u64::from_le_bytes(copy_chunk_at(b, 8));
+    if grant_id == 0 { return None; }
     let mut cdr = Vec::new();
-    cdr.try_extend_from_copies(&b[8..]).ok()?;
-    Some(CmdVelFrame { lease_epoch: u64::from_le_bytes(copy_chunk_at(b, 0)), cdr })
+    cdr.try_extend_from_copies(&b[16..]).ok()?;
+    Some(CmdVelFrame { lease_epoch: u64::from_le_bytes(copy_chunk_at(b, 0)), grant_id, cdr })
 }
 
-pub fn encode_motion(epoch: u64, cdr: &[u8]) -> Option<Vec<u8>>
-    ensures { (out : _) → result ≡ Some out → length out ≡ 8 + length cdr.now }
+pub fn encode_motion(epoch: u64, grant_id: u64, cdr: &[u8]) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → (length out ≡ 16 + length cdr.now) × (0 < grant_id) }
 {
-    if !valid_twist(cdr) { return None; }
+    if grant_id == 0 || !valid_twist(cdr) { return None; }
     let mut out = Vec::new();
     out.try_extend_from_copies(&epoch.to_le_bytes()).ok()?;
+    out.try_extend_from_copies(&grant_id.to_le_bytes()).ok()?;
     out.try_extend_from_copies(cdr).ok()?;
-    if out.len() != 8 + cdr.len() { None } else { Some(out) }
+    if out.len() != 16 + cdr.len() { None } else { Some(out) }
 }
 
 pub fn zero_twist_payload() -> [u8; 52] {
@@ -79,18 +82,22 @@ pub fn apply(state: Lease, kind: CommandKind, name: &str, rank: u8, configured: 
         Some(value) => value, None if authorized => rank, None => return Err(AdmissionError::Unauthorized),
     };
     if rank > verified { return Err(AdmissionError::Unauthorized); }
-    if let Some(0) = grant { return Ok(lease::rejected(state)); }
     let operator = lease::operator_key(name);
     Ok(match kind {
         CommandKind::Claim | CommandKind::Takeover => lease::claim(state, operator, verified, rank, epoch, grant, now),
         CommandKind::Heartbeat => lease::heartbeat(state, operator, epoch, grant, now),
         CommandKind::Release => lease::release(state, operator, epoch, grant, now),
         CommandKind::Estop => lease::estop(state, operator, verified, now),
-        CommandKind::ClearEstop => lease::clear_estop(state, operator, verified, epoch, now),
+        CommandKind::ClearEstop => {
+            if let Some(0) = grant { return Ok(lease::rejected(state)); }
+            lease::clear_estop(state, operator, verified, epoch, now)
+        }
         CommandKind::Twist => {
             let expected = epoch.ok_or(AdmissionError::InvalidCommand)?;
+            let grant_id = grant.ok_or(AdmissionError::InvalidCommand)?;
+            if grant_id == 0 { return Err(AdmissionError::InvalidCommand); }
             if !valid_twist(cdr) { return Err(AdmissionError::InvalidFrame); }
-            if !lease::admit_cmd_at(state, operator, rank, expected, now) { return Err(AdmissionError::Unauthorized); }
+            if !lease::admit_cmd_at(state, operator, rank, expected, grant_id, now) { return Err(AdmissionError::Unauthorized); }
             LeaseResult { state, event: LeaseEvent::Noop, emit_zero_twist: false, accepted: true, state_changed: false }
         }
     })

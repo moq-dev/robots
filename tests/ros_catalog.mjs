@@ -40,16 +40,28 @@ api.arena(() => {
 	for (const line of leases) {
 		const fields = r.LeaseSnapshot.split(lease(line)).fields;
 		assert.equal(fields.changed_at, 18446744073709551615n);
-		assert.equal(fields.owner, 5803779529149266183n);
+		assert.equal(fields.grant_id, 9007199254740994n);
+		assert.equal(fields.owner, 3159282601090220207n);
 	}
 	assert.equal(new TextDecoder().decode(bytes(r.encode_lease(lease(leases[0])))), leases[0]);
-	assert.deepEqual(bytes(r.encode_motion(0x0102030405060708n, input(r.zero_twist_payload()))), new Uint8Array(stop));
+	assert.deepEqual(
+		bytes(r.encode_motion(0x0102030405060708n, 0x090a0b0c0d0e0f10n, input(r.zero_twist_payload()))),
+		new Uint8Array(stop),
+	);
+	assert.equal(
+		option("Vec_u8", r.encode_motion(0x0102030405060708n, 0n, input(r.zero_twist_payload()))),
+		undefined,
+	);
 	const frame = r.CmdVelFrame.split(option("ros_catalog_motion_CmdVelFrame", r.decode_motion(input(stop)))).fields;
 	assert.equal(frame.lease_epoch, 0x0102030405060708n);
-	assert.deepEqual(api.copyBytes(frame.cdr), new Uint8Array(stop.subarray(8)));
-	for (let i = 0; i < 13; i++)
+	assert.equal(frame.grant_id, 0x090a0b0c0d0e0f10n);
+	assert.deepEqual(api.copyBytes(frame.cdr), new Uint8Array(stop.subarray(16)));
+	const zeroGrant = new Uint8Array(stop);
+	zeroGrant.fill(0, 8, 16);
+	assert.equal(option("ros_catalog_motion_CmdVelFrame", r.decode_motion(input(zeroGrant))), undefined);
+	for (let i = 0; i < 21; i++)
 		assert.equal(option("ros_catalog_motion_CmdVelFrame", r.decode_motion(input(stop.subarray(0, i)))), undefined);
-	assert.equal(option("ros_catalog_motion_CmdVelFrame", r.decode_motion(input(new Uint8Array(65545)))), undefined);
+	assert.equal(option("ros_catalog_motion_CmdVelFrame", r.decode_motion(input(new Uint8Array(65553)))), undefined);
 });
 
 const parity = readFileSync(".tmp/crates/ros_catalog/mutations.bin");
@@ -154,10 +166,10 @@ api.arena(() => {
 	assert.deepEqual(id, Uint8Array.of(...guid, 4, 3, 2, 1, 8, 7, 6, 5));
 	assert.equal(r.matches_reply(input(id), input(id)), true);
 	assert.equal(r.matches_reply(input(id), input(id.subarray(0, 23))), false);
-	const wire = bytes(r.encapsulate(input(stop.subarray(8)), input(guid)));
-	assert.deepEqual(wire, Uint8Array.of(...stop.subarray(8, 12), ...guid, ...stop.subarray(12)));
+	const wire = bytes(r.encapsulate(input(stop.subarray(16)), input(guid)));
+	assert.deepEqual(wire, Uint8Array.of(...stop.subarray(16, 20), ...guid, ...stop.subarray(20)));
 	assert.deepEqual(option("Array_u8_16", r.request_header(input(wire))), guid);
-	assert.deepEqual(bytes(r.strip_header(input(wire), input(guid))), new Uint8Array(stop.subarray(8)));
+	assert.deepEqual(bytes(r.strip_header(input(wire), input(guid))), new Uint8Array(stop.subarray(16)));
 	for (let i = 0; i < 20; i++)
 		assert.equal(option("Array_u8_16", r.request_header(input(wire.subarray(0, i)))), undefined);
 });
@@ -166,9 +178,10 @@ api.arena(() => {
 		.map((line) => JSON.parse(line))
 		.find((value) => value.type === "geometry_msgs/msg/Twist");
 	const cdr = Buffer.from(twist.hex, "hex");
-	const frame = Uint8Array.of(...stop.subarray(0, 8), ...cdr);
-	assert.deepEqual(bytes(r.encode_motion(0x0102030405060708n, input(cdr))), frame);
+	const frame = Uint8Array.of(...stop.subarray(0, 16), ...cdr);
+	assert.deepEqual(bytes(r.encode_motion(0x0102030405060708n, 0x090a0b0c0d0e0f10n, input(cdr))), frame);
 	const parsed = r.CmdVelFrame.split(option("ros_catalog_motion_CmdVelFrame", r.decode_motion(input(frame)))).fields;
+	assert.equal(parsed.grant_id, 0x090a0b0c0d0e0f10n);
 	assert.deepEqual(api.copyBytes(parsed.cdr), new Uint8Array(cdr));
 });
 for (const extra of [0, 1])

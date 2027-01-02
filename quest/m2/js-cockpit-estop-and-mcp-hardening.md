@@ -33,4 +33,3 @@ Implementation guidance:
 ## Related
 
 - [Port Foxglove WebSocket and MCP Streamable HTTP/JSON-RPC protocol cores to native Rattle](/quest/m4/foxglove-and-mcp-protocol-core.md) - inherits these hardened MCP session/subscription/fence rules
-- [Echo grant_id in LeaseSnapshot and CmdVelFrame and switch operator_key to SHA-256](/quest/m0/rattle-lease-grant-and-sha256-keys.md) - updates `js/ros/src/teleop.ts` and `rs/moq-ros/src/mcp/fence.rs` lease checks

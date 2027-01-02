@@ -30,7 +30,6 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
 
 ## Required
 
-- [Echo grant_id in LeaseSnapshot and CmdVelFrame and switch operator_key to SHA-256](/quest/m0/rattle-lease-grant-and-sha256-keys.md) - finalizes `grant_id` lease/datagram wire format and SHA-256 `operator_key` before `v0.1.0`
 - [Fix Zenoh proxy panics, separate E-stop control plane, drain shutdowns, and harden RPC dispatch](/quest/m1/bridge-control-plane-and-rpc-safety.md) - fixes Zenoh proxy panics, E-stop HOL blocking, and shutdown lease/Zenoh flushing before `v0.1.0`
 - [Harden @moq/ros framing and WASM init, cockpit E-stop preemption, and moq-ros mcp bounds](/quest/m2/js-cockpit-estop-and-mcp-hardening.md) - fixes cockpit E-stop stall during release and removes `@moq/ros` top-level-await WASM init before the first npm publish
 - [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - changes the publish wire format, which would break clients after `v0.1.0`

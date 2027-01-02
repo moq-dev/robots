@@ -4,26 +4,27 @@ import { MAX_LEASE_BYTES } from "../src/lease.js";
 import { decodeFrame, encodeFrame } from "../src/mrpc.js";
 
 const text =
-	'{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}';
+	'{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"grant_id":9007199254740994,"owner":3159282601090220207,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}';
 const parse = (json: string) => parseLease(new TextEncoder().encode(json));
 
 test("64-bit fields keep every digit", () => {
 	expect(parse(text)).toEqual({
 		broadcast_identity: "robot-1",
 		lease_epoch: 9007199254740993n,
-		owner: 5803779529149266183n,
+		grant_id: 9007199254740994n,
+		owner: 3159282601090220207n,
 		rank: 5,
 		estop: false,
 		estop_rank: 0,
 		changed_at: (1n << 64n) - 1n,
 		ttl_ms: 2000n,
 	});
-	expect(operatorKey("alice")).toBe(5803779529149266183n);
+	expect(operatorKey("alice")).toBe(3159282601090220207n);
 });
 
 test("only the lease's own numeric fields require unquoted u64 tokens", () => {
 	expect(parse(text.replace("}", ',"extra":{"owner":"1","ttl_ms":1e3,"lease_epoch":-1}}'))).toEqual(parse(text));
-	for (const key of ["lease_epoch", "owner", "changed_at", "ttl_ms"] as const) {
+	for (const key of ["lease_epoch", "grant_id", "owner", "changed_at", "ttl_ms"] as const) {
 		const field = new RegExp(`"${key}":[0-9]+`);
 		const withValue = (token: string) => parse(text.replace(field, `"${key}":${token}`));
 		expect(withValue("18446744073709551615")[key]).toBe(18446744073709551615n);
@@ -79,7 +80,7 @@ test("a lease that is not exactly one is refused", () => {
 	}
 	// An identity can look like a field without becoming one.
 	const quoted = text.replace("robot-1", '\\"owner\\":1,');
-	expect(parse(quoted)).toMatchObject({ broadcast_identity: '"owner":1,', owner: 5803779529149266183n });
+	expect(parse(quoted)).toMatchObject({ broadcast_identity: '"owner":1,', owner: 3159282601090220207n });
 });
 
 test("SDK applies its pre-copy budget and decodes golden snapshots", async () => {

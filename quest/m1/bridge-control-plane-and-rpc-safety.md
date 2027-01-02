@@ -43,5 +43,4 @@ Implementation guidance:
 ## Related
 
 - [Eliminate bridge payload copies, blocking Zenoh calls, and startup double-hashing](/quest/m1/bridge-zero-copy-and-blocking-zenoh.md) - moves the remaining blocking Zenoh calls off Tokio
-- [Echo grant_id in LeaseSnapshot and CmdVelFrame and switch operator_key to SHA-256](/quest/m0/rattle-lease-grant-and-sha256-keys.md) - updates `Motion` / `admit_cmd_at` lease fencing
 - [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - deletes `RpcKind::TopicPublish` before `v0.1.0`

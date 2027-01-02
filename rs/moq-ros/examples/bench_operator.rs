@@ -119,7 +119,11 @@ async fn main() -> Result<()> {
         if next <= epoch {
             continue;
         }
-        if Some(next) != epoch.checked_add(1) || snapshot.owner != owner || snapshot.rank != 0 {
+        if Some(next) != epoch.checked_add(1)
+            || snapshot.owner != owner
+            || snapshot.rank != 0
+            || snapshot.grant_id != grant_id
+        {
             return Err("claim lost".into());
         }
         epoch = next;
@@ -146,13 +150,17 @@ async fn main() -> Result<()> {
                     "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
                 });
                 let cdr = twist.encode(&command.to_string())?;
-                let frame = CmdVelFrame::new(epoch, cdr)?.encode()?;
+                let frame = CmdVelFrame::new(epoch, grant_id, cdr)?.encode()?;
                 commands.write(moq_net::datagram::Datagram::new(clock.next()?, frame))?;
             }
             _ = heartbeat.tick() => send_lease("heartbeat", epoch, clock.next()?)?,
             snapshot = leases.next() => {
                 let value = snapshot?.ok_or("lease snapshot ended")?.value;
-                if value.owner != owner || value.rank != 0 || value.lease_epoch != epoch {
+                if value.owner != owner
+                    || value.rank != 0
+                    || value.lease_epoch != epoch
+                    || value.grant_id != grant_id
+                {
                     return Err("the robot revoked the lease".into());
                 }
             }

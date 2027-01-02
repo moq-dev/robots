@@ -757,14 +757,17 @@ mod tests {
                 .authorize_operator("admin", 7),
         );
         let escalated =
-            CommandMessage::new("fleet/.ros/cmd/rank-7/alice", CommandKind::Claim, []).unwrap();
+            CommandMessage::new("fleet/.ros/cmd/rank-7/alice", CommandKind::Claim, [])
+                .unwrap()
+                .with_grant_id(1);
         assert!(matches!(
             bridge.apply(escalated, 1),
             Err(BridgeError::Unauthorized)
         ));
-        let claim =
-            CommandMessage::new("fleet/.ros/cmd/rank-3/alice", CommandKind::Claim, []).unwrap();
-        bridge.apply(claim, 1).unwrap();
+        let claim = CommandMessage::new("fleet/.ros/cmd/rank-3/alice", CommandKind::Claim, [])
+            .unwrap()
+            .with_grant_id(1);
+        assert!(bridge.apply(claim, 1).unwrap().accepted);
         let estop =
             CommandMessage::new("fleet/.ros/cmd/rank-3/alice", CommandKind::Estop, []).unwrap();
         bridge.apply(estop, 2).unwrap();

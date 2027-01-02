@@ -79,7 +79,7 @@ fn snapshot(route: &moq_net::origin::Route, name: &str) -> Snapshot {
 
 fn lease(identity: &str, generation: u64) -> Value {
     json!({
-        "broadcast_identity":identity, "lease_epoch":generation, "owner":0,
+        "broadcast_identity":identity, "lease_epoch":generation, "grant_id":0, "owner":0,
         "rank":0, "estop":false, "estop_rank":0, "changed_at":0, "ttl_ms":0
     })
 }

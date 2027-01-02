@@ -17,22 +17,24 @@ which are limited to `claim`, `heartbeat`, `release`, `takeover`, `estop`
 and `clear_estop`. To clear a stop, supply the current lease epoch in
 `expected_lease_epoch`. The robot refuses missing, null or stale epochs.
 The robot drops legacy `publish` frames. Non-motion
-writes use the allowlisted `.ros/pub` RPC. Each claim or takeover can supply a
-fresh non-zero 64-bit `grant_id`. Its heartbeats and release must repeat that ID.
-Only a legacy claim without an ID accepts either command without one. A supplied
-`expected_lease_epoch` must also match. Before the echo, release by ID alone.
-The nonce stays off lease snapshots and velocity datagrams. Two publishers
-sharing the exact same operator and rank cannot distinguish their motion on
-that path. A `twist` JSON object is invalid on this track and cannot bypass
-the motion gate.
+writes use the allowlisted `.ros/pub` RPC. Each `claim` or `takeover` must supply
+a fresh non-zero 64-bit `grant_id`. Its `heartbeat`, `release`, and `cmd_vel`
+frames must repeat that non-zero ID. A supplied `expected_lease_epoch` must also
+match. Before the echo, release by `grant_id` alone. The robot echoes the active
+`grant_id` (or `0` when unowned, released, or stopped) on `ros/lease` snapshots,
+so even two publishers sharing the exact same operator and rank can tell who won
+a claim race and cannot inject velocity under another grant. `estop` and
+`clear_estop` never require a `grant_id`. A `twist` JSON object is invalid on
+this track and cannot bypass the motion gate.
 
-The lease `owner` is standard 64-bit FNV-1a over the UTF-8 operator ID, with zero
-mapped to one. Zero signals an unowned lease. Upgrade robots and clients together.
-Pre-release builds with the truncated offset basis derive different owner IDs.
+The lease `owner` is truncated SHA-256 (big-endian first 8 bytes) over the UTF-8
+operator ID, with zero mapped to one. Zero signals an unowned lease. Upgrade
+robots and clients together. Pre-release builds using FNV-1a derive different
+owner IDs.
 
-**Upgrade `moq-ros up` on the robot before deploying grant-aware clients.**
-Older robots ignore `grant_id`. A release sent before the claim echo can then
-end another session of the same operator.
+**Upgrade `moq-ros up` and clients together.** `grant_id` is mandatory on
+`claim`, `takeover`, `heartbeat`, `release`, `ros/lease` snapshots, and `cmd_vel`
+datagrams.
 
 `cmd_vel` is a separate priority-120 newest-first datagram track with `max_age = 0`.
 Its complete frame is exactly the following bytes, with no JSON envelope or length
@@ -40,13 +42,14 @@ prefix.
 
 ```
 offset 0..8   lease_epoch as unsigned u64 little-endian
-offset 8..N   raw CDR geometry_msgs/msg/Twist payload, including its 4-byte CDR
+offset 8..16  non-zero grant_id as unsigned u64 little-endian
+offset 16..N  raw CDR geometry_msgs/msg/Twist payload, including its 4-byte CDR
               encapsulation and at least one payload byte
 ```
 
-Frames are bounded to 64 KiB of CDR, rejected when shorter than 8 bytes, when the
-CDR body is empty, when E-stop is latched, or when
-`ros_bridge::lease::admit_cmd_at` rejects the epoch, operator, path rank, or dead-man window.
+Frames are bounded to 64 KiB of CDR, rejected when shorter than 21 bytes, when
+`grant_id` is zero, when the CDR body is empty, when E-stop is latched, or when
+`ros_bridge::lease::admit_cmd_at` rejects the epoch, grant, operator, path rank, or dead-man window.
 The newest frame replaces older pending velocity frames, so loss never makes a
 stale velocity wait behind reliable lease history. Lease transitions still emit a
 zero-Twist CDR sample on ownership loss.

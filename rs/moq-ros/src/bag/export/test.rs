@@ -419,6 +419,7 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
         let lease_doc = serde_json::json!({
             "broadcast_identity": "test-robot",
             "lease_epoch": 0,
+            "grant_id": 0,
             "owner": 0,
             "rank": 0,
             "estop": false,

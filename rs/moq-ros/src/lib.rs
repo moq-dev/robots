@@ -2291,6 +2291,7 @@ fn rpc_lease_snapshot(lease: moq_ros_dds::LeaseSnapshot, robot: &str) -> rpc::Le
     rpc::LeaseSnapshot {
         broadcast_identity: robot.to_owned(),
         lease_epoch: lease.lease_epoch,
+        grant_id: lease.grant_id,
         owner: lease.owner,
         rank: lease.rank,
         estop_rank: lease.estop_rank,
@@ -3289,15 +3290,7 @@ async fn consume_cmd_vel_track(
                         continue;
                     }
                     last_timestamp = Some(datagram.timestamp.value());
-                    let command = CmdVelFrame::decode(&datagram.payload)
-                        .and_then(|frame| {
-                            CommandMessage::from_relay_path(
-                                trusted_path,
-                                CommandKind::Twist,
-                                frame.cdr,
-                            )
-                            .map(|command| command.with_expected_epoch(frame.lease_epoch))
-                        })
+                    let command = CommandMessage::from_cmd_vel_frame(trusted_path, &datagram.payload)
                         .map_err(|error| CliError::Session(error.to_string()));
                     if sender.send(command).await.is_err() {
                         return;

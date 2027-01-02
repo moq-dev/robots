@@ -85,7 +85,12 @@ test("opening a session takes nothing, and a claim is active only once the robot
 	teleop.send(twist(0.5));
 	await settle();
 	expect(fake.motion).toHaveLength(1);
-	expect(fake.motion[0]).toMatchObject({ operator: "alice", epoch: 1n, admitted: true });
+	expect(fake.motion[0]).toMatchObject({
+		operator: "alice",
+		epoch: 1n,
+		grantId: fake.kernel.state.grant_id,
+		admitted: true,
+	});
 	expect(new MessageType(core, TWIST).decode(fake.motion[0].cdr)).toEqual(twist(0.5));
 });
 
@@ -210,6 +215,30 @@ test("a claim that another session of the operator won is not released", () => {
 	expect(send).toEqual({ kind: "release", grant: 42n });
 });
 
+test("same-operator same-rank claim race keeps loser inactive", () => {
+	const kernel = new Kernel(300n);
+	const initial = kernel.snapshot("r");
+	const idle: TeleopState = { owner: operatorKey("bob"), rank: 3, status: "idle", lease: initial };
+	const winnerClaim = teleopStep(idle, { kind: "claim", grant: 11n });
+	const loserClaim = teleopStep(idle, { kind: "claim", grant: 12n });
+	expect(kernel.apply({ kind: "claim", expected_lease_epoch: 0n, grant_id: 11n }, "bob", 3, 1n)).toBe(true);
+	expect(kernel.apply({ kind: "claim", expected_lease_epoch: 0n, grant_id: 12n }, "bob", 3, 1n)).toBe(false);
+	const echo = kernel.snapshot("r");
+	expect(echo.grant_id).toBe(11n);
+	const winnerAfter = teleopStep(winnerClaim.state, { kind: "lease", lease: echo });
+	const loserAfter = teleopStep(loserClaim.state, { kind: "lease", lease: echo });
+	expect(winnerAfter.state.status).toBe("active");
+	expect(loserAfter.state.status).toBe("idle");
+	expect(loserAfter.state.reason).toBe("LEASE_LOST");
+	expect(loserAfter.send).toEqual({ kind: "release", grant: 12n });
+	// Loser's release must not end the winner's grant, and loser's spoofed grant_id must not admit motion.
+	expect(kernel.apply({ kind: "release", grant_id: 12n }, "bob", 3, 2n)).toBe(false);
+	expect(kernel.state.grant_id).toBe(11n);
+	expect(kernel.admits("bob", 3, 1n, 12n, 2n)).toBe(false);
+	expect(kernel.admits("bob", 3, 1n, 0n, 2n)).toBe(false);
+	expect(kernel.admits("bob", 3, 1n, 11n, 2n)).toBe(true);
+});
+
 test("offline, abort, timeout and close before echo can only release this attempt", () => {
 	for (const event of [{ kind: "lease" }, { kind: "expire" }, { kind: "close" }] as const) {
 		for (const winner of [
@@ -246,7 +275,8 @@ test("offline, abort, timeout and close before echo can only release this attemp
 				expect(kernel.snapshot("r")).toEqual(echo);
 				expect(kernel.state.grant_id).toBe(winner.grant);
 				expect(kernel.stops).toBe(0);
-				expect(kernel.admits("bob", 3, 1n, 2n)).toBe(winner.rank === 3);
+				expect(kernel.admits("bob", 3, 1n, 7n, 2n)).toBe(false);
+				expect(kernel.admits("bob", 3, 1n, winner.grant, 2n)).toBe(winner.rank === 3);
 			}
 		}
 	}
@@ -453,7 +483,7 @@ test("under any interleaving, control follows the robot's echo and an E-stop alw
 		inbox: Lease[];
 	};
 	const step = fc.record({
-		side: fc.nat(2),
+		side: fc.nat(3),
 		// Most steps move a message, or nothing would ever be granted.
 		act: fc.oneof(
 			{ weight: 4, arbitrary: fc.constantFrom("deliver", "echo") },
@@ -470,6 +500,7 @@ test("under any interleaving, control follows the robot's echo and an E-stop alw
 			const sides: Side[] = [
 				{ name: "alice", rank: 5 },
 				{ name: "bob", rank: 7 },
+				{ name: "alice", rank: 5 },
 				{ name: "alice", rank: 3 },
 			].map(({ name, rank }) => ({
 				name,
@@ -485,13 +516,14 @@ test("under any interleaving, control follows the robot's echo and an E-stop alw
 				const { state, send } = teleopStep(before, event);
 				side.state = state;
 				if (send) side.out.push({ ...send, rank: state.rank });
-				// Control begins only on an echo that names this operator, and never outlives one that doesn't.
+				// Control begins only on an echo that names this operator and grant, and never outlives one that doesn't.
 				if (state.status === "active") {
 					active++;
 					expect(state.lease).toMatchObject({
 						owner: state.owner,
 						rank: state.rank,
 						lease_epoch: state.base?.epoch,
+						grant_id: state.grant,
 						estop: false,
 					});
 					if (before.status !== "active") expect(event.kind).toBe("lease");

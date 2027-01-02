@@ -1,3 +1,12 @@
+{"kind":"claim","expected_lease_epoch":0}
+{"kind":"claim","grant_id":null}
+{"kind":"takeover","expected_lease_epoch":42}
+{"kind":"heartbeat"}
+{"kind":"heartbeat","grant_id":null}
+{"kind":"release","expected_lease_epoch":null}
+{"kind":"release","grant_id":null}
+{"kind":"estop","grant_id":0}
+{"kind":"clear_estop","expected_lease_epoch":1,"grant_id":0}
 {"kind":"claim","grant_id":0}
 {"kind":"heartbeat","grant_id":-1}
 {"kind":"release","grant_id":0.5}

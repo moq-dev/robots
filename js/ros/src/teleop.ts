@@ -170,7 +170,7 @@ export function teleopStep(state: TeleopState, event: TeleopEvent): { state: Tel
 			if (state.status === "active") return { state: next };
 			if (state.status === "claiming") return { state: next, send: { kind: "release", grant: state.grant } };
 			// No owner can hold epoch zero, even on a newly restarted robot.
-			return { state: next, send: { kind: "heartbeat", epoch: 0n } };
+			return { state: next, send: { kind: "heartbeat", epoch: 0n, grant: 1n } };
 		}
 		case "claim":
 			if (!lease) return { state: fail("OFFLINE") };
@@ -241,11 +241,23 @@ function echoed(state: TeleopState, lease: Lease | undefined): TeleopState {
 	if (lease.lease_epoch === base.epoch && status !== "active") return keep;
 	if (status === "clearing") return next("idle", lease.estop ? { reason: "ESTOP_ACTIVE" } : {});
 	if (lease.estop) return next("idle", { reason: "ESTOP_ACTIVE" });
-	// The same operator at another rank is another session, whose grant this isn't.
-	if (status === "claiming" && lease.lease_epoch === base.epoch + 1n && lease.owner === owner && lease.rank === rank) {
+	// The same operator at another rank or grant is another session, whose grant this isn't.
+	if (
+		status === "claiming" &&
+		lease.lease_epoch === base.epoch + 1n &&
+		lease.owner === owner &&
+		lease.rank === rank &&
+		lease.grant_id === state.grant
+	) {
 		return next("active", { base: baseOf(lease), grant: state.grant });
 	}
-	if (status === "active" && lease.owner === owner && lease.rank === rank && lease.lease_epoch === base.epoch)
+	if (
+		status === "active" &&
+		lease.owner === owner &&
+		lease.rank === rank &&
+		lease.lease_epoch === base.epoch &&
+		lease.grant_id === state.grant
+	)
 		return keep;
 	return next("idle", { reason: "LEASE_LOST" });
 }
@@ -424,11 +436,11 @@ export class Teleop {
 	 */
 	send(twist: Twist): void {
 		this.#sync();
-		const { status, base, reason } = this.#state.peek();
+		const { status, base, grant, reason } = this.#state.peek();
 		const tracks = this.#tracks.peek();
-		if (status !== "active" || !base || !tracks) throw new TeleopError(reason ?? "NOT_ACTIVE");
+		if (status !== "active" || !base || !grant || !tracks) throw new TeleopError(reason ?? "NOT_ACTIVE");
 		const cdr = this.#twist.encode(twist);
-		tracks.motion.write({ timestamp: this.#now(), payload: motionFrame(base.epoch, cdr) });
+		tracks.motion.write({ timestamp: this.#now(), payload: motionFrame(base.epoch, grant, cdr) });
 	}
 
 	/**
@@ -484,11 +496,11 @@ export class Teleop {
 		if (this.#state.peek().status === "stopping") {
 			await until(this.#state, (state) => state.status !== "stopping" || undefined, limit).catch(give);
 		}
-		const { owner, status, base } = this.#state.peek();
+		const { status, base, grant } = this.#state.peek();
 		this.#dispatch({ kind: "close" });
 		if (status === "active" || status === "claiming") {
 			// A claim in flight is granted first and released after, so wait until both are through.
-			const released = (lease: Lease | undefined) => !lease || (moved(base, lease) && lease.owner !== owner);
+			const released = (lease: Lease | undefined) => !lease || (moved(base, lease) && lease.grant_id !== grant);
 			await until(this.#lease, (lease) => released(lease) || undefined, limit).catch(give);
 		}
 		const tracks = this.#tracks.peek();
@@ -603,11 +615,11 @@ function commandFrame({ kind, epoch, grant }: LeaseCommand, identity: string | u
 }
 
 /** Encode a cmd_vel datagram. @internal */
-export function motionFrame(epoch: bigint, cdr: Uint8Array): Uint8Array {
+export function motionFrame(epoch: bigint, grantId: bigint, cdr: Uint8Array): Uint8Array {
 	if (cdr.byteLength > MAX_CDR_BYTES) throw new RangeError(`command is ${cdr.byteLength} bytes`);
 	const api = loadedCatalog();
 	return api.arena(() => {
-		const result = api.types.Option_Vec_u8.split(api.ros_catalog.encode_motion(epoch, lend(api, cdr)));
+		const result = api.types.Option_Vec_u8.split(api.ros_catalog.encode_motion(epoch, grantId, lend(api, cdr)));
 		if (result.tag === "None") throw new Error("invalid cmd_vel frame");
 		return api.copyBytes(result.fields._0);
 	});

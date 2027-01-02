@@ -91,14 +91,21 @@ export class Kernel {
 	}
 
 	/** Whether the robot would act on a motion command. */
-	admits(operator: string, rank: number, epoch: bigint, now: bigint): boolean {
+	admits(operator: string, rank: number, epoch: bigint, grantId: bigint, now: bigint): boolean {
 		return api.arena(() =>
-			api.ros_bridge.admit_cmd_at(api.ros_bridge.Lease.make(this.state), operatorKey(operator), rank, epoch, now),
+			api.ros_bridge.admit_cmd_at(
+				api.ros_bridge.Lease.make(this.state),
+				operatorKey(operator),
+				rank,
+				epoch,
+				grantId,
+				now,
+			),
 		);
 	}
 
 	snapshot(identity: string): Lease {
-		const { owner_rank, verified_owner_rank: _, last_heartbeat: __, grant_id: ___, ...lease } = this.state;
+		const { owner_rank, verified_owner_rank: _, last_heartbeat: __, ...lease } = this.state;
 		return { ...lease, rank: owner_rank, broadcast_identity: identity };
 	}
 
@@ -143,7 +150,7 @@ export class FakeRobot {
 	/** Every lease command as it arrived, heartbeats included. */
 	readonly commands: (Command & { operator: string; rank: number })[] = [];
 	/** Every motion command, and whether the kernel admitted it. */
-	readonly motion: { operator: string; epoch: bigint; cdr: Uint8Array; admitted: boolean }[] = [];
+	readonly motion: { operator: string; epoch: bigint; grantId: bigint; cdr: Uint8Array; admitted: boolean }[] = [];
 	readonly broadcast: Broadcast.Producer;
 	readonly #route: Origin.Route;
 	readonly #catalog: Track.Producer;
@@ -256,9 +263,11 @@ export class FakeRobot {
 				effect.spawn(async () => {
 					for (let sample = await motion.recv(); sample; sample = await motion.recv()) {
 						const { payload } = sample;
-						const epoch = new DataView(payload.buffer, payload.byteOffset).getBigUint64(0, true);
-						const admitted = this.kernel.admits(operator, rank, epoch, this.#now());
-						this.motion.push({ operator, epoch, cdr: payload.slice(8), admitted });
+						const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+						const epoch = view.getBigUint64(0, true);
+						const grantId = view.getBigUint64(8, true);
+						const admitted = this.kernel.admits(operator, rank, epoch, grantId, this.#now());
+						this.motion.push({ operator, epoch, grantId, cdr: payload.slice(16), admitted });
 					}
 				});
 			});

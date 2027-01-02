@@ -82,7 +82,7 @@ try {
 	renameSync(wasm + ".offline", wasm);
 }
 const robot = await connect();
-assert.equal(sdk.operatorKey("alice"), 5803779529149266183n);
+assert.equal(sdk.operatorKey("alice"), 3159282601090220207n);
 await robot.close();
 `,
 	);

@@ -86,6 +86,7 @@ test("any frame that encodes decodes to itself", () => {
 	const lease = fc.record({
 		broadcast_identity: identity,
 		lease_epoch: u64,
+		grant_id: u64,
 		owner: u64,
 		rank: u8,
 		estop: fc.boolean(),
