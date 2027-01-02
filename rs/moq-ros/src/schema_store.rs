@@ -200,8 +200,14 @@ impl Cache {
     }
 }
 
+#[derive(Clone)]
+enum FetchError {
+    NotFound(String),
+    Failed(String),
+}
+
 type InFlightKey = (Option<String>, String);
-type InFlightResult = Result<Arc<ResolvedSchema>, String>;
+type InFlightResult = Result<Arc<ResolvedSchema>, FetchError>;
 
 struct Inner {
     cache: Mutex<Cache>,
@@ -294,13 +300,45 @@ impl SchemaStore {
         type_name: &str,
         type_hash: &str,
     ) -> Result<Arc<ResolvedSchema>, CliError> {
+        match self.resolve_inner(broadcast, type_name, type_hash).await {
+            Ok(schema) => Ok(schema),
+            Err(FetchError::NotFound(msg) | FetchError::Failed(msg)) => Err(CliError::Session(msg)),
+        }
+    }
+
+    /// Resolve a schema if its `schema/<RIHS01>` track exists on `broadcast`.
+    /// Returns `Ok(None)` only when the track is `NotFound` (e.g., an interrupted recording
+    /// whose catalog landed before the new schema track flushed); tampered, malformed,
+    /// oversized, or mismatched schemas still fail closed with `Err`.
+    pub(crate) async fn resolve_if_present(
+        &self,
+        broadcast: &broadcast::Consumer,
+        type_name: &str,
+        type_hash: &str,
+    ) -> Result<Option<Arc<ResolvedSchema>>, CliError> {
+        match self.resolve_inner(broadcast, type_name, type_hash).await {
+            Ok(schema) => Ok(Some(schema)),
+            Err(FetchError::NotFound(_)) => Ok(None),
+            Err(FetchError::Failed(msg)) => Err(CliError::Session(msg)),
+        }
+    }
+
+    async fn resolve_inner(
+        &self,
+        broadcast: &broadcast::Consumer,
+        type_name: &str,
+        type_hash: &str,
+    ) -> Result<Arc<ResolvedSchema>, FetchError> {
         let track_name = ros_bridge::schema_track_name(type_hash.as_bytes());
         if track_name.is_empty() {
-            return Err(CliError::Session(format!(
+            return Err(FetchError::Failed(format!(
                 "invalid canonical RIHS01 hash for {type_name}: {type_hash}"
             )));
         }
-        if let Some(cached) = self.get_cached(type_name, type_hash)? {
+        if let Some(cached) = self
+            .get_cached(type_name, type_hash)
+            .map_err(|e| FetchError::Failed(e.to_string()))?
+        {
             return Ok(cached);
         }
 
@@ -323,7 +361,7 @@ impl SchemaStore {
                         tokio::time::timeout(self.inner.timeout, rx.wait_for(|v| v.is_some()))
                             .await
                             .map_err(|_| {
-                                CliError::Session(format!(
+                                FetchError::Failed(format!(
                                     "timed out waiting for schema track {track_name}"
                                 ))
                             })?;
@@ -333,7 +371,7 @@ impl SchemaStore {
                             return match result {
                                 Ok(schema) => {
                                     if schema.type_doc.type_name != type_name {
-                                        Err(CliError::Session(format!(
+                                        Err(FetchError::Failed(format!(
                                             "schema type_name mismatch for {type_hash}: document {} != catalog {type_name}",
                                             schema.type_doc.type_name
                                         )))
@@ -341,12 +379,15 @@ impl SchemaStore {
                                         Ok(schema)
                                     }
                                 }
-                                Err(msg) => Err(CliError::Session(msg)),
+                                Err(err) => Err(err),
                             };
                         }
                         // The leading task was cancelled before finishing; retry so we take over.
                         Err(_) => {
-                            if let Some(cached) = self.get_cached(type_name, type_hash)? {
+                            if let Some(cached) = self
+                                .get_cached(type_name, type_hash)
+                                .map_err(|e| FetchError::Failed(e.to_string()))?
+                            {
                                 return Ok(cached);
                             }
                             continue;
@@ -371,7 +412,7 @@ impl SchemaStore {
                             );
                             let _ = tx.send(Some(Ok(schema.clone())));
                             if schema.type_doc.type_name != type_name {
-                                return Err(CliError::Session(format!(
+                                return Err(FetchError::Failed(format!(
                                     "schema type_name mismatch for {type_hash}: document {} != catalog {type_name}",
                                     schema.type_doc.type_name
                                 )));
@@ -379,7 +420,7 @@ impl SchemaStore {
                             return Ok(schema);
                         }
                         Err(error) => {
-                            let _ = tx.send(Some(Err(error.to_string())));
+                            let _ = tx.send(Some(Err(error.clone())));
                             return Err(error);
                         }
                     }
@@ -393,48 +434,53 @@ impl SchemaStore {
         broadcast: &broadcast::Consumer,
         track_name: &str,
         expected_hash: &str,
-    ) -> Result<(ResolvedSchema, usize), CliError> {
+    ) -> Result<(ResolvedSchema, usize), FetchError> {
+        let map_moq = |error: moq_net::Error| -> FetchError {
+            match error {
+                moq_net::Error::Stream(moq_net::StreamError::NotFound) => {
+                    FetchError::NotFound(format!("schema track {track_name} not found"))
+                }
+                other => FetchError::Failed(session_error(other).to_string()),
+            }
+        };
         let bytes = tokio::time::timeout(self.inner.timeout, async {
-            let track = broadcast.track(track_name).map_err(session_error)?;
+            let track = broadcast.track(track_name).map_err(map_moq)?;
             let subscription = track::Subscription::default()
                 .with_ranges([track::Range::ALL.with_order(track::Order::Ascending)]);
             let mut ordered = track
                 .subscribe(subscription)
                 .await
-                .map_err(session_error)?
+                .map_err(map_moq)?
                 .ordered();
             let mut group = ordered
                 .next_group()
                 .await
-                .map_err(session_error)?
-                .ok_or_else(|| CliError::Session(format!("schema track {track_name} is empty")))?;
-            let mut frame = group
-                .next_frame()
-                .await
-                .map_err(session_error)?
-                .ok_or_else(|| {
-                    CliError::Session(format!("schema track {track_name} has no frame"))
-                })?;
+                .map_err(map_moq)?
+                .ok_or_else(|| FetchError::Failed(format!("schema track {track_name} is empty")))?;
+            let mut frame = group.next_frame().await.map_err(map_moq)?.ok_or_else(|| {
+                FetchError::Failed(format!("schema track {track_name} has no frame"))
+            })?;
             if frame.size > MAX_SCHEMA_BYTES as u64 {
-                return Err(CliError::Session(format!(
+                return Err(FetchError::Failed(format!(
                     "schema track {track_name} frame is {} bytes, above {MAX_SCHEMA_BYTES}",
                     frame.size
                 )));
             }
-            let payload = frame.read_all().await.map_err(session_error)?;
+            let payload = frame.read_all().await.map_err(map_moq)?;
             if payload.len() > MAX_SCHEMA_BYTES {
-                return Err(CliError::Session(format!(
+                return Err(FetchError::Failed(format!(
                     "schema track {track_name} exceeded {MAX_SCHEMA_BYTES} bytes"
                 )));
             }
-            Ok::<_, CliError>(payload)
+            Ok::<_, FetchError>(payload)
         })
         .await
         .map_err(|_| {
-            CliError::Session(format!("timed out fetching schema track {track_name}"))
+            FetchError::Failed(format!("timed out fetching schema track {track_name}"))
         })??;
         let raw_len = bytes.len();
-        let resolved = verify_type_document_bytes_for_hash(&bytes, expected_hash)?;
+        let resolved = verify_type_document_bytes_for_hash(&bytes, expected_hash)
+            .map_err(|e| FetchError::Failed(e.to_string()))?;
         Ok((resolved, raw_len))
     }
 }

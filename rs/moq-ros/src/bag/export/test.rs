@@ -491,9 +491,9 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
     );
 
     // Tampering the type_hash on `schema/<RIHS01>` (even to a structurally valid hash) must fail export.
-    let mut tampered = doc;
+    let mut tampered = doc.clone();
     let fake_hash = format!("RIHS01_{}", "0".repeat(64));
-    let mut tampered_type = type_doc;
+    let mut tampered_type = type_doc.clone();
     tampered_type.type_hash = fake_hash.clone();
     tampered.topics[0].type_hash = fake_hash;
     let bad_out = dir.path().join("tampered.mcap");
@@ -510,5 +510,36 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
     .unwrap_err();
     assert!(err.to_string().contains("RIHS01"), "{err}");
     assert!(!bad_out.exists());
+
+    // A missing schema track (e.g. an interrupted recording whose catalog arrived before the new
+    // schema track flushed) skips only that topic while preserving `/moq/lease` and other topics.
+    let mut partial = doc;
+    partial.topics.push(moq_ros_dds::CatalogTopic {
+        name: "/unflushed".into(),
+        type_name: "demo/msg/Missing".into(),
+        type_hash: format!("RIHS01_{}", "f".repeat(64)),
+        qos_profile: "volatile".into(),
+        publishable: false,
+    });
+    let partial_out = dir.path().join("partial.mcap");
+    let (origin, _route, _schema) = publish(&partial, &type_doc, &payload)?;
+    write_with_schemas(
+        origin.consume(),
+        None,
+        partial_out.clone(),
+        None,
+        false,
+        &crate::schema_store::SchemaStore::new(),
+    )
+    .await?;
+    let bytes = std::fs::read(&partial_out)?;
+    let topics: BTreeSet<String> = ::mcap::MessageStream::new(&bytes)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|m| m.channel.topic.clone())
+        .collect();
+    assert!(topics.contains("/moq/lease"));
+    assert!(topics.contains("/char_packet"));
+    assert!(!topics.contains("/unflushed"));
     Ok(())
 }

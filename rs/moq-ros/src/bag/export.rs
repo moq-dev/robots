@@ -549,20 +549,33 @@ pub(super) async fn write_with_schemas(
     );
     archive::camera_paths(&doc)?;
     let mut topics = Vec::new();
-    let mut schemas = BTreeMap::new();
+    let mut schemas: BTreeMap<(&str, &str), Option<u16>> = BTreeMap::new();
     for topic in &doc.topics {
-        let identity = (&topic.type_name, &topic.type_hash);
+        let identity = (topic.type_name.as_str(), topic.type_hash.as_str());
         let schema = match schemas.get(&identity) {
             Some(id) => *id,
-            None => {
-                let resolved = schema_store
-                    .resolve(&ros, &topic.type_name, &topic.type_hash)
-                    .await?;
-                let definition = resolved.ros2msg()?;
-                let id = export.ros_schema(&topic.type_name, &definition)?;
-                schemas.insert(identity, id);
-                id
-            }
+            None => match schema_store
+                .resolve_if_present(&ros, &topic.type_name, &topic.type_hash)
+                .await?
+            {
+                Some(resolved) => {
+                    let definition = resolved.ros2msg()?;
+                    let id = export.ros_schema(&topic.type_name, &definition)?;
+                    schemas.insert(identity, Some(id));
+                    Some(id)
+                }
+                None => {
+                    eprintln!(
+                        "moq-ros: skipping {} ({}): schema track not found",
+                        topic.name, topic.type_name
+                    );
+                    schemas.insert(identity, None);
+                    None
+                }
+            },
+        };
+        let Some(schema) = schema else {
+            continue;
         };
         let channel = export.channel(&topic.name, schema)?;
         let name = topic_track_name(&topic.name);
