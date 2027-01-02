@@ -1,0 +1,29 @@
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, no_more, fallible_allocations
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", no_more),
+  -- put grows the output fallibly. prefix, sized and codec use it to
+  -- append fields. Each public encoder owns and drops its record buffer
+  -- on any error. The reader, merge and CRC paths allocate nothing.
+  ("write::put", fallible_allocations),
+  ("write::prefix", fallible_allocations),
+  ("write::sized", fallible_allocations),
+  ("write::header", fallible_allocations),
+  ("write::schema", fallible_allocations),
+  ("write::channel", fallible_allocations),
+  ("write::message", fallible_allocations),
+  ("write::codec", fallible_allocations),
+  ("write::chunk", fallible_allocations),
+  ("write::location", fallible_allocations),
+  ("write::channel_value", fallible_allocations),
+  ("write::message_index", fallible_allocations),
+  ("write::chunk_index", fallible_allocations),
+  ("write::statistics", fallible_allocations),
+  ("write::summary_offset", fallible_allocations),
+  ("write::data_end", fallible_allocations),
+  ("write::footer", fallible_allocations),
+]

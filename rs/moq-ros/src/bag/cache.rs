@@ -9,12 +9,13 @@ use futures_util::{
     stream,
     stream::BoxStream,
 };
+use moq_ros_rattle::ros_bag_core as policy;
 use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, path::Path,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fmt,
     sync::{Arc, Mutex, PoisonError, Weak},
 };
@@ -29,7 +30,8 @@ struct Entry {
 impl Entry {
     /// The payload and its bookkeeping, so many tiny objects stay bounded too.
     fn weight(&self, path: &Path) -> u64 {
-        let keys = 3 * path.as_ref().len() + 2 * size_of::<(Path, u64)>();
+        let keys =
+            3 * path.as_ref().len() + 2 * size_of::<(Path, usize)>() + size_of::<policy::Slot>();
         (self.bytes.len() + keys + size_of::<Self>()) as u64
     }
 
@@ -46,52 +48,81 @@ impl Entry {
     }
 }
 
-/// Least recently used order. Playback moves forward, so an object its readers
-/// have passed is the one to drop.
-#[derive(Debug, Default)]
+/// Intern exact paths for the core. Only the driver owns bytes and futures.
+/// Reuse the slot after the last reader and any resident copy have gone.
+#[derive(Debug)]
 struct Lru {
-    capacity: u64,
-    used: u64,
-    clock: u64,
-    entries: HashMap<Path, (u64, Entry)>,
-    order: BTreeMap<u64, Path>,
-    downloads: HashMap<Path, Weak<Download>>,
+    state: policy::Cache,
+    keys: HashMap<Path, usize>,
+    slots: Vec<policy::Slot>,
+    free: Vec<usize>,
+    entries: HashMap<usize, (Path, Entry)>,
+    downloads: HashMap<u64, Weak<Download>>,
+}
+
+fn inconsistent() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "replay",
+        source: "inconsistent cache state".into(),
+    }
 }
 
 impl Lru {
-    fn get(&mut self, path: &Path) -> Option<Entry> {
-        let (age, entry) = self.entries.get_mut(path)?;
-        self.order.remove(age);
-        self.clock += 1;
-        *age = self.clock;
-        self.order.insert(self.clock, path.clone());
-        Some(entry.clone())
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some((age, entry)) = self.entries.remove(path) {
-            self.order.remove(&age);
-            self.used -= entry.weight(path);
+    fn new(capacity: u64) -> Self {
+        Self {
+            state: policy::cache(capacity),
+            keys: HashMap::new(),
+            slots: vec![policy::vacant()], // zero is the list sentinel
+            free: Vec::new(),
+            entries: HashMap::new(),
+            downloads: HashMap::new(),
         }
     }
 
-    fn insert(&mut self, path: &Path, entry: Entry) {
-        self.remove(path);
+    fn read(&mut self, path: &Path) -> (usize, policy::Read) {
+        let key = if let Some(&key) = self.keys.get(path) {
+            key
+        } else {
+            let key = self.free.pop().unwrap_or_else(|| {
+                self.slots.push(policy::vacant());
+                self.slots.len() - 1
+            });
+            self.keys.insert(path.clone(), key);
+            key
+        };
+        (key, policy::read(&mut self.state, &mut self.slots, key))
+    }
+
+    fn recycle(&mut self, key: usize, path: &Path) {
+        self.keys.remove(path);
+        self.free.push(key);
+    }
+
+    fn release(&mut self, key: usize, ticket: u64, path: &Path) {
+        self.downloads.remove(&ticket);
+        if policy::release(&mut self.slots, key, ticket) {
+            self.recycle(key, path);
+        }
+    }
+
+    fn complete(&mut self, key: usize, ticket: u64, path: &Path, entry: &Entry) -> Result<()> {
         let weight = entry.weight(path);
-        // Dropping everything else would not make room for it.
-        if weight > self.capacity {
-            return;
+        loop {
+            match policy::complete(&mut self.state, &mut self.slots, key, ticket, weight) {
+                policy::Admission::Store => {
+                    self.entries.insert(key, (path.clone(), entry.clone()));
+                    return Ok(());
+                }
+                policy::Admission::Share => return Ok(()),
+                policy::Admission::Evict { key, recycle } => {
+                    let (path, _) = self.entries.remove(&key).ok_or_else(inconsistent)?;
+                    if recycle {
+                        self.recycle(key, &path);
+                    }
+                }
+                policy::Admission::Invalid => return Err(inconsistent()),
+            }
         }
-        while self.used > self.capacity - weight {
-            let Some((_, oldest)) = self.order.first_key_value() else {
-                break;
-            };
-            self.remove(&oldest.clone());
-        }
-        self.clock += 1;
-        self.used += weight;
-        self.order.insert(self.clock, path.clone());
-        self.entries.insert(path.clone(), (self.clock, entry));
     }
 }
 
@@ -99,6 +130,8 @@ impl Lru {
 // download alive for the others, cancelling the last releases even its key.
 #[derive(Debug)]
 struct Download {
+    key: usize,
+    ticket: u64,
     path: Path,
     lru: Arc<Mutex<Lru>>,
     fetch: Shared<BoxFuture<'static, Result<Entry, Arc<object_store::Error>>>>,
@@ -107,14 +140,7 @@ struct Download {
 impl Drop for Download {
     fn drop(&mut self) {
         let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
-        // Another request may already have replaced this dead weak reference.
-        if lru
-            .downloads
-            .get(&self.path)
-            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
-        {
-            lru.downloads.remove(&self.path);
-        }
+        lru.release(self.key, self.ticket, &self.path);
     }
 }
 
@@ -123,6 +149,8 @@ impl Download {
         store: Arc<dyn ObjectStore>,
         lru: Arc<Mutex<Lru>>,
         path: Path,
+        key: usize,
+        ticket: u64,
         options: GetOptions,
     ) -> Result<Entry> {
         let result = store.get_opts(&path, options).await?;
@@ -133,7 +161,7 @@ impl Download {
         };
         lru.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(&path, entry.clone());
+            .complete(key, ticket, &path, &entry)?;
         Ok(entry)
     }
 }
@@ -149,10 +177,7 @@ impl Cached {
     pub(super) fn new(inner: Arc<dyn ObjectStore>, capacity: u64) -> Self {
         Self {
             inner,
-            lru: Arc::new(Mutex::new(Lru {
-                capacity,
-                ..Default::default()
-            })),
+            lru: Arc::new(Mutex::new(Lru::new(capacity))),
         }
     }
 
@@ -182,27 +207,46 @@ impl ObjectStore for Cached {
         }
         let download = {
             let mut lru = self.lru();
-            if let Some(entry) = lru.get(path) {
-                return Ok(entry.result());
+            loop {
+                let (key, action) = lru.read(path);
+                match action {
+                    policy::Read::Hit => {
+                        let (_, entry) = lru.entries.get(&key).ok_or_else(inconsistent)?;
+                        return Ok(entry.clone().result());
+                    }
+                    policy::Read::Join(ticket) => {
+                        // Never drop the last strong reference under this lock.
+                        if let Some(download) = lru.downloads.get(&ticket).and_then(Weak::upgrade) {
+                            break download;
+                        }
+                        // Its destructor is waiting for the lock. Retire this
+                        // exact ticket now so a new GET can take its place.
+                        lru.release(key, ticket, path);
+                    }
+                    policy::Read::Fetch(ticket) => {
+                        let download = Arc::new(Download {
+                            key,
+                            ticket,
+                            path: path.clone(),
+                            lru: self.lru.clone(),
+                            fetch: Download::fetch(
+                                self.inner.clone(),
+                                self.lru.clone(),
+                                path.clone(),
+                                key,
+                                ticket,
+                                options,
+                            )
+                            .map(|result| result.map_err(Arc::new))
+                            .boxed()
+                            .shared(),
+                        });
+                        lru.downloads.insert(ticket, Arc::downgrade(&download));
+                        break download;
+                    }
+                    policy::Read::Invalid => return Err(inconsistent()),
+                }
             }
-            let slot = lru.downloads.entry(path.clone()).or_default();
-            slot.upgrade().unwrap_or_else(|| {
-                let download = Arc::new(Download {
-                    path: path.clone(),
-                    lru: self.lru.clone(),
-                    fetch: Download::fetch(
-                        self.inner.clone(),
-                        self.lru.clone(),
-                        path.clone(),
-                        options,
-                    )
-                    .map(|result| result.map_err(Arc::new))
-                    .boxed()
-                    .shared(),
-                });
-                *slot = Arc::downgrade(&download);
-                download
-            })
         };
         let result = download.fetch.clone().await;
         drop(download);

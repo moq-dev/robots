@@ -1,0 +1,266 @@
+//! Streaming decoder. All spans refer to the current framed record, including
+//! its nine-byte prefix. A length on disk never triggers an allocation.
+use core::slice::copy_chunk_at;
+use crate::{Error, MAGIC, MAX_MESSAGE, MAX_STRING, MAX_CHUNK, MAX_RECORD};
+use crate::crc::{crc32, matches_crc};
+use crate::merge::Key;
+use crate::write::Chunk;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Span { pub start: usize, pub end: usize }
+
+#[derive(Clone, Copy)]
+pub enum Record {
+    Header { profile: Span, library: Span },
+    Schema { id: u16, name: Span, encoding: Span, data: Span },
+    Channel { id: u16, schema: u16, topic: Span, encoding: Span },
+    Message { key: Key, published: u64, data: Span },
+    Chunk { info: Chunk, crc: u32, data: Span },
+    MessageIndex { channel: u16, entries: Span },
+    ChunkIndex { info: Chunk, start: u64, size: u64, offsets: Span, indexes: u64 },
+    Statistics { messages: u64, schemas: u16, channels: u32, chunks: u32, first: u64, last: u64, counts: Span },
+    SummaryOffset { op: u8, start: u64, size: u64 },
+    DataEnd { crc: u32 },
+    Footer { summary: u64, offsets: u64, crc: u32 },
+}
+
+fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], Error>
+    ensures { (it : _) → result ≡ Ok it → length it.now ≡ n }
+{
+    let start = *pos;
+    if start > bytes.len() || n > bytes.len() - start { return Err(Error::Truncated); }
+    *pos = start + n;
+    Ok(&bytes[start..start + n])
+}
+
+fn short(bytes: &[u8], pos: &mut usize) -> Result<u16, Error> {
+    let raw: [u8; 2] = copy_chunk_at(take(bytes, pos, 2)?, 0);
+    Ok(u16::from_le_bytes(raw))
+}
+
+fn word(bytes: &[u8], pos: &mut usize) -> Result<u32, Error> {
+    let raw: [u8; 4] = copy_chunk_at(take(bytes, pos, 4)?, 0);
+    Ok(u32::from_le_bytes(raw))
+}
+
+fn long(bytes: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    let raw: [u8; 8] = copy_chunk_at(take(bytes, pos, 8)?, 0);
+    Ok(u64::from_le_bytes(raw))
+}
+
+fn span(bytes: &[u8], pos: &mut usize, len: u64, limit: u64) -> Result<Span, Error>
+    ensures { (s : _) → result ≡ Ok s → (s.start ≤ s.end) × (s.end ≤ length bytes.now) × (s.end ≡ s.start + len) × (len ≤ limit) }
+{
+    if len > limit { return Err(Error::TooLarge); }
+    let start = *pos;
+    if start > bytes.len() || len > (bytes.len() - start) as u64 { return Err(Error::Truncated); }
+    let end = start + len as usize;
+    *pos = end;
+    Ok(Span { start, end })
+}
+
+fn text(bytes: &[u8], pos: &mut usize) -> Result<Span, Error> {
+    let len = word(bytes, pos)? as u64;
+    let value = span(bytes, pos, len, MAX_STRING)?;
+    if core::str::from_utf8(&bytes[value.start..value.end]).is_err() { return Err(Error::Invalid); }
+    Ok(value)
+}
+
+fn compressed(bytes: &[u8], pos: &mut usize) -> Result<bool, Error> {
+    let n = word(bytes, pos)?;
+    if n == 0 { return Ok(false); }
+    if n != 4 || take(bytes, pos, 4)? != b"zstd" { return Err(Error::Unsupported); }
+    Ok(true)
+}
+
+fn map(bytes: &[u8], pos: &mut usize) -> Result<Span, Error> {
+    let n = word(bytes, pos)?;
+    if n % 10 != 0 { return Err(Error::Invalid); }
+    span(bytes, pos, n as u64, 655360)
+}
+
+/// Read only the prefix before requesting the rest from the source.
+pub fn record_size(bytes: &[u8]) -> Result<usize, Error>
+    ensures { (n : _) → result ≡ Ok n → (9 ≤ n) × (n ≤ 69206056) }
+{
+    let mut pos = 1usize;
+    let size = long(bytes, &mut pos)?;
+    if size > MAX_RECORD { return Err(Error::TooLarge); }
+    Ok(9 + size as usize)
+}
+
+fn read_chunk(bytes: &[u8], pos: &mut usize) -> Result<Record, Error> {
+    let first = long(bytes, pos)?;
+    let last = long(bytes, pos)?;
+    let raw = long(bytes, pos)?;
+    let crc = word(bytes, pos)?;
+    let zstd = compressed(bytes, pos)?;
+    let stored = long(bytes, pos)?;
+    if raw > MAX_CHUNK { return Err(Error::TooLarge); }
+    if first > last || (!zstd && raw != stored) { return Err(Error::Invalid); }
+    let data = span(bytes, pos, stored, MAX_RECORD)?;
+    Ok(Record::Chunk { info: Chunk { first, last, raw, stored, zstd }, crc, data })
+}
+
+fn read_index(bytes: &[u8], pos: &mut usize) -> Result<Record, Error> {
+    let first = long(bytes, pos)?;
+    let last = long(bytes, pos)?;
+    let start = long(bytes, pos)?;
+    let size = long(bytes, pos)?;
+    let offsets = map(bytes, pos)?;
+    let indexes = long(bytes, pos)?;
+    let zstd = compressed(bytes, pos)?;
+    let stored = long(bytes, pos)?;
+    let raw = long(bytes, pos)?;
+    if raw > MAX_CHUNK || stored > MAX_RECORD { return Err(Error::TooLarge); }
+    if first > last || (!zstd && raw != stored) { return Err(Error::Invalid); }
+    Ok(Record::ChunkIndex { info: Chunk { first, last, raw, stored, zstd }, start, size, offsets, indexes })
+}
+
+fn read_stats(bytes: &[u8], pos: &mut usize) -> Result<Record, Error> {
+    let messages = long(bytes, pos)?;
+    let schemas = short(bytes, pos)?;
+    let channels = word(bytes, pos)?;
+    if long(bytes, pos)? != 0 { return Err(Error::Unsupported); }
+    let chunks = word(bytes, pos)?;
+    let first = long(bytes, pos)?;
+    let last = long(bytes, pos)?;
+    let counts = map(bytes, pos)?;
+    Ok(Record::Statistics { messages, schemas, channels, chunks, first, last, counts })
+}
+
+/// Decode one complete record. The ROS export profile has no attachments,
+/// metadata or nested chunks. Unknown extensions are refused.
+pub fn decode(bytes: &[u8]) -> Result<Record, Error> {
+    let size = record_size(bytes)?;
+    if size > bytes.len() { return Err(Error::Truncated); }
+    if size != bytes.len() || size < 9 { return Err(Error::Invalid); }
+    let mut pos = 9usize;
+    let record = match bytes[0] {
+        1 => Record::Header { profile: text(bytes, &mut pos)?, library: text(bytes, &mut pos)? },
+        2 => Record::Footer { summary: long(bytes, &mut pos)?, offsets: long(bytes, &mut pos)?, crc: word(bytes, &mut pos)? },
+        3 => {
+            let id = short(bytes, &mut pos)?;
+            if id == 0 { return Err(Error::Invalid); }
+            let name = text(bytes, &mut pos)?;
+            let encoding = text(bytes, &mut pos)?;
+            let n = word(bytes, &mut pos)?;
+            let data = span(bytes, &mut pos, n as u64, MAX_MESSAGE)?;
+            Record::Schema { id, name, encoding, data }
+        }
+        4 => {
+            let id = short(bytes, &mut pos)?;
+            let schema = short(bytes, &mut pos)?;
+            let topic = text(bytes, &mut pos)?;
+            let encoding = text(bytes, &mut pos)?;
+            if word(bytes, &mut pos)? != 0 { return Err(Error::Unsupported); }
+            Record::Channel { id, schema, topic, encoding }
+        }
+        5 => {
+            let channel_id = short(bytes, &mut pos)?;
+            let sequence = word(bytes, &mut pos)?;
+            let log_time = long(bytes, &mut pos)?;
+            let published = long(bytes, &mut pos)?;
+            let len = bytes.len().saturating_sub(pos) as u64;
+            let data = span(bytes, &mut pos, len, MAX_MESSAGE)?;
+            Record::Message { key: Key { channel_id, sequence, log_time }, published, data }
+        }
+        6 => read_chunk(bytes, &mut pos)?,
+        7 => {
+            let channel = short(bytes, &mut pos)?;
+            let n = word(bytes, &mut pos)?;
+            if n % 16 != 0 { return Err(Error::Invalid); }
+            Record::MessageIndex { channel, entries: span(bytes, &mut pos, n as u64, MAX_CHUNK)? }
+        }
+        8 => read_index(bytes, &mut pos)?,
+        11 => read_stats(bytes, &mut pos)?,
+        14 => Record::SummaryOffset { op: take(bytes, &mut pos, 1)?[0], start: long(bytes, &mut pos)?, size: long(bytes, &mut pos)? },
+        15 => Record::DataEnd { crc: word(bytes, &mut pos)? },
+        _ => return Err(Error::Unsupported),
+    };
+    if pos != size { return Err(Error::Invalid); }
+    Ok(record)
+}
+
+/// Check the compression callback's result before releasing any record in
+/// the chunk. The only inner opcodes are Schema, Channel and Message.
+pub fn check_chunk(raw: u64, crc: u32, bytes: &[u8]) -> Result<(), Error>
+    ensures { result ≡ Ok tt → (raw ≡ length bytes.now) × (raw ≤ 68157471) }
+    ensures { (result ≡ Ok tt) × ¬ (crc ≡ 0) → crc ≡ specs.checksum 0 bytes.now }
+{
+    if raw > MAX_CHUNK { return Err(Error::TooLarge); }
+    if bytes.len() as u64 != raw { return Err(Error::Invalid); }
+    if !matches_crc(crc, crc32(0, bytes)) { return Err(Error::BadCrc); }
+    let mut rest = bytes;
+    'records: while !rest.is_empty() {
+        let size = record_size(rest)?;
+        if size == 0 || size > rest.len() { return Err(Error::Truncated); }
+        if rest[0] < 3 || rest[0] > 5 { return Err(Error::Invalid); }
+        decode(&rest[..size])?;
+        rest = &rest[size..];
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct Reader {
+    pub offset: u64,
+    pub summary: u64,
+    pub offsets: u64,
+    pub crc: u32,
+    pub done: bool,
+}
+
+pub fn start(bytes: &[u8]) -> Result<Reader, Error> {
+    if bytes != &MAGIC { return Err(Error::Invalid); }
+    Ok(Reader { offset: 8, summary: 0, offsets: 0, crc: crc32(0, bytes), done: false })
+}
+
+/// Advance by one complete outer record. For Chunk pass its uncompressed
+/// contents as raw, including when the compression name is empty.
+pub fn advance(state: Reader, bytes: &[u8], raw: &[u8]) -> Result<Reader, Error>
+    ensures { (it : _) → result ≡ Ok it → (it.offset ≡ state.offset + length bytes.now) × (state.offset < it.offset) }
+{
+    if state.done || bytes.len() < 9 { return Err(Error::Invalid); }
+    let offset = match state.offset.checked_add(bytes.len() as u64) {
+        Some(n) => n, None => return Err(Error::TooLarge),
+    };
+    let op = bytes[0];
+    if (state.offset == 8) != (op == 1) { return Err(Error::Invalid); }
+    let record = decode(bytes)?;
+    if state.summary == 0 {
+        if op == 15 {
+            let crc = match record { Record::DataEnd { crc } => crc, _ => return Err(Error::Invalid) };
+            if !matches_crc(crc, state.crc) { return Err(Error::BadCrc); }
+            return Ok(Reader { offset, summary: offset, offsets: 0, crc: 0, done: false });
+        }
+        if op == 2 || op > 7 { return Err(Error::Invalid); }
+        if let Record::Chunk { info, crc, data } = record {
+            if !info.zstd {
+                if data.start > data.end || data.end > bytes.len() || &bytes[data.start..data.end] != raw { return Err(Error::Invalid); }
+            }
+            check_chunk(info.raw, crc, raw)?;
+        }
+    } else {
+        if let Record::Footer { summary, offsets, crc } = record {
+            let expected = if state.summary == state.offset { 0 } else { state.summary };
+            if summary != expected || offsets != state.offsets || bytes.len() != 29 { return Err(Error::Invalid); }
+            if !matches_crc(crc, crc32(state.crc, &bytes[..25])) { return Err(Error::BadCrc); }
+            return Ok(Reader { offset, summary, offsets, crc, done: true });
+        }
+        if op != 3 && op != 4 && op != 8 && op != 11 && op != 14 { return Err(Error::Invalid); }
+        if state.offsets != 0 && op != 14 { return Err(Error::Invalid); }
+        if let Record::SummaryOffset { op: group, start, size } = record {
+            let end = if state.offsets == 0 { state.offset } else { state.offsets };
+            if start < state.summary || start > end || size > end - start { return Err(Error::Invalid); }
+            if group != 3 && group != 4 && group != 8 && group != 11 { return Err(Error::Invalid); }
+        }
+    }
+    let offsets = if op == 14 && state.offsets == 0 { state.offset } else { state.offsets };
+    Ok(Reader { offset, summary: state.summary, offsets, crc: crc32(state.crc, bytes), done: false })
+}
+
+/// Supply the entire remainder at EOF. A valid prefix is not a recording.
+pub fn end(state: Reader, tail: &[u8]) -> bool {
+    state.done && tail == &MAGIC
+}

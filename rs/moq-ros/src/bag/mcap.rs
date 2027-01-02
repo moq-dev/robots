@@ -1,11 +1,11 @@
 //! Sort track-at-a-time input without keeping a full payload per track or run.
 use crate::{VIDEO_MSG, VIDEO_REFS, VIDEO_TYPE};
 use anyhow::{Context, Result, ensure};
-use mcap::{Compression, WriteOptions, records::MessageHeader};
+mod writer;
 use moq_ros_rattle::CompiledSchema;
+use moq_ros_rattle::ros_mcap as wire;
 use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
+    collections::BTreeMap,
     fs::File,
     io::{BufReader, BufWriter, Read, Seek, Write},
     ops::Range,
@@ -16,7 +16,7 @@ use tempfile::{NamedTempFile, tempfile_in};
 pub(super) struct Export {
     samples: Sort,
     file: NamedTempFile,
-    writer: mcap::Writer<BufWriter<File>>,
+    writer: writer::Writer,
     sequences: BTreeMap<u16, u32>,
     video: CompiledSchema,
 }
@@ -24,10 +24,7 @@ pub(super) struct Export {
 impl Export {
     pub(super) fn new(directory: &Path, scratch: &Path, zstd: bool) -> Result<Self> {
         let file = NamedTempFile::new_in(directory)?;
-        let writer = WriteOptions::new()
-            .compression(zstd.then_some(Compression::Zstd))
-            .compression_threads(0)
-            .create(BufWriter::new(file.reopen()?))?;
+        let writer = writer::Writer::new(file.reopen()?, scratch, zstd)?;
         Ok(Self {
             samples: Sort::new(scratch)?,
             file,
@@ -52,21 +49,15 @@ impl Export {
                 body.replace("/msg/", "/")
             ));
         }
-        Ok(self
-            .writer
-            .add_schema(name, "ros2msg", definition.as_bytes())?)
+        self.writer.schema(name, &definition)
     }
 
     pub(super) fn channel(&mut self, topic: &str, schema: u16) -> Result<u16> {
-        Ok(self
-            .writer
-            .add_channel(schema, topic, "cdr", &BTreeMap::new())?)
+        self.writer.channel(topic, schema)
     }
 
     pub(super) fn lease(&mut self) -> Result<u16> {
-        Ok(self
-            .writer
-            .add_channel(0, "/moq/lease", "json", &BTreeMap::new())?)
+        self.writer.channel("/moq/lease", 0)
     }
 
     pub(super) fn camera(&mut self, topic: &str) -> Result<u16> {
@@ -103,25 +94,9 @@ impl Export {
 
     /// Only publish a complete file. Never overwrite an existing incident.
     pub(super) fn finish(mut self, output: &Path) -> Result<()> {
-        self.samples.finish(|(ns, channel_id, sequence), payload| {
-            self.writer.write_to_known_channel(
-                &MessageHeader {
-                    channel_id,
-                    sequence,
-                    log_time: ns,
-                    publish_time: ns,
-                },
-                payload,
-            )?;
-            Ok(())
-        })?;
-        let summary = self.writer.finish()?;
-        let expected: u64 = self.sequences.values().copied().map(u64::from).sum();
-        ensure!(
-            summary.stats.is_some_and(|s| s.message_count == expected),
-            "incomplete MCAP export"
-        );
-        self.writer.into_inner().flush()?;
+        self.samples
+            .finish(|key, payload| self.writer.message(key, payload))?;
+        self.writer.finish(&self.sequences)?;
         self.file.as_file().sync_all()?;
         self.file.persist_noclobber(output)?;
         Ok(())
@@ -131,12 +106,40 @@ impl Export {
 type Key = (u64, u16, u32);
 type Sample = (Key, Range<usize>);
 
+fn sort_key((log_time, channel_id, sequence): Key) -> wire::Key {
+    wire::Key {
+        log_time,
+        channel_id,
+        sequence,
+    }
+}
+
+// Use the merge coordinator’s ordering for in-memory runs too.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Head(Key);
+
+impl Ord for Head {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if self == other {
+            std::cmp::Ordering::Equal
+        } else if wire::ordered(sort_key(self.0), sort_key(other.0)) {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        }
+    }
+}
+
+impl PartialOrd for Head {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 // Split half a bulk frame equally between payload and sortable offsets.
 // Neither a stream of tiny messages nor a single point cloud grows the arenas.
 const ARENA: usize = crate::media::MAX_MEDIA_BYTES / 4;
 const SAMPLES: usize = ARENA / size_of::<Sample>();
-// Merge at most 32 buffered files (one MiB of read-ahead in total).
-const FAN_IN: usize = 32;
 
 struct Sort {
     data: Vec<u8>,
@@ -148,9 +151,13 @@ struct Sort {
 
 impl Sort {
     fn new(scratch: &Path) -> Result<Self> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(ARENA)?;
+        let mut index = Vec::new();
+        index.try_reserve_exact(SAMPLES)?;
         Ok(Self {
-            data: Vec::with_capacity(ARENA),
-            index: Vec::with_capacity(SAMPLES),
+            data,
+            index,
             directory: scratch.to_owned(),
             runs: Runs::new(scratch)?,
             largest: 0,
@@ -158,16 +165,27 @@ impl Sort {
     }
 
     fn push(&mut self, key: Key, payload: &[u8]) -> Result<()> {
+        ensure!(
+            payload.len() <= crate::media::MAX_MEDIA_BYTES,
+            "oversized scratch record"
+        );
         self.largest = self.largest.max(payload.len());
-        if payload.len() > ARENA {
-            // Already assembled by the reader. Spill directly without a second copy.
-            let mut run = self.runs.append(&self.directory, 1)?;
-            write_sample(&mut run, key, payload)?;
-            run.flush()?;
-            return Ok(());
-        }
-        if self.index.len() == SAMPLES || payload.len() > ARENA - self.data.len() {
-            self.spill()?;
+        match wire::run(
+            self.data.len() as u64,
+            self.index.len() as u64,
+            payload.len() as u64,
+            ARENA as u64,
+            SAMPLES as u64,
+        ) {
+            wire::Run::Direct => {
+                // Already assembled by the reader. Spill directly without a second copy.
+                let mut run = self.runs.append(&self.directory, 1)?;
+                write_sample(&mut run, key, payload)?;
+                run.flush()?;
+                return Ok(());
+            }
+            wire::Run::Spill => self.spill()?,
+            wire::Run::Append => (),
         }
         let offset = self.data.len();
         self.data.extend_from_slice(payload);
@@ -180,8 +198,12 @@ impl Sort {
         index: &mut Vec<Sample>,
         mut emit: impl FnMut(Key, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        index.sort_unstable_by_key(|(key, _)| *key);
+        index.sort_unstable_by_key(|(key, _)| Head(*key));
+        let mut previous = sort_key((0, 0, 0));
+        let mut remaining = index.len() as u64;
         for (key, range) in index.drain(..) {
+            remaining = wire::pop(previous, sort_key(key), remaining)?;
+            previous = sort_key(key);
             emit(key, &data[range])?;
         }
         data.clear();
@@ -205,26 +227,33 @@ impl Sort {
         }
         // Drop the offsets before making room for a possible oversized frame.
         drop(self.index);
-        self.data.reserve_exact(self.largest);
+        self.data.try_reserve_exact(self.largest)?;
         self.data.resize(self.largest, 0);
         loop {
-            let mut count = self.runs.count;
+            let total_runs = self.runs.count;
+            let mut step = wire::batch(total_runs, total_runs)?;
             let mut readers = self.runs.readers()?;
-            if count <= FAN_IN {
+            if step.emit {
                 let sizes = lengths(&mut readers)?;
                 return merge(&mut readers, sizes, &mut self.data, emit);
             }
             self.runs = Runs::new(&self.directory)?;
-            while count > 0 {
-                let n = count.min(FAN_IN);
-                let batch = &mut readers[..n];
+            loop {
+                let batch = &mut readers[..step.width];
                 let sizes = lengths(batch)?;
-                let mut run = self.runs.append(&self.directory, sizes.iter().sum())?;
+                let total = sizes
+                    .iter()
+                    .try_fold(0u64, |n, &size| n.checked_add(size))
+                    .context("scratch run count overflow")?;
+                let mut run = self.runs.append(&self.directory, total)?;
                 merge(batch, sizes, &mut self.data, |key, payload| {
                     write_sample(&mut run, key, payload)
                 })?;
                 run.flush()?;
-                count -= n;
+                if step.remaining == 0 {
+                    break;
+                }
+                step = wire::batch(total_runs, step.remaining)?;
             }
         }
     }
@@ -247,7 +276,7 @@ impl Runs {
     }
 
     fn append(&mut self, directory: &Path, messages: u64) -> Result<BufWriter<&mut File>> {
-        let slot = self.count % FAN_IN;
+        let slot = wire::file_slot(self.count);
         if slot == self.files.len() {
             self.files.push(tempfile_in(directory)?);
         }
@@ -262,7 +291,7 @@ impl Runs {
             .into_iter()
             .map(|mut file| {
                 file.rewind()?;
-                Ok(BufReader::with_capacity(1024 * 1024 / FAN_IN, file))
+                Ok(BufReader::with_capacity(1024 * 1024 / wire::fan_in(), file))
             })
             .collect()
     }
@@ -287,21 +316,25 @@ fn merge(
     data: &mut [u8],
     mut emit: impl FnMut(Key, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let mut heads = BinaryHeap::new();
-    for (i, (reader, remaining)) in readers.iter_mut().zip(sizes).enumerate() {
-        let (key, len) = header(reader)?;
-        heads.push(Reverse((key, i, len, remaining)));
+    let mut heads = Vec::with_capacity(readers.len());
+    for (reader, remaining) in readers.iter_mut().zip(sizes) {
+        heads.push(header(reader, remaining)?);
     }
-    while let Some(Reverse((key, i, len, remaining))) = heads.pop() {
-        let reader = &mut readers[i];
+    let mut previous = sort_key((0, 0, 0));
+    while let Some(step) = wire::next(previous, &mut heads)? {
+        previous = step.key;
+        let reader = &mut readers[step.slot];
         let payload = data
-            .get_mut(..len)
+            .get_mut(..step.size as usize)
             .context("invalid scratch record length")?;
         reader.read_exact(payload)?;
-        emit(key, payload)?;
-        if remaining > 1 {
-            let (key, len) = header(reader)?;
-            heads.push(Reverse((key, i, len, remaining - 1)));
+        emit(
+            (step.key.log_time, step.key.channel_id, step.key.sequence),
+            payload,
+        )?;
+        if step.refill {
+            let head = &mut heads[step.slot];
+            *head = header(reader, head.remaining)?;
         }
     }
     Ok(())
@@ -315,7 +348,7 @@ fn write_sample(out: &mut impl Write, (ns, channel, seq): Key, payload: &[u8]) -
     Ok(out.write_all(payload)?)
 }
 
-fn header(input: &mut impl Read) -> Result<(Key, usize)> {
+fn header(input: &mut impl Read, remaining: u64) -> Result<wire::RunHead> {
     fn read<const N: usize>(input: &mut impl Read) -> std::io::Result<[u8; N]> {
         let mut bytes = [0; N];
         input.read_exact(&mut bytes)?;
@@ -324,8 +357,12 @@ fn header(input: &mut impl Read) -> Result<(Key, usize)> {
     let ns = u64::from_le_bytes(read(input)?);
     let channel = u16::from_le_bytes(read(input)?);
     let seq = u32::from_le_bytes(read(input)?);
-    let len = u32::from_le_bytes(read(input)?) as usize;
-    Ok(((ns, channel, seq), len))
+    let size = u32::from_le_bytes(read(input)?);
+    Ok(wire::RunHead {
+        key: sort_key((ns, channel, seq)),
+        size,
+        remaining,
+    })
 }
 
 #[cfg(test)]

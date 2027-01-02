@@ -168,6 +168,23 @@ paths = [
 ]
 run = "just test-crate ros_zenoh_core"
 
+[tests.ros_bag_core]
+tier = "gate"
+tags = ["test"]
+paths = ["rattle/ros_bag_core/**", "tests/ros_bag_core.*", "snek.toml"]
+run = "just test-crate ros_bag_core"
+
+[tests.ros_mcap]
+tier = "gate"
+tags = ["test"]
+paths = [
+  "rattle/ros_mcap/**",
+  "tests/ros_mcap.*",
+  "tests/fixtures/ros_mcap/**",
+  "snek.toml",
+]
+run = "just test-crate ros_mcap"
+
 [tests.rust]
 tier = "gate"
 tags = ["test"]
@@ -179,6 +196,7 @@ paths = [
   "tests/fixtures/ros_catalog/**",
   "tests/fixtures/ros_command/**",
   "tests/fixtures/ros_rpc/**",
+  "tests/fixtures/ros_mcap/**",
   "tests/fixtures/ros_peer/**",
   "tests/fixtures/ros_schema/**",
   "tests/fixtures/zenoh/**",

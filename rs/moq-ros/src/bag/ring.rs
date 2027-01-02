@@ -85,18 +85,19 @@ impl Budget {
     // and wakes the monitor to reclaim history, including from idle tracks.
     // A replacement may temporarily coexist with the edge it supersedes.
     pub(crate) fn prepare(&self, bytes: u64) -> Result<(), CliError> {
-        if bytes > self.bytes {
+        if !core_bag::fits(self.bytes, bytes) {
             return Err(CliError::Session("sample exceeds --ring-bytes".into()));
         }
         Ok(())
     }
 
-    // Pool capacity alone is a target. Repay any eviction debt synchronously,
-    // including idle tracks, and stop if protected live edges alone won't fit.
+    // Resize reclaims evictable history across tracks. The newest camera
+    // group can stay over target until the next keyframe replaces it.
     pub(crate) fn enforce(&self) -> Result<(), CliError> {
-        if self.pool.used() > self.bytes {
+        if !core_bag::fits(self.bytes, self.pool.used()) {
             self.pool.resize(self.bytes);
-            if self.pool.pinned() > self.bytes {
+            if core_bag::history_target(self.bytes, self.pool.pinned()) == 0 {
+                self.disable();
                 return Err(CliError::Session("live tracks exceed --ring-bytes".into()));
             }
         }
@@ -113,15 +114,14 @@ impl Budget {
         let weak = self.pool.downgrade();
         loop {
             let charged = self.pool.charged();
-            if self.pool.used() > self.bytes {
+            if !core_bag::fits(self.bytes, self.pool.used()) {
                 static WARN: std::sync::Once = std::sync::Once::new();
                 WARN.call_once(|| {
                     eprintln!("moq-ros: ring byte pressure may shorten the requested history")
                 });
                 self.enforce()?;
             }
-            let remaining = self.bytes.saturating_sub(self.pool.used());
-            weak.charged(charged.saturating_add(remaining).saturating_add(1))
+            weak.charged(core_bag::wake_at(charged, self.pool.used(), self.bytes))
                 .await;
         }
     }

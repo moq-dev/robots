@@ -1,0 +1,41 @@
+pub mod Allows
+
+from Prim.Native.Nat use ℕ, bit_xor, ◌-◌, ◌%◌, ◌/◌
+from std.List use List, [], ◌∷◌
+from native.List use get_or
+from Rattle.ros_mcap.types use crc-TABLE, crc-T1, crc-T2, crc-T3
+
+pub from Rattle.core.specs.Numbers.Bits use little_endian
+from Prim.Native.Nat use ◌+◌, ◌≤◌
+from native.List use drop, length, take
+from std.Path use ◌≡◌
+
+abbrev pub update : ℕ → ℕ → ℕ
+update word byte = bit_xor (word / 256) (get_or crc-TABLE (bit_xor word byte % 256) 0)
+
+abbrev pub four : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+four word a b c d =
+  let i = bit_xor word a % 256 in
+  let j = bit_xor (word / 256) b % 256 in
+  let k = bit_xor (word / 65536) c % 256 in
+  let l = bit_xor (word / 16777216) d % 256 in
+  bit_xor (bit_xor (bit_xor (get_or crc-T3 i 0) (get_or crc-T2 j 0)) (get_or crc-T1 k 0)) (get_or crc-TABLE l 0)
+
+abbrev pub fold : ℕ → List ℕ → ℕ
+fold word [] = word
+fold word (a ∷ []) = update word a
+fold word (a ∷ b ∷ []) = update (update word a) b
+fold word (a ∷ b ∷ c ∷ []) = update (update (update word a) b) c
+fold word (a ∷ b ∷ c ∷ d ∷ tail) = fold (four word a b c d) tail
+
+abbrev pub checksum : ℕ → List ℕ → ℕ
+checksum seed bytes = 4294967295 - fold (4294967295 - seed) bytes
+
+-- before and after count file magic outside a record. external is the
+-- caller's Message or Chunk payload, included in the on-disk length.
+abbrev pub Framed : List ℕ → (op before after external : ℕ) → Type 0
+Framed bytes op before after external =
+  let overhead = before + 9 + after in
+  let size = length bytes - overhead + external in
+  (overhead ≤ length bytes) × (size ≤ 69206047)
+  × (take 9 (drop before bytes) ≡ op ∷ little_endian 8 size)

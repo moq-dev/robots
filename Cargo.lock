@@ -3122,6 +3122,7 @@ dependencies = [
  "url",
  "xxhash-rust",
  "zenoh",
+ "zstd",
 ]
 
 [[package]]

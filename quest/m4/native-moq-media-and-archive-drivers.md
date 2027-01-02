@@ -34,7 +34,6 @@ Implementation guidance:
 
 ## Required
 
-- [Port MCAP codec, chunked merge-sort, ring budget, and playback state machines to native Rattle](/quest/m4/mcap-and-bag-core.md) - provides proven MCAP, ring, cache, and playback cores
 - [Port RPC rendezvous/proxy, media framing, motion/forwarder state, and CLI/TOML config cores to native Rattle](/quest/m4/ros-rpc-and-media-core.md) - provides proven Annex B, ROS image/audio validators, and media budget cores
 
 ## Waiting

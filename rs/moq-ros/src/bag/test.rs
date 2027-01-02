@@ -78,8 +78,10 @@ async fn shared_cache_reclaims_idle_history_and_rejects_oversize_edges() {
             vec![0; 1024 * 1024],
         ))
         .unwrap();
+    let pool = &route.broadcast().info().pool;
+    assert!(pool.pinned() > 1024 * 1024);
     assert!(budget.enforce().is_err());
-    budget.disable();
+    assert_eq!(pool.capacity(), Some(0));
     // Even after exhausting the optional history budget, the origin lives.
     second
         .write_frame(Frame::new(
@@ -152,6 +154,42 @@ async fn the_first_reader_gets_even_a_single_tick_opening_group() {
         assert_eq!(groups.next_group().await.unwrap().unwrap().start, 0);
         assert_eq!(groups.next_group().await.unwrap().unwrap().start, 1);
     }
+}
+
+#[tokio::test]
+async fn ring_recovers_at_the_next_camera_keyframe() {
+    let ring = Ring::parse(Some("30s".into()), Some("16MiB".into()))
+        .unwrap()
+        .unwrap();
+    let (origin, budget) = Budget::origin(Some(ring));
+    let budget = budget.unwrap();
+    let route = origin.route("ros", Default::default()).unwrap();
+    let pool = &route.broadcast().info().pool;
+    let target = pool.capacity().unwrap();
+    let info = Info::default()
+        .with_timescale(Timescale::MICRO)
+        .with_max_age(ring.age);
+    let mut topic = route.broadcast().create_track("t/a", info.clone()).unwrap();
+    let video = route.broadcast().create_track("video", info).unwrap();
+    let frame = |us| Frame::new(Timestamp::from_micros(us).unwrap(), vec![0; 64 * 1024]);
+    topic.write_frame(frame(0)).unwrap();
+    let mut group = video.append_group(frame(0)).unwrap();
+    for us in 1..255 {
+        group.write_frame(frame(us)).unwrap();
+    }
+
+    // The unfinished group cannot be evicted, but its frames are not pinned.
+    assert!(pool.used() > target);
+    assert!(pool.pinned() <= target);
+    budget.enforce().unwrap();
+    assert!(pool.used() > target);
+    assert_eq!(pool.capacity(), Some(target));
+
+    group.finish().unwrap();
+    let _next = video.append_group(frame(255)).unwrap();
+    budget.enforce().unwrap();
+    assert!(pool.used() <= target);
+    assert_eq!(pool.capacity(), Some(target));
 }
 
 #[tokio::test]

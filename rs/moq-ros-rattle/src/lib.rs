@@ -1,50 +1,34 @@
-/// Rust bindings generated from the proven `ros_schema` Rattle crate.
-pub mod ros_schema {
-    #![allow(
-        clippy::all,
-        unreachable_patterns,
-        dead_code,
-        improper_ctypes_definitions,
-        rustdoc::all,
-        unused_imports,
-        unused_macros,
-        unused_unsafe
-    )]
+macro_rules! bindings {
+    ($name:ident) => {
+        /// Rust bindings generated from proven Rattle MIR.
+        pub mod $name {
+            #![allow(
+                clippy::all,
+                unreachable_patterns,
+                dead_code,
+                improper_ctypes_definitions,
+                rustdoc::all,
+                unused_imports,
+                unused_macros,
+                unused_unsafe
+            )]
+            include!(concat!(env!("OUT_DIR"), "/", stringify!($name), "/lib.rs"));
+        }
+    };
+}
+bindings!(ros_schema);
+bindings!(ros_bridge);
+bindings!(ros_cdr);
+bindings!(ros_bag_core);
+bindings!(ros_mcap);
 
-    include!(concat!(env!("OUT_DIR"), "/ros_schema/lib.rs"));
+impl core::fmt::Display for ros_mcap::Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "MCAP {self:?}")
+    }
 }
 
-/// Rust bindings generated from the proven `ros_bridge` Rattle crate.
-pub mod ros_bridge {
-    #![allow(
-        clippy::all,
-        unreachable_patterns,
-        dead_code,
-        improper_ctypes_definitions,
-        rustdoc::all,
-        unused_imports,
-        unused_macros,
-        unused_unsafe
-    )]
-
-    include!(concat!(env!("OUT_DIR"), "/ros_bridge/lib.rs"));
-}
-
-/// Rust bindings generated from the proven `ros_cdr` Rattle crate.
-pub mod ros_cdr {
-    #![allow(
-        clippy::all,
-        unreachable_patterns,
-        dead_code,
-        improper_ctypes_definitions,
-        rustdoc::all,
-        unused_imports,
-        unused_macros,
-        unused_unsafe
-    )]
-
-    include!(concat!(env!("OUT_DIR"), "/ros_cdr/lib.rs"));
-}
+impl std::error::Error for ros_mcap::Error {}
 
 pub use ros_cdr::CdrError;
 

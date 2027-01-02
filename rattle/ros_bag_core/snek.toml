@@ -1,0 +1,20 @@
+[rs]
+exports = [
+  "ros_bag_core::cache::cache",
+  "ros_bag_core::cache::vacant",
+  "ros_bag_core::cache::read",
+  "ros_bag_core::cache::release",
+  "ros_bag_core::cache::complete",
+  "ros_bag_core::playback::begin",
+  "ros_bag_core::playback::observe",
+  "ros_bag_core::playback::position",
+  "ros_bag_core::playback::full_history",
+  "ros_bag_core::playback::include_before",
+  "ros_bag_core::playback::delay",
+  "ros_bag_core::playback::show_previous",
+  "ros_bag_core::playback::in_window",
+  "ros_bag_core::ring::fits",
+  "ros_bag_core::ring::history_target",
+  "ros_bag_core::ring::wake_at",
+]
+no-interp-reason = "Rust and WASM parity tests exercise the streaming interface and seeded host simulations cover sequences of transitions."

@@ -1,0 +1,119 @@
+//! One exact path per slot. Zero is the list sentinel. An outstanding
+//! download can survive eviction, including one too large to retain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Cache {
+    pub capacity: u64,
+    pub used: u64,
+    pub oldest: usize,
+    pub newest: usize,
+    pub serial: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    pub older: usize,
+    pub newer: usize,
+    pub weight: u64,
+    pub ticket: u64,
+}
+
+pub fn cache(capacity: u64) -> Cache {
+    Cache { capacity, used: 0, oldest: 0, newest: 0, serial: 0 }
+}
+
+pub fn vacant() -> Slot {
+    Slot { older: 0, newer: 0, weight: 0, ticket: 0 }
+}
+
+fn unlink(state: &mut Cache, slots: &mut Vec<Slot>, key: usize) -> bool
+    ensures { (state.new.used ≡ state.old.used) × (state.new.capacity ≡ state.old.capacity) × (length slots.new ≡ length slots.old) }
+{
+    if key == 0 || key >= slots.len() { return false; }
+    let entry = slots[key];
+    if entry.older >= slots.len() || entry.newer >= slots.len() { return false; }
+    if entry.older == 0 { state.oldest = entry.newer; }
+    else { slots[entry.older].newer = entry.newer; }
+    if entry.newer == 0 { state.newest = entry.older; }
+    else { slots[entry.newer].older = entry.older; }
+    slots[key].older = 0;
+    slots[key].newer = 0;
+    true
+}
+
+fn link(state: &mut Cache, slots: &mut Vec<Slot>, key: usize) -> bool
+    ensures { (state.new.used ≡ state.old.used) × (state.new.capacity ≡ state.old.capacity) × (length slots.new ≡ length slots.old) }
+{
+    if key == 0 || key >= slots.len() || state.newest >= slots.len() { return false; }
+    if state.newest == 0 { state.oldest = key; }
+    else { slots[state.newest].newer = key; }
+    slots[key].older = state.newest;
+    slots[key].newer = 0;
+    state.newest = key;
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Read { Hit, Join(u64), Fetch(u64), Invalid }
+
+/// On Join the host upgrades its weak reference under the cache lock. If
+/// it has expired, release that ticket and read again before unlocking.
+pub fn read(state: &mut Cache, slots: &mut Vec<Slot>, key: usize) -> Read
+    ensures { (state.new.used ≡ state.old.used) × (state.new.capacity ≡ state.old.capacity) × (length slots.new ≡ length slots.old) }
+{
+    if key == 0 || key >= slots.len() { return Read::Invalid; }
+    let entry = slots[key];
+    if entry.weight != 0 {
+        if !unlink(state, slots, key) || !link(state, slots, key) { return Read::Invalid; }
+        return Read::Hit;
+    }
+    if entry.ticket != 0 { return Read::Join(entry.ticket); }
+    if state.serial == u64::MAX { return Read::Invalid; }
+    state.serial += 1;
+    slots[key].ticket = state.serial;
+    Read::Fetch(state.serial)
+}
+
+/// Last caller cancelled or consumed the result. A delayed release must
+/// never remove the next GET, even if the path's slot was recycled.
+pub fn release(slots: &mut Vec<Slot>, key: usize, ticket: u64) -> bool
+    ensures { result ≡ true → (0 < key) × (key < length slots.old) × (0 < ticket) }
+{
+    if key == 0 || key >= slots.len() || ticket == 0 || slots[key].ticket != ticket {
+        return false;
+    }
+    slots[key].ticket = 0;
+    slots[key].weight == 0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Admission { Store, Share, Evict { key: usize, recycle: bool }, Invalid }
+
+/// Called once per completed GET, then again after each requested eviction.
+/// Weight includes key metadata, so even an empty object costs space.
+pub fn complete(state: &mut Cache, slots: &mut Vec<Slot>, key: usize, ticket: u64, weight: u64) -> Admission
+    ensures { result ≡ Rattle.ros_bag_core.types.Store → (state.new.used ≤ state.old.capacity) × (state.new.used ≡ state.old.used + weight) }
+    ensures { state.old.capacity < weight → state.new.used ≡ state.old.used }
+    ensures { ¬ (result ≡ Rattle.ros_bag_core.types.Store) → state.new.used ≤ state.old.used }
+    ensures { (length slots.new ≡ length slots.old) × (state.new.capacity ≡ state.old.capacity) }
+{
+    if key == 0 || key >= slots.len() || weight == 0 || ticket == 0
+        || slots[key].ticket != ticket || slots[key].weight != 0 {
+        return Admission::Invalid;
+    }
+    if weight > state.capacity { return Admission::Share; }
+    if state.used > state.capacity - weight {
+        let victim = state.oldest;
+        if victim == 0 || victim >= slots.len() { return Admission::Invalid; }
+        let old = slots[victim];
+        if old.weight == 0 || old.weight > state.used || !unlink(state, slots, victim) {
+            return Admission::Invalid;
+        }
+        state.used -= old.weight;
+        slots[victim].weight = 0;
+        return Admission::Evict { key: victim, recycle: old.ticket == 0 };
+    }
+    if !link(state, slots, key) { return Admission::Invalid; }
+    slots[key].weight = weight;
+    state.used += weight;
+    Admission::Store
+}

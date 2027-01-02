@@ -4,12 +4,14 @@ use std::{
     process::Command,
 };
 
-const CRATES: [&str; 5] = [
+const CRATES: [&str; 7] = [
     "ros_schema",
     "ros_bridge",
     "ros_cdr",
     "zenoh_wire",
     "ros_zenoh_core",
+    "ros_bag_core",
+    "ros_mcap",
 ];
 
 fn main() {

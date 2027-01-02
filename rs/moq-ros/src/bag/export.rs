@@ -85,20 +85,19 @@ impl<'a> Window<'a> {
     }
 
     fn stamp(&self, ts: Timestamp) -> Result<u64> {
-        self.origin
-            .checked_add(ts.as_nanos()?.try_into()?)
-            .context("timestamp overflow")
+        core_bag::position(self.origin, ts.as_nanos()?.try_into()?).context("timestamp overflow")
     }
 
     fn includes(&self, ns: u64) -> bool {
         self.range
-            .is_none_or(|(from, to)| (from..=to).contains(&ns))
+            .is_none_or(|(from, to)| core_bag::in_window(from, to, ns, false))
     }
 
     // Start::Time includes the group spanning the lower endpoint. Preserve
     // that predecessor only for state, with its original timestamp.
     fn state(&self, ns: u64) -> bool {
-        self.range.is_none_or(|(_, to)| ns <= to)
+        self.range
+            .is_none_or(|(from, to)| core_bag::in_window(from, to, ns, true))
     }
 
     async fn read(
@@ -538,12 +537,13 @@ pub(super) async fn write(
             .iter()
             .find(|v| v.type_name == topic.type_name && v.type_hash == topic.type_hash)
             .context("missing ROS type")?;
-        let schema = match schemas.get(&ty.type_name) {
+        let identity = (&ty.type_name, &ty.type_hash);
+        let schema = match schemas.get(&identity) {
             Some(id) => *id,
             None => {
                 let (root, refs) = cli::verified_schema_text(ty, &ty.definition)?;
                 let id = export.ros(&ty.type_name, &root, &refs)?;
-                schemas.insert(ty.type_name.clone(), id);
+                schemas.insert(identity, id);
                 id
             }
         };

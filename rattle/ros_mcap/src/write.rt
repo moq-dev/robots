@@ -1,0 +1,217 @@
+//! MCAP v0 little-endian records. Large buffers follow their prefix as a
+//! separate write so a single oversized frame is never copied for framing.
+use crate::{Error, MAGIC, MAX_MESSAGE, MAX_STRING, MAX_CHUNK, MAX_RECORD};
+use crate::merge::Key;
+use crate::crc::crc32;
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ bytes.now }
+{
+    match out.try_extend_from_copies(bytes) { Ok(()) => Ok(()), Err(_) => Err(Error::OutOfMemory) }
+}
+
+fn prefix(op: u8, len: u64) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → (it ≡ op ∷ specs.little_endian 8 len) × (len ≤ 69206047) }
+{
+    if len > MAX_RECORD { return Err(Error::TooLarge); }
+    let mut out = Vec::new();
+    put(&mut out, &[op])?;
+    put(&mut out, &len.to_le_bytes())?;
+    Ok(out)
+}
+
+fn sized(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ (specs.little_endian 4 (length bytes.now) ++ bytes.now) }
+{
+    if bytes.len() as u64 > MAX_RECORD { return Err(Error::TooLarge); }
+    put(out, &(bytes.len() as u32).to_le_bytes())?;
+    put(out, bytes)
+}
+
+fn text_size(s: &str) -> Result<u64, Error>
+    ensures { (n : _) → result ≡ Ok n → (n ≤ 1048576) × (n ≡ length s.now) }
+{
+    let n = s.as_bytes().len() as u64;
+    if n > MAX_STRING { Err(Error::TooLarge) } else { Ok(n) }
+}
+
+/// Leading magic and Header. The default profile of the previous writer
+/// is empty. Schema and channel encodings identify ROS and JSON.
+pub fn header() -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 1 8 0 0 }
+{
+    let mut out = Vec::new();
+    put(&mut out, &MAGIC)?;
+    let library = b"moq-ros";
+    let record = prefix(1, 15)?;
+    put(&mut out, record.as_slice())?;
+    sized(&mut out, b"")?;
+    sized(&mut out, library)?;
+    Ok(out)
+}
+
+pub fn schema(id: u16, name: &str, definition: &str) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 3 0 0 0 }
+{
+    if id == 0 { return Err(Error::Invalid); }
+    let n = text_size(name)?;
+    let size = definition.as_bytes().len() as u64;
+    if size > MAX_MESSAGE { return Err(Error::TooLarge); }
+    let mut out = prefix(3, 21 + n + size)?;
+    put(&mut out, &id.to_le_bytes())?;
+    sized(&mut out, name.as_bytes())?;
+    sized(&mut out, b"ros2msg")?;
+    sized(&mut out, definition.as_bytes())?;
+    Ok(out)
+}
+
+pub fn channel(id: u16, schema: u16, topic: &str) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 4 0 0 0 }
+{
+    let n = text_size(topic)?;
+    let mut out = prefix(4, if schema == 0 { 20 + n } else { 19 + n })?;
+    put(&mut out, &id.to_le_bytes())?;
+    put(&mut out, &schema.to_le_bytes())?;
+    sized(&mut out, topic.as_bytes())?;
+    if schema == 0 { sized(&mut out, b"json")?; } else { sized(&mut out, b"cdr")?; }
+    put(&mut out, &0u32.to_le_bytes())?;
+    Ok(out)
+}
+
+pub fn message(key: Key, size: u64) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 5 0 0 size }
+{
+    if size > MAX_MESSAGE { return Err(Error::TooLarge); }
+    let mut out = prefix(5, 22 + size)?;
+    put(&mut out, &key.channel_id.to_le_bytes())?;
+    put(&mut out, &key.sequence.to_le_bytes())?;
+    put(&mut out, &key.log_time.to_le_bytes())?;
+    put(&mut out, &key.log_time.to_le_bytes())?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Chunk {
+    pub first: u64, pub last: u64,
+    pub raw: u64, pub stored: u64, pub zstd: bool,
+}
+
+fn codec(out: &mut Vec<u8>, zstd: bool) -> Result<(), Error>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ (elim zstd [ true ↦ [ 4, 0, 0, 0, 122, 115, 116, 100 ] | false ↦ [ 0, 0, 0, 0 ] ]) }
+{
+    if zstd { sized(out, b"zstd") } else { sized(out, b"") }
+}
+
+pub fn chunk(info: Chunk, crc: u32) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 6 0 0 info.stored }
+    ensures { (it : _) → result ≡ Ok it → (info.raw ≤ 68157471) × (take 8 (drop 25 it) ≡ specs.little_endian 8 info.raw) }
+    ensures { (it : _) → result ≡ Ok it → drop (length it - 8) it ≡ specs.little_endian 8 info.stored }
+{
+    if info.raw > MAX_CHUNK || info.stored > MAX_RECORD { return Err(Error::TooLarge); }
+    if info.first > info.last || (!info.zstd && info.raw != info.stored) { return Err(Error::Invalid); }
+    let mut out = prefix(6, info.stored + if info.zstd { 44 } else { 40 })?;
+    put(&mut out, &info.first.to_le_bytes())?;
+    put(&mut out, &info.last.to_le_bytes())?;
+    put(&mut out, &info.raw.to_le_bytes())?;
+    put(&mut out, &crc.to_le_bytes())?;
+    codec(&mut out, info.zstd)?;
+    put(&mut out, &info.stored.to_le_bytes())?;
+    Ok(out)
+}
+
+/// Entry in a per-channel MessageIndex.
+pub fn location(time: u64, offset: u64) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → length it ≡ 16 }
+{
+    let mut out = Vec::new();
+    put(&mut out, &time.to_le_bytes())?;
+    put(&mut out, &offset.to_le_bytes())?;
+    Ok(out)
+}
+
+/// Channel/offset in ChunkIndex or channel/count in Statistics.
+pub fn channel_value(channel: u16, value: u64) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → length it ≡ 10 }
+{
+    let mut out = Vec::new();
+    put(&mut out, &channel.to_le_bytes())?;
+    put(&mut out, &value.to_le_bytes())?;
+    Ok(out)
+}
+
+pub fn message_index(channel: u16, entries: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 7 0 0 0 }
+{
+    let n = entries.len() as u64;
+    if n > MAX_CHUNK || n % 16 != 0 { return Err(Error::Invalid); }
+    let mut out = prefix(7, 6 + n)?;
+    put(&mut out, &channel.to_le_bytes())?;
+    sized(&mut out, entries)?;
+    Ok(out)
+}
+
+pub fn chunk_index(info: Chunk, start: u64, size: u64, offsets: &[u8], indexes: u64) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 8 0 0 0 }
+{
+    let n = offsets.len() as u64;
+    if n > 655360 || n % 10 != 0 { return Err(Error::Invalid); }
+    let mut out = prefix(8, n + if info.zstd { 68 } else { 64 })?;
+    put(&mut out, &info.first.to_le_bytes())?;
+    put(&mut out, &info.last.to_le_bytes())?;
+    put(&mut out, &start.to_le_bytes())?;
+    put(&mut out, &size.to_le_bytes())?;
+    sized(&mut out, offsets)?;
+    put(&mut out, &indexes.to_le_bytes())?;
+    codec(&mut out, info.zstd)?;
+    put(&mut out, &info.stored.to_le_bytes())?;
+    put(&mut out, &info.raw.to_le_bytes())?;
+    Ok(out)
+}
+
+pub fn statistics(messages: u64, schemas: u16, channels: u32, chunks: u32, first: u64, last: u64, counts: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 11 0 0 0 }
+{
+    let n = counts.len() as u64;
+    if n > 655360 || n % 10 != 0 { return Err(Error::Invalid); }
+    let mut out = prefix(11, 46 + n)?;
+    put(&mut out, &messages.to_le_bytes())?;
+    put(&mut out, &schemas.to_le_bytes())?;
+    put(&mut out, &channels.to_le_bytes())?;
+    put(&mut out, &0u64.to_le_bytes())?;
+    put(&mut out, &chunks.to_le_bytes())?;
+    put(&mut out, &first.to_le_bytes())?;
+    put(&mut out, &last.to_le_bytes())?;
+    sized(&mut out, counts)?;
+    Ok(out)
+}
+
+pub fn summary_offset(op: u8, start: u64, size: u64) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 14 0 0 0 }
+{
+    let mut out = prefix(14, 17)?;
+    put(&mut out, &[op])?;
+    put(&mut out, &start.to_le_bytes())?;
+    put(&mut out, &size.to_le_bytes())?;
+    Ok(out)
+}
+
+pub fn data_end(crc: u32) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 15 0 0 0 }
+{
+    let mut out = prefix(15, 4)?;
+    put(&mut out, &crc.to_le_bytes())?;
+    Ok(out)
+}
+
+/// Summary checksum includes the footer up to the checksum itself.
+pub fn footer(summary: u64, offsets: u64, crc: u32) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 2 0 8 0 }
+{
+    let mut out = prefix(2, 20)?;
+    put(&mut out, &summary.to_le_bytes())?;
+    put(&mut out, &offsets.to_le_bytes())?;
+    let checksum = crc32(crc, out.as_slice());
+    put(&mut out, &checksum.to_le_bytes())?;
+    put(&mut out, &MAGIC)?;
+    Ok(out)
+}

@@ -1,0 +1,119 @@
+use crate::Error;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    pub log_time: u64,
+    pub channel_id: u16,
+    pub sequence: u32,
+}
+
+/// The same ordering fences every emit, even during intermediate passes.
+pub fn ordered(left: Key, right: Key) -> bool
+    ensures { result ≡ true → left.log_time ≤ right.log_time }
+    ensures { (result ≡ true) × (left.log_time ≡ right.log_time) → left.channel_id ≤ right.channel_id }
+    ensures { (result ≡ true) × (left.log_time ≡ right.log_time) × (left.channel_id ≡ right.channel_id) → left.sequence ≤ right.sequence }
+    ensures { result ≡ false → right.log_time ≤ left.log_time }
+    ensures { (result ≡ false) × (left.log_time ≡ right.log_time) → right.channel_id ≤ left.channel_id }
+    ensures { (result ≡ false) × (left.log_time ≡ right.log_time) × (left.channel_id ≡ right.channel_id) → right.sequence < left.sequence }
+{
+    if left.log_time != right.log_time { return left.log_time < right.log_time; }
+    if left.channel_id != right.channel_id { return left.channel_id < right.channel_id; }
+    left.sequence <= right.sequence
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Run { Direct, Spill, Append }
+
+/// Split on either arena. A sample that cannot fit even an empty arena
+/// becomes its own run, without disturbing pending small samples.
+pub fn run(bytes: u64, entries: u64, size: u64, arena: u64, slots: u64) -> Run
+    ensures { result ≡ Rattle.ros_mcap.types.Append → (bytes + size ≤ arena) × (entries < slots) }
+    ensures { result ≡ Rattle.ros_mcap.types.Direct → arena < size }
+{
+    if size > arena { Run::Direct }
+    else if entries >= slots || bytes > arena - size { Run::Spill }
+    else { Run::Append }
+}
+
+/// One MiB of aggregate scratch read-ahead at 32 KiB per run.
+const FAN_IN: usize = 32;
+
+pub fn fan_in() -> usize { FAN_IN }
+
+pub fn file_slot(run: usize) -> usize
+    ensures { result < 32 }
+{
+    run % FAN_IN
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Batch {
+    pub width: usize,
+    pub remaining: usize,
+    pub emit: bool,
+}
+
+/// A short final batch of a multi-batch pass still goes to scratch.
+pub fn batch(total: usize, left: usize) -> Result<Batch, Error>
+    ensures { (b : _) → result ≡ Ok b → (0 < b.width) × (b.width ≤ 32) × (b.remaining + b.width ≡ left) }
+    ensures { (b : _) → (result ≡ Ok b) × (b.emit ≡ true) → (b.width ≡ total) × (b.remaining ≡ 0) }
+{
+    if left == 0 || left > total { return Err(Error::Invalid); }
+    if total <= FAN_IN {
+        if left != total { return Err(Error::Invalid); }
+        return Ok(Batch { width: total, remaining: 0, emit: true });
+    }
+    let width = if left < FAN_IN { left } else { FAN_IN };
+    Ok(Batch { width, remaining: left - width, emit: false })
+}
+
+/// Commit the winner of this round and return how many records remain in
+/// its run. A positive result requests the next header from that run only.
+/// All-zero is the lower bound used before the first emit.
+pub fn pop(previous: Key, winner: Key, remaining: u64) -> Result<u64, Error>
+    ensures { (n : _) → result ≡ Ok n → n + 1 ≡ remaining }
+    ensures { (n : _) → result ≡ Ok n → previous.log_time ≤ winner.log_time }
+    ensures { (n : _) → (result ≡ Ok n) × (previous.log_time ≡ winner.log_time) → previous.channel_id ≤ winner.channel_id }
+    ensures { (n : _) → (result ≡ Ok n) × (previous.log_time ≡ winner.log_time) × (previous.channel_id ≡ winner.channel_id) → previous.sequence ≤ winner.sequence }
+{
+    if remaining == 0 || !ordered(previous, winner) { return Err(Error::Invalid); }
+    Ok(remaining - 1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RunHead {
+    pub key: Key,
+    pub size: u32,
+    pub remaining: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Emit {
+    pub key: Key,
+    pub size: u32,
+    pub slot: usize,
+    pub refill: bool,
+}
+
+/// Only the selected run advances. Read its payload, then replace its
+/// header iff requested. A zero remaining count marks a drained run.
+pub fn next(previous: Key, heads: &mut Vec<RunHead>) -> Result<Option<Emit>, Error>
+    ensures { (e : _) → result ≡ Ok (Some e) → (e.slot < length heads.old) × (previous.log_time ≤ e.key.log_time) }
+    ensures { (e : _) → (result ≡ Ok (Some e)) × (previous.log_time ≡ e.key.log_time) → previous.channel_id ≤ e.key.channel_id }
+    ensures { (e : _) → (result ≡ Ok (Some e)) × (previous.log_time ≡ e.key.log_time) × (previous.channel_id ≡ e.key.channel_id) → previous.sequence ≤ e.key.sequence }
+{
+    if heads.len() > FAN_IN { return Err(Error::TooLarge); }
+    let mut slot = heads.len();
+    let mut i = 0usize;
+    'scan: while i < heads.len() {
+        if heads[i].remaining > 0 && (slot >= heads.len() || !ordered(heads[slot].key, heads[i].key)) {
+            slot = i;
+        }
+        i += 1;
+    }
+    if slot >= heads.len() { return Ok(None); }
+    let head = heads[slot];
+    let left = pop(previous, head.key, head.remaining)?;
+    heads[slot].remaining = left;
+    Ok(Some(Emit { key: head.key, size: head.size, slot, refill: left > 0 }))
+}

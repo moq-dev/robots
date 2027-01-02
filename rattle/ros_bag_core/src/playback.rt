@@ -1,0 +1,85 @@
+// The longest leftover object is the moq-archive default flush interval.
+// A gap must exceed a full minute to promote the next activity.
+const LEFTOVER: u64 = 4_000_000_000;
+const SILENCE: u64 = 60_000_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Activity {
+    pub epoch: u64,
+    pub last: u64,
+    pub leftover: bool,
+    /// Oldest and newest retained events across all skipped silences.
+    pub before: Option<(u64, u64)>,
+}
+
+/// Begin with the earliest volatile event or video. A lease supplies the
+/// fallback in the absence of either. Latched state never shifts the epoch.
+pub fn begin(first: u64) -> Activity
+    ensures { result.epoch ≡ first }
+{
+    Activity { epoch: first, last: first, leftover: true, before: None }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step { Advance, Promote, Stop }
+
+/// Feed the least remaining header. A promoted header is reconsidered as
+/// the first of a new activity after resetting each track's "since" marker.
+pub fn observe(state: Activity, head: u64, since: u64, skipped: bool) -> (Activity, Step)
+    ensures { state.epoch ≤ result.0.epoch }
+    ensures { head - state.last ≤ 60000000000 → result.0.epoch ≡ state.epoch }
+{
+    if head.saturating_sub(state.last) > SILENCE {
+        if !state.leftover || head < state.epoch { return (state, Step::Stop); }
+        let oldest = match state.before { Some((first, _)) => first, None => state.epoch };
+        return (Activity { epoch: head, last: head, leftover: true, before: Some((oldest, state.last)) }, Step::Promote);
+    }
+    if head.saturating_sub(since) > LEFTOVER { return (state, Step::Stop); }
+    let last = if head > state.last { head } else { state.last };
+    (Activity { epoch: state.epoch, last, leftover: state.leftover && !skipped, before: state.before }, Step::Advance)
+}
+
+pub fn position(epoch: u64, elapsed: u64) -> Option<u64>
+    ensures { (it : _) → result ≡ Some it → it ≡ epoch + elapsed }
+{
+    epoch.checked_add(elapsed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reader { Latched, Volatile, Camera }
+
+/// A timed seek can lose the opening group even one tick into playback.
+pub fn full_history(epoch: u64, now: u64, before: Option<(u64, u64)>, reader: Reader) -> bool
+    ensures { result ≡ true → (now ≡ epoch) × (before ≡ None) × ¬ (reader ≡ Rattle.ros_bag_core.types.Latched) }
+    ensures { (now ≡ epoch) × (before ≡ None) × ¬ (reader ≡ Rattle.ros_bag_core.types.Latched) → result ≡ true }
+{
+    now == epoch && before.is_none() && !matches!(reader, Reader::Latched)
+}
+
+pub fn include_before(epoch: u64, now: u64, before: Option<(u64, u64)>, reader: Reader) -> Option<(u64, u64)>
+    ensures { (it : _) → result ≡ Some it → (before ≡ Some it) × (reader ≡ Rattle.ros_bag_core.types.Volatile) × (epoch ≤ now) × (now - epoch ≤ 4000000000) }
+    ensures { (reader ≡ Rattle.ros_bag_core.types.Volatile) × (epoch ≤ now) × (now - epoch ≤ 4000000000) → result ≡ before }
+{
+    if matches!(reader, Reader::Volatile) && now >= epoch && now - epoch <= LEFTOVER { before } else { None }
+}
+
+pub fn delay(epoch: u64, time: u64) -> u64
+    ensures { result ≡ time - epoch }
+{
+    time.saturating_sub(epoch)
+}
+
+pub fn show_previous(position: u64, successor: u64) -> bool
+    ensures { result ≡ true → position < successor }
+{
+    successor > position
+}
+
+/// A state track includes the predecessor spanning the start of a dump.
+/// A volatile event must lie in the closed interval.
+pub fn in_window(first: u64, last: u64, time: u64, state: bool) -> bool
+    ensures { result ≡ true → time ≤ last }
+    ensures { (result ≡ true) × (state ≡ false) → first ≤ time }
+{
+    time <= last && (state || time >= first)
+}

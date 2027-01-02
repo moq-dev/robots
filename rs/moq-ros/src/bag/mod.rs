@@ -6,6 +6,7 @@ mod mcap;
 pub(super) mod ring;
 
 use super::*;
+use moq_ros_rattle::ros_bag_core as core_bag;
 pub(super) use ring::Budget;
 pub use ring::Ring;
 use std::time::Duration;
@@ -207,18 +208,11 @@ pub(super) struct Sources {
     pub(super) rendition: Option<String>,
 }
 
-// A live track keeps its newest group however old, and retention keeps its
-// newest object, so each track can open with samples from long before the
-// recording. Nothing was playing then: a longer silence after them is skipped.
-const SILENCE: u64 = 60_000_000_000;
-// The most media time one track's leftover object spans, moq-archive's default flush.
-const LEFTOVER: u64 = 4_000_000_000;
-
 impl Sources {
     /// The earliest retained sample or camera frame. Leases and latched topics
     /// can predate the retained history by hours and are delivered as the state
     /// at the playhead, so a lease starts only a recording with nothing else.
-    async fn epoch(&self) -> Result<Activity, CliError> {
+    async fn epoch(&self) -> Result<core_bag::Activity, CliError> {
         // The same fan-out as the forwarders, but headers alone.
         let topics = futures_util::future::try_join_all(
             self.volatile
@@ -244,10 +238,7 @@ impl Sources {
         }
         Headers::open(&self.ros, "lease")
             .await?
-            .map(|lease| Activity {
-                epoch: lease.head,
-                before: None,
-            })
+            .map(|lease| core_bag::begin(lease.head))
             .ok_or_else(|| session_error("missing initial recorded lease"))
     }
 
@@ -269,66 +260,39 @@ impl Sources {
     }
 }
 
-/// Where a recording starts, in recorded nanoseconds.
-#[derive(Clone, Copy, Debug)]
-struct Activity {
-    epoch: u64,
-    /// The oldest and newest samples before a skipped silence, at most one
-    /// leftover per track.
-    before: Option<(u64, u64)>,
-}
-
-/// The first sample of the recording itself. Each track can contribute one
-/// leftover from before it, set apart by the silence that follows.
-async fn first_activity(mut tracks: Vec<Headers>) -> Result<Option<Activity>, CliError> {
-    let mut before = None;
-    loop {
-        let Some(start) = tracks.iter().map(|track| track.head).min() else {
-            return Ok(None);
-        };
-        let mut last = start;
-        let mut leftover = true;
-        let next = loop {
-            let Some(index) = (0..tracks.len()).min_by_key(|index| tracks[*index].head) else {
-                return Ok(Some(Activity {
-                    epoch: start,
-                    before,
-                }));
-            };
-            let head = tracks[index].head;
-            if head.saturating_sub(last) > SILENCE {
-                break head;
+/// Drive one header at a time. Promotion resets the per-track markers but
+/// leaves the first header of the new activity available for reconsideration.
+async fn first_activity(mut tracks: Vec<Headers>) -> Result<Option<core_bag::Activity>, CliError> {
+    let Some(start) = tracks.iter().map(|track| track.head).min() else {
+        return Ok(None);
+    };
+    let mut activity = core_bag::begin(start);
+    while let Some(index) = (0..tracks.len()).min_by_key(|i| tracks[*i].head) {
+        let track = &mut tracks[index];
+        let head = track.head;
+        let (next, action) =
+            core_bag::observe(activity, head, track.since.unwrap_or(head), track.skipped);
+        match action {
+            core_bag::Step::Stop => break,
+            core_bag::Step::Advance => {
+                track.since.get_or_insert(head);
+                if !track.advance().await? {
+                    tracks.swap_remove(index);
+                }
             }
-            // Leftovers of different tracks can lie any distance apart, so only
-            // one track's own samples show that it was being recorded.
-            let since = *tracks[index].since.get_or_insert(head);
-            if head.saturating_sub(since) > LEFTOVER {
-                return Ok(Some(Activity {
-                    epoch: start,
-                    before,
-                }));
+            core_bag::Step::Promote => {
+                eprintln!(
+                    "moq-ros: skipping {}s of silence before the recorded activity",
+                    (next.epoch - activity.epoch) / 1_000_000_000
+                );
+                for track in &mut tracks {
+                    track.skipped |= track.since.take().is_some();
+                }
             }
-            last = last.max(head);
-            leftover &= !tracks[index].skipped;
-            if !tracks[index].advance().await? {
-                tracks.swap_remove(index);
-            }
-        };
-        if !leftover {
-            return Ok(Some(Activity {
-                epoch: start,
-                before,
-            }));
         }
-        eprintln!(
-            "moq-ros: skipping {}s of silence before the recorded activity",
-            (next - start) / 1_000_000_000
-        );
-        before = Some((before.map_or(start, |(oldest, _)| oldest), last));
-        for track in &mut tracks {
-            track.skipped |= track.since.take().is_some();
-        }
+        activity = next;
     }
+    Ok(Some(activity))
 }
 
 /// Every track that carried `rendition` during a recording, by when its first
@@ -512,10 +476,10 @@ impl Playback {
         self.0
             .start
             .get_or_try_init(|| async {
-                let Activity { epoch, before } = self.0.sources.epoch().await?;
+                let activity = self.0.sources.epoch().await?;
                 Ok(Anchor {
-                    epoch,
-                    before,
+                    epoch: activity.epoch,
+                    before: activity.before,
                     at: tokio::time::Instant::now(),
                 })
             })
@@ -532,10 +496,11 @@ impl Playback {
         // A reader that starts the clock is present at the exact epoch.
         let anchor = self.anchor().await?;
         let elapsed = now.saturating_duration_since(anchor.at);
-        anchor
-            .epoch
-            .checked_add(u64::try_from(elapsed.as_nanos()).map_err(session_error)?)
-            .ok_or_else(|| session_error("playback position overflow"))
+        core_bag::position(
+            anchor.epoch,
+            u64::try_from(elapsed.as_nanos()).map_err(session_error)?,
+        )
+        .ok_or_else(|| session_error("playback position overflow"))
     }
 
     /// A camera uses the position that selected this capture, even if resolving
@@ -554,9 +519,16 @@ impl Playback {
             .map_err(session_error)?
             .timescale
             .ok_or_else(|| session_error("untimed playback track"))?;
-        let position = match camera_position {
-            Some(position) => position,
-            None => self.position_at(requested).await?,
+        let (position, reader) = match camera_position {
+            Some(position) => (position, core_bag::Reader::Camera),
+            None => {
+                let reader = if self.0.sources.volatile.contains(track.name()) {
+                    core_bag::Reader::Volatile
+                } else {
+                    core_bag::Reader::Latched
+                };
+                (self.position_at(requested).await?, reader)
+            }
         };
         let ticks = |nanos| -> Result<u64, CliError> {
             Ok(moq_net::Timestamp::from_nanos(nanos)
@@ -569,14 +541,7 @@ impl Playback {
             Ok(Range::from(Start::Time(ticks(nanos)?)).with_order(Order::Ascending))
         };
         let anchor = self.anchor().await?;
-        let volatile = camera_position.is_none() && self.0.sources.volatile.contains(track.name());
-        // Readers here before the clock started need every group. Seeking
-        // even a few ticks into the first group can lose it. Latched state
-        // and recordings with a skipped silence still need a time seek.
-        if position == anchor.epoch
-            && anchor.before.is_none()
-            && (camera_position.is_some() || volatile)
-        {
+        if core_bag::full_history(anchor.epoch, position, anchor.before, reader) {
             return Ok(history());
         }
         // Time includes the group covering the playhead: a complete latched
@@ -585,9 +550,8 @@ impl Playback {
         // The skipped silence can also lie between two events of a sparse topic,
         // so a reader there from the start gets the samples before it, at once.
         // Latched topics arrive as the state at the playhead instead.
-        if let Some((oldest, newest)) = anchor.before
-            && position - anchor.epoch <= LEFTOVER
-            && volatile
+        if let Some((oldest, newest)) =
+            core_bag::include_before(anchor.epoch, position, anchor.before, reader)
         {
             ranges.push(from(oldest)?.with_end(ticks(newest)?));
         }
@@ -596,7 +560,7 @@ impl Playback {
 
     pub(super) async fn pace(&self, timestamp: moq_net::Timestamp) -> Result<(), CliError> {
         let anchor = self.anchor().await?;
-        let ahead = nanos(timestamp)?.saturating_sub(anchor.epoch);
+        let ahead = core_bag::delay(anchor.epoch, nanos(timestamp)?);
         let deadline = anchor
             .at
             .checked_add(Duration::from_nanos(ahead))
@@ -632,8 +596,8 @@ impl<T> Current<T> {
         timestamp: moq_net::Timestamp,
         picture: T,
     ) -> Result<Option<T>, CliError> {
-        let due = nanos(timestamp)? <= self.playhead;
-        Ok(self.held.replace(picture).filter(|_| !due))
+        let show = core_bag::show_previous(self.playhead, nanos(timestamp)?);
+        Ok(self.held.replace(picture).filter(|_| show))
     }
 
     /// The last picture, once no successor can replace it.

@@ -1,0 +1,26 @@
+// The pool owns accounting. Never subtract a sample from its capacity before
+// a publish: a replacement may temporarily coexist with the previous edge.
+pub fn fits(target: u64, charge: u64) -> bool
+    ensures { result ≡ true → charge ≤ target }
+    ensures { charge ≤ target → result ≡ true }
+    ensures { target < charge → result ≡ false }
+{
+    charge <= target
+}
+
+/// After resize, only pinned bytes can force the history target to zero.
+/// Unpinned frames in an open camera group may have to wait for a keyframe.
+pub fn history_target(target: u64, pinned: u64) -> u64
+    ensures { pinned ≤ target → result ≡ target }
+    ensures { target < pinned → result ≡ 0 }
+{
+    if fits(target, pinned) { target } else { 0 }
+}
+
+/// Wake on the first charge crossing the target, including concurrent writes
+/// since the caller sampled the monotonically increasing charge counter.
+pub fn wake_at(charged: u64, used: u64, target: u64) -> u64
+    ensures { charged ≤ result }
+{
+    charged.saturating_add(target.saturating_sub(used)).saturating_add(1)
+}

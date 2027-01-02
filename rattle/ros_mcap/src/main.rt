@@ -1,0 +1,21 @@
+#![total]
+#![never_panics]
+
+pub mod crc;
+pub mod merge;
+pub mod write;
+pub mod read;
+
+fn main() {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Error { Invalid, Truncated, TooLarge, Unsupported, BadCrc, OutOfMemory }
+
+// One 64 MiB bulk CDR frame plus the old writer's 1 MiB chunk target
+// and Message envelope. Another MiB covers zstd's worst case expansion
+// (compressBound adds less than 1/256 here) and the Chunk envelope.
+const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
+const MAX_STRING: u64 = 1024 * 1024;
+const MAX_CHUNK: u64 = MAX_MESSAGE + 1024 * 1024 + 31;
+const MAX_RECORD: u64 = MAX_CHUNK + 1024 * 1024;
+const MAGIC: [u8; 8] = [137, 77, 67, 65, 80, 48, 13, 10];

@@ -18,6 +18,8 @@
   - `ros_schema`: bounded `.msg`/`.srv`/`.action`/`.idl` parser, RIHS01 type hasher, and Draft 2020-12 JSON Schema generator (`ros/catalog` JSON is assembled/parsed in Rust and TypeScript against `schemas/ros-catalog.v1.schema.json` with enforced byte/entry bounds).
   - `ros_cdr`: schema-driven bidirectional XCDR1/XCDR2 ↔ JSON codec with strict bounds and OOM-safe allocation caps.
   - `ros_bridge`: MRPC framing, DDS QoS → MoQ track policy (`RELIABLE`/`BEST_EFFORT`, native `TRANSIENT_LOCAL` latched retention, priority classes, stream vs datagram tracks), and deterministic teleop lease / dead-man E-stop state machine.
+  - `ros_mcap` encodes and validates MCAP records and coordinates bounded sorted runs. Rust supplies scratch files and Zstandard compression.
+  - `ros_bag_core` manages ring retention, read-through cache policy and the replay playhead. Rust owns the pool, object downloads and clocks.
 - **Rust IO shell & CLI (`rs/`):**
   - Single static `moq-ros` binary consuming published `moq-dev/moq` crates (`moq-net`, `moq-tokio`, `moq-video`, `moq-audio`, `moq-archive`, `moq-json`, `moq-auth`), pure-Rust RTPS/DDS (auto-detecting FastDDS localhost SHM with a 1-line `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` hint), and optional `rmw_zenoh`.
   - Services and Actions over standard `moq-lite-07` (`moq-socket` unlisted hidden tracks) immediately, upgrading transparently to native `kixel-00` `Service::Stream` (`DIAL`) / `Service::Datagram` once `moq 0.23` and `kixel` `m1` land (`Service::MoqPush` deferred until pulled by a fleet workload).

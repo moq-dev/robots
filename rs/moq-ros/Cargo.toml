@@ -24,7 +24,7 @@ image = { version = "0.25", default-features = false, features = [
 jsonschema = { version = "0.68.0", default-features = false }
 async-stream = "0.3"
 async-trait = "0.1"
-mcap = { version = "0.26", default-features = false, features = ["zstd"] }
+zstd = "0.14"
 moq-archive = "0.0.32"
 object_store = { version = "0.14", features = ["aws", "azure", "gcp"] }
 bytes = "1"
@@ -75,6 +75,7 @@ url = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+mcap = { version = "0.26", default-features = false, features = ["zstd"] }
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "stream",

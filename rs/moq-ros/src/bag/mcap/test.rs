@@ -49,7 +49,7 @@ fn sorted_mcap_across_runs_with_bounded_scratch() -> Result<()> {
 fn merge_many_runs_and_an_oversized_frame() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let mut sort = Sort::new(scratch.path())?;
-    for ns in (1..=2 * FAN_IN as u64).rev() {
+    for ns in (1..=2 * wire::fan_in() as u64).rev() {
         sort.push((ns, 1, 1), &ns.to_le_bytes())?;
         sort.spill()?;
     }
@@ -67,8 +67,43 @@ fn merge_many_runs_and_an_oversized_frame() -> Result<()> {
         next += 1;
         Ok(())
     })?;
-    assert_eq!(next, 2 * FAN_IN as u64 + 1);
+    assert_eq!(next, 2 * wire::fan_in() as u64 + 1);
     assert_eq!(scratch.path().read_dir()?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn raw_and_derived_video_keep_distinct_definitions() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("video.mcap");
+    let mut export = Export::new(directory.path(), directory.path(), true)?;
+    let bounded = VIDEO_MSG.replace("uint8[]", "uint8[<=4096]");
+    let raw = export.ros(VIDEO_TYPE, &bounded, VIDEO_REFS)?;
+    let source = export.channel("/video", raw)?;
+    let camera = export.camera("/cam/video")?;
+    let derived = export.ros(VIDEO_TYPE, VIDEO_MSG, VIDEO_REFS)?;
+    assert_ne!(raw, derived);
+    assert_eq!(export.ros(VIDEO_TYPE, &bounded, VIDEO_REFS)?, raw);
+    for id in [source, camera] {
+        export.video(id, 1, "camera", "h264", &[0, 0, 0, 1, 0x65])?;
+    }
+    export.finish(&file)?;
+    let bytes = fs::read(file)?;
+    let messages = mcap::MessageStream::new(&bytes)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(mcap::Summary::read(&bytes)?.unwrap().schemas.len(), 2);
+    for (message, (id, definition)) in messages
+        .iter()
+        .zip([(raw, bounded.as_str()), (derived, VIDEO_MSG)])
+    {
+        let schema = message.channel.schema.as_ref().unwrap();
+        assert_eq!((schema.id, schema.name.as_str()), (id, VIDEO_TYPE));
+        let full = format!(
+            "{definition}\n{}\nMSG: builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec\n",
+            "=".repeat(80)
+        );
+        assert_eq!(&*schema.data, full.as_bytes());
+    }
     Ok(())
 }
 
@@ -92,5 +127,120 @@ fn racing_output_wins_and_scratch_is_removed() -> Result<()> {
     drop(err);
     assert_eq!(fs::read(&file)?, b"original incident");
     assert_eq!(directory.path().read_dir()?.count(), 1);
+    Ok(())
+}
+
+// Read the original and regenerated incidents through all three paths. A
+// successful sequential read alone does not exercise summary/index offsets.
+fn check_recording(bytes: &[u8], expected: &[mcap::Message<'_>]) -> Result<()> {
+    let actual = mcap::MessageStream::new(bytes)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(actual, expected);
+    let summary = mcap::Summary::read(bytes)?.context("missing summary")?;
+    assert_eq!(
+        summary.stats.as_ref().unwrap().message_count,
+        expected.len() as u64
+    );
+    let mut indexed = Vec::new();
+    let mut indexes = 0;
+    for chunk in &summary.chunk_indexes {
+        indexes += summary
+            .read_message_indexes(bytes, chunk)?
+            .values()
+            .map(Vec::len)
+            .sum::<usize>();
+        indexed.extend(
+            summary
+                .stream_chunk(bytes, chunk)?
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    assert_eq!(indexes, expected.len());
+    assert_eq!(indexed, expected);
+
+    let mut state = wire::start(&bytes[..8])?;
+    let mut rest = &bytes[8..];
+    let mut samples = expected.iter();
+    while !state.done {
+        let n = wire::record_size(rest)?;
+        let frame = rest.get(..n).context("truncated outer record")?;
+        let mut scratch = Vec::new();
+        let mut raw = &[][..];
+        if let wire::Record::Chunk { info, data, .. } = wire::decode(frame)? {
+            let payload = &frame[data.start..data.end];
+            raw = if info.zstd {
+                // Rattle checked raw before the callback. Never reserve the
+                // size advertised inside a compressed frame.
+                scratch.try_reserve_exact(usize::try_from(info.raw)?)?;
+                zstd::bulk::Decompressor::new()?.decompress_to_buffer(payload, &mut scratch)?;
+                &scratch
+            } else {
+                payload
+            };
+        }
+        state = wire::advance(state, frame, raw)?;
+        while !raw.is_empty() {
+            let (inner, next) = raw.split_at(wire::record_size(raw)?);
+            if let wire::Record::Message {
+                key,
+                published,
+                data,
+            } = wire::decode(inner)?
+            {
+                let sample = samples.next().unwrap();
+                assert_eq!(
+                    key,
+                    sort_key((sample.log_time, sample.channel.id, sample.sequence))
+                );
+                assert_eq!(published, sample.publish_time);
+                assert_eq!(&inner[data.start..data.end], sample.data.as_ref());
+            }
+            raw = next;
+        }
+        rest = &rest[n..];
+    }
+    assert!(wire::end(state, rest));
+    assert_eq!(samples.next(), None);
+    Ok(())
+}
+
+#[test]
+fn replay_pre_cutover_incidents_through_both_codecs() -> Result<()> {
+    let original = include_bytes!("../../../../../tests/fixtures/ros_mcap/dump.mcap");
+    let compressed = include_bytes!("../../../../../tests/fixtures/ros_mcap/export.mcap");
+    let expected = mcap::MessageStream::new(original)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(expected.len(), 8);
+    check_recording(original, &expected)?;
+    check_recording(compressed, &expected)?;
+    let summary = mcap::Summary::read(original)?.unwrap();
+    for zstd in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let mut writer = Export::new(directory.path(), directory.path(), zstd)?;
+        for id in 1..=summary.schemas.len() as u16 {
+            let schema = &summary.schemas[&id];
+            assert_eq!(
+                writer
+                    .writer
+                    .schema(&schema.name, std::str::from_utf8(&schema.data)?)?,
+                id
+            );
+        }
+        for id in 1..=summary.channels.len() as u16 {
+            let channel = &summary.channels[&id];
+            let actual = if let Some(schema) = &channel.schema {
+                writer.channel(&channel.topic, schema.id)?
+            } else {
+                assert_eq!(channel.topic, "/moq/lease");
+                assert_eq!(channel.message_encoding, "json");
+                writer.lease()?
+            };
+            assert_eq!(actual, id);
+        }
+        for m in &expected {
+            writer.message(m.channel.id, m.log_time, &m.data)?;
+        }
+        let path = directory.path().join("round-trip.mcap");
+        writer.finish(&path)?;
+        check_recording(&fs::read(path)?, &expected)?;
+    }
     Ok(())
 }

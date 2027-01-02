@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget, length, ◌-◌, ◌≡◌, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+use Rattle.ros_mcap.crate.given as given
+from Rattle.ros_mcap.specs use fold
+
+abbrev pub crc-crc32 {𝓁} : given.crc-crc32-given {𝓁, _}
+crc-crc32 = record {
+  scan = λ now. fold now.word now.rest.now ≡ fold (4294967295 - now.seed) now.bytes.now;
+  scan-measure = λ now. length now.rest
+}
+
+abbrev pub read-check_chunk {𝓁} : given.read-check_chunk-given {𝓁, _}
+read-check_chunk = record {
+  records = λ now. ⊤;
+  records-measure = λ now. length now.rest
+}
+
+abbrev pub merge-next {𝓁} : given.merge-next-given {𝓁, _}
+merge-next = record {
+  scan = λ now. ⊤;
+  scan-measure = λ now. length now.heads - now.i
+}
