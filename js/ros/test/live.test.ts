@@ -1,7 +1,7 @@
 /** The SDK against a real `moq-relay`, a real `moq-ros up`, and a real ROS 2 node. Run it with `just test-js-ros`. */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import type { Getter } from "@moq/signals";
-import { type Camera, type Catalog, discoverFleet, Robot, RpcError } from "../src/index.js";
+import { type Camera, type Catalog, discoverFleet, Robot, RpcError, type Teleop } from "../src/index.js";
 import { type PeerEvent, Rig } from "./rig.js";
 
 let rig: Rig;
@@ -39,6 +39,18 @@ const failure = async (work: Promise<unknown>) => {
 const all = (catalog: ReturnType<Robot["catalog"]["peek"]>) =>
 	catalog && catalog.topics.length >= 3 && catalog.services.length > 0 && catalog.actions.length > 0 && catalog;
 
+/** Drive at a steady rate until the ROS node moves. One command can be lost, or sent before the node listens. */
+async function drive(teleop: Teleop, x: number, z = 0) {
+	const send = () => teleop.send({ linear: { x, y: 0, z: 0 }, angular: { x: 0, y: 0, z } });
+	send();
+	const timer = setInterval(send, 50);
+	try {
+		return await rig.velocity(x);
+	} finally {
+		clearInterval(timer);
+	}
+}
+
 test("discovers the robot and its catalog", async () => {
 	expect(catalog.topics.map((topic) => topic.name)).toEqual(expect.arrayContaining(["/chatter", "/cloud", "/state"]));
 	expect(catalog.services.map((service) => service.name)).toContain("/arm");
@@ -75,8 +87,7 @@ test("drives the robot, which then only takes the operator's calls", async () =>
 	const teleop = robot.teleop({ commandPath: ".ros/cmd/rank-5/alice" });
 	const epoch = await teleop.claim();
 	expect(robot.lease.peek()).toMatchObject({ lease_epoch: epoch, rank: 5 });
-	teleop.send({ linear: { x: 0.25, y: 0, z: 0 }, angular: { x: 0, y: 0, z: -1 } });
-	expect(await rig.velocity(0.25)).toMatchObject({ angular: { z: -1 } });
+	expect(await drive(teleop, 0.25, -1)).toMatchObject({ angular: { z: -1 } });
 	expect(await robot.callService<{ message: string }>("/arm", { data: true })).toMatchObject({ message: "armed" });
 
 	const other = await Robot.connect({ url: rig.url, operatorId: "mallory" });
@@ -90,8 +101,7 @@ test("drives the robot, which then only takes the operator's calls", async () =>
 	await teleop.clearEstop();
 	await teleop.claim();
 	// Move again so the earlier E-stop's zero cannot satisfy the release check.
-	teleop.send({ linear: { x: -0.25, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } });
-	await rig.velocity(-0.25);
+	await drive(teleop, -0.25);
 	await teleop.close();
 	expect(robot.lease.peek()).toMatchObject({ owner: 0n, estop: false });
 	await rig.velocity(0);
