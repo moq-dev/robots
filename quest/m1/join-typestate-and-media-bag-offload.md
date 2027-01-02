@@ -4,7 +4,7 @@
 
 Replace `moq-ros join`'s scattered `JoinMode` checks and per-topic 20 ms polling with an explicit live-vs-replay typestate machine (`Probing -> Live | Replay | Ended`) and one shared discovery watcher, keep local camera writers and Hang catalog demand alive across live camera resize/codec switches, offload remaining CPU/disk work (`join --decode-image`, `OpusAudioProducer::new`, `CompressedVideo` reframing) off Tokio async workers, close `LiveMedia` and `bag/cache` memory/race bugs, and keep `topic echo`, `hz`, and `foxglove` streaming past `StreamError::Skip` (`#87`).
 
-Non-goals: moving `bag/export` sort, compression, and disk writes off Tokio (handled in `/quest/m4/mcap-export-and-dump-throughput.md`), rewriting `moq-ros` into native Rattle (handled in `m4`), changing `rattle/ros_mcap` or `rattle/ros_bag_core` pure state machines (already landed in PR `#95`), or adding bidirectional `join --allow-write` (handled in `/quest/m3/join-bidirectional-publish.md`).
+Non-goals: moving `bag/export` sort, compression, and disk writes off Tokio (already done in `rs/moq-ros/src/bag/export.rs`), rewriting `moq-ros` into native Rattle (handled in `m4`), changing `rattle/ros_mcap` or `rattle/ros_bag_core` pure state machines (already landed in PR `#95`), or adding bidirectional `join --allow-write` (handled in `/quest/m3/join-bidirectional-publish.md`).
 
 ## Plan
 
@@ -41,5 +41,4 @@ Implementation guidance:
 
 ## Related
 
-- [Optimize MCAP export, dump pipeline parallelism, and proven CRC32 throughput](/quest/m4/mcap-export-and-dump-throughput.md) - moves `bag/export` CPU and disk work off Tokio
 - [Bridge local-to-remote topic publications and leased /cmd_vel in moq-ros join](/quest/m3/join-bidirectional-publish.md) - builds on `join`'s shared discovery watcher and typestate

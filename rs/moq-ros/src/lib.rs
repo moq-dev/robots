@@ -53,6 +53,9 @@ type MediaCatalog = moq_mux::catalog::Producer<RosCatalogExt>;
 type MediaCatalogs = moq_mux::catalog::Consumer<RosCatalogExt>;
 
 mod bag;
+// Only for `benches/`, which cannot reach private modules.
+#[doc(hidden)]
+pub use bag::{McapExport, export_origin};
 mod cli;
 mod foxglove;
 mod graph;

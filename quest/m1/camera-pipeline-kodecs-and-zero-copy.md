@@ -44,4 +44,3 @@ Implementation guidance:
 - [Switch the software H.264 encoder from openh264 to kodecs](/quest/m1/kodecs-h264-software-encoder.md) - closes the rest of the encoder CPU gap once `moq-video` releases it
 - [Re-run x86_64 transport benchmark post-#56 and add browser fan-out](/quest/m3/livekit-benchmark.md) - re-measures `bench/RESULTS.md` once camera CPU and latency optimizations land
 - [Port RPC rendezvous/proxy, media framing, motion/forwarder state, and CLI/TOML config cores to native Rattle](/quest/m4/ros-rpc-and-media-core.md) - ports the unified media validators and Annex-B/CompressedVideo framing into `rattle/ros_config_media`
-- [Optimize MCAP export, dump pipeline parallelism, and proven CRC32 throughput](/quest/m4/mcap-export-and-dump-throughput.md) - rewrites the rest of the export pipeline around `Export::video()`

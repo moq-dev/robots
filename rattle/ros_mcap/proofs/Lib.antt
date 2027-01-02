@@ -1,7 +1,45 @@
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ThisTarget, ℕ, drop, length, take, ◌/◌, ◌≡◌
 mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers, with_exact_clones
 from Rattle.std.specs.Lemmas.Streams use bytes
 from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
 from native.Numerals use order
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.ros_mcap.crate.needs use crc-crc32-wide-preserved-goal
+from Rattle.ros_mcap.specs use fold_blocks, sixteen
+from native.List use length-drop
+from std.Path use ap, sym, ◌∙◌
+
 pub ruleset default_tactic = (auto, with_elements, with_lists, with_powers, with_exact_clones, bytes, signed, order)
+
+pub crc-crc32-wide-preserved {𝓁} : crc-crc32-wide-preserved-goal {𝓁}
+crc-crc32-wide-preserved known =
+  let rest = known.wide.rest.now in
+  let next = known.index-rest.result.now in
+  let next_is : next ≡ drop 16 rest =
+    grind (with_lists, order, known.index-rest.ensures.value, known.len.ensures.value, known.wide-test.is) in
+  let blocks : length rest / 16 ≡ suc (length next / 16) =
+    omega (known.len.ensures.value, known.wide-test.is, length-drop 16 rest, ap length next_is) in
+  let w0 : known.from_le_bytes-w0.result ≡ of_little_endian (take 4 (drop 0 rest)) =
+    known.from_le_bytes-w0.ensures.value.0 ∙ ap of_little_endian known.copy_chunk_at.ensures.value in
+  let w1 : known.from_le_bytes-w1.result ≡ of_little_endian (take 4 (drop 4 rest)) =
+    known.from_le_bytes-w1.ensures.value.0 ∙ ap of_little_endian known.copy_chunk_at-2.ensures.value in
+  let w2 : known.from_le_bytes-w2.result ≡ of_little_endian (take 4 (drop 8 rest)) =
+    known.from_le_bytes-w2.ensures.value.0 ∙ ap of_little_endian known.copy_chunk_at-3.ensures.value in
+  let w3 : known.from_le_bytes-w3.result ≡ of_little_endian (take 4 (drop 12 rest)) =
+    known.from_le_bytes-w3.ensures.value.0 ∙ ap of_little_endian known.copy_chunk_at-4.ensures.value in
+  let b0 = of_little_endian (take 4 (drop 0 rest)) in
+  let b1 = of_little_endian (take 4 (drop 4 rest)) in
+  let b2 = of_little_endian (take 4 (drop 8 rest)) in
+  let b3 = of_little_endian (take 4 (drop 12 rest)) in
+  let word_is : known.sixteen-word.result ≡ sixteen known.wide.word b0 b1 b2 b3 =
+    known.sixteen-word.ensures.value
+      ∙ ap (λ a. sixteen known.wide.word a known.from_le_bytes-w1.result known.from_le_bytes-w2.result known.from_le_bytes-w3.result) w0
+      ∙ ap (λ b. sixteen known.wide.word b0 b known.from_le_bytes-w2.result known.from_le_bytes-w3.result) w1
+      ∙ ap (λ c. sixteen known.wide.word b0 b1 c known.from_le_bytes-w3.result) w2
+      ∙ ap (λ d. sixteen known.wide.word b0 b1 b2 d) w3 in
+  ap (λ it. fold_blocks (length next / 16) it next) word_is
+    ∙ ap (fold_blocks (length next / 16) (sixteen known.wide.word b0 b1 b2 b3)) next_is
+    ∙ sym (ap (λ n. fold_blocks n known.wide.word rest) blocks)
+    ∙ known.wide.invariant

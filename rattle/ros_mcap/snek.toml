@@ -1,6 +1,7 @@
 [rs]
 exports = [
   "ros_mcap::crc::crc32",
+  "ros_mcap::crc::combine",
   "ros_mcap::crc::matches_crc",
   "ros_mcap::merge::ordered",
   "ros_mcap::merge::run",
@@ -19,8 +20,10 @@ exports = [
   "ros_mcap::write::schema",
   "ros_mcap::write::channel",
   "ros_mcap::write::message",
+  "ros_mcap::write::message_header",
   "ros_mcap::write::chunk",
   "ros_mcap::write::location",
+  "ros_mcap::write::location_bytes",
   "ros_mcap::write::channel_value",
   "ros_mcap::write::message_index",
   "ros_mcap::write::chunk_index",

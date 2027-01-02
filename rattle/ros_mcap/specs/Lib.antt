@@ -1,11 +1,11 @@
 pub mod Allows
 
-from Prim.Native.Nat use ℕ, bit_xor, ◌-◌, ◌%◌, ◌/◌
+from Prim.Native.Nat use ℕ, zero, suc, bit_xor, ◌-◌, ◌%◌, ◌/◌
 from std.List use List, [], ◌∷◌
 from native.List use get_or
-from Rattle.ros_mcap.types use crc-TABLE, crc-T1, crc-T2, crc-T3
+from Rattle.ros_mcap.types use crc-TABLE
 
-pub from Rattle.core.specs.Numbers.Bits use little_endian
+pub from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
 from Prim.Native.Nat use ◌+◌, ◌≤◌
 from native.List use drop, length, take
 from std.Path use ◌≡◌
@@ -13,20 +13,32 @@ from std.Path use ◌≡◌
 abbrev pub update : ℕ → ℕ → ℕ
 update word byte = bit_xor (word / 256) (get_or crc-TABLE (bit_xor word byte % 256) 0)
 
-abbrev pub four : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
-four word a b c d =
-  let i = bit_xor word a % 256 in
-  let j = bit_xor (word / 256) b % 256 in
-  let k = bit_xor (word / 65536) c % 256 in
-  let l = bit_xor (word / 16777216) d % 256 in
-  bit_xor (bit_xor (bit_xor (get_or crc-T3 i 0) (get_or crc-T2 j 0)) (get_or crc-T1 k 0)) (get_or crc-TABLE l 0)
+abbrev pub sixteen : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+sixteen word w0 w1 w2 w3 =
+  let x0 = bit_xor word w0 in
+  let a = bit_xor (bit_xor (get_or crc-TABLE (3840 + (x0 % 256)) 0) (get_or crc-TABLE (3584 + ((x0 / 256) % 256)) 0)) (bit_xor (get_or crc-TABLE (3328 + ((x0 / 65536) % 256)) 0) (get_or crc-TABLE (3072 + (x0 / 16777216)) 0)) in
+  let b = bit_xor (bit_xor (get_or crc-TABLE (2816 + (w1 % 256)) 0) (get_or crc-TABLE (2560 + ((w1 / 256) % 256)) 0)) (bit_xor (get_or crc-TABLE (2304 + ((w1 / 65536) % 256)) 0) (get_or crc-TABLE (2048 + (w1 / 16777216)) 0)) in
+  let c = bit_xor (bit_xor (get_or crc-TABLE (1792 + (w2 % 256)) 0) (get_or crc-TABLE (1536 + ((w2 / 256) % 256)) 0)) (bit_xor (get_or crc-TABLE (1280 + ((w2 / 65536) % 256)) 0) (get_or crc-TABLE (1024 + (w2 / 16777216)) 0)) in
+  let d = bit_xor (bit_xor (get_or crc-TABLE (768 + (w3 % 256)) 0) (get_or crc-TABLE (512 + ((w3 / 256) % 256)) 0)) (bit_xor (get_or crc-TABLE (256 + ((w3 / 65536) % 256)) 0) (get_or crc-TABLE (w3 / 16777216) 0)) in
+  bit_xor a (bit_xor (bit_xor b c) d)
+
+abbrev pub fold_tail : ℕ → List ℕ → ℕ
+fold_tail word [] = word
+fold_tail word (a ∷ tail) = fold_tail (update word a) tail
+
+abbrev pub fold_blocks : ℕ → ℕ → List ℕ → ℕ
+fold_blocks zero word rest = fold_tail word rest
+fold_blocks (suc n) word rest =
+  fold_blocks n
+    (sixteen word
+      (of_little_endian (take 4 (drop 0 rest)))
+      (of_little_endian (take 4 (drop 4 rest)))
+      (of_little_endian (take 4 (drop 8 rest)))
+      (of_little_endian (take 4 (drop 12 rest))))
+    (drop 16 rest)
 
 abbrev pub fold : ℕ → List ℕ → ℕ
-fold word [] = word
-fold word (a ∷ []) = update word a
-fold word (a ∷ b ∷ []) = update (update word a) b
-fold word (a ∷ b ∷ c ∷ []) = update (update (update word a) b) c
-fold word (a ∷ b ∷ c ∷ d ∷ tail) = fold (four word a b c d) tail
+fold word bytes = fold_blocks (length bytes / 16) word bytes
 
 abbrev pub checksum : ℕ → List ℕ → ℕ
 checksum seed bytes = 4294967295 - fold (4294967295 - seed) bytes

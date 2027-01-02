@@ -186,31 +186,84 @@ fn reject_truncation_corruption_and_excessive_lengths() {
 
 #[test]
 fn crc_agrees_with_bitwise_ieee_including_all_table_entries() {
-    for lane in 0..4 {
-        for b in 0..=255u8 {
-            // Set the index in exactly one lane, including the last table.
-            let mut message = [0xff; 4];
-            message[lane] ^= b;
-            let mut bits = !0u32;
-            let mut state = 0;
-            for next in message {
-                bits ^= u32::from(next);
-                for _ in 0..8 {
-                    bits = (bits >> 1) ^ if bits & 1 != 0 { 0xedb88320 } else { 0 };
-                }
-                state = crc32(state, &[next]);
-                assert_eq!(state, !bits);
+    let bitwise = |seed: u32, data: &[u8]| -> u32 {
+        let mut bits = !seed;
+        for &next in data {
+            bits ^= u32::from(next);
+            for _ in 0..8 {
+                bits = (bits >> 1) ^ if bits & 1 != 0 { 0xedb88320 } else { 0 };
             }
-            assert_eq!(crc32(0, &message), !bits);
+        }
+        !bits
+    };
+    for lane in 0..16 {
+        for b in 0..=255u8 {
+            // Set the index in exactly one lane across all 16 slice tables.
+            let mut message = [0xff; 16];
+            message[lane] ^= b;
+            let expected = bitwise(0, &message);
+            assert_eq!(crc32(0, &message), expected, "lane={lane} b={b}");
         }
     }
+    assert_eq!(crc32(0, &[]), 0);
+    assert_eq!(crc32(0x1234_5678, &[]), 0x1234_5678);
     assert_eq!(crc32(0, b"123456789"), 0xcbf43926);
+    // Exercise every length 0..=64 and every unaligned start offset 0..16.
+    let mut sample = [0u8; 80];
+    for (i, slot) in sample.iter_mut().enumerate() {
+        *slot = (i as u8).wrapping_mul(37).wrapping_add(13);
+    }
+    for offset in 0..16 {
+        for len in 0..=64 {
+            let slice = &sample[offset..offset + len];
+            assert_eq!(
+                crc32(0, slice),
+                bitwise(0, slice),
+                "offset={offset} len={len}"
+            );
+            assert_eq!(
+                crc32(0xdead_beef, slice),
+                bitwise(0xdead_beef, slice),
+                "seeded offset={offset} len={len}"
+            );
+        }
+    }
     for split in (0..CAPTURE.len()).step_by(151) {
+        let prefix_crc = crc32(0, &CAPTURE[..split]);
+        let suffix = &CAPTURE[split..];
+        let full = crc32(0, CAPTURE);
+        assert_eq!(crc32(prefix_crc, suffix), full);
         assert_eq!(
-            crc32(crc32(0, &CAPTURE[..split]), &CAPTURE[split..]),
-            crc32(0, CAPTURE)
+            combine(prefix_crc, crc32(0, suffix), suffix.len() as u64),
+            full,
+            "combine split={split}"
         );
     }
+    assert_eq!(combine(0x1234_5678, 0, 0), 0x1234_5678);
+    assert_eq!(
+        combine(0, crc32(0, CAPTURE), CAPTURE.len() as u64),
+        crc32(0, CAPTURE)
+    );
+    // Verify stack-allocated message_header and location_bytes match Vec encoders.
+    let key = Key {
+        log_time: 0x0102_0304_0506_0708,
+        channel_id: 7,
+        sequence: 42,
+    };
+    assert_eq!(
+        message_header(key, 384).unwrap().as_slice(),
+        message(key, 384).unwrap().as_slice()
+    );
+    assert_eq!(
+        message_header(key, 64 * 1024 * 1024 + 1),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(
+        location_bytes(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00).as_slice(),
+        location(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00)
+            .unwrap()
+            .as_slice()
+    );
 }
 
 #[test]
@@ -342,8 +395,25 @@ static ALLOC: Fail = Fail;
 fn no_heap_reader_and_fallible_output() {
     BUDGET.set(Some(0));
     let result = validate(CAPTURE);
+    let combined = combine(
+        crc32(0, &CAPTURE[..100]),
+        crc32(0, &CAPTURE[100..]),
+        (CAPTURE.len() - 100) as u64,
+    );
+    let hdr = message_header(
+        Key {
+            log_time: 1,
+            channel_id: 2,
+            sequence: 3,
+        },
+        10,
+    );
+    let loc = location_bytes(1, 2);
     BUDGET.set(None);
     assert_eq!(result, Ok(()));
+    assert_eq!(combined, crc32(0, CAPTURE));
+    assert!(hdr.is_ok());
+    assert_eq!(loc.len(), 16);
     let name = "std_msgs/msg/UInt32";
     let mut budget = 0;
     loop {
