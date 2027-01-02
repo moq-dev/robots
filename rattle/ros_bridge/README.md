@@ -22,7 +22,7 @@ Set MoQ `max_age` to the sender delay (zero means newest only) and subscribe liv
 
 Call `admit_publish` under the same fence lock as enqueue. Supply the current lease snapshot, the operator key from discovery, the configured topic, type and digest, and the decoded header and slices from a single frame. Keep the last successfully enqueued number per operator, sender and topic across reopens. An absent cursor accepts number zero. Only advance on successful enqueue.
 
-Bound the cursor table when admitting senders. Refuse a new sender at capacity instead of forgetting a live cursor. Retire cursors when the robot broadcast identity changes and old frames can no longer pass the fence. The robot limit alone only expires frames that were admissible at the last enqueue. It cannot rule out a lower number carrying a newer deadline.
+Bound the cursor table and refuse new senders when all slots are in use. Retire a departed sender's cursor once the robot limit has elapsed since its last successful enqueue. Use the largest applicable limit if it changed. A sender following the numbering rule created every earlier sample before that enqueue, so even its latest possible deadline has expired. A new robot broadcast identity invalidates all old cursors immediately.
 
 <!-- proven -->
 | Claim | Evidence |
