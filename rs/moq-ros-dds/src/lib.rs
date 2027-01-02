@@ -33,8 +33,8 @@ pub use discovery::{
 };
 pub use relay::{
     CMD_VEL_FRAME_HEADER_BYTES, CatalogEntry, CmdVelFrame, CommandKind, CommandMessage,
-    CommandTrack, LeaseSnapshot, MAX_CMD_VEL_CDR_BYTES, MockRelay, PublishTarget, RelayError,
-    RelayStats, RelaySubscription, TopicFrame, command_track_path,
+    CommandTrack, LeaseSnapshot, MAX_CMD_VEL_CDR_BYTES, MockRelay, RelayError, RelayStats,
+    RelaySubscription, TopicFrame, command_track_path,
 };
 pub use schema::{SchemaCatalog, SchemaEntry, SchemaError};
 

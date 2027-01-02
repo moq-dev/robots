@@ -1,14 +1,15 @@
 //! Command-line surface for the zero-config ROS bridge.
 
+#[cfg(test)]
 use base64::Engine;
 use bytes::Bytes;
 pub mod media;
 use moq_mux::catalog::Stream as _;
 use moq_ros_dds::{
     BridgeConfig, CatalogClock, CatalogDocument, CatalogTopic, CmdVelFrame, CommandKind,
-    CommandMessage, DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, PublishTarget, RawCdrAdapter,
-    SchemaCatalog, dds_topic_name, dds_type_name, ros_action_type_name, ros_service_type_name,
-    ros_topic_name, ros_type_name,
+    CommandMessage, DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, RawCdrAdapter, SchemaCatalog,
+    dds_topic_name, dds_type_name, ros_action_type_name, ros_service_type_name, ros_topic_name,
+    ros_type_name,
 };
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
 use moq_ros_dds::{action_endpoint, service_endpoint};
@@ -77,9 +78,9 @@ Usage:
   moq-ros topic info [<url>] <topic> [--json]
   moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt>]
   moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
-  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] --command-path <path> [--msg-path <dir>]... [--token <jwt>]
+  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] [--command-path <path>] [--msg-path <dir>]... [--token <jwt>]
   moq-ros mcp <url> [--fleet] [--listen 127.0.0.1:8766] [--allow-origin <origin>]... [--allow-write] [--allow-teleop (--command-path <path> | --command-suffix <rank-n/operator>)] [--token <jwt>]
-  moq-ros foxglove <url> [--listen 127.0.0.1:8765] [--allow-origin <origin>]... [--allow-write] [--allow-teleop --command-path <path>] [--token <jwt>]
+  moq-ros foxglove <url> [--listen 127.0.0.1:8765] [--allow-origin <origin>]... [--allow-write] [--allow-teleop --command-path <path>] [--allow-remote-write] [--max-delay <duration>] [--token <jwt>]
   moq-ros graph [<url>] [--json] [--token <jwt>]
   moq-ros service list <url>
   moq-ros service call <url> <srv> [json] [--lease-epoch <u64>]
@@ -94,7 +95,7 @@ Commands:
   topic info  Show topic type, QoS, track metadata, and JSON Schema
   topic echo  Decode remote ROS samples as JSON or raw CDR
   topic hz    Measure remote sample rate, frame size, and jitter
-  topic pub   Publish a remote ROS sample, holding the robot's lease with --lease
+  topic pub   Publish to an allowlisted topic or drive /cmd_vel with --lease --command-path
   mcp         Serve MCP over stdio or loopback Streamable HTTP (read-only by default)
   foxglove    Serve Foxglove Studio and Lichtblick over WebSocket (read-only by default)
   graph       Discover ROS broadcasts under a fleet prefix
@@ -114,6 +115,9 @@ Options:
   --camera    Direct camera in the form <name>:<device>. May be repeated.
   --config    Optional topic/QoS overrides. No config file is required.
   --msg-path  Additional ROS schema directory. May be repeated.
+  --max-delay For Foxglove writes, expire unsent ordinary topic messages after
+              this time from receipt (default 5s, positive ms, s or m).
+              For topic echo, limit how far samples can lag behind live.
   --lease     Claim motion control while publishing, then release it. Required for
               /cmd_vel, and may preempt a lower-ranked operator.
 
@@ -184,7 +188,7 @@ pub struct BridgeConfigFile {
     pub durability: Option<String>,
     #[serde(default, alias = "topics")]
     pub topic_overrides: BTreeMap<String, TopicOverride>,
-    /// Explicit allowlist for acknowledged fenced `.ros/pub` writes.
+    /// Explicit allowlist for fenced `.ros/pub` writes.
     /// An empty set is deny-by-default.
     #[serde(default, alias = "publish_allowlist")]
     pub publish_topics: BTreeSet<String>,
@@ -219,13 +223,15 @@ impl BridgeConfigFile {
     }
 
     fn allows_publish(&self, topic: &str, type_name: &str) -> bool {
-        self.publish_topics.contains(topic)
-            && !matches!(
-                type_name,
-                "geometry_msgs/msg/Twist" | "geometry_msgs/msg/TwistStamped"
-            )
-            && topic.rsplit('/').next() != Some("cmd_vel")
+        self.publish_topics.contains(topic) && !motion_topic(topic, type_name)
     }
+}
+
+fn motion_topic(name: &str, ty: &str) -> bool {
+    matches!(
+        ty,
+        "geometry_msgs/msg/Twist" | "geometry_msgs/msg/TwistStamped"
+    ) || name.trim_end_matches('/').ends_with("/cmd_vel")
 }
 
 impl BridgeConfigFile {
@@ -2145,147 +2151,11 @@ fn media_route_path(topic: &str) -> Result<String, CliError> {
     Ok(path)
 }
 
-struct PublishWriter {
-    type_name: String,
-    type_hash: String,
-    writer: graph::Writer,
-    matched_readers: i32,
-    pending: VecDeque<(tokio::time::Instant, Vec<u8>)>,
-}
-
 const MAX_DDS_RPC_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_DDS_ACTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-impl PublishWriter {
-    async fn enqueue(
-        publish_writers: &mut BTreeMap<String, Self>,
-        command: CommandMessage,
-        graph: &graph::Graph,
-        config_file: Option<&BridgeConfigFile>,
-        schemas: &SchemaCatalog,
-    ) -> Result<(), CliError> {
-        let target = command
-            .publish
-            .as_ref()
-            .ok_or_else(|| CliError::Session("publish command has no target metadata".into()))?;
-        if config_file.is_some_and(|file| !file.allows_topic(&target.topic)) {
-            return Err(CliError::Session("topic is excluded by policy".into()));
-        }
-        let Some(schema) = schemas.get(&target.type_name) else {
-            return Err(CliError::Session(format!(
-                "unknown ROS type {}",
-                target.type_name
-            )));
-        };
-        if schema.type_hash != target.type_hash {
-            return Err(CliError::Session("RIHS01 hash mismatch".into()));
-        }
-        let writer = if let Some(existing) = publish_writers.get_mut(&target.topic) {
-            if existing.type_name != target.type_name || existing.type_hash != target.type_hash {
-                return Err(CliError::Session(
-                    "publish target type changed for an existing topic".into(),
-                ));
-            }
-            existing
-        } else {
-            let qos = qos_with_override(
-                &remote_topic_qos(Some("volatile"), Some("reliable"), Some(64)),
-                &target.topic,
-                config_file,
-            );
-            if publish_writers.len() >= MAX_LOCAL_TOPICS {
-                return Err(session_error("publish writer limit exceeded"));
-            }
-            let writer = graph.publisher(&target.topic, &target.type_name, &qos)?;
-            if let Some(id) = writer.guid()
-                && let graph::RpcGraph::Dds(_, Some(marker)) = graph.rpc()
-            {
-                marker
-                    .lock()
-                    .await
-                    .write(writer_guid_bytes(id), None)
-                    .map_err(session_error)?;
-            }
-            publish_writers.insert(
-                target.topic.clone(),
-                PublishWriter {
-                    type_name: target.type_name.clone(),
-                    type_hash: target.type_hash.clone(),
-                    writer,
-                    matched_readers: 0,
-                    pending: VecDeque::new(),
-                },
-            );
-            publish_writers
-                .get_mut(&target.topic)
-                .ok_or_else(|| CliError::Session("publish writer was not retained".into()))?
-        };
-        let pending = &mut writer.pending;
-        if pending.len() >= 64 {
-            return Err(CliError::Session("publish queue is full".into()));
-        }
-        pending.push_back((
-            tokio::time::Instant::now()
-                + std::time::Duration::from_millis(MAX_PENDING_PUBLISH_AGE_MS + 1),
-            command.payload,
-        ));
-        Ok(())
-    }
-
-    async fn matched(&mut self) -> Result<(), CliError> {
-        use futures_util::StreamExt;
-        match &self.writer {
-            graph::Writer::Zenoh(w) => w.wait_matched().await.map_err(session_error),
-            graph::Writer::Dds(w) => {
-                let mut events = w.as_async_status_stream();
-                loop {
-                    let status = match w.try_recv_status() {
-                        Some(status) => status,
-                        None if self.matched_readers > 0 => return Ok(()),
-                        None => events
-                            .next()
-                            .await
-                            .ok_or_else(|| session_error("DDS writer closed"))?,
-                    };
-                    if let DataWriterStatus::PublicationMatched { current, .. } = status {
-                        self.matched_readers = current.count();
-                    }
-                }
-            }
-        }
-    }
-
-    async fn flush_one(writers: &mut BTreeMap<String, Self>) {
-        use futures_util::{StreamExt, stream::FuturesUnordered};
-        let mut waits = FuturesUnordered::new();
-        for (name, writer) in writers {
-            if let Some(&(deadline, _)) = writer.pending.front() {
-                waits.push(async move {
-                    let result = tokio::time::timeout_at(deadline, writer.matched()).await;
-                    (name, writer, result)
-                });
-            }
-        }
-        let Some((name, writer, result)) = waits.next().await else {
-            return std::future::pending().await;
-        };
-        let Some((deadline, payload)) = writer.pending.pop_front() else {
-            return;
-        };
-        if tokio::time::Instant::now() >= deadline || result.is_err() {
-            eprintln!("moq-ros: dropping expired queued publish for {name}");
-        } else if let Ok(matched) = result
-            && let Err(error) = matched.and_then(|()| writer.writer.write(payload))
-        {
-            eprintln!("moq-ros: dropping queued publish for {name}: {error}");
-            writer.pending.clear();
-        }
-    }
-}
-
 const MAX_RETAINED_PER_WRITER: usize = 256;
 const MAX_RETAINED_FRAMES: usize = 4096;
-const MAX_PENDING_PUBLISH_AGE_MS: u64 = 5_000;
 const BRIDGE_MARKER_DDS_TOPIC: &str = "rt/__moq_ros_bridge_origin";
 const BRIDGE_MARKER_DDS_TYPE: &str = "moq::ros::BridgeOrigin";
 
@@ -2303,21 +2173,17 @@ fn grant_id() -> Result<u64, CliError> {
 #[serde(deny_unknown_fields)]
 struct CommandWire {
     kind: String,
+    // Omission is allowed, explicit null is not a string.
+    #[serde(default, deserialize_with = "present_identity")]
     expected_broadcast_identity: Option<String>,
     #[serde(default)]
     expected_lease_epoch: Option<u64>,
     #[serde(default)]
     grant_id: Option<u64>,
-    #[serde(default)]
-    payload: Vec<u8>,
-    #[serde(default)]
-    payload_base64: Option<String>,
-    #[serde(default, rename = "topic")]
-    publish_topic: Option<String>,
-    #[serde(default, rename = "type")]
-    publish_type: Option<String>,
-    #[serde(default)]
-    type_hash: Option<String>,
+}
+
+fn present_identity<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
 }
 
 fn command_kind(value: &str) -> Option<CommandKind> {
@@ -2328,7 +2194,6 @@ fn command_kind(value: &str) -> Option<CommandKind> {
         "takeover" => Some(CommandKind::Takeover),
         "estop" => Some(CommandKind::Estop),
         "clear_estop" => Some(CommandKind::ClearEstop),
-        "publish" => Some(CommandKind::Publish),
         _ => None,
     }
 }
@@ -2341,61 +2206,28 @@ fn decode_command(
     if value.len() > 1024 * 1024 {
         return Err(CliError::Session("command frame exceeds 1 MiB".into()));
     }
-    let mut wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
+    // Serde also accepts positional arrays for structs with named fields.
+    if !value.trim_ascii_start().starts_with(b"{") {
+        return Err(session_error("command must be a JSON object"));
+    }
+    let wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
     if wire.grant_id == Some(0) {
         return Err(session_error("grant_id must be non-zero"));
     }
     // A new robot can join the retained command track before the previous
     // robot's route has gone offline. Check the fence at the receiver.
     if let Some(identity) = &wire.expected_broadcast_identity
-        && identity != robot
+        && (identity != robot || identity.is_empty() || identity.chars().count() > 256)
     {
         return Err(session_error("command targets a different robot broadcast"));
     }
-    if let Some(encoded) = wire.payload_base64.take() {
-        if !wire.payload.is_empty() {
-            return Err(CliError::Session(
-                "command payload has both payload and payload_base64".into(),
-            ));
-        }
-        wire.payload = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|_| CliError::Session("command payload_base64 is invalid".into()))?;
-    }
-    if trusted_path.len() > 4096 || wire.payload.len() > 64 * 1024 {
+    if trusted_path.len() > 4096 {
         return Err(CliError::Session("command frame exceeds its bound".into()));
     }
     let kind =
         command_kind(&wire.kind).ok_or_else(|| CliError::Session("unknown command kind".into()))?;
-    let mut command = CommandMessage::from_relay_path(trusted_path.to_owned(), kind, wire.payload)
+    let mut command = CommandMessage::from_relay_path(trusted_path.to_owned(), kind, [])
         .map_err(|error| CliError::Session(error.to_string()))?;
-    if kind == CommandKind::Publish {
-        let topic = wire
-            .publish_topic
-            .ok_or_else(|| CliError::Session("publish command is missing topic".into()))?;
-        let type_name = wire
-            .publish_type
-            .ok_or_else(|| CliError::Session("publish command is missing type".into()))?;
-        let type_hash = wire
-            .type_hash
-            .ok_or_else(|| CliError::Session("publish command is missing type_hash".into()))?;
-        if !topic.starts_with('/')
-            || topic.contains("..")
-            || topic.contains('\0')
-            || topic.len() > 4096
-            || type_name.len() > 4096
-            || type_hash.len() > 256
-        {
-            return Err(CliError::Session(
-                "publish command target is invalid".into(),
-            ));
-        }
-        command = command.with_publish_target(PublishTarget {
-            topic,
-            type_name,
-            type_hash,
-        });
-    }
     command.expected_lease_epoch = wire.expected_lease_epoch;
     command.grant_id = wire.grant_id;
     Ok(command)
@@ -3765,7 +3597,6 @@ async fn run_up(
         .map_err(session_error)?
         .announced();
     let mut command_paths = BTreeMap::<String, tokio::sync::oneshot::Sender<()>>::new();
-    let mut publish_writers = BTreeMap::<String, PublishWriter>::new();
     let cmd_writer = if schemas.get("geometry_msgs/msg/Twist").is_some() {
         Some(graph.publisher(
             "/cmd_vel",
@@ -3850,25 +3681,14 @@ async fn run_up(
                 }
                 _ = motion.expired() => {
                     motion.expire()?;
-                    for writer in publish_writers.values_mut() { writer.pending.clear(); }
                     continue;
                 }
                 Some(command) = command_rx.recv() => {
-                    let publish = motion.command(command)?;
-                    if motion.bridge.lease().estop {
-                        for writer in publish_writers.values_mut() { writer.pending.clear(); }
-                    }
+                    motion.command(command)?;
                     // Even a continuously ready channel must let shutdown run.
                     tokio::task::yield_now().await;
-                    let Some(command) = publish else { continue };
-                    if let Err(error) = PublishWriter::enqueue(
-                        &mut publish_writers, command, &graph, config_file.as_ref(), &schemas,
-                    ).await {
-                        eprintln!("moq-ros: dropping publish: {error}");
-                    }
                     continue;
                 }
-                _ = PublishWriter::flush_one(&mut publish_writers), if !publish_writers.is_empty() => continue,
                 Some(done) = routes.join_next(), if !routes.is_empty() => {
                     done.map_err(session_error)?;
                     continue;
@@ -3937,12 +3757,15 @@ async fn run_up(
                 if !policy.allowed {
                     continue;
                 }
+                let publishable = config_file
+                    .as_ref()
+                    .is_some_and(|file| file.allows_publish(&remote_name, &type_name));
                 if discovered.input_only {
                     inputs.push(CatalogTopic {
                         name: remote_name,
                         type_hash: schema.type_hash.clone(),
                         qos_profile: qos_profile(&qos, 0),
-                        publishable: false,
+                        publishable,
                         type_name,
                     });
                     continue;
@@ -3966,10 +3789,7 @@ async fn run_up(
                     name: remote_name.clone(),
                     type_hash: schema.type_hash.clone(),
                     qos_profile: profile,
-                    publishable: matches!(graph.rpc(), graph::RpcGraph::Dds(..))
-                        && config_file
-                            .as_ref()
-                            .is_some_and(|file| file.allows_publish(&remote_name, &type_name)),
+                    publishable,
                     type_name: type_name.clone(),
                 });
                 let media = if let Some(kind) = media_kind(&type_name) {
@@ -5895,7 +5715,7 @@ mod tests {
     }
 
     #[test]
-    fn command_grant_schema_matches_decoder() {
+    fn command_schema_matches_decoder() {
         let schema =
             serde_json::from_str(include_str!("../../../schemas/ros-command.v1.schema.json"))
                 .unwrap();
@@ -5917,45 +5737,13 @@ mod tests {
                 assert_eq!(decoded.is_ok(), valid, "decoder: {line}");
                 if let Ok(command) = decoded {
                     assert_eq!(command.grant_id, value["grant_id"].as_u64());
+                    assert_eq!(
+                        command.expected_lease_epoch,
+                        value["expected_lease_epoch"].as_u64()
+                    );
                 }
             }
         }
-    }
-
-    #[test]
-    fn publish_commands_decode_cdr_and_base64_targets() {
-        let target_hash = format!("RIHS01_{}", "a".repeat(64));
-        let json = serde_json::json!({
-            "kind": "publish",
-            "topic": "/status",
-            "type": "std_msgs/msg/String",
-            "type_hash": target_hash,
-            "payload_base64": "AQI="
-        });
-        let command = decode_command(
-            serde_json::to_string(&json).unwrap().as_bytes(),
-            ".ros/cmd/rank-1/operator",
-            "test",
-        )
-        .unwrap();
-        assert_eq!(command.kind, CommandKind::Publish);
-        assert_eq!(command.payload, [1, 2]);
-        assert_eq!(command.publish.unwrap().topic, "/status");
-        let malformed = serde_json::json!({
-            "kind": "publish",
-            "topic": "/bad\u{0000}topic",
-            "type": "std_msgs/msg/String",
-            "type_hash": format!("RIHS01_{}", "a".repeat(64)),
-            "payload": [1]
-        });
-        assert!(
-            decode_command(
-                serde_json::to_string(&malformed).unwrap().as_bytes(),
-                ".ros/cmd/rank-1/operator",
-                "test"
-            )
-            .is_err()
-        );
     }
 
     #[test]

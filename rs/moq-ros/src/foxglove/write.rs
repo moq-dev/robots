@@ -1,15 +1,16 @@
 //! Only the operator chooses the command path. WebSocket IDs are local to
 //! each socket and can refer only to validated catalog types or Twist.
 use super::*;
-use base64::Engine;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered};
-use moq_ros_dds::{CatalogTopic, CmdVelFrame, CommandKind, CommandMessage, MAX_CMD_VEL_CDR_BYTES};
+use moq_ros_dds::{CatalogTopic, CmdVelFrame, CommandMessage, MAX_CMD_VEL_CDR_BYTES};
 use rpc::{CausalFence, LeaseSnapshot, RpcFrame, RpcKind, RpcTransport};
+use std::collections::VecDeque;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
 
 const TWIST: &str = "geometry_msgs/msg/Twist";
 const VELOCITY: &str = "/cmd_vel";
+const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,32 +23,23 @@ pub(super) struct Advertisement {
 
 pub(super) struct Access {
     transport: rpc::MoqSocketTransport,
+    max_delay: Duration,
     owner: u64,
     rank: u8,
-    teleop: bool,
-    commands: Mutex<Commands>,
+    commands: Option<Mutex<Commands>>,
 }
 
 impl Access {
-    pub fn command(path: Option<String>) -> Result<CommandMessage> {
-        match path {
-            Some(path) => CommandMessage::new(path, CommandKind::Claim, []),
-            None => {
-                CommandMessage::for_operator("", 0, &crate::operator_id()?, CommandKind::Claim, [])
-            }
-        }
-        .map_err(session_error)
-    }
-
-    pub fn finish(self) -> Result<(origin::Route, moq_net::track::Finished)> {
-        let commands = self.commands.into_inner();
-        if let Some(velocity) = commands.velocity {
-            velocity.finish();
-        }
-        Ok((
+    pub fn finish(self) -> Result<Option<(origin::Route, moq_net::track::Finished)>> {
+        let Some(commands) = self.commands else {
+            return Ok(None);
+        };
+        let commands = commands.into_inner();
+        commands.velocity.finish();
+        Ok(Some((
             commands.route,
             commands.track.finish().map_err(session_error)?,
-        ))
+        )))
     }
 
     pub fn new(
@@ -55,49 +47,18 @@ impl Access {
         remote: origin::Consumer,
         command: &CommandMessage,
         teleop: bool,
+        max_delay: Option<Duration>,
     ) -> Result<Self> {
-        let route = origin
-            .route(command.path.clone(), origin::RouteOptions::hidden())
-            .map_err(session_error)?;
-        let track = route
-            .broadcast()
-            .create_track(
-                "lease",
-                moq_net::track::Info::default()
-                    .with_priority(127)
-                    .with_timescale(moq_net::Timescale::MICRO)
-                    .with_max_age(None),
-            )
-            .ok_or_else(|| session_error("command track already exists"))?;
-        let velocity = if teleop {
-            Some(
-                route
-                    .broadcast()
-                    .create_datagrams(
-                        "cmd_vel",
-                        moq_net::datagram::Info::default()
-                            .with_priority(120)
-                            .with_timescale(moq_net::Timescale::MICRO),
-                    )
-                    .ok_or_else(|| session_error("velocity track already exists"))?,
-            )
-        } else {
-            None
-        };
-        route.announce().map_err(session_error)?;
+        let commands = teleop
+            .then(|| Commands::open(&origin, command).map(Mutex::new))
+            .transpose()?;
         Ok(Self {
             transport: rpc::MoqSocketTransport::new(origin, remote, &command.operator)
                 .map_err(session_error)?,
+            max_delay: max_delay.unwrap_or(DEFAULT_MAX_DELAY),
             owner: moq_ros_dds::operator_key(&command.operator),
             rank: command.rank,
-            teleop,
-            commands: Mutex::new(Commands {
-                route,
-                track,
-                velocity,
-                clock: Default::default(),
-                released: None,
-            }),
+            commands,
         })
     }
 }
@@ -105,7 +66,7 @@ impl Access {
 struct Commands {
     route: origin::Route,
     track: moq_net::track::Producer,
-    velocity: Option<moq_net::datagram::Producer>,
+    velocity: moq_net::datagram::Producer,
     clock: crate::MonotonicTimestamp,
     released: Option<Release>,
 }
@@ -119,6 +80,39 @@ struct Release {
 }
 
 impl Commands {
+    fn open(origin: &origin::Producer, command: &CommandMessage) -> Result<Self> {
+        let route = origin
+            .route(command.path.clone(), origin::RouteOptions::hidden())
+            .map_err(session_error)?;
+        let track = route
+            .broadcast()
+            .create_track(
+                "lease",
+                moq_net::track::Info::default()
+                    .with_priority(127)
+                    .with_timescale(moq_net::Timescale::MICRO)
+                    .with_max_age(None),
+            )
+            .ok_or_else(|| session_error("command track already exists"))?;
+        let velocity = route
+            .broadcast()
+            .create_datagrams(
+                "cmd_vel",
+                moq_net::datagram::Info::default()
+                    .with_priority(120)
+                    .with_timescale(moq_net::Timescale::MICRO),
+            )
+            .ok_or_else(|| session_error("velocity track already exists"))?;
+        route.announce().map_err(session_error)?;
+        Ok(Self {
+            route,
+            track,
+            velocity,
+            clock: Default::default(),
+            released: None,
+        })
+    }
+
     fn send(&mut self, value: Value) -> Result<()> {
         if !self.track.demand().wanted() {
             return Err(session_error("robot is not listening to the command path"));
@@ -139,23 +133,14 @@ impl Commands {
         self.send(json!({"kind":kind,"expected_broadcast_identity":identity,"expected_lease_epoch":epoch,"grant_id":grant_id}))
     }
 
-    // The robot rereads the newest command when the path reconnects, so leave
-    // one that can't match any lease instead of a publish that would run again.
-    fn publish(&mut self, value: Value, identity: &str) -> Result<()> {
-        self.send(value)?;
-        self.send(json!({"kind":"heartbeat","expected_broadcast_identity":identity,"expected_lease_epoch":0}))
-    }
-
     fn twist(&mut self, epoch: u64, cdr: &[u8]) -> Result<()> {
-        let velocity = self
-            .velocity
-            .as_mut()
-            .filter(|v| v.priority().is_some())
-            .ok_or_else(|| session_error("robot is not listening to cmd_vel"))?;
+        if self.velocity.priority().is_none() {
+            return Err(session_error("robot is not listening to cmd_vel"));
+        }
         let payload = CmdVelFrame::new(epoch, cdr)
             .and_then(|f| f.encode())
             .map_err(session_error)?;
-        velocity
+        self.velocity
             .write(moq_net::datagram::Datagram::new(
                 self.clock.next()?,
                 payload,
@@ -215,14 +200,7 @@ impl Motion<'_> {
     /// Claim from the newest epoch, or stay held until that is known.
     fn claim(&mut self, lease: &LeaseSnapshot, owner: u64) -> Result<()> {
         let unavailable = || session_error("motion path unavailable or already claimed");
-        if lease.ttl_ms < 3
-            || self
-                .commands
-                .velocity
-                .as_ref()
-                .and_then(|v| v.priority())
-                .is_none()
-        {
+        if lease.ttl_ms < 3 || self.commands.velocity.priority().is_none() {
             return Err(unavailable());
         }
         let base = match self.commands.released {
@@ -342,12 +320,7 @@ impl Publication {
                 schema,
             });
         }
-        if ad.topic.rsplit('/').next() == Some("cmd_vel")
-            || matches!(
-                schema_name.as_str(),
-                TWIST | "geometry_msgs/msg/TwistStamped"
-            )
-        {
+        if crate::motion_topic(&ad.topic, schema_name) {
             return Err(session_error(
                 "motion requires --allow-teleop and /cmd_vel Twist",
             ));
@@ -361,6 +334,12 @@ impl Publication {
             .iter()
             .find(|t| t.name == ad.topic && t.type_name == *schema_name)
             .ok_or_else(|| session_error("publication does not match a ROS topic"))?;
+        if !topic.publishable {
+            return Err(session_error(format!(
+                "TopicNotPublishable: {}",
+                topic.name
+            )));
+        }
         let entry = doc
             .types
             .iter()
@@ -381,9 +360,113 @@ struct State<'a> {
     publications: HashMap<u32, Publication>,
 }
 
+/// Allow one RPC window of binary frames per second (including motion),
+/// with room for a single window arriving together after network jitter.
+#[derive(Default)]
+pub(super) struct WriteRate {
+    next: Option<Instant>,
+}
+
+impl WriteRate {
+    pub(super) fn admit(&mut self, now: Instant) -> Result<()> {
+        let next = self.next.unwrap_or(now).max(now);
+        if next >= now + Duration::from_secs(1) {
+            return Err(session_error("Foxglove write rate exceeded"));
+        }
+        self.next = Some(next + Duration::from_secs(1) / rpc::MAX_RPC_CONCURRENCY as u32);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Writer<'a> {
     state: Option<State<'a>>,
-    calls: FuturesUnordered<BoxFuture<'static, Message>>,
+    calls: Calls,
+    writes: WriteRate,
+}
+
+type Reply = BoxFuture<'static, Option<Message>>;
+
+struct Pending {
+    deadline: Instant,
+    reply: Reply,
+}
+
+fn expired(topic: &str) -> Message {
+    text(json!({"op":"status", "level":2,
+        "message":format!("write to {topic} expired before dispatch (--max-delay)")}))
+}
+
+/// Preserve client order across channel IDs for the same topic. Keep the
+/// other topics, services and teleop independent of its current reader ACK.
+#[derive(Default)]
+struct Calls {
+    running: FuturesUnordered<BoxFuture<'static, (Option<String>, Option<Message>)>>,
+    waiting: HashMap<String, VecDeque<Pending>>,
+}
+
+impl Calls {
+    fn full(&self) -> bool {
+        self.running.len() + self.waiting.values().map(VecDeque::len).sum::<usize>()
+            >= rpc::MAX_RPC_CONCURRENCY
+    }
+
+    fn push(&mut self, name: String, write: Pending) {
+        if let Some(queue) = self.waiting.get_mut(&name) {
+            queue.push_back(write);
+            return;
+        }
+        self.waiting.insert(name.clone(), VecDeque::new());
+        self.start(name, write);
+    }
+
+    fn start(&self, name: String, write: Pending) {
+        self.running.push(Box::pin(async move {
+            // The first poll dials the RPC. Even a promoted write may have
+            // expired while the socket was busy delivering another reply.
+            let message = if Instant::now() >= write.deadline {
+                Some(expired(&name))
+            } else {
+                write.reply.await
+            };
+            (Some(name), message)
+        }));
+    }
+
+    async fn next(&mut self) -> Option<Message> {
+        // Each client has one delay, so only queue heads can expire first.
+        // Wake even if no in-flight RPC completes.
+        let next = if let Some((name, queue, deadline)) = self
+            .waiting
+            .iter_mut()
+            .filter_map(|(name, queue)| {
+                let deadline = queue.front()?.deadline;
+                Some((name, queue, deadline))
+            })
+            .min_by_key(|&(_, _, deadline)| deadline)
+        {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    queue.pop_front();
+                    return Some(expired(name));
+                }
+                next = self.running.next() => next,
+            }
+        } else {
+            self.running.next().await
+        };
+        let Some((topic, message)) = next else {
+            return std::future::pending().await;
+        };
+        if let Some(name) = topic {
+            if let Some(next) = self.waiting.get_mut(&name).and_then(VecDeque::pop_front) {
+                self.start(name, next);
+            } else {
+                self.waiting.remove(&name);
+            }
+        }
+        message
+    }
 }
 
 impl<'a> Writer<'a> {
@@ -391,6 +474,9 @@ impl<'a> Writer<'a> {
         let state = if let Some(access) = &bridge.access {
             let mut reader = snapshots(&bridge.ros, "lease", 64 * 1024)?;
             let lease = crate::parse_rpc_lease(next(&mut reader).await?)?;
+            if !cli::live_robot(&bridge.ros, &lease) {
+                return Ok(Self::default());
+            }
             Some(State {
                 access,
                 reader,
@@ -403,8 +489,12 @@ impl<'a> Writer<'a> {
         };
         Ok(Self {
             state,
-            calls: FuturesUnordered::new(),
+            ..Self::default()
         })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.state.is_some()
     }
 
     fn writable(&mut self) -> Result<&mut State<'a>> {
@@ -448,7 +538,7 @@ impl<'a> Writer<'a> {
             if additions.contains_key(&ad.id) || state.publications.contains_key(&ad.id) {
                 return Err(session_error("duplicate publication ID"));
             }
-            let publication = Publication::new(graph, &ad, state.access.teleop)?;
+            let publication = Publication::new(graph, &ad, state.access.commands.is_some())?;
             if publication.topic.is_none() {
                 if motion || state.motion.is_some() {
                     return Err(session_error("duplicate motion channel"));
@@ -464,6 +554,8 @@ impl<'a> Writer<'a> {
             let commands = state
                 .access
                 .commands
+                .as_ref()
+                .ok_or_else(|| session_error("teleop disabled"))?
                 .try_lock()
                 .map_err(|_| session_error("another client controls motion"))?;
             let lease = &state.lease;
@@ -550,7 +642,7 @@ impl<'a> Writer<'a> {
                     motion.tick(&state.lease, state.access.owner)
                 ).transpose().map(Option::flatten)
             }
-            Some(reply) = self.calls.next(), if !self.calls.is_empty() => Ok(Some(reply)),
+            reply = self.calls.next() => Ok(reply),
         };
         Ok(match result {
             Ok(reply) => reply,
@@ -564,13 +656,33 @@ impl<'a> Writer<'a> {
     }
 
     pub fn binary(&mut self, graph: &Graph, mut data: Bytes) -> Result<Option<Message>> {
+        let received = Instant::now();
         if data.len() < 5 {
             return Err(session_error("short Foxglove message"));
         }
         let op = data.get_u8();
         let id = data.get_u32_le();
         match op {
-            1 => self.writable()?.publish(id, data).map(|_| None),
+            1 => {
+                if let Err(error) = self.writes.admit(received) {
+                    if let Some(state) = &mut self.state
+                        && state
+                            .publications
+                            .get(&id)
+                            .is_some_and(|p| p.topic.is_none())
+                    {
+                        // The discarded frame may be the operator's final zero.
+                        // Release even a pending claim and discard buffered motion.
+                        state.stop();
+                    }
+                    return Err(error);
+                }
+                let full = self.calls.full();
+                if let Some((name, write)) = self.writable()?.publish(id, data, full, received)? {
+                    self.calls.push(name, write);
+                }
+                Ok(None)
+            }
             2 if data.len() >= 4 => {
                 let call = data.get_u32_le();
                 let failure = move |e: CliError| {
@@ -578,7 +690,10 @@ impl<'a> Writer<'a> {
                         json!({"op":"serviceCallFailure","serviceId":id,"callId":call,"message":e.to_string()}),
                     )
                 };
-                if self.calls.len() >= rpc::MAX_RPC_CONCURRENCY {
+                if let Err(error) = self.writes.admit(Instant::now()) {
+                    return Ok(Some(failure(error)));
+                }
+                if self.calls.full() {
                     return Ok(Some(failure(session_error("too many service calls"))));
                 }
                 let request = match self
@@ -588,8 +703,9 @@ impl<'a> Writer<'a> {
                     Ok(request) => request,
                     Err(error) => return Ok(Some(failure(error))),
                 };
-                self.calls.push(Box::pin(async move {
-                    respond(id, call, request).await.unwrap_or_else(failure)
+                self.calls.running.push(Box::pin(async move {
+                    let reply = respond(id, call, request).await.unwrap_or_else(failure);
+                    (None, Some(reply))
                 }));
                 Ok(None)
             }
@@ -607,7 +723,13 @@ impl State<'_> {
             .retain(|_, publication| publication.topic.is_some());
     }
 
-    fn publish(&mut self, id: u32, data: Bytes) -> Result<()> {
+    fn publish(
+        &mut self,
+        id: u32,
+        data: Bytes,
+        full: bool,
+        received: Instant,
+    ) -> Result<Option<(String, Pending)>> {
         let publication = self
             .publications
             .get(&id)
@@ -620,30 +742,37 @@ impl State<'_> {
             .decode_metadata(&data)
             .map_err(session_error)?;
         if let Some(topic) = &publication.topic {
-            let publish = json!({"kind":"publish","expected_broadcast_identity":self.lease.broadcast_identity,
-                "topic":topic.name,"type":topic.type_name,"type_hash":topic.type_hash,
-                "payload_base64":base64::engine::general_purpose::STANDARD.encode(&data)});
-            if let Some(motion) = &mut self.motion {
-                return motion
-                    .commands
-                    .publish(publish, &self.lease.broadcast_identity);
+            if full {
+                return Err(session_error("too many pending RPCs"));
             }
-            self.access
-                .commands
-                .try_lock()
-                .map_err(|_| session_error("command path in use"))?
-                .publish(publish, &self.lease.broadcast_identity)
+            let deadline = received
+                .checked_add(self.access.max_delay)
+                .ok_or_else(|| session_error("--max-delay exceeds clock range"))?;
+            let reply =
+                rpc::cli::publish(&self.access.transport, topic, &self.lease, data.to_vec())?;
+            let write = Pending {
+                deadline,
+                reply: Box::pin(async move {
+                    let (level, message) = match reply.await {
+                        Ok(message) if message.is_empty() => return None,
+                        Ok(message) => (1, message),
+                        Err(e) => (2, e.to_string()),
+                    };
+                    Some(text(json!({"op":"status","level":level,"message":message})))
+                }),
+            };
+            Ok(Some((topic.name.clone(), write)))
         } else {
             let motion = self
                 .motion
                 .as_mut()
                 .ok_or_else(|| session_error("no active motion channel"))?;
             if let Stage::Granted(epoch) = motion.stage {
-                motion.commands.twist(epoch, &data)
+                motion.commands.twist(epoch, &data)?;
             } else {
                 motion.latest = Some(data);
-                Ok(())
             }
+            Ok(None)
         }
     }
 

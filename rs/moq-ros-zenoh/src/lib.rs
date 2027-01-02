@@ -23,6 +23,7 @@ use zenoh::{
     bytes::ZBytes,
     key_expr::KeyExpr,
     liveliness::LivelinessToken,
+    qos::{CongestionControl, Priority},
     sample::{Sample, SampleKind},
 };
 use zenoh_ext::{AdvancedPublisherBuilderExt, CacheConfig, z_deserialize, z_serialize};
@@ -437,17 +438,46 @@ impl Graph {
     }
 
     pub fn publisher(&self, name: &str, ty: &str, profile: DdsQos) -> Result<Publisher> {
+        let congestion = match profile.reliability {
+            Reliability::Reliable => CongestionControl::Block,
+            Reliability::BestEffort => CongestionControl::Drop,
+        };
+        self.declare_publisher(name, ty, profile, congestion, Priority::DEFAULT)
+    }
+
+    /// Unacknowledged topic RPCs retain the reliable ROS declaration. On
+    /// QoS links use a separate Zenoh queue so the fenced put cannot wait
+    /// behind a blocking writer holding the default queue's producer lock.
+    pub fn topic_rpc_publisher(&self, name: &str, ty: &str) -> Result<Publisher> {
+        let profile = DdsQos {
+            reliability: Reliability::Reliable,
+            ..Default::default()
+        };
+        self.declare_publisher(
+            name,
+            ty,
+            profile,
+            CongestionControl::Drop,
+            Priority::DataLow,
+        )
+    }
+
+    fn declare_publisher(
+        &self,
+        name: &str,
+        ty: &str,
+        profile: DdsQos,
+        congestion: CongestionControl,
+        priority: Priority,
+    ) -> Result<Publisher> {
         let qos = qos(profile);
         let declaration = self.declare(Kind::Publisher, name, ty, qos)?;
         let mut publisher = self
             .0
             .session
             .declare_publisher(declaration.key.clone())
-            .congestion_control(if profile.reliability == Reliability::Reliable {
-                zenoh::qos::CongestionControl::Block
-            } else {
-                zenoh::qos::CongestionControl::Drop
-            })
+            .congestion_control(congestion)
+            .priority(priority)
             .advanced();
         if profile.durability == Durability::TransientLocal {
             publisher = publisher

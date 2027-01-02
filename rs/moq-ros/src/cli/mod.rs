@@ -3,7 +3,7 @@ use base64::Engine;
 use bytes::Bytes;
 use moq_ros_dds::{
     CatalogDefinition, CatalogDescription, CatalogDocument, CatalogFieldType, CatalogTopic,
-    CatalogType, CmdVelFrame, MAX_CATALOG_BYTES, SchemaCatalog,
+    CatalogType, CmdVelFrame, CommandKind, CommandMessage, MAX_CATALOG_BYTES, SchemaCatalog,
 };
 use moq_ros_rattle::{CdrError, CompiledSchema};
 use std::collections::HashMap;
@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::{
-    CliError, MAX_RETAINED_FRAMES, RelayUrl, decode_remote_catalog, load_schemas, session_error,
-    token_credentials, topic_track_name,
+    CliError, MAX_RETAINED_FRAMES, RelayUrl, decode_remote_catalog, load_schemas, rpc,
+    session_error, token_credentials, topic_track_name,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +146,8 @@ where
             listen: ([127, 0, 0, 1], 8765).into(),
             origins: Vec::new(),
             write: false,
+            remote_write: false,
+            max_delay: None,
             teleop: false,
             command_path: None,
         };
@@ -159,6 +161,10 @@ where
                 }
                 "--allow-origin" => options.origins.push(take_value(&mut a, "--allow-origin")?),
                 "--allow-write" => options.write = true,
+                "--allow-remote-write" => options.remote_write = true,
+                "--max-delay" => {
+                    options.max_delay = Some(parse_duration(&take_value(&mut a, "--max-delay")?)?)
+                }
                 "--allow-teleop" => {
                     options.write = true;
                     options.teleop = true;
@@ -169,6 +175,7 @@ where
                 _ => return Err(CliError::UnknownArgument(arg)),
             }
         }
+        options.validate()?;
         if options.teleop && options.command_path.is_none() {
             return Err(CliError::MissingValue("--command-path"));
         }
@@ -383,6 +390,18 @@ pub(super) fn history_origin() -> moq_net::origin::Producer {
     moq_tokio::origin::spawn_config(config)
 }
 
+pub(super) fn client_config() -> moq_tokio::connect::Config {
+    let config = moq_tokio::connect::Config::default();
+    #[cfg(test)]
+    {
+        let mut config = config;
+        config.tls.insecure = Some(true);
+        config
+    }
+    #[cfg(not(test))]
+    config
+}
+
 pub(super) fn connect(
     url: &RelayUrl,
     token: Option<String>,
@@ -393,20 +412,7 @@ pub(super) fn connect(
     async move {
         let origin = history_origin();
         let consumer = origin.clone().consume();
-        let client_config = {
-            let config = moq_tokio::connect::Config::default();
-            #[cfg(test)]
-            {
-                let mut config = config;
-                config.tls.insecure = Some(true);
-                config
-            }
-            #[cfg(not(test))]
-            {
-                config
-            }
-        };
-        let mut cfg = client_config
+        let mut cfg = client_config()
             .init(Default::default())
             .map_err(session_error)?;
         if let Some(c) = token_credentials(token)? {
@@ -1249,67 +1255,180 @@ async fn run_pub(
             "publishing to /cmd_vel requires --lease, which takes motion control of the robot and may preempt a lower-ranked operator".into(),
         ));
     }
-    let (_catalog_connection, catalog_consumer, doc) = catalog(&url, token.clone()).await?;
-    let (schema, target_hash) = if let Some(target) = doc.topics.iter().find(|x| x.name == topic) {
-        if target.type_name != type_name {
-            return Err(CliError::Session("topic type mismatch".into()));
-        }
-        (
-            schema_for_topic(&doc, target, &paths)?,
-            target.type_hash.clone(),
-        )
-    } else {
-        let local = load_schemas(&paths)?;
-        let entry = local.get(&type_name).ok_or_else(|| {
-            CliError::Session("topic not found and no matching --msg-path schema".into())
-        })?;
-        (
-            compiled(&local, &type_name, &entry.type_hash)?,
-            entry.type_hash.clone(),
-        )
+    let motion = topic == "/cmd_vel";
+    if motion && type_name != "geometry_msgs/msg/Twist" {
+        return Err(session_error("/cmd_vel requires geometry_msgs/msg/Twist"));
+    }
+    let denied = || {
+        session_error(format!(
+            "TopicNotPublishable: {topic} (check publish_topics and the robot catalog)"
+        ))
     };
-    if topic == "/cmd_vel" && type_name != "geometry_msgs/msg/Twist" {
-        return Err(CliError::Session(
-            "/cmd_vel requires geometry_msgs/msg/Twist".into(),
+    if !motion && crate::motion_topic(&topic, &type_name) {
+        return Err(denied());
+    }
+    if lease && command_path.is_none() {
+        return Err(session_error("--lease requires --command-path"));
+    }
+    let command = operator(command_path)?;
+    let (connection, origin, remote, ros, doc, initial) =
+        rpc::cli::remote_catalog(&url, token, |doc| {
+            (motion && !paths.is_empty()) || doc.topics.iter().any(|t| t.name == topic)
+        })
+        .await?;
+    if !live_robot(&ros, &initial) {
+        return Err(session_error(
+            "cannot publish to a recording or a different robot",
         ));
     }
-    // Echo emits byte sequences as base64 strings while the regular encoder
-    // accepts numeric JSON arrays. Try both representations so an echoed
-    // sample can be published unchanged. Only a value of the wrong kind can be
-    // the other representation, so any other error is final.
+    let target = doc.topics.iter().find(|t| t.name == topic);
+    let schema = if let Some(target) = target {
+        if !motion && !target.publishable {
+            return Err(denied());
+        }
+        if target.type_name != type_name {
+            return Err(session_error("topic type mismatch"));
+        }
+        schema_for_topic(&doc, target, &paths)?
+    } else if motion {
+        let local = load_schemas(&paths)?;
+        let entry = local
+            .get(&type_name)
+            .ok_or_else(|| session_error("topic not found and no matching --msg-path schema"))?;
+        compiled(&local, &type_name, &entry.type_hash)?
+    } else {
+        return Err(denied());
+    };
+    // Echo emits byte sequences as base64 strings. Accept both that form and numeric arrays.
     let cdr = match schema.encode(&value) {
         Err(CdrError::InvalidJson) => schema.encode_base64(&value),
         result => result,
     }
     .map_err(|error| CliError::Session(format!("JSON could not be encoded as CDR: {error}")))?;
-    if cdr.len() > 64 * 1024 {
-        return Err(CliError::Session(
-            "encoded CDR exceeds the 64 KiB command limit".into(),
+    let publication = if motion {
+        None
+    } else {
+        let transport = rpc::MoqSocketTransport::new(origin.clone(), remote, &command.operator)
+            .map_err(session_error)?;
+        Some((transport, target.ok_or_else(denied)?))
+    };
+    let rate = rate.filter(|_| !once);
+    let mut notice = String::new();
+    let mut published = false;
+    let (message_out, success) = (&mut notice, &mut published);
+    let publish = |lease: rpc::LeaseSnapshot, velocity: Option<moq_net::datagram::Producer>| async move {
+        let mut velocity = velocity;
+        let mut clock = crate::MonotonicTimestamp::default();
+        let mut interval = rate.map(|hz| {
+            let mut interval = tokio::time::interval(Duration::from_secs_f64(1.0 / hz));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval
+        });
+        loop {
+            if let Some(ticks) = &mut interval {
+                ticks.tick().await;
+            }
+            if let Some(datagrams) = &mut velocity {
+                let frame = CmdVelFrame::new(lease.lease_epoch, cdr.clone())
+                    .and_then(|f| f.encode())
+                    .map_err(session_error)?;
+                datagrams
+                    .write(moq_net::datagram::Datagram::new(clock.next()?, frame))
+                    .map_err(session_error)?;
+            } else if let Some((transport, topic)) = &publication {
+                let message = rpc::cli::publish(transport, topic, &lease, cdr.clone())?.await?;
+                if !message.is_empty() && message != *message_out {
+                    eprintln!("moq-ros: {message}");
+                    *message_out = message;
+                }
+            } else {
+                return Err(session_error("missing motion datagram track"));
+            }
+            *success = true;
+            if interval.is_none() {
+                if velocity.is_some() {
+                    // Keep a one-shot motion grant open while the datagram crosses the relay.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                return Ok(());
+            }
+        }
+    };
+    let interrupted = if lease {
+        leased_publish(connection, &origin, &ros, command, initial, motion, publish).await?
+    } else {
+        tokio::select! {
+            result = publish(initial, None) => {result?; false}
+            _ = shutdown_signal() => true,
+            _ = connection.closed() => return Err(session_error("publication session closed")),
+        }
+    };
+    if json {
+        let mut result = serde_json::json!({"published":published,"topic":topic,"type":type_name,"lease":lease,"interrupted":interrupted});
+        if !notice.is_empty() {
+            result["message"] = notice.into();
+        }
+        println!("{result}");
+    }
+    Ok(())
+}
+
+pub(super) fn operator(path: Option<String>) -> Result<CommandMessage, CliError> {
+    match path {
+        Some(path) if path.starts_with('/') || path.contains("..") || path.len() > 4096 => {
+            return Err(session_error("invalid command path"));
+        }
+        Some(path) => CommandMessage::new(path, CommandKind::Claim, []),
+        None => CommandMessage::for_operator("", 0, &crate::operator_id()?, CommandKind::Claim, []),
+    }
+    .map_err(session_error)
+}
+
+/// A replay has a relay-minted identity, not the recorded robot's identity.
+pub(super) fn live_robot(ros: &moq_net::broadcast::Consumer, lease: &rpc::LeaseSnapshot) -> bool {
+    ros.info()
+        .identity
+        .as_ref()
+        .is_some_and(|id| !id.is_minted() && id.as_str() == lease.broadcast_identity)
+}
+
+/// Keep renewing and observing an optional grant even while a topic RPC awaits a reader.
+async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
+    connection: moq_tokio::Connection,
+    origin: &moq_net::origin::Producer,
+    ros: &moq_net::broadcast::Consumer,
+    command: CommandMessage,
+    initial: rpc::LeaseSnapshot,
+    motion: bool,
+    publish: impl FnOnce(rpc::LeaseSnapshot, Option<moq_net::datagram::Producer>) -> F,
+) -> Result<bool, CliError> {
+    let owner = moq_ros_dds::operator_key(&command.operator);
+    if initial.estop || initial.ttl_ms < 3 {
+        return Err(session_error(
+            "robot is e-stopped or has an invalid lease TTL",
         ));
     }
-    let path = command_path
-        .ok_or_else(|| CliError::Session("--command-path is required for topic pub".into()))?;
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains("..")
-        || !path.contains("/.ros/cmd/") && !path.starts_with(".ros/cmd/")
-    {
-        return Err(CliError::Session("invalid command path".into()));
+    if initial.owner != 0 && initial.owner != owner && initial.rank >= command.rank {
+        return Err(session_error("another operator already holds the lease"));
     }
-    let producer = moq_tokio::origin::spawn();
-    let route = producer
-        .route(path.clone(), moq_net::origin::RouteOptions::hidden())
+    let epoch = initial
+        .lease_epoch
+        .checked_add(1)
+        .ok_or_else(|| session_error("lease epoch exhausted"))?;
+    let route = origin
+        .route(command.path, moq_net::origin::RouteOptions::hidden())
         .map_err(session_error)?;
-    let mut info = moq_net::track::Info::default()
-        .with_priority(127)
-        .with_max_age(None);
-    info = info.with_timescale(moq_net::Timescale::MICRO);
     let mut track = route
         .broadcast()
-        .create_track("lease", info)
-        .ok_or_else(|| CliError::Session("lease track already exists".into()))?;
-    let mut demand = track.demand();
-    let mut cmd_vel = if topic == "/cmd_vel" {
+        .create_track(
+            "lease",
+            moq_net::track::Info::default()
+                .with_priority(127)
+                .with_timescale(moq_net::Timescale::MICRO)
+                .with_max_age(None),
+        )
+        .ok_or_else(|| session_error("lease track already exists"))?;
+    let mut velocity = if motion {
         Some(
             route
                 .broadcast()
@@ -1319,317 +1438,128 @@ async fn run_pub(
                         .with_timescale(moq_net::Timescale::MICRO)
                         .with_priority(120),
                 )
-                .ok_or_else(|| CliError::Session("cmd_vel datagram track already exists".into()))?,
+                .ok_or_else(|| session_error("cmd_vel datagram track already exists"))?,
         )
     } else {
         None
     };
     route.announce().map_err(session_error)?;
-    let subscriber_origin = moq_tokio::origin::spawn();
-    let client_config = {
-        let config = moq_tokio::connect::Config::default();
-        #[cfg(test)]
-        {
-            let mut config = config;
-            config.tls.insecure = Some(true);
-            config
-        }
-        #[cfg(not(test))]
-        {
-            config
-        }
-    };
-    let mut config = client_config
-        .init(Default::default())
-        .map_err(session_error)?;
-    if let Some(credentials) = token_credentials(token)? {
-        config = config.with_credentials(credentials);
-    }
-    let connection = config
-        .with_publisher(&producer)
-        .with_subscriber(subscriber_origin)
-        .connect(Url::parse(url.as_str()).map_err(session_error)?)
-        .await
-        .map_err(session_error)?;
-    let mut lease_epoch = 0u64;
-    let mut lease_ttl_ms = 2_000u64;
-    let mut lease_estop = false;
-    let mut expected_owner = 0u64;
-    let mut expected_rank = 0u8;
-    let mut lease_initial_owner = 0u64;
-    let mut lease_initial_rank = 0u8;
-    let mut interrupted = false;
-    let mut claim_sent = false;
+    let mut config = moq_json::snapshot::consumer::Config::default();
+    config.max_size = Some(64 * 1024);
+    let mut reader =
+        moq_json::snapshot::Consumer::new(ros.track("lease").map_err(session_error)?, config);
     let signal = shutdown_signal();
     tokio::pin!(signal);
-    let mut lease_reader = if lease {
-        let ros = catalog_consumer
-            .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-            .await
-            .map_err(session_error)?;
-        let lease_track = ros.track("lease").map_err(session_error)?;
-        Some(moq_json::snapshot::Consumer::<serde_json::Value>::new(
-            lease_track,
-            Default::default(),
-        ))
-    } else {
-        None
+    let mut demand = track.demand();
+    let subscribed = async {
+        while !demand.wanted() {
+            demand.wanted_changed().await.map_err(session_error)?;
+        }
+        if let Some(datagrams) = &mut velocity {
+            kio::wait(|waiter| {
+                while datagrams.priority().is_none() {
+                    std::task::ready!(datagrams.poll_priority_changed(waiter));
+                }
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        Ok::<(), CliError>(())
     };
-    if let Some(reader) = lease_reader.as_mut()
-        && !interrupted
-    {
-        let initial = tokio::select! {
-            snapshot = reader.next() => Some(snapshot.map_err(session_error)?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?.value),
-            _ = &mut signal => {
-                interrupted = true;
-                None
-            }
-        };
-        if let Some(initial) = initial {
-            lease_epoch = initial
-                .get("lease_epoch")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            lease_ttl_ms = initial
-                .get("ttl_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(lease_ttl_ms)
-                .max(3);
-            lease_estop = initial
-                .get("estop")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            lease_initial_owner = initial.get("owner").and_then(|v| v.as_u64()).unwrap_or(0);
-            lease_initial_rank = initial
-                .get("rank")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(u64::from(u8::MAX)) as u8;
-        }
+    tokio::select! {
+        _ = &mut signal => return Ok(true),
+        ready = tokio::time::timeout(crate::MAX_DDS_RPC_WAIT, subscribed) =>
+            ready.map_err(|_| session_error("robot did not subscribe to the command path"))??,
     }
+    let grant_id = crate::grant_id()?;
     let mut clock = crate::MonotonicTimestamp::default();
-    if !interrupted {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            if demand.wanted() {
-                return Ok::<(), CliError>(());
-            }
-            loop {
-                tokio::select! {
-                    changed = demand.wanted_changed() => {
-                        if changed.map_err(session_error)? {
-                            return Ok::<(), CliError>(());
-                        }
-                    }
-                    _ = &mut signal => {
-                        interrupted = true;
-                        return Ok(());
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|_| CliError::Session("robot did not subscribe to the command track".into()))??;
-    }
-    if !interrupted && let Some(datagrams) = cmd_vel.as_mut() {
-        let subscribed = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                _ = &mut signal => {
-                    interrupted = true;
-                    false
-                }
-                _ = kio::wait(|waiter| {
-                    loop {
-                        if datagrams.priority().is_some() {
-                            return std::task::Poll::Ready(());
-                        }
-                        match datagrams.poll_priority_changed(waiter) {
-                            std::task::Poll::Ready(Some(_)) => return std::task::Poll::Ready(()),
-                            std::task::Poll::Ready(None) => continue,
-                            std::task::Poll::Pending => return std::task::Poll::Pending,
-                        }
-                    }
-                }) => true,
-            }
-        })
-        .await
-        .map_err(|_| CliError::Session("robot did not subscribe to cmd_vel datagrams".into()))?;
-        if !subscribed {
-            interrupted = true;
-        }
-    }
-    let grant_id = lease.then(crate::grant_id).transpose()?;
     let mut send = |kind: &str, epoch: Option<u64>| -> Result<(), CliError> {
-        if kind == "publish"
-            && let Some(datagrams) = cmd_vel.as_mut()
-        {
-            let frame = CmdVelFrame::new(
-                epoch.ok_or_else(|| session_error("missing velocity epoch"))?,
-                cdr.clone(),
-            )
-            .map_err(|error| CliError::Session(error.to_string()))?
-            .encode()
-            .map_err(|error| CliError::Session(error.to_string()))?;
-            datagrams
-                .write(moq_net::datagram::Datagram::new(clock.next()?, frame))
-                .map_err(session_error)?;
-            return Ok(());
-        }
-        let payload = if kind == "publish" {
-            serde_json::json!({"kind": kind, "topic": topic, "type": type_name, "type_hash": target_hash, "payload": cdr})
-        } else {
-            serde_json::json!({"kind": kind, "expected_lease_epoch": epoch, "grant_id": grant_id})
-        };
+        let payload = serde_json::json!({"kind":kind, "expected_broadcast_identity":initial.broadcast_identity,
+            "expected_lease_epoch":epoch,"grant_id":grant_id});
         let bytes = serde_json::to_vec(&payload).map_err(session_error)?;
         track
             .write_frame(moq_net::frame::Frame::new(clock.next()?, bytes))
-            .map_err(session_error)?;
-        Ok(())
+            .map_err(session_error)
     };
-    let mut lease_owned = false;
-    let run_result: Result<(), CliError> = async {
-        if interrupted {
-            return Ok(());
-        }
-        if lease {
-            if lease_estop {
-                return Err(CliError::Session(
-                    "robot is e-stopped and rejected the lease claim".into(),
-                ));
-            }
-            let command = moq_ros_dds::CommandMessage::new(
-                path.clone(),
-                moq_ros_dds::CommandKind::Claim,
-                [],
-            )
-            .map_err(|error| CliError::Session(error.to_string()))?;
-            expected_owner = moq_ros_dds::operator_key(&command.operator);
-            expected_rank = command.rank;
-            if lease_initial_owner != 0
-                && lease_initial_owner != expected_owner
-                && lease_initial_rank >= command.rank
-            {
-                return Err(CliError::Session(
-                    "another operator already holds the lease".into(),
-                ));
-            }
-            send("claim", Some(lease_epoch))?;
-            claim_sent = true;
-            let old_epoch = lease_epoch;
-            let reader = lease_reader
-                .as_mut()
-                .ok_or_else(|| CliError::Session("lease snapshot unavailable".into()))?;
-            let claim = async {
-                loop {
-                    let snapshot = tokio::select! {
-                        snapshot = reader.next() => snapshot.map_err(session_error)?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?.value,
-                        _ = &mut signal => return Ok(false),
-                    };
-                    let next_epoch = snapshot
-                        .get("lease_epoch")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let estop = snapshot
-                        .get("estop")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if estop {
-                        return Err(CliError::Session(
-                            "robot is e-stopped and rejected the lease claim".into(),
-                        ));
-                    }
-                    if next_epoch > old_epoch {
-                        if old_epoch.checked_add(1) != Some(next_epoch)
-                            || !lease_matches(&snapshot, expected_owner, expected_rank, next_epoch)
-                        {
-                            return Err(session_error("another session won the lease"));
-                        }
-                        lease_epoch = next_epoch;
-                        return Ok(true);
-                    }
-                }
-            };
-            let claimed = tokio::time::timeout(Duration::from_secs(5), claim)
-                .await
-                .map_err(|_| CliError::Session("lease claim was rejected or timed out".into()))??;
-            if !claimed {
-                interrupted = true;
-                return Ok(());
-            }
-            lease_owned = true;
-        }
-        send("publish", Some(lease_epoch))?;
-        if !once && let Some(rate) = rate {
-            let mut publish_tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
-            publish_tick.tick().await;
-            let mut heartbeat_tick =
-                tokio::time::interval(Duration::from_millis((lease_ttl_ms / 3).max(1)));
+    send("claim", Some(initial.lease_epoch))?;
+    let mut confirmed = None;
+    let run = async {
+        let claim = async {
             loop {
-                tokio::select! {
-                    _ = publish_tick.tick() => send("publish", Some(lease_epoch))?,
-                    _ = heartbeat_tick.tick(), if lease => send("heartbeat", Some(lease_epoch))?,
-                    _ = &mut signal => { interrupted = true; break; }
-                    snapshot = async {
-                        if let Some(reader) = lease_reader.as_mut() {
-                            reader.next().await.map_err(session_error)
-                        } else {
-                            std::future::pending().await
-                        }
-                    }, if lease => {
-                        let snapshot = snapshot?.ok_or_else(|| CliError::Session("lease snapshot ended".into()))?.value;
-                        if snapshot.get("estop").and_then(|v| v.as_bool()).unwrap_or(false) {
-                            return Err(CliError::Session("lease was lost because the robot is e-stopped".into()));
-                        }
-                        if !lease_matches(&snapshot, expected_owner, expected_rank, lease_epoch)
-                        {
-                            return Err(CliError::Session("lease was lost to another operator".into()));
-                        }
+                let snapshot = next_lease(&mut reader).await?;
+                if snapshot.broadcast_identity != initial.broadcast_identity || snapshot.estop {
+                    return Err(session_error("robot restarted or E-stop latched"));
+                }
+                if snapshot.lease_epoch > initial.lease_epoch {
+                    if !lease_matches(&snapshot, owner, command.rank, epoch) {
+                        return Err(session_error("another session won the lease"));
                     }
-                    result = connection.closed() => {
-                        return Err(CliError::Session(format!("command session closed: {}", result.map(|_| "peer closed".to_owned()).unwrap_or_else(|error| error.to_string()))));
-                    }
+                    return Ok(snapshot);
                 }
             }
-        } else if lease {
+        };
+        let granted = tokio::time::timeout(crate::MAX_DDS_RPC_WAIT, claim)
+            .await
+            .map_err(|_| session_error("lease claim was rejected or timed out"))??;
+        confirmed = Some(epoch);
+        let mut heartbeat = tokio::time::interval(Duration::from_millis(initial.ttl_ms / 3));
+        let work = publish(granted, velocity.clone());
+        tokio::pin!(work);
+        loop {
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {},
-                _ = &mut signal => { interrupted = true; }
+                _ = heartbeat.tick() => send("heartbeat", Some(epoch))?,
+                snapshot = next_lease(&mut reader) => {
+                    let snapshot = snapshot?;
+                    if snapshot.estop {
+                        return Err(session_error("lease was lost because the robot is e-stopped"));
+                    }
+                    if snapshot.broadcast_identity != initial.broadcast_identity || !lease_matches(&snapshot, owner, command.rank, epoch) {
+                        return Err(session_error("motion lease lost"));
+                    }
+                }
+                result = &mut work => return result,
             }
         }
-        Ok(())
-    }
-    .await;
-    let released = claim_sent
-        .then(|| send("release", lease_owned.then_some(lease_epoch)))
-        .transpose();
-    // The robot reads both tracks for as long as they are open, so either one
-    // left unfinished keeps the session busy until the drain times out.
+    };
+    let result = tokio::select! {
+        _ = &mut signal => Ok(true),
+        _ = connection.closed() => Err(session_error("command session closed")),
+        result = run => result.map(|()| false),
+    };
+    // The lease subscription shares this session. Stop reading before waiting for idle.
+    drop(reader);
+    let released = send("release", confirmed);
     let finished = track.finish().map_err(session_error);
-    if let Some(track) = cmd_vel.take() {
-        track.finish();
+    if let Some(datagrams) = velocity {
+        datagrams.finish();
     }
     let drained = connection
         .drain(Duration::from_secs(2))
         .await
         .map_err(session_error);
-    // Why publishing stopped matters more than how the session closed.
-    run_result?;
+    let interrupted = result?;
     released?;
-    let _ = finished?;
+    let _finished = finished?;
     drained?;
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({"published":true,"topic":topic,"type":type_name,"lease":lease,"interrupted":interrupted})
-        );
-    }
-    Ok(())
+    Ok(interrupted)
 }
 
-fn lease_matches(snapshot: &serde_json::Value, owner: u64, rank: u8, epoch: u64) -> bool {
-    snapshot["owner"].as_u64() == Some(owner)
-        && snapshot["rank"].as_u64() == Some(u64::from(rank))
-        && snapshot["lease_epoch"].as_u64() == Some(epoch)
-        && snapshot["estop"] == false
+async fn next_lease(
+    reader: &mut moq_json::snapshot::Consumer<serde_json::Value>,
+) -> Result<rpc::LeaseSnapshot, CliError> {
+    let snapshot = reader
+        .next()
+        .await
+        .map_err(session_error)?
+        .ok_or_else(|| session_error("lease snapshot ended"))?;
+    crate::parse_rpc_lease(snapshot.value)
+}
+
+fn lease_matches(snapshot: &rpc::LeaseSnapshot, owner: u64, rank: u8, epoch: u64) -> bool {
+    snapshot.owner == owner
+        && snapshot.rank == rank
+        && snapshot.lease_epoch == epoch
+        && !snapshot.estop
 }
 
 #[cfg(test)]
@@ -1639,14 +1569,28 @@ mod tests {
     /// The owner id the robot derives for operator `alice`.
     const ALICE: u64 = 5803779529149266183;
 
+    fn snapshot(epoch: u64, owner: u64) -> rpc::LeaseSnapshot {
+        rpc::LeaseSnapshot {
+            broadcast_identity: "robot".into(),
+            lease_epoch: epoch,
+            owner,
+            rank: 0,
+            estop: false,
+            estop_rank: 0,
+            changed_at: 0,
+            ttl_ms: 2000,
+        }
+    }
+
     #[test]
     fn claim_and_active_echo_require_the_command_rank() {
-        let mut snapshot =
-            serde_json::json!({"lease_epoch":3,"owner":ALICE,"rank":7,"estop":false});
+        let mut snapshot = snapshot(3, ALICE);
+        snapshot.rank = 7;
         assert!(lease_matches(&snapshot, ALICE, 7, 3));
         assert!(!lease_matches(&snapshot, ALICE, 3, 3));
-        snapshot["rank"] = serde_json::Value::Null;
-        assert!(!lease_matches(&snapshot, ALICE, 0, 3));
+        let mut malformed = serde_json::json!(snapshot);
+        malformed["rank"] = serde_json::Value::Null;
+        assert!(crate::parse_rpc_lease(malformed).is_err());
     }
 
     fn test_catalog() -> (CatalogDocument, String, Vec<u8>) {
@@ -1763,7 +1707,10 @@ mod tests {
         moq_net::track::Producer,
     ) {
         let route = origin
-            .route(prefix, moq_net::origin::RouteOptions::default())
+            .route(
+                prefix,
+                moq_net::origin::RouteOptions::default().with_identity("robot".parse().unwrap(), 0),
+            )
             .unwrap();
         let info = moq_net::track::Info::default()
             .with_timescale(moq_net::Timescale::MICRO)
@@ -1797,7 +1744,7 @@ mod tests {
         for (epoch, owner) in [(0, 0), (1, ALICE), (2, 0)] {
             lease
                 .update(
-                    &serde_json::json!({"lease_epoch":epoch,"owner":owner,"rank":0,"estop":false,"ttl_ms":2000}),
+                    &serde_json::json!(snapshot(epoch, owner)),
                     moq_net::Timestamp::from_millis(epoch + 1).unwrap(),
                 )
                 .unwrap();
@@ -1858,32 +1805,6 @@ mod tests {
         });
         let mut command_lease = robot_lease.clone();
         let command_type_hash = type_hash.clone();
-        let non_motion_consumer = command_consumer.clone();
-        let non_motion_reader = tokio::spawn(async move {
-            let broadcast = non_motion_consumer
-                .follow("robot/.ros/cmd/bob", None)
-                .unwrap()
-                .available()
-                .await
-                .unwrap()
-                .unwrap();
-            let track = broadcast.track("lease").unwrap();
-            let mut reader = track
-                .subscribe(moq_net::track::Subscription::default())
-                .await
-                .unwrap()
-                .ordered();
-            while let Some(mut group) = reader.next_group().await.unwrap() {
-                let Some(frame) = group.read_frame().await.unwrap() else {
-                    continue;
-                };
-                let value: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
-                if value["kind"] == "publish" {
-                    return value;
-                }
-            }
-            panic!("non-motion publish track ended before publish")
-        });
         let command_reader = tokio::spawn(async move {
             let broadcast = command_consumer
                 .follow("robot/.ros/cmd/alice", None)
@@ -1914,13 +1835,14 @@ mod tests {
                         };
                         let Some(frame) = group.read_frame().await.unwrap() else { continue };
                         let value: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+                        assert_eq!(value["expected_broadcast_identity"], "robot");
                         if value["kind"] == "claim" {
                             assert_eq!(value["expected_lease_epoch"], 2);
                             grant = value["grant_id"].as_u64();
                             assert!(grant.unwrap() > 0);
                             command_lease
                                 .update(
-                                    &serde_json::json!({"lease_epoch":3,"owner":ALICE,"rank":0,"estop":false,"ttl_ms":2000}),
+                                    &serde_json::json!(snapshot(3, ALICE)),
                                     moq_net::Timestamp::from_millis(4).unwrap(),
                                 )
                                 .unwrap();
@@ -2008,7 +1930,7 @@ mod tests {
             .unwrap();
         group.finish().unwrap();
         echo.await.unwrap().unwrap();
-        run(Command::TopicPub {
+        let denied = run(Command::TopicPub {
             url: url.clone(),
             token: None,
             topic: "/chatter".into(),
@@ -2023,11 +1945,8 @@ mod tests {
             json: true,
         })
         .await
-        .unwrap();
-        let non_motion = non_motion_reader.await.unwrap();
-        assert_eq!(non_motion["kind"], "publish");
-        assert_eq!(non_motion["topic"], "/chatter");
-        assert_eq!(non_motion["type_hash"], type_hash);
+        .unwrap_err();
+        assert!(denied.to_string().contains("TopicNotPublishable"));
         let hz_topic = robot_topic.clone();
         let hz_publisher = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(20));

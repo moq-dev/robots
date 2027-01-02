@@ -1,5 +1,28 @@
 use super::*;
 
+#[test]
+fn root_discovery_does_not_grant_topic_writes_or_allow_motion() {
+    let config = BridgeConfigFile::parse(
+        r#"
+        include_prefixes = ["/"]
+        publish_topics = ["/", "/command", "/cmd_vel", "/fleet/robot/cmd_vel", "/steering"]
+        "#,
+    )
+    .unwrap();
+    let string = "std_msgs/msg/String";
+    assert!(config.allows_publish("/command", string));
+    for (name, ty) in [
+        ("/command/child", string),
+        ("/cmd_vel", string),
+        ("/fleet/robot/cmd_vel", string),
+        ("/steering", "geometry_msgs/msg/Twist"),
+        ("/steering", "geometry_msgs/msg/TwistStamped"),
+    ] {
+        assert!(config.allows_topic(name));
+        assert!(!config.allows_publish(name, ty), "{name} {ty}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_requires_a_zenoh_router_not_just_a_tcp_listener() {
     let schemas = SchemaCatalog::new();
@@ -97,7 +120,7 @@ fn only_fastdds_shared_memory_without_udp_is_reported() {
 }
 
 #[tokio::test]
-async fn demand_and_the_first_queued_write_flow_without_discovery() {
+async fn demand_and_data_flow_without_discovery_ticks() {
     use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
     let config = DdsConfig {
         domain_id: 115,
@@ -169,23 +192,7 @@ async fn demand_and_the_first_queued_write_flow_without_discovery() {
     assert!(topics.next().now_or_never().is_none());
 
     let payload = moq_ros_dds::zero_twist_payload();
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_millis(MAX_PENDING_PUBLISH_AGE_MS);
-    let mut writers = BTreeMap::from([(
-        name.into(),
-        PublishWriter {
-            type_name: ty.into(),
-            type_hash: String::new(),
-            writer: peer.publisher(name, ty, &qos).unwrap(),
-            matched_readers: 0,
-            pending: VecDeque::from([(deadline, payload.clone())]),
-        },
-    )]);
-    assert!(
-        PublishWriter::flush_one(&mut writers)
-            .now_or_never()
-            .is_none()
-    );
+    let publisher = peer.publisher(name, ty, &qos).unwrap();
     let sub = consumer.subscribe(None).await.unwrap();
     // The demand wake alone must open the reader, even if no data has arrived.
     let (mut live, event) = topics.next().now_or_never().unwrap().unwrap().unwrap();
@@ -195,7 +202,8 @@ async fn demand_and_the_first_queued_write_flow_without_discovery() {
     assert!(topics.next().now_or_never().is_none());
 
     // Only DDS discovery itself runs. The bridge has no discovery ticks here.
-    PublishWriter::flush_one(&mut writers).await;
+    publisher.matched().await;
+    publisher.write(payload.clone()).unwrap();
     let (mut live, sample) = topics.next().await.unwrap().unwrap();
     assert!(sample.is_some());
     forward(&mut live, sample);
@@ -205,7 +213,7 @@ async fn demand_and_the_first_queued_write_flow_without_discovery() {
     drop(group);
     // Lose the last viewer between ready and forward, then regain one
     // before polling the watch again. No demand edge will be delivered.
-    writers[name].writer.write(payload.clone()).unwrap();
+    publisher.write(payload.clone()).unwrap();
     let (mut live, sample) = live.ready().await.unwrap();
     assert!(sample.is_some());
     drop(ordered);
@@ -288,26 +296,16 @@ async fn zenoh_match_and_inbox_wake_without_discovery_ticks() {
         .unwrap();
     let qos = remote_topic_qos(Some("volatile"), Some("reliable"), Some(32));
     let payload = vec![0, 1, 0, 0, 42, 0, 0, 0];
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_millis(MAX_PENDING_PUBLISH_AGE_MS);
-    let mut writers = BTreeMap::from([(
-        "/input".into(),
-        PublishWriter {
-            type_name: ty.into(),
-            type_hash: hash.clone(),
-            writer: LocalGraph::publisher(&graph, "/input", ty, &qos).unwrap(),
-            matched_readers: 0,
-            pending: VecDeque::from([(deadline, payload.clone())]),
-        },
-    )]);
-    let flush = PublishWriter::flush_one(&mut writers);
-    tokio::pin!(flush);
-    assert!(flush.as_mut().now_or_never().is_none());
+    let writer = graph.publisher("/input", ty, Default::default()).unwrap();
+    let matched = writer.wait_matched();
+    tokio::pin!(matched);
+    assert!(matched.as_mut().now_or_never().is_none());
     let sub = router
         .declare_subscriber(format!("0/input/{wire}/{hash}"))
         .await
         .unwrap();
-    flush.await;
+    matched.await.unwrap();
+    writer.write(payload.clone()).unwrap();
     assert_eq!(
         sub.recv_async()
             .await

@@ -67,7 +67,7 @@ pub struct CatalogTopic {
     pub type_name: String,
     pub type_hash: String,
     pub qos_profile: String,
-    /// Whether the robot accepts acknowledged fenced writes on `.ros/pub`.
+    /// Whether the robot accepts fenced writes on `.ros/pub`. Zenoh has no reader ACK.
     /// Read-only topic entries remain the default when this field is absent.
     #[serde(default, skip_serializing_if = "is_false")]
     pub publishable: bool,

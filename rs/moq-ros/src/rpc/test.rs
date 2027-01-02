@@ -345,25 +345,66 @@ async fn relay_action_cancel_disconnect_estop_and_takeover() {
 #[test]
 fn admissions_reject_duplicates_stale_sessions_rollbacks_and_overflow() {
     let inc = "0123456789abcdef";
+    let path = service_track_path("", "/reset").unwrap();
     let track = |t: u64, n: usize| format!("ros-rpc/pilot/robot/{inc}/{t:x}-{n:032x}");
     let mut set = Admissions::default();
     let t = 1000;
     for i in 0..MAX_RPC_ACCEPTED_INCARNATIONS {
-        assert_eq!(set.admit(&track(t, i), inc, t), Ok("pilot"));
+        assert_eq!(set.admit(&path, &track(t, i), inc, t), Ok("pilot"));
     }
-    assert_eq!(set.admit(&track(t, 0), inc, t), Err(RpcError::Replay));
     assert_eq!(
-        set.admit(&track(t, usize::MAX), inc, t),
+        set.admit(&path, &track(t, 0), inc, t),
+        Err(RpcError::Replay)
+    );
+    assert_eq!(
+        set.admit(&path, &track(t, usize::MAX), inc, t),
         Err(RpcError::Busy)
     );
     let later = t + DIAL_AGE + 1;
-    assert_eq!(set.admit(&track(t, 0), inc, later), Err(RpcError::Replay));
-    assert_eq!(set.admit(&track(later, 0), inc, later), Ok("pilot"));
-    assert_eq!(set.admit(&track(t, 0), inc, t), Err(RpcError::Replay));
     assert_eq!(
-        set.admit(&track(later, 1), "1111111111111111", later),
+        set.admit(&path, &track(t, 0), inc, later),
         Err(RpcError::Replay)
     );
+    assert_eq!(set.admit(&path, &track(later, 0), inc, later), Ok("pilot"));
+    assert_eq!(
+        set.admit(&path, &track(t, 0), inc, t),
+        Err(RpcError::Replay)
+    );
+    assert_eq!(
+        set.admit(&path, &track(later, 1), "1111111111111111", later),
+        Err(RpcError::Replay)
+    );
+}
+
+#[test]
+fn full_rate_topic_writes_preserve_service_capacity_and_cross_endpoint_replay_protection() {
+    let inc = "0123456789abcdef";
+    let topic = publish_track_path("", "/joy").unwrap();
+    let service = service_track_path("", "/reset").unwrap();
+    let mut set = Admissions::default();
+    let start = 1000;
+    for t in start..=start + 4 * DIAL_AGE {
+        // Model a fast client clock at the maximum allowed skew.
+        let stamp = t + DIAL_AGE;
+        let track = |i: usize| format!("ros-rpc/pilot/robot/{inc}/{stamp:x}-{i:032x}");
+        let burst = if t == start { MAX_RPC_CONCURRENCY } else { 0 };
+        for i in 0..MAX_RPC_CONCURRENCY + burst {
+            assert_eq!(set.admit(&topic, &track(i), inc, t), Ok("pilot"));
+        }
+        assert_eq!(
+            set.admit(&service, &track(0), inc, t),
+            Err(RpcError::Replay)
+        );
+        if t == start + 2 * DIAL_AGE {
+            assert_eq!(set.admit(&topic, &track(1000), inc, t), Err(RpcError::Busy));
+        }
+        assert_eq!(set.admit(&service, &track(1000), inc, t), Ok("pilot"));
+        assert_eq!(
+            set.admit(&topic, &track(1000), inc, t),
+            Err(RpcError::Replay)
+        );
+        assert!(set.topics <= MAX_TOPIC_DIALS);
+    }
 }
 
 #[tokio::test]
@@ -395,7 +436,7 @@ async fn relay_rejects_old_incarnation_and_replayed_track_before_callback() {
         .admissions
         .lock()
         .unwrap()
-        .admit(&replay, inc, now())
+        .admit(&path, &replay, inc, now())
         .unwrap();
     for track in [name("pilot", "obsolete").unwrap(), replay] {
         let result = timeout(Duration::from_secs(5), Reader::subscribe(&remote, &track))
@@ -596,6 +637,17 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
         .replace(&[service], &[], &[lamp, local], &[])
         .unwrap();
     let only_self = status(&local_path, RpcKind::TopicPublish);
+    for invalid in [vec![255; 4], vec![0, 1, 0], vec![0, 1, 0, 1]] {
+        let mut request = frame(RpcKind::TopicPublish, 1);
+        request.payload = invalid;
+        let response = transport
+            .dial(&path, request)
+            .unwrap()
+            .single()
+            .await
+            .unwrap();
+        assert_eq!(response.status.unwrap().code, RpcStatusCode::Malformed);
+    }
     assert_eq!(
         status(&path, RpcKind::TopicPublish).await,
         RpcStatusCode::Ok

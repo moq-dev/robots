@@ -593,10 +593,12 @@ async fn foxglove(url: &str, recorded: &[(u64, String, Vec<u8>)]) {
                             .await
                             .unwrap();
                     }
-                    "status" => {
-                        assert_eq!(message["level"], 1, "{message}");
-                        read_only |= message["message"].as_str().unwrap().contains("read-only");
+                    "serverInfo" => {
+                        assert_eq!(message["capabilities"], json!([]));
+                        read_only = true;
                     }
+                    "advertiseServices" => panic!("replay advertised services"),
+                    "status" => assert_eq!(message["level"], 1, "{message}"),
                     _ => {}
                 }
             }

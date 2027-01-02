@@ -185,6 +185,8 @@ async fn live() {
             .unwrap()
     };
     let chatter = create("chatter", "std_msgs/msg/String", false);
+    let _velocity = create("robot/cmd_vel", "std_msgs/msg/String", false);
+    let _steering = create("steering", "geometry_msgs/msg/Twist", false);
     let observed = create("observed", "std_msgs/msg/String", false);
     let image = create("image", "sensor_msgs/msg/Image", false);
     let resize = create("resize", "sensor_msgs/msg/Image", false);
@@ -202,7 +204,12 @@ async fn live() {
         .unwrap()
         .async_bare_sample_stream();
     let config = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(config.path(), "publish_topics = [\"/command\"]").unwrap();
+    std::fs::write(
+        config.path(),
+        r#"include_prefixes = ["/"]
+           publish_topics = ["/", "/command", "/robot/cmd_vel", "/steering"]"#,
+    )
+    .unwrap();
     let (_up, _) = start(
         Command::new(BIN)
             .args([
@@ -251,6 +258,8 @@ async fn live() {
                 .iter()
                 .any(|t| t["name"] == "/command" && t["publishable"] == true)
             && topics.iter().any(|t| t["name"] == "/chatter")
+            && topics.iter().any(|t| t["name"] == "/robot/cmd_vel")
+            && topics.iter().any(|t| t["name"] == "/steering")
             && doc["cameras"].as_array().unwrap().len() == 2
         {
             break;
@@ -329,6 +338,23 @@ async fn live() {
         json!({"action":"clear","fence":stop["structuredContent"]["fence"]}),
     );
     let clear = client.receive(10).await;
+    let zero = json!({"x":0,"y":0,"z":0});
+    for (topic, message) in [
+        ("/robot/cmd_vel", json!({"data":"hello"})),
+        ("/steering", json!({"linear":zero,"angular":zero})),
+    ] {
+        client.tool(
+            17,
+            "topic_publish",
+            json!({"topic":topic,"message_json":message,"fence":clear["structuredContent"]["fence"]}),
+        );
+        let reply = client.messages.recv().await.unwrap();
+        assert_eq!(reply["id"], 17, "{reply}");
+        let denied = &reply["result"]["structuredContent"];
+        assert_eq!(denied["code"], "TOPIC_NOT_PUBLISHABLE", "{reply}");
+        // An untrusted status came from the robot, past MCP's local checks.
+        assert_eq!(denied["untrusted"], true, "{reply}");
+    }
     client.tool(11,"topic_publish",json!({"topic":"/command","message_json":{"data":"hello"},"fence":clear["structuredContent"]["fence"]}));
     assert_eq!(client.receive(11).await["structuredContent"]["ack"], true);
     sample.resize(sample.len().next_multiple_of(4), 0); // RTPS alignment

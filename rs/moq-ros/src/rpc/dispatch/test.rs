@@ -1,6 +1,131 @@
 use super::*;
 use crate::rpc::proxy::test::{action, move_schemas};
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_zenoh_topic_rpc_does_not_block_estop() {
+    use moq_ros_dds::{CommandKind, CommandMessage, LiveCommandBridge, SchemaCatalog};
+    use tokio::net::{TcpSocket, TcpStream};
+
+    let router = zenoh::open(
+        zenoh::Config::from_json5(
+            r#"{mode:"router",listen:{endpoints:["tcp/127.0.0.1:0"]},
+            scouting:{multicast:{enabled:false},gossip:{enabled:false}}}"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let locator = router.info().locators().await[0].to_string();
+    let mut schemas = SchemaCatalog::new();
+    let ty = "std_msgs/msg/String";
+    let hash = schemas
+        .insert_msg(ty, "string data")
+        .unwrap()
+        .type_hash
+        .clone();
+    let wire = "std_msgs::msg::dds_::String_";
+    let token = format!(
+        "@ros2_lv/0/{}/0/1/MS/%/%/native/%lamp/{wire}/{hash}/::,32:,:,:,,",
+        router.zid()
+    );
+    let _token = router.liveliness().declare_token(token).await.unwrap();
+    let _sub = router
+        .declare_subscriber(format!("0/lamp/{wire}/{hash}"))
+        .await
+        .unwrap();
+
+    // Forward a real session only through discovery. Then keep both sockets
+    // open without reading even one more byte from the bridge.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(u16::MAX.into()).unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let proxy = socket.listen(1).unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let connect = async {
+        let graph = z::Graph::open(0, &schemas, port, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let traffic = graph.publisher("/lamp", ty, Default::default()).unwrap();
+        traffic.wait_matched().await.unwrap();
+        while !graph.has_reader("/lamp", ty) {
+            tokio::task::yield_now().await;
+        }
+        (graph, traffic)
+    };
+    let (pause, paused) = tokio::sync::oneshot::channel();
+    let forward = tokio::spawn(async move {
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut peer = TcpStream::connect(locator.strip_prefix("tcp/").unwrap())
+            .await
+            .unwrap();
+        tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut client, &mut peer) => panic!("{result:?}"),
+            _ = paused => (client, peer),
+        }
+    });
+    let (graph, traffic) = tokio::time::timeout(MAX_DDS_RPC_WAIT, connect)
+        .await
+        .unwrap();
+    pause.send(()).unwrap();
+    let stalled = forward.await.unwrap();
+    // Fill the TCP window and the transport's default data queue before
+    // submitting a fragmented RPC. Best-effort traffic can drop here.
+    traffic
+        .write(vec![0; moq_ros_dds::dds::MAX_RAW_CDR_BYTES])
+        .unwrap();
+
+    let dispatch = Dispatch::new(RpcGraph::Zenoh(graph));
+    let topic = CatalogTopic {
+        name: "/lamp".into(),
+        type_name: ty.into(),
+        type_hash: hash.clone(),
+        qos_profile: "reliable".into(),
+        publishable: true,
+    };
+    dispatch.replace(&[], &[], &[topic], &[]).unwrap();
+    let mut bridge = LiveCommandBridge::new(Default::default());
+    let gate = FenceGate::new(crate::rpc_lease_snapshot(bridge.lease(), "r"));
+    let fence = CausalFence::new("r", gate.snapshot().lease_epoch).unwrap();
+    let mut frame = RpcFrame::new(RpcKind::TopicPublish, hash, fence, vec![]).unwrap();
+    // Fill the MRPC body to its wire limit, including a valid CDR string.
+    let size = MAX_RPC_FRAME_BYTES + 4 - frame.encode().unwrap().len();
+    frame.payload = vec![0, 1, 0, 0];
+    frame.payload.extend(((size - 8) as u32).to_le_bytes());
+    frame.payload.resize(size - 1, b'x');
+    frame.payload.push(0);
+    assert_eq!(frame.encode().unwrap().len(), MAX_RPC_FRAME_BYTES + 4);
+    let request = RpcRequest {
+        path: publish_track_path("", "/lamp").unwrap(),
+        operator_id: "pilot".into(),
+        frame,
+    };
+    let (entered, locked) = std::sync::mpsc::sync_channel(0);
+    let mut rpc_gate = gate.clone();
+    rpc_gate.before_enqueue = Some(entered);
+    let (tx, mut rx) = mpsc::channel(1);
+    let stop = CommandMessage::from_relay_path(".ros/cmd/pilot", CommandKind::Estop, []).unwrap();
+    let put = tokio::spawn(dispatch.handler(rpc_gate)(request, tx, Arc::default()));
+    // Rendezvous under the final fence, before the synchronous put.
+    locked.recv_timeout(MAX_DDS_RPC_WAIT).unwrap();
+    let start = std::time::Instant::now();
+    gate.transition(|| {
+        assert!(bridge.apply(&stop, 1).unwrap().accepted);
+        ((), crate::rpc_lease_snapshot(bridge.lease(), "r"))
+    });
+    let elapsed = start.elapsed();
+    eprintln!("E-stop waited {elapsed:?}");
+    drop(stalled);
+    assert!(gate.snapshot().estop);
+    // Zenoh 1.10.2: wait_before_drop + max_wait_before_drop_fragments.
+    assert!(
+        elapsed < Duration::from_millis(1 + 50),
+        "E-stop waited {elapsed:?}"
+    );
+    put.await.unwrap().unwrap();
+    assert_eq!(rx.recv().await.unwrap().status.unwrap().code, Code::Ok);
+}
+
 #[tokio::test(start_paused = true)]
 async fn reply_released_by_another_reader_needs_no_second_notification() {
     // The sample becomes readable after this task parks, but only the

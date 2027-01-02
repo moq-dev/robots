@@ -1,8 +1,8 @@
-//! Service and Action clients require only the robot's catalog and lease.
+//! Topic, Service and Action clients require only the robot's catalog and lease.
 use super::{RpcTransport, codec::catalog_compiled_schema};
 use crate::*;
 
-async fn remote_catalog(
+pub(crate) async fn remote_catalog(
     url: &RelayUrl,
     token: Option<String>,
     discovered: impl Fn(&CatalogDocument) -> bool,
@@ -20,7 +20,7 @@ async fn remote_catalog(
     let origin = moq_tokio::origin::spawn();
     let subscriber_origin = moq_tokio::origin::spawn();
     let consumer = subscriber_origin.consume();
-    let mut client = moq_tokio::connect::Config::default()
+    let mut client = crate::cli::client_config()
         .init(Default::default())
         .map_err(session_error)?;
     if let Some(credentials) = token_credentials(token)? {
@@ -82,6 +82,46 @@ async fn remote_catalog(
         .ok_or_else(|| CliError::Session("ros/lease ended before a snapshot".into()))?;
     let lease = parse_rpc_lease(lease_value.value)?;
     Ok((connection, origin, consumer, broadcast, catalog, lease))
+}
+
+/// Capture the input's fence now. A queued Foxglove write must not adopt a
+/// later epoch, even if the previous write waits for a subscriber to appear.
+pub(crate) fn publish(
+    transport: &rpc::MoqSocketTransport,
+    topic: &CatalogTopic,
+    lease: &rpc::LeaseSnapshot,
+    cdr: Vec<u8>,
+) -> Result<impl Future<Output = Result<String, CliError>> + Send + 'static + use<>, CliError> {
+    if !topic.publishable || motion_topic(&topic.name, &topic.type_name) {
+        return Err(session_error(format!(
+            "TopicNotPublishable: {}",
+            topic.name
+        )));
+    }
+    let path = rpc::publish_track_path("", &topic.name).map_err(session_error)?;
+    let fence = rpc::CausalFence::new(&lease.broadcast_identity, lease.lease_epoch)
+        .map_err(session_error)?;
+    let frame = rpc::RpcFrame::new(rpc::RpcKind::TopicPublish, &topic.type_hash, fence, cdr)
+        .map_err(session_error)?;
+    let transport = transport.clone();
+    let hash = topic.type_hash.clone();
+    Ok(async move {
+        let call = transport.dial(&path, frame).map_err(session_error)?;
+        let response = call.single().await.map_err(session_error)?;
+        let status = response
+            .status
+            .ok_or_else(|| session_error("missing publication status"))?;
+        if status.code != rpc::RpcStatusCode::Ok {
+            return Err(session_error(format!(
+                "{:?}: {}",
+                status.code, status.message
+            )));
+        }
+        if response.kind != rpc::RpcKind::Status || response.type_hash != hash {
+            return Err(session_error("invalid publication acknowledgement"));
+        }
+        Ok(status.message)
+    })
 }
 
 pub(crate) async fn run_service_list(url: RelayUrl, token: Option<String>) -> Result<(), CliError> {

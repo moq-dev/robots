@@ -39,7 +39,3 @@ Implementation guidance:
    - Verify `cargo check -p moq-ros --no-default-features` compiles a lean `up` (including `--ring`)/`join`/CLI robot build without `object_store`, `moq-archive`, `mcap`, `axum`, `tokio-tungstenite`, `image`, or `jsonschema`, and returns a clear CLI error if a disabled subcommand is invoked.
 5. **Verification:**
    - Run `cargo check --workspace --all-targets`, `cargo check -p moq-ros --no-default-features`, and `nix develop --command just ci`.
-
-## Related
-
-- [Delete legacy .ros/cmd CommandKind::Publish and enforce .ros/pub + Foxglove write guards](/quest/m1/remove-legacy-cmd-publish.md) - simplifies the command/lease client extracted here

@@ -1,6 +1,7 @@
 import { Duration, sleep, timeoutSignal } from "@moq/clock";
 import { type Datagram, type Origin, Path, Time, type Track } from "@moq/net";
 import { Effect, type Getter, Signal } from "@moq/signals";
+import { validCommand } from "./command.js";
 import type { Core } from "./core.js";
 import { type Lease, operatorKey } from "./lease.js";
 import { MessageType, TWIST } from "./message.js";
@@ -589,6 +590,13 @@ export class Teleop {
 function commandFrame({ kind, epoch, grant }: LeaseCommand, identity: string | undefined): Uint8Array {
 	// E-stop must reach even a new robot that has never echoed a lease to us.
 	if (kind !== "estop" && !identity) throw new Error("missing command identity");
+	const command = {
+		kind,
+		expected_lease_epoch: epoch ?? null,
+		grant_id: grant ?? null,
+		...(kind === "estop" ? {} : { expected_broadcast_identity: identity }),
+	};
+	if (!validCommand(command)) throw new Error("invalid lease command");
 	const fence = kind === "estop" ? "" : `,"expected_broadcast_identity":${JSON.stringify(identity)}`;
 	// By hand, since JSON.stringify can't write a u64.
 	return new TextEncoder().encode(

@@ -266,9 +266,17 @@ async fn live_foxglove_contract() {
 }
 
 async fn robot(url: &str) -> Process {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        r#"include_prefixes = ["/"]
+           publish_topics = ["/", "/command", "/robot/cmd_vel", "/steering"]"#,
+    )
+    .unwrap();
     let (up, _) = start(
         Command::new(BIN)
-            .args(["up", url, "--msg-path", SCHEMAS])
+            .args(["up", url, "--rmw", "dds", "--msg-path", SCHEMAS, "--config"])
+            .arg(config.path())
             .env("ROS_DOMAIN_ID", "94")
             .env("ROS_LOCALHOST_ONLY", "1"),
         "up connected",
@@ -288,6 +296,7 @@ async fn contract() {
     .unwrap();
     let qos = rustdds::QosPolicyBuilder::new()
         .reliable(Duration::from_millis(100).into())
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 8 })
         .build();
     let topic = |name: &str, ty: &str| {
         node.create_topic(name.into(), ty.into(), &qos, rustdds::TopicKind::NoKey)
@@ -324,6 +333,18 @@ async fn contract() {
         )
         .unwrap()
         .async_bare_sample_stream();
+    let _namespaced = subscriber
+        .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(
+            &topic("rt/robot/cmd_vel", "std_msgs::msg::dds_::String_"),
+            Some(qos.clone()),
+        )
+        .unwrap();
+    let _steering = subscriber
+        .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(
+            &topic("rt/steering", "geometry_msgs::msg::dds_::Twist_"),
+            Some(qos.clone()),
+        )
+        .unwrap();
     let mut twists = subscriber
         .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(
             &topic("rt/cmd_vel", "geometry_msgs::msg::dds_::Twist_"),
@@ -431,14 +452,32 @@ async fn contract() {
         } else {
             "geometry_msgs/msg/Twist"
         };
-        send(&mut ws, advertise("/cmd_vel", twist_name)).await;
-        assert_eq!(control(&mut ws).await["level"], 2);
+        for (name, ty, reason) in [
+            ("/cmd_vel", twist_name, "motion requires"),
+            ("/robot/cmd_vel", "std_msgs/msg/String", "motion requires"),
+            ("/steering", twist_name, "motion requires"),
+            ("/sdk/chatter", "std_msgs/msg/String", "TopicNotPublishable"),
+        ] {
+            send(&mut ws, advertise(name, ty)).await;
+            let error = control(&mut ws).await;
+            assert_eq!(error["level"], 2, "{error}");
+            assert!(
+                error["message"].as_str().unwrap().contains(reason),
+                "{error}"
+            );
+        }
         send(&mut ws, advertise("/command", "std_msgs/msg/String")).await;
-        let command = b"\0\x01\0\0\x04\0\0\0go!\0";
-        ws.send(publish(command)).await.unwrap();
-        tokio::select! {
-            msg = receive(&mut ws) => panic!("publication failed {msg:?}"),
-            sample = commands.next() => assert_eq!(sample.unwrap().unwrap(),command),
+        // Both frames can arrive before the new DDS writer has matched.
+        let burst = [b"\0\x01\0\0\x04\0\0\0go!\0", b"\0\x01\0\0\x04\0\0\0end\0"];
+        for command in burst {
+            ws.feed(publish(command)).await.unwrap();
+        }
+        ws.flush().await.unwrap();
+        for command in burst {
+            tokio::select! {
+                msg = receive(&mut ws) => panic!("publication failed {msg:?}"),
+                sample = commands.next() => assert_eq!(sample.unwrap().unwrap(),command),
+            }
         }
         ws.close(None).await.unwrap();
 
@@ -585,28 +624,8 @@ async fn contract() {
         }
     }
 
-    // A reconnecting robot rereads the retained command, so it must not be the
-    // "go!" that already ran. A new robot must also see only
-    // the new operator input, and the same bridge must serve its new graph.
-    {
-        let console = remote.request(".ros/cmd/console", None).await.unwrap();
-        let mut groups = console
-            .track("lease")
-            .unwrap()
-            .subscribe(None)
-            .await
-            .unwrap()
-            .ordered();
-        let mut group = groups.next_group().await.unwrap().unwrap();
-        let frame = group.read_frame().await.unwrap().unwrap();
-        let retained: Value = serde_json::from_slice(&frame.payload).unwrap();
-        assert_eq!(retained["kind"], "heartbeat");
-        assert_eq!(retained["expected_lease_epoch"], 0);
-        assert_eq!(
-            retained["expected_broadcast_identity"],
-            lease.broadcast_identity
-        );
-    }
+    // The next reader sample after restart must be fresh. RPC publication
+    // never writes a retained command that another incarnation can repeat.
     // Overlap the two robot lifetimes, as when a crashed QUIC connection
     // remains announced until the idle timeout.
     let _restarted = robot(&url).await;

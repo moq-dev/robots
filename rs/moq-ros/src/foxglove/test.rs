@@ -15,6 +15,35 @@ fn local_read_only_defaults_and_explicit_operator() {
     };
     assert_eq!(options.listen, SocketAddr::from(([127, 0, 0, 1], 8765)));
     assert!(!options.write && !options.teleop);
+    assert!(parse(&["--max-delay", "1s"]).is_err());
+    for invalid in ["0", "0ms", "1h", "18446744073709551615m"] {
+        assert!(parse(&["--allow-write", "--max-delay", invalid]).is_err());
+    }
+    for value in ["250ms", "2", "3s", "4m"] {
+        let cli::Command::Foxglove(options) =
+            parse(&["--max-delay", value, "--allow-write"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(options.max_delay, Some(cli::parse_duration(value).unwrap()));
+    }
+    let lan = ["--listen", "0.0.0.0:8765"];
+    assert!(parse(&lan).is_ok());
+    for options in [
+        &["--allow-write"][..],
+        &["--allow-teleop", "--command-path", ".ros/cmd/driver"],
+    ] {
+        let mut args = lan.to_vec();
+        args.extend(options);
+        assert!(
+            parse(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("--allow-remote-write")
+        );
+        args.push("--allow-remote-write");
+        assert!(parse(&args).is_ok());
+    }
     assert!(parse(&["--allow-teleop"]).is_err());
     assert!(parse(&["--allow-teleop", "--command-path", ".ros/cmd/../admin"]).is_err());
     let cli::Command::Foxglove(options) = parse(&[
@@ -34,6 +63,92 @@ fn local_read_only_defaults_and_explicit_operator() {
         options.origins,
         ["https://example.org", "https://example.com"]
     );
+}
+
+#[test]
+fn host_requires_a_single_local_authority() {
+    let local = "127.0.0.1:8765".parse().unwrap();
+    let remote = "192.0.2.10:8765".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    assert!(!valid_host(&headers, local));
+    for host in ["127.0.0.1:8765", "localhost:8765"] {
+        headers.insert(header::HOST, HeaderValue::from_static(host));
+        assert!(valid_host(&headers, local));
+        assert!(valid_host(
+            &headers,
+            "[::ffff:127.0.0.1]:8765".parse().unwrap()
+        ));
+        assert!(!valid_host(&headers, remote));
+    }
+    for host in [
+        "localhost",
+        "localhost:8764",
+        "rebinding.invalid:8765",
+        "127.0.0.2:8765",
+    ] {
+        headers.insert(header::HOST, HeaderValue::from_static(host));
+        assert!(!valid_host(&headers, local));
+    }
+    let mapped = "[::ffff:192.0.2.10]:8765".parse().unwrap();
+    for host in ["[::ffff:192.0.2.10]:8765", "[::ffff:c000:20a]:8765"] {
+        headers.insert(header::HOST, HeaderValue::from_static(host));
+        assert!(valid_host(&headers, mapped));
+        assert!(!valid_host(&headers, local));
+    }
+    headers.insert(header::HOST, HeaderValue::from_static("192.0.2.10:8765"));
+    assert!(valid_host(&headers, remote));
+    assert!(valid_host(&headers, mapped));
+    headers.append(header::HOST, HeaderValue::from_static("192.0.2.10:8765"));
+    assert!(!valid_host(&headers, remote));
+}
+
+#[test]
+fn write_budget_is_per_client_and_recovers_one_frame_at_a_time() {
+    let mut rate = write::WriteRate::default();
+    let now = tokio::time::Instant::now();
+    for _ in 0..rpc::MAX_RPC_CONCURRENCY {
+        rate.admit(now).unwrap();
+    }
+    assert!(rate.admit(now).is_err());
+    write::WriteRate::default().admit(now).unwrap();
+    let later = now + Duration::from_secs(1) / rpc::MAX_RPC_CONCURRENCY as u32;
+    rate.admit(later).unwrap();
+    assert!(rate.admit(later).is_err());
+}
+
+#[tokio::test]
+async fn one_client_cannot_take_all_panel_permits() {
+    let (_robot, mut bridge) = Robot::new(500).await;
+    bridge.panels = Arc::new(Semaphore::new(rpc::MAX_RPC_CONCURRENCY));
+    let bridge = Arc::new(bridge);
+    let mut graph = Graph::default();
+    graph.channels.insert(
+        1,
+        Source::Topic(moq_ros_dds::CatalogTopic {
+            name: "/status".into(),
+            type_name: "std_msgs/msg/String".into(),
+            type_hash: String::new(),
+            qos_profile: "volatile".into(),
+            publishable: false,
+        }),
+    );
+    let mut panels = Panels::default();
+    let subscribe = |id| Subscription { id, channel_id: 1 };
+    let half = rpc::MAX_RPC_CONCURRENCY / 2;
+    panels
+        .subscribe(&bridge, &graph, (0..half as u32).map(subscribe).collect())
+        .unwrap();
+    assert!(
+        panels
+            .subscribe(&bridge, &graph, vec![subscribe(100)])
+            .is_err()
+    );
+    assert_eq!(bridge.panels.available_permits(), half);
+    Panels::default()
+        .subscribe(&bridge, &graph, vec![subscribe(100)])
+        .unwrap();
+    drop(panels);
+    assert_eq!(bridge.panels.available_permits(), rpc::MAX_RPC_CONCURRENCY);
 }
 
 #[test]
@@ -222,17 +337,11 @@ fn command_fences_reject_a_retained_group_from_another_robot() {
     ))
     .unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
-    for kind in ["publish", "claim", "heartbeat", "release"] {
+    for kind in ["claim", "heartbeat", "release"] {
         let mut wire = serde_json::json!({
             "kind":kind, "expected_broadcast_identity":"test",
             "expected_lease_epoch":0,
         });
-        if kind == "publish" {
-            wire["topic"] = "/status".into();
-            wire["type"] = "std_msgs/msg/String".into();
-            wire["type_hash"] = format!("RIHS01_{}", "a".repeat(64)).into();
-            wire["payload_base64"] = "AQI=".into();
-        }
         let decode = |wire: &serde_json::Value| {
             crate::decode_command(wire.to_string().as_bytes(), ".ros/cmd/operator", "test")
         };
@@ -246,6 +355,7 @@ fn command_fences_reject_a_retained_group_from_another_robot() {
 /// A robot's lease kernel behind a bridge, which sees commands and echoes the
 /// lease only when a test says so.
 struct Robot {
+    origin: origin::Producer,
     kernel: moq_ros_dds::LiveCommandBridge,
     commands: moq_net::track::Ordered,
     echo: moq_json::snapshot::Producer<Value>,
@@ -256,13 +366,20 @@ struct Robot {
 
 impl Robot {
     async fn new(ttl: u64) -> (Self, Bridge) {
+        Self::open(ttl, None).await
+    }
+
+    async fn open(ttl: u64, max_delay: Option<Duration>) -> (Self, Bridge) {
         let origin = moq_tokio::origin::spawn();
         let remote = origin.consume();
-        let ros = moq_net::broadcast::Info::new().produce();
+        let mut info = moq_net::broadcast::Info::new();
+        info.identity = Some("test".parse().unwrap());
+        let ros = info.produce();
         let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO);
         let echo = crate::snapshot_producer(ros.create_track("lease", info).unwrap());
-        let command = Access::command(Some(".ros/cmd/driver".into())).unwrap();
-        let access = Access::new(origin, remote.clone(), &command, true).unwrap();
+        let command = cli::operator(Some(".ros/cmd/driver".into())).unwrap();
+        let access =
+            Access::new(origin.clone(), remote.clone(), &command, true, max_delay).unwrap();
         let broadcast = remote.request(".ros/cmd/driver", None).await.unwrap();
         let commands = broadcast.track("lease").unwrap();
         // A live start would skip the commands sent before the first read.
@@ -271,6 +388,7 @@ impl Robot {
         let commands = commands.subscribe(every_command).await.unwrap().ordered();
         let consumer = ros.consume();
         let mut robot = Self {
+            origin,
             kernel: moq_ros_dds::LiveCommandBridge::new(moq_ros_dds::BridgeConfig {
                 lease_ttl_ms: ttl,
                 ..Default::default()
@@ -315,12 +433,159 @@ impl Robot {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn stalled_topic_expires_each_unsent_write_and_recovers_in_order() {
+    stalled_topic(None, Duration::from_secs(5)).await;
+    let delay = Duration::from_millis(250);
+    stalled_topic(Some(delay), delay).await;
+}
+
+async fn stalled_topic(max_delay: Option<Duration>, expected: Duration) {
+    use futures_util::FutureExt;
+    use tokio::time::{Instant, advance};
+
+    let (robot, bridge) = Robot::open(60_000, max_delay).await;
+    let mut writer = Writer::new(&bridge).await.unwrap();
+    let mut doc = crate::initial_catalog(None, Vec::new());
+    let ty = "std_msgs/msg/UInt8";
+    let mut schemas = moq_ros_dds::SchemaCatalog::new();
+    schemas.insert_msg(ty, "uint8 data").unwrap();
+    doc.types = schemas.catalog_types_for([ty]).unwrap();
+    doc.topics.push(moq_ros_dds::CatalogTopic {
+        name: "/lamp".into(),
+        type_name: ty.into(),
+        type_hash: doc.types[0].type_hash.clone(),
+        qos_profile: "volatile".into(),
+        publishable: true,
+    });
+    let mut graph = Graph::default();
+    graph.update(doc, true).unwrap();
+    for id in [1, 2] {
+        let ads = json!([{"id":id, "topic":"/lamp", "encoding":"cdr", "schemaName":ty}]);
+        writer
+            .advertise(&graph, serde_json::from_value(ads).unwrap())
+            .unwrap();
+    }
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let reader = resume.clone();
+    let mut server = rpc::RpcServer::new(
+        robot.origin.clone(),
+        bridge.remote.clone(),
+        rpc::FenceGate::new(crate::rpc_lease_snapshot(robot.kernel.lease(), "test")),
+        Arc::new(move |request, reply, _| {
+            let frame = request.frame;
+            let value = frame.payload[4];
+            tx.send(value).unwrap();
+            let reader = reader.clone();
+            Box::pin(async move {
+                if value == 1 {
+                    reader.notified().await;
+                }
+                reply
+                    .send(rpc::RpcFrame::status_with_hash(
+                        rpc::RpcKind::Status,
+                        frame.type_hash,
+                        frame.fence,
+                        rpc::RpcStatus::ok(),
+                    ))
+                    .await
+                    .map_err(|_| rpc::RpcError::Closed)
+            })
+        }),
+    )
+    .unwrap();
+    server
+        .update([rpc::publish_track_path("", "/lamp").unwrap()].into())
+        .unwrap();
+    let frame = |id, value| Bytes::from(vec![1, id, 0, 0, 0, 0, 1, 0, 0, value]);
+    let expired = |message: Message| {
+        let status: Value = serde_json::from_slice(&message.into_data()).unwrap();
+        assert_eq!(status["op"], "status");
+        assert_eq!(status["level"], 2);
+        assert!(
+            status["message"]
+                .as_str()
+                .unwrap()
+                .contains("/lamp expired")
+        );
+    };
+
+    writer.binary(&graph, frame(1, 1)).unwrap();
+    assert!(writer.event().now_or_never().is_none());
+    assert_eq!(seen.recv().await, Some(1));
+    let arrival = Instant::now();
+    for _ in 1..rpc::MAX_RPC_CONCURRENCY {
+        writer.binary(&graph, frame(2, 2)).unwrap();
+    }
+    // Recover one rate token without freeing any pending RPC slots.
+    advance(Duration::from_secs(1) / rpc::MAX_RPC_CONCURRENCY as u32).await;
+    let error = writer.binary(&graph, frame(1, 3)).unwrap_err();
+    assert!(error.to_string().contains("too many pending RPCs"));
+    for _ in 1..rpc::MAX_RPC_CONCURRENCY {
+        expired(writer.event().await.unwrap().unwrap());
+    }
+    assert_eq!(arrival.elapsed(), expected);
+    for (id, value) in [(2, 4), (1, 5), (2, 6)] {
+        writer.binary(&graph, frame(id, value)).unwrap();
+    }
+    resume.notify_one();
+    // Complete the stalled write, then the first two fresh ones.
+    for _ in 0..3 {
+        assert!(writer.event().await.unwrap().is_none());
+    }
+    // The last one has been promoted but has not been polled yet.
+    advance(expected).await;
+    expired(writer.event().await.unwrap().unwrap());
+    assert_eq!(seen.try_recv().unwrap(), 4);
+    assert_eq!(seen.try_recv().unwrap(), 5);
+    assert!(seen.try_recv().is_err());
+}
+
 fn open_teleop(writer: &mut Writer<'_>) {
     let channels = serde_json::from_value(json!([{
         "id":9, "topic":"/cmd_vel", "encoding":"cdr", "schemaName":"geometry_msgs/msg/Twist"
     }]))
     .unwrap();
     writer.advertise(&Graph::default(), channels).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn excess_writes_release_pending_and_active_motion_and_identify_failed_calls() {
+    for granted in [false, true] {
+        let (mut robot, bridge) = Robot::new(60_000).await;
+        let mut writer = Writer::new(&bridge).await.unwrap();
+        open_teleop(&mut writer);
+        assert_eq!(robot.apply().await, ("claim".into(), Some(0), true));
+        if granted {
+            robot.echo();
+            assert!(writer.event().await.unwrap().is_none());
+        }
+        let graph = Graph::default();
+        let twist = |speed: f64| {
+            let mut cdr = moq_ros_dds::zero_twist_payload();
+            cdr[4..12].copy_from_slice(&speed.to_le_bytes());
+            Bytes::from([&[1, 9, 0, 0, 0][..], &cdr].concat())
+        };
+        for _ in 0..rpc::MAX_RPC_CONCURRENCY {
+            writer.binary(&graph, twist(0.25)).unwrap();
+        }
+        assert!(writer.binary(&graph, twist(0.0)).is_err());
+        assert_eq!(
+            robot.apply().await,
+            ("release".into(), granted.then_some(1), true)
+        );
+        assert_eq!(robot.kernel.lease().owner, 0);
+        assert!(writer.limit().is_none());
+        let service =
+            Bytes::from_static(&[2, 3, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, b'c', b'd', b'r']);
+        let failure = writer.binary(&graph, service).unwrap().unwrap();
+        let reply: Value = serde_json::from_str(failure.to_text().unwrap()).unwrap();
+        assert_eq!(reply["op"], "serviceCallFailure");
+        assert_eq!(reply["serviceId"], 3);
+        assert_eq!(reply["callId"], 7);
+        assert!(reply["message"].as_str().unwrap().contains("rate exceeded"));
+    }
 }
 
 #[tokio::test]

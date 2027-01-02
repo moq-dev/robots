@@ -2,8 +2,8 @@ use moq_ros_dds::bridge::CommandBridge;
 use moq_ros_dds::ros_bridge::TopicClass;
 use moq_ros_dds::{
     BridgeConfig, CommandKind, CommandMessage, DdsConfig, DdsParticipant, DdsQos, DdsSample,
-    DdsTopic, Durability, JoinBridge, LiveCommandBridge, MockRelay, PublishTarget, Reliability,
-    UpBridge, zero_twist_payload,
+    DdsTopic, Durability, JoinBridge, LiveCommandBridge, MockRelay, Reliability, UpBridge,
+    zero_twist_payload,
 };
 
 fn topic(name: &str, durability: Durability) -> DdsTopic {
@@ -306,41 +306,6 @@ fn rejected_pending_command_does_not_drop_following_estop() {
         .unwrap();
     assert!(bridge.process_pending(1).is_err());
     assert!(bridge.lease().estop);
-}
-
-#[test]
-fn non_motion_publish_is_admitted_only_when_estop_is_clear() {
-    let mut bridge = LiveCommandBridge::new(BridgeConfig::default());
-    let publish = CommandMessage::from_relay_path(
-        "robot/.ros/cmd/rank-2/operator",
-        CommandKind::Publish,
-        [9, 8, 7],
-    )
-    .unwrap()
-    .with_publish_target(PublishTarget {
-        topic: "/status".into(),
-        type_name: "std_msgs/msg/UInt8".into(),
-        type_hash: format!("RIHS01_{}", "a".repeat(64)),
-    });
-    assert!(bridge.apply(&publish, 1).unwrap().accepted);
-    let motion = CommandMessage::from_relay_path(
-        "robot/.ros/cmd/rank-2/operator",
-        CommandKind::Publish,
-        [1, 2, 3],
-    )
-    .unwrap()
-    .with_publish_target(PublishTarget {
-        topic: "//cmd_vel".into(),
-        type_name: "geometry_msgs/msg/Twist".into(),
-        type_hash: format!("RIHS01_{}", "b".repeat(64)),
-    });
-    assert!(bridge.apply(&motion, 1).is_err());
-
-    let estop =
-        CommandMessage::from_relay_path("robot/.ros/cmd/rank-2/operator", CommandKind::Estop, [])
-            .unwrap();
-    assert!(bridge.apply(&estop, 2).unwrap().accepted);
-    assert!(bridge.apply(&publish, 3).is_err());
 }
 
 #[test]

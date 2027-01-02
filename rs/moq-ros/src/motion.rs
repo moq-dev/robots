@@ -55,31 +55,23 @@ impl Motion {
         Ok(())
     }
 
-    /// Apply motion immediately. Only the legacy generic publish needs a writer match.
-    pub fn command(
-        &mut self,
-        command: Result<CommandMessage, CliError>,
-    ) -> Result<Option<CommandMessage>, CliError> {
+    pub fn command(&mut self, command: Result<CommandMessage, CliError>) -> Result<(), CliError> {
         let command = match command {
             Ok(command) => command,
             Err(error) => {
                 eprintln!("moq-ros: dropping malformed command: {error}");
-                return Ok(None);
+                return Ok(());
             }
         };
         let result = match self.apply(&command) {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("moq-ros: dropping unauthorized command: {error}");
-                return Ok(None);
+                return Ok(());
             }
         };
         if result.emitted_zero_twist {
             self.stop()?;
-        }
-        if result.accepted && command.kind == CommandKind::Publish {
-            self.publish()?;
-            return Ok(Some(command));
         }
         if result.accepted
             && command.kind == CommandKind::Twist
@@ -90,8 +82,7 @@ impl Motion {
                 eprintln!("moq-ros: dropping cmd_vel: {error}");
             }
         }
-        self.publish()?;
-        Ok(None)
+        self.publish()
     }
 
     fn transition<T>(&mut self, apply: impl FnOnce(&mut LiveCommandBridge, u64) -> T) -> T {

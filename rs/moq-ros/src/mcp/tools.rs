@@ -96,7 +96,7 @@ pub(super) fn list(options: &Options) -> Result<Vec<Tool>> {
         )?;
         add(
             "topic_publish",
-            "Publish one acknowledged message to an allowed ROS topic.",
+            "Publish one message to an allowed ROS topic. ack confirms robot acceptance. Zenoh subscriber delivery is unacknowledged.",
             json!({"topic":string,"message_json":message,"fence":fence}),
             vec!["topic", "message_json", "fence"],
             false,
@@ -392,7 +392,12 @@ impl Session {
         let mut result = if let Some((schema, hash)) = response {
             json!({"response":schema.decode(&frame,hash)?})
         } else {
-            json!({"ack":true})
+            let status = frame.status.context("missing publication status")?;
+            if status.message.is_empty() {
+                json!({"ack":true})
+            } else {
+                json!({"ack":true,"message":status.message})
+            }
         };
         robot.observe(&mut result, &lease, Some(u64::MAX)).await?;
         Ok(result)

@@ -81,16 +81,6 @@ pub fn zero_twist_payload() -> Vec<u8> {
     payload
 }
 
-fn is_motion_publish(command: &CommandMessage) -> bool {
-    command.publish.as_ref().is_some_and(|target| {
-        let mut segments = target
-            .topic
-            .split('/')
-            .filter(|segment| !segment.is_empty());
-        segments.next() == Some("cmd_vel") && segments.next().is_none()
-    })
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandResult {
     pub accepted: bool,
@@ -191,18 +181,6 @@ impl LiveCommandBridge {
                     .expected_lease_epoch
                     .ok_or(BridgeError::InvalidCommand)?;
                 if !proven::admit_cmd_at(self.lease, operator, command.rank, expected_epoch, now) {
-                    return Err(BridgeError::Unauthorized);
-                }
-                LeaseResult {
-                    state: self.lease,
-                    event: LeaseEvent::Noop,
-                    emit_zero_twist: false,
-                    accepted: true,
-                    state_changed: false,
-                }
-            }
-            CommandKind::Publish => {
-                if command.publish.is_none() || is_motion_publish(command) || self.lease.estop {
                     return Err(BridgeError::Unauthorized);
                 }
                 LeaseResult {
@@ -752,18 +730,6 @@ impl CommandBridge {
                 }
                 if let Some(writer) = self.cmd_writer.as_mut() {
                     writer.publish(frame.cdr.clone())?;
-                }
-                LeaseResult {
-                    state: self.lease,
-                    event: LeaseEvent::Noop,
-                    emit_zero_twist: false,
-                    accepted: true,
-                    state_changed: false,
-                }
-            }
-            CommandKind::Publish => {
-                if command.publish.is_none() || is_motion_publish(&command) || self.lease.estop {
-                    return Err(BridgeError::Unauthorized);
                 }
                 LeaseResult {
                     state: self.lease,

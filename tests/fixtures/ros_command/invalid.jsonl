@@ -6,3 +6,17 @@
 {"kind":"claim","grant_id":true}
 {"kind":"release","grant_id":1,"rank":5}
 {"kind":"release","target_topic":"/foo"}
+{"kind":"publish","topic":"/status","type":"std_msgs/msg/Bool","type_hash":"RIHS01_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","payload":[0,1,0,0,1]}
+{"kind":"publish"}
+{"kind":"twist"}
+{"kind":"claim","payload":[]}
+{"kind":"release","payload_base64":"AQI="}
+{"kind":"takeover","type":"std_msgs/msg/Bool"}
+{"kind":"heartbeat","topic":"/status"}
+{"kind":"estop","type_hash":"RIHS01_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+{"kind":"claim","expected_broadcast_identity":null}
+{"kind":"claim","expected_broadcast_identity":""}
+{"kind":"claim","expected_lease_epoch":18446744073709551616}
+{"kind":"release","expected_lease_epoch":-1}
+["claim"]
+["estop"]

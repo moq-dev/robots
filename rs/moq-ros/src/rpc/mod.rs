@@ -1,5 +1,5 @@
 //! Bounded ROS RPC framing and the transport seam used by Services, Actions,
-//! and acknowledged topic publication.
+//! and fenced topic publication.
 //!
 //! The framing in this module is deliberately independent of the rendezvous
 //! implementation.  The current transport can use a `moq-socket` stream and a
@@ -387,11 +387,13 @@ pub fn publish_track_path(prefix: &str, topic: &str) -> Result<String, RpcError>
     }
 }
 
-/// Robot-side atomic gate shared by all RPC handlers.  Callers should invoke
-/// [`FenceGate::check`] immediately before dispatching into DDS.
+/// Robot-side atomic gate shared by all RPC handlers. Use [`FenceGate::dispatch`]
+/// for the final fence check and local middleware enqueue.
 #[derive(Clone, Debug)]
 pub struct FenceGate {
     state: Arc<Mutex<GateState>>,
+    #[cfg(test)]
+    before_enqueue: Option<std::sync::mpsc::SyncSender<()>>,
 }
 #[derive(Clone, Debug)]
 struct ActiveAction {
@@ -490,6 +492,8 @@ fn owner_matches(owner: u64, operator: &str) -> bool {
 impl FenceGate {
     pub fn new(snapshot: LeaseSnapshot) -> Self {
         Self {
+            #[cfg(test)]
+            before_enqueue: None,
             state: Arc::new(Mutex::new(GateState {
                 snapshot,
                 active_actions: BTreeMap::new(),
@@ -503,7 +507,7 @@ impl FenceGate {
     pub fn update(&self, snapshot: LeaseSnapshot) {
         self.transition(|| ((), snapshot));
     }
-    /// Hold the DDS dispatch lock while the command reducer advances, including
+    /// Hold the dispatch lock while the command reducer advances, including
     /// the interval between its state change and installation of the new fence.
     pub(crate) fn transition<T>(&self, apply: impl FnOnce() -> (T, LeaseSnapshot)) -> T {
         let mut state = self.state.lock().expect("fence gate lock");
@@ -522,7 +526,7 @@ impl FenceGate {
         out
     }
 
-    /// Serialize the last check and the actual DDS enqueue against lease transitions.
+    /// Serialize the last check and the actual enqueue against lease transitions.
     pub fn dispatch<T>(
         &self,
         operator: &str,
@@ -531,6 +535,10 @@ impl FenceGate {
     ) -> Result<T, FenceRejection> {
         let state = self.state.lock().expect("fence gate lock");
         fence_check(&state.snapshot, operator, Some(fence))?;
+        #[cfg(test)]
+        if let Some(entered) = &self.before_enqueue {
+            entered.send(()).unwrap();
+        }
         Ok(write())
     }
     pub fn check(&self, dialer: &str, fence: Option<&CausalFence>) -> Result<(), FenceRejection> {

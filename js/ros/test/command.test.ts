@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
+import { validCommand } from "../src/command.js";
 import { wideIntegerReviver } from "../src/lease.js";
 
 const schema = await Bun.file(new URL("../../../schemas/ros-command.v1.schema.json", import.meta.url)).text();
@@ -7,7 +8,7 @@ const validate = new Ajv2020({ strictRequired: false }).compile(JSON.parse(schem
 
 // JSON.parse rounds u64::MAX and u64::MAX + 1 to the same Number. Check the
 // exact token too, against the maximum read losslessly from the schema.
-const exact = wideIntegerReviver("maximum", "grant_id");
+const exact = wideIntegerReviver("maximum", "grant_id", "expected_lease_epoch");
 const maximum = JSON.parse(schema, exact).properties.grant_id.maximum;
 
 test("the reliable command schema accepts the robot identity fence", () => {
@@ -22,8 +23,13 @@ for (const kind of ["valid", "invalid"]) {
 	test(`command v1 matches the ${kind} fixtures`, async () => {
 		const file = new URL(`../../../tests/fixtures/ros_command/${kind}.jsonl`, import.meta.url);
 		for (const line of (await Bun.file(file).text()).trim().split("\n")) {
-			const grant = JSON.parse(line, exact).grant_id;
-			const valid = validate(JSON.parse(line)) && (grant == null || (typeof grant === "bigint" && grant <= maximum));
+			const command = JSON.parse(line, exact);
+			expect(validCommand(command), line).toBe(kind === "valid");
+			const valid =
+				validate(JSON.parse(line)) &&
+				[command.grant_id, command.expected_lease_epoch].every(
+					(value) => value == null || (typeof value === "bigint" && value <= maximum),
+				);
 			expect(valid, line).toBe(kind === "valid");
 		}
 	});

@@ -2,10 +2,15 @@
 #![cfg(unix)]
 
 use futures_util::StreamExt;
+use moq_ros::rpc::{self, RpcTransport};
 use moq_ros_dds::{DdsConfig, RawCdrAdapter, open_rtps_participant, zero_twist_payload};
 use std::{
     io::{BufRead, BufReader, Read},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -100,6 +105,7 @@ impl Drop for Process {
 struct Relay {
     url: String,
     origin: moq_net::origin::Producer,
+    accepted: Arc<AtomicUsize>,
     retire: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -115,11 +121,14 @@ impl Relay {
         config.proxy = true;
         let origin = moq_tokio::origin::spawn_config(config);
         let shared = origin.clone();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
         tokio::spawn(async move {
             let mut sessions = Vec::new();
             loop {
                 tokio::select! {
                     request = server.accept() => {
+                        count.fetch_add(1, Ordering::Relaxed);
                         let request = request
                             .unwrap()
                             .with_publisher(shared.consume().with_hidden(true))
@@ -138,12 +147,12 @@ impl Relay {
         Self {
             url,
             origin,
+            accepted,
             retire: Some(retire),
         }
     }
 
-    /// Wait until an operator holds the lease.
-    async fn leased(&self) {
+    async fn leases(&self) -> moq_json::snapshot::Consumer<rpc::LeaseSnapshot> {
         let path = moq_ros_dds::ros_bridge::broadcast_path(b"");
         // The child's connection log can precede the relay receiving its announcement.
         let ros = self
@@ -156,9 +165,13 @@ impl Relay {
             .unwrap()
             .unwrap();
         let track = ros.track("lease").unwrap();
-        let mut leases =
-            moq_json::snapshot::Consumer::<serde_json::Value>::new(track, Default::default());
-        while leases.next().await.unwrap().unwrap().value["owner"] == 0 {}
+        moq_json::snapshot::Consumer::new(track, Default::default())
+    }
+
+    /// Wait until an operator holds the lease.
+    async fn leased(&self) {
+        let mut leases = self.leases().await;
+        while leases.next().await.unwrap().unwrap().value.owner == 0 {}
     }
 }
 
@@ -171,6 +184,316 @@ async fn up(relay: &Relay, domain: u32) -> Process {
     );
     up.until("up connected").await;
     up
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_drops_a_raw_legacy_publish_on_the_lease_track() {
+    let relay = Relay::new().await;
+    let mut robot = up(&relay, 110).await;
+    let (_route, mut track) = command_path(&relay, ".ros/cmd/legacy");
+    let payload = serde_json::json!({
+        "kind":"publish","topic":"/command","type":"std_msgs/msg/String",
+        "type_hash":STRING_HASH,"payload":COMMAND,
+    });
+    track
+        .write_frame(moq_net::frame::Frame::new(
+            moq_net::Timestamp::from_millis(1).unwrap(),
+            payload.to_string().into_bytes(),
+        ))
+        .unwrap();
+    robot.until("dropping malformed command").await;
+    // The RPC acceptor reserves "robot". A command-only operator may still use it.
+    let mut driver = Process::spawn(
+        Command::new(BIN)
+            .args([
+                "topic",
+                "pub",
+                &relay.url,
+                "/cmd_vel",
+                "geometry_msgs/msg/Twist",
+                TWIST,
+            ])
+            .args([
+                "--once",
+                "--lease",
+                "--command-path",
+                ".ros/cmd/robot",
+                "--msg-path",
+                SCHEMAS,
+            ]),
+    );
+    let (code, output) = driver.exit().await;
+    assert_eq!(code, Some(0), "{output}");
+}
+
+fn command_path(relay: &Relay, path: &str) -> (moq_net::origin::Route, moq_net::track::Producer) {
+    let route = relay
+        .origin
+        .route(path, moq_net::origin::RouteOptions::hidden())
+        .unwrap();
+    let track = route
+        .broadcast()
+        .create_track(
+            "lease",
+            moq_net::track::Info::default()
+                .with_timescale(moq_net::Timescale::MICRO)
+                .with_max_age(None),
+        )
+        .unwrap();
+    route.announce().unwrap();
+    (route, track)
+}
+
+const STRING_HASH: &str = "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18";
+const COMMAND: &[u8] = b"\0\x01\0\0\x04\0\0\0go!\0";
+
+async fn publishing_robot(relay: &Relay, rmw: &str, domain: u32) -> Process {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        r#"include_prefixes = ["/"]
+           publish_topics = ["/", "/command", "/missing", "/no_match", "/robot/cmd_vel", "/steering"]"#,
+    )
+    .unwrap();
+    let mut robot = Process::spawn(
+        Command::new(BIN)
+            .args([
+                "up",
+                &relay.url,
+                "--rmw",
+                rmw,
+                "--msg-path",
+                SCHEMAS,
+                "--config",
+            ])
+            .arg(config.path())
+            .env("ROS_DOMAIN_ID", domain.to_string())
+            .env("ROS_LOCALHOST_ONLY", "1"),
+    );
+    robot.until("up connected").await;
+    robot
+}
+
+async fn motion_refused(relay: &Relay) {
+    let schemas = moq_ros_dds::SchemaCatalog::from_prefixes([SCHEMAS]).unwrap();
+    let lease = relay.leases().await.next().await.unwrap().unwrap().value;
+    let fence = rpc::CausalFence::new(lease.broadcast_identity, lease.lease_epoch).unwrap();
+    let transport =
+        rpc::MoqSocketTransport::new(relay.origin.clone(), relay.origin.consume(), "pilot")
+            .unwrap();
+    for (topic, ty, value) in [
+        ("/robot/cmd_vel", "std_msgs/msg/String", r#"{"data":"go!"}"#),
+        ("/steering", "geometry_msgs/msg/Twist", TWIST),
+    ] {
+        let before = relay.accepted.load(Ordering::Relaxed);
+        let mut client = Process::spawn(
+            Command::new(BIN).args(["topic", "pub", &relay.url, topic, ty, value, "--once"]),
+        );
+        let (code, log) = client.exit().await;
+        assert_eq!(code, Some(2), "{log}");
+        assert!(log.contains("TopicNotPublishable"), "{log}");
+        assert_eq!(relay.accepted.load(Ordering::Relaxed), before);
+
+        // Bypass the CLI guard. The robot must refuse a correctly fenced
+        // write even with an exact allowlist entry and a matching subscriber.
+        let path = rpc::publish_track_path("", topic).unwrap();
+        let request = rpc::RpcFrame::new(
+            rpc::RpcKind::TopicPublish,
+            &schemas.get(ty).unwrap().type_hash,
+            fence.clone(),
+            schemas.compiled(ty).unwrap().encode(value).unwrap(),
+        )
+        .unwrap();
+        let reply = transport
+            .dial(&path, request)
+            .unwrap()
+            .single()
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.status.unwrap().code,
+            rpc::RpcStatusCode::TopicNotPublishable
+        );
+    }
+}
+
+async fn topic_pub(relay: &Relay, topic: &str, extra: &[&str], expected: i32) -> String {
+    let before = relay.accepted.load(Ordering::Relaxed);
+    let mut client = Process::spawn(
+        Command::new(BIN)
+            .args([
+                "topic",
+                "pub",
+                &relay.url,
+                topic,
+                "std_msgs/msg/String",
+                r#"{"data":"go!"}"#,
+                "--once",
+                "--json",
+            ])
+            .args(extra),
+    );
+    let (code, log) = client.exit().await;
+    assert_eq!(code, Some(expected), "{log}");
+    assert_eq!(relay.accepted.load(Ordering::Relaxed), before + 1);
+    log
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn topic_pub_uses_one_fenced_session_and_waits_for_dds() {
+    let relay = Relay::new().await;
+    let node = open_rtps_participant(&DdsConfig {
+        domain_id: 111,
+        localhost_only: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let qos = rustdds::QosPolicyBuilder::new()
+        .reliable(Duration::from_millis(100).into())
+        .build();
+    let subscriber = node.create_subscriber(&qos).unwrap();
+    let reader = |name: &str, ty: &str| {
+        let topic = node
+            .create_topic(
+                format!("rt/{name}"),
+                moq_ros_dds::dds_type_name(ty).unwrap(),
+                &qos,
+                rustdds::TopicKind::NoKey,
+            )
+            .unwrap();
+        subscriber
+            .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos.clone()))
+            .unwrap()
+            .async_bare_sample_stream()
+    };
+    let mut commands = reader("command", "std_msgs/msg/String");
+    let _denied = reader("not_listed", "std_msgs/msg/String");
+    let _velocity = reader("robot/cmd_vel", "std_msgs/msg/String");
+    let _steering = reader("steering", "geometry_msgs/msg/Twist");
+    let _robot = publishing_robot(&relay, "dds", 111).await;
+    timeout(DEADLINE, motion_refused(&relay)).await.unwrap();
+    for args in [&[][..], &["--lease", "--command-path", ".ros/cmd/alice"]] {
+        let log = topic_pub(&relay, "/command", args, 0).await;
+        assert!(log.contains(r#""published":true"#), "{log}");
+        assert_eq!(
+            timeout(DEADLINE, commands.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            COMMAND
+        );
+    }
+    let denied = topic_pub(&relay, "/not_listed", &[], 2).await;
+    assert!(denied.contains("TopicNotPublishable"), "{denied}");
+}
+
+// An actual up process uses rmw_zenoh's fixed router endpoint. Run this
+// separately so concurrent auto-detection tests never see this test router.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires exclusive use of the local rmw_zenoh router port (7447)"]
+async fn zenoh_topic_pub_needs_both_ros_liveliness_and_a_transport_match() {
+    let router = zenoh::open(
+        zenoh::Config::from_json5(
+            r#"{mode:"router",listen:{endpoints:["tcp/127.0.0.1:7447"]},
+        scouting:{multicast:{enabled:false},gossip:{enabled:false}}}"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let wire = "std_msgs::msg::dds_::String_";
+    let schemas = moq_ros_dds::SchemaCatalog::from_prefixes([SCHEMAS]).unwrap();
+    let twist = "geometry_msgs::msg::dds_::Twist_";
+    let hash = schemas
+        .get("geometry_msgs/msg/Twist")
+        .unwrap()
+        .type_hash
+        .as_str();
+    let key = |name: &str| format!("112/{name}/{wire}/{STRING_HASH}");
+    let mut tokens = Vec::new();
+    for (id, name, kind, wire, hash) in [
+        (1, "command", "MS", wire, STRING_HASH),
+        (2, "missing", "MP", wire, STRING_HASH),
+        (3, "no_match", "MS", wire, STRING_HASH),
+        (4, "robot%cmd_vel", "MS", wire, STRING_HASH),
+        (5, "steering", "MS", twist, hash),
+    ] {
+        let token = format!(
+            "@ros2_lv/112/{}/0/{id}/{kind}/%/%/native/%{name}/{wire}/{hash}/::,32:,:,:,,",
+            router.zid()
+        );
+        tokens.push(router.liveliness().declare_token(token).await.unwrap());
+    }
+    let sub = router.declare_subscriber(key("command")).await.unwrap();
+    let untracked = router.declare_subscriber(key("missing")).await.unwrap();
+    let velocity = router
+        .declare_subscriber(key("robot/cmd_vel"))
+        .await
+        .unwrap();
+    let steering = router
+        .declare_subscriber(format!("112/steering/{twist}/{hash}"))
+        .await
+        .unwrap();
+    let relay = Relay::new().await;
+    let _robot = publishing_robot(&relay, "zenoh", 112).await;
+    timeout(DEADLINE, motion_refused(&relay)).await.unwrap();
+    assert!(velocity.try_recv().unwrap().is_none());
+    assert!(steering.try_recv().unwrap().is_none());
+    let log = topic_pub(&relay, "/command", &[], 0).await;
+    assert!(log.contains("unacknowledged"), "{log}");
+    let sample = timeout(DEADLINE, sub.recv_async()).await.unwrap().unwrap();
+    assert_eq!(sample.payload().to_bytes().as_ref(), COMMAND);
+    assert_eq!(
+        sample.congestion_control(),
+        zenoh::qos::CongestionControl::Drop
+    );
+    let denied = topic_pub(&relay, "/missing", &[], 2).await;
+    assert!(denied.contains("TopicNotPublishable"), "{denied}");
+    assert!(untracked.try_recv().unwrap().is_none());
+    let unmatched = topic_pub(&relay, "/no_match", &[], 2).await;
+    assert!(unmatched.contains("Timeout"), "{unmatched}");
+
+    // Change only the epoch after the RPC passed initial admission, while
+    // the robot is waiting for a matching subscriber. Even the new owner
+    // must not be able to apply an input from the previous epoch.
+    let writers = router
+        .liveliness()
+        .declare_subscriber("@ros2_lv/112/*/*/*/MP/**")
+        .await
+        .unwrap();
+    let change = async {
+        loop {
+            let event = writers.recv_async().await.unwrap();
+            if event.kind() == zenoh::sample::SampleKind::Put
+                && event.key_expr().as_str().contains("/%no_match/")
+            {
+                break;
+            }
+        }
+        let (route, mut track) = command_path(&relay, ".ros/cmd/alice");
+        track
+            .write_frame(moq_net::frame::Frame::new(
+                moq_net::Timestamp::from_millis(1).unwrap(),
+                br#"{"kind":"claim","expected_lease_epoch":0,"grant_id":1}"#.to_vec(),
+            ))
+            .unwrap();
+        relay.leased().await;
+        let late = router.declare_subscriber(key("no_match")).await.unwrap();
+        (route, track, late)
+    };
+    let (log, changed) = tokio::join!(
+        topic_pub(
+            &relay,
+            "/no_match",
+            &["--command-path", ".ros/cmd/alice"],
+            2
+        ),
+        timeout(DEADLINE, change)
+    );
+    let (_route, _track, late) = changed.unwrap();
+    assert!(log.contains("StaleFence"), "{log}");
+    assert!(late.try_recv().unwrap().is_none());
 }
 
 /// Hold the lease and drive forward.

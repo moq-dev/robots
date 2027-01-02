@@ -48,8 +48,57 @@ pub struct Options {
     pub listen: SocketAddr,
     pub origins: Vec<String>,
     pub write: bool,
+    pub remote_write: bool,
+    pub max_delay: Option<Duration>,
     pub teleop: bool,
     pub command_path: Option<String>,
+}
+
+impl Options {
+    pub(super) fn validate(&self) -> Result<()> {
+        if let Some(delay) = self.max_delay {
+            if !self.write {
+                return Err(session_error(
+                    "--max-delay requires --allow-write or --allow-teleop",
+                ));
+            }
+            if delay.is_zero() || tokio::time::Instant::now().checked_add(delay).is_none() {
+                return Err(session_error(
+                    "--max-delay must be a positive duration within clock range",
+                ));
+            }
+        }
+        if (self.write || self.teleop)
+            && !self.listen.ip().to_canonical().is_loopback()
+            && !self.remote_write
+        {
+            return Err(session_error(
+                "non-loopback Foxglove writes require --allow-remote-write",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// Check the accepted socket's local address, including when the listener
+// was bound to a wildcard or the OS assigned its port.
+fn valid_host(
+    headers: &tokio_tungstenite::tungstenite::http::HeaderMap,
+    address: SocketAddr,
+) -> bool {
+    // A dual-stack listener accepts IPv4 as mapped IPv6. Browsers can also
+    // serialize the printed IPv6 address in hex. Compare addresses by value.
+    let canonical = SocketAddr::new(address.ip().to_canonical(), address.port());
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|host| host.to_str().ok()) else {
+        return false;
+    };
+    hosts.next().is_none()
+        && (host
+            .parse::<SocketAddr>()
+            .is_ok_and(|h| h == address || h == canonical)
+            || (canonical.ip().is_loopback()
+                && host.eq_ignore_ascii_case(&format!("localhost:{}", address.port()))))
 }
 
 fn allowed(
@@ -78,6 +127,7 @@ fn allowed(
 }
 
 async fn upgrade(stream: TcpStream, local: bool, origins: &[String]) -> Result<Socket> {
+    let address = stream.local_addr().map_err(session_error)?;
     let config = WebSocketConfig::default()
         .max_frame_size(Some(MAX_INPUT))
         .max_message_size(Some(MAX_INPUT))
@@ -90,7 +140,7 @@ async fn upgrade(stream: TcpStream, local: bool, origins: &[String]) -> Result<S
             *error.status_mut() = status;
             error
         };
-        if !allowed(req.headers(), local, origins) {
+        if !valid_host(req.headers(), address) || !allowed(req.headers(), local, origins) {
             return Err(reject(
                 tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN,
             ));
@@ -129,6 +179,7 @@ struct Bridge {
 }
 
 pub(super) async fn run(options: Options) -> Result<()> {
+    options.validate()?;
     let listener = TcpListener::bind(options.listen)
         .await
         .map_err(session_error)?;
@@ -143,7 +194,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
     let publisher = if options.write {
         let outbound = moq_tokio::origin::spawn();
         client = client.with_publisher(outbound.consume().with_hidden(true));
-        Some((outbound, Access::command(options.command_path)?))
+        Some((outbound, cli::operator(options.command_path)?))
     } else {
         None
     };
@@ -175,8 +226,10 @@ pub(super) async fn run(options: Options) -> Result<()> {
                 clients.shutdown().await;
                 drop(bridge.take());
                 if let Some(ros) = robot.map_err(session_error)? {
-                    let access = publisher.as_ref().map(|(origin,command)|
-                        Access::new(origin.clone(),remote.clone(),command,options.teleop)
+                    let access = publisher.as_ref()
+                        .filter(|_| ros.info().identity.as_ref().is_some_and(|id| !id.is_minted()))
+                        .map(|(origin,command)|
+                        Access::new(origin.clone(),remote.clone(),command,options.teleop,options.max_delay)
                     ).transpose()?;
                     eprintln!("moq-ros foxglove: robot online");
                     bridge = Some(Arc::new(Bridge {
@@ -198,7 +251,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
                 let Some(bridge) = bridge.clone() else {continue};
                 let origins = origins.clone();
                 clients.spawn(async move {
-                    let socket = upgrade(stream, peer.ip().is_loopback(), &origins).await?;
+                    let socket = upgrade(stream, peer.ip().to_canonical().is_loopback(), &origins).await?;
                     serve(socket, bridge).await
                 });
             }
@@ -314,6 +367,10 @@ impl Panels {
         graph: &Graph,
         subscriptions: Vec<Subscription>,
     ) -> Result<()> {
+        // Reserve at least half the shared panel budget for other clients.
+        if self.channels.len() + subscriptions.len() > rpc::MAX_RPC_CONCURRENCY / 2 {
+            return Err(session_error("too many panels for one client"));
+        }
         let mut ids = HashSet::new();
         let permits = subscriptions
             .iter()
@@ -373,8 +430,9 @@ impl Panels {
 }
 
 async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
+    let mut writer = Writer::new(&bridge).await?;
     let mut info = json!({"op":"serverInfo","name":"moq-ros","capabilities":[]});
-    if bridge.access.is_some() {
+    if writer.enabled() {
         info["capabilities"] = json!(["services", "clientPublish"]);
         info["supportedEncodings"] = json!(["cdr"]);
     }
@@ -382,7 +440,6 @@ async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
     let mut catalogs = snapshots(&bridge.ros, "catalog", MAX_CATALOG_BYTES)?;
     let mut graph = Graph::default();
     let mut panels = Panels::default();
-    let mut writer = Writer::new(&bridge).await?;
     loop {
         let result = tokio::select! {
             catalog = catalogs.next(), if panels.playback.is_none() => {
@@ -390,7 +447,7 @@ async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
                     panels.play(&bridge, &graph);
                     continue;
                 };
-                let messages = graph.update(crate::decode_remote_catalog(catalog.value)?, bridge.access.is_some())?;
+                let messages = graph.update(crate::decode_remote_catalog(catalog.value)?, writer.enabled())?;
                 panels.channels.retain(|id, (channel, _)| {
                     if graph.channels.contains_key(channel) { return true; }
                     panels.streams.remove(id);

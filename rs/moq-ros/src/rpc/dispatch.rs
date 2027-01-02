@@ -426,17 +426,46 @@ impl Call<'_> {
                     service.response(deadline).await?,
                 )
             }
-            (RpcKind::TopicPublish, Some(Endpoint::Topic(t, slot))) if t.publishable => {
+            (RpcKind::TopicPublish, Some(Endpoint::Topic(t, slot)))
+                if t.publishable && !crate::motion_topic(&t.name, &t.type_name) =>
+            {
                 if frame.type_hash != t.type_hash {
                     return Err(Code::TypeMismatch);
+                }
+                // Match RpcCdr's CDR_LE encapsulation before either middleware sees it.
+                if !frame.payload.starts_with(&[0, 1, 0, 0]) {
+                    return Err(Code::Malformed);
                 }
                 // Keep the publisher alive across writes. Destroying a DDS
                 // writer also withdraws its keyed history from late readers.
                 let mut slot = slot.try_lock().map_err(|_| Code::Busy)?;
-                // Zenoh pub/sub has no subscriber acknowledgement. Never
-                // claim an acknowledged publication based on a local enqueue.
-                if matches!(self.graph, RpcGraph::Zenoh(_)) {
-                    return Err(Code::TopicNotPublishable);
+                if let RpcGraph::Zenoh(graph) = self.graph {
+                    // A transport match alone includes our telemetry reader and
+                    // wildcard subscribers. Require a native ROS subscription too.
+                    if !graph.has_reader(&t.name, &t.type_name) {
+                        return Err(Code::TopicNotPublishable);
+                    }
+                    let writer = graph
+                        .topic_rpc_publisher(&t.name, &t.type_name)
+                        .map_err(dds_error)?;
+                    timeout_at(deadline, writer.wait_matched())
+                        .await
+                        .map_err(|_| Code::Timeout)?
+                        .map_err(dds_error)?;
+                    let payload = frame.payload.clone();
+                    self.fenced(|| {
+                        if !graph.has_reader(&t.name, &t.type_name)
+                            || !writer.matched().map_err(dds_error)?
+                        {
+                            return Err(Code::TopicNotPublishable);
+                        }
+                        writer.write(payload).map_err(dds_error)
+                    })?;
+                    return Ok(self.status(RpcStatus {
+                        message: "Zenoh write submitted, subscriber delivery is unacknowledged"
+                            .into(),
+                        ..RpcStatus::ok()
+                    }));
                 }
                 if slot.is_none() {
                     // Always offer reliable delivery to both kinds of reader,

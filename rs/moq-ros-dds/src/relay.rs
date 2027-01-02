@@ -72,9 +72,6 @@ pub enum CommandKind {
     Estop,
     ClearEstop,
     Twist,
-    /// Publish an arbitrary ROS CDR sample after the robot-side topic policy
-    /// and E-stop gate have admitted it.
-    Publish,
 }
 
 /// The two command tracks carried by every operator command broadcast.
@@ -154,13 +151,6 @@ impl CmdVelFrame {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PublishTarget {
-    pub topic: String,
-    pub type_name: String,
-    pub type_hash: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandMessage {
     pub path: String,
     pub operator: String,
@@ -170,7 +160,6 @@ pub struct CommandMessage {
     /// Non-zero per-claim nonce, repeated on heartbeats and release.
     pub grant_id: Option<u64>,
     pub payload: Vec<u8>,
-    pub publish: Option<PublishTarget>,
     /// Set only by the relay after it authenticates the publish prefix.
     pub relay_authorized: bool,
 }
@@ -235,7 +224,6 @@ impl CommandMessage {
             expected_lease_epoch: None,
             grant_id: None,
             payload: payload.into(),
-            publish: None,
             relay_authorized: false,
         })
     }
@@ -247,11 +235,6 @@ impl CommandMessage {
 
     pub fn with_expected_epoch(mut self, epoch: u64) -> Self {
         self.expected_lease_epoch = Some(epoch);
-        self
-    }
-
-    pub fn with_publish_target(mut self, target: PublishTarget) -> Self {
-        self.publish = Some(target);
         self
     }
 

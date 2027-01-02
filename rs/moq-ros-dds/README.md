@@ -13,8 +13,9 @@ Each authorized operator broadcast under `<prefix>/.ros/cmd/[rank-<n>/]<operator
 contains two dedicated tracks. `lease` is a reliable, ordered stream with priority
 127. It carries the bounded JSON objects defined by
 [`schemas/ros-command.v1.schema.json`](../../schemas/ros-command.v1.schema.json),
-which are limited to `claim`, `heartbeat`, `release`, `takeover`, `estop`,
-`clear_estop`, and non-motion `publish`. Each claim or takeover can supply a
+which are limited to `claim`, `heartbeat`, `release`, `takeover`, `estop`
+and `clear_estop`. The robot drops legacy `publish` frames. Non-motion
+writes use the allowlisted `.ros/pub` RPC. Each claim or takeover can supply a
 fresh non-zero 64-bit `grant_id`. Its heartbeats and release must repeat that ID.
 Only a legacy claim without an ID accepts either command without one. A supplied
 `expected_lease_epoch` must also match. Before the echo, release by ID alone.

@@ -13,6 +13,10 @@ use tokio_util::sync::CancellationToken;
 
 const ACCEPTOR: &str = "robot";
 const DIAL_AGE: u64 = 60; // socket draft's lower clock skew + queueing allowance
+// One full Foxglove write window per second. A dial stamped DIAL_AGE
+// seconds ahead stays live for 2 * DIAL_AGE + 1 whole seconds. Include
+// the initial burst too, without consuming any service/action slots.
+const MAX_TOPIC_DIALS: usize = MAX_RPC_CONCURRENCY * (2 * DIAL_AGE as usize + 2);
 const HANDSHAKE: Duration = Duration::from_secs(15);
 const MAX_CALL: Duration = super::super::MAX_DDS_ACTION_WAIT.saturating_add(HANDSHAKE);
 
@@ -77,7 +81,10 @@ fn callback_identity(track: &str) -> Result<moq_net::Identity, RpcError> {
 
 #[derive(Default)]
 struct Admissions {
-    accepted: BTreeMap<String, u64>,
+    // One replay namespace across all endpoints. The timestamp sorts first
+    // so only expired entries have to be visited when admitting a new dial.
+    accepted: BTreeMap<(u64, String), bool>,
+    topics: usize,
     floor: Option<u64>,
 }
 
@@ -86,10 +93,11 @@ impl Admissions {
     // make room, and never make an evicted one fresh again on a clock rollback.
     fn eligible<'a>(
         &mut self,
+        path: &str,
         track: &'a str,
         incarnation: &str,
         now: u64,
-    ) -> Result<(&'a str, u64), RpcError> {
+    ) -> Result<(&'a str, (u64, String), bool), RpcError> {
         if track.len() > MAX_RPC_PATH_BYTES {
             return Err(RpcError::InvalidPath);
         }
@@ -114,30 +122,39 @@ impl Admissions {
         {
             return Err(RpcError::Replay);
         }
-        self.accepted.retain(|_, t| {
-            if *t < now.saturating_sub(DIAL_AGE) {
-                self.floor = Some(self.floor.unwrap_or_default().max(*t));
-                false
-            } else {
-                true
+        while let Some((&(t, _), &topic)) = self.accepted.first_key_value() {
+            if t >= now.saturating_sub(DIAL_AGE) {
+                break;
             }
-        });
-        if self.floor.is_some_and(|floor| time <= floor) || self.accepted.contains_key(track) {
+            self.accepted.pop_first();
+            self.topics -= usize::from(topic);
+            self.floor = Some(t);
+        }
+        let key = (time, track.to_owned());
+        if self.floor.is_some_and(|floor| time <= floor) || self.accepted.contains_key(&key) {
             return Err(RpcError::Replay);
         }
-        if self.accepted.len() >= MAX_RPC_ACCEPTED_INCARNATIONS {
+        let topic = path.starts_with(".ros/pub/");
+        let full = if topic {
+            self.topics >= MAX_TOPIC_DIALS
+        } else {
+            self.accepted.len() - self.topics >= MAX_RPC_ACCEPTED_INCARNATIONS
+        };
+        if full {
             return Err(RpcError::Busy);
         }
-        Ok((dialer, time))
+        Ok((dialer, key, topic))
     }
     fn admit<'a>(
         &mut self,
+        path: &str,
         track: &'a str,
         incarnation: &str,
         now: u64,
     ) -> Result<&'a str, RpcError> {
-        let (dialer, time) = self.eligible(track, incarnation, now)?;
-        self.accepted.insert(track.into(), time);
+        let (dialer, key, topic) = self.eligible(path, track, incarnation, now)?;
+        self.accepted.insert(key, topic);
+        self.topics += usize::from(topic);
         Ok(dialer)
     }
 }
@@ -549,9 +566,9 @@ impl ServerState {
             .admissions
             .lock()
             .map_err(|_| RpcError::Closed)
-            .and_then(|mut a| a.eligible(request.name(), &self.incarnation, now()));
+            .and_then(|mut a| a.eligible(path, request.name(), &self.incarnation, now()));
         let dialer = match admission {
-            Ok((id, _)) => id.to_owned(),
+            Ok((id, ..)) => id.to_owned(),
             Err(e) => {
                 eprintln!("moq-ros: RPC admission refused: {e}");
                 request.reject(
@@ -635,7 +652,7 @@ impl ServerState {
             self.admissions
                 .lock()
                 .map_err(|_| RpcError::Closed)?
-                .admit(request.name(), &self.incarnation, now())?;
+                .admit(&path, request.name(), &self.incarnation, now())?;
             let mut input = loop {
                 match Reader::subscribe(&peer, request.name()).await {
                     Ok(input) => break input,
