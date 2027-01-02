@@ -1,10 +1,135 @@
 import "@moq/watch/element";
 import { Duration } from "@moq/clock";
 import { Path } from "@moq/net";
-import { Effect } from "@moq/signals";
+import { Effect, type Getter } from "@moq/signals";
 import { message, node } from "./dom.js";
 import type { View } from "./embed.js";
 import type { Timeline } from "./timeline.js";
+
+const HUD_INTERVAL = Duration.millis(250);
+const BITRATE_INTERVAL_MS = 1000;
+
+export interface CameraHudSource {
+	readonly broadcast: {
+		readonly out: {
+			readonly error: Getter<unknown>;
+			readonly status: Getter<string>;
+		};
+	};
+	readonly video: {
+		readonly source: {
+			readonly out: {
+				readonly error: Getter<unknown>;
+				readonly config: Getter<{ readonly codec: string } | undefined>;
+			};
+		};
+		readonly out: {
+			readonly error: Getter<unknown>;
+			readonly display: Getter<{ readonly width: number; readonly height: number } | undefined>;
+			readonly stats: Getter<{ readonly bytes: number } | undefined>;
+		};
+	};
+	readonly renderer: {
+		readonly out: {
+			readonly error: Getter<unknown>;
+			readonly timestamp: Getter<{ asMicros(): number; asSecs(): number } | undefined>;
+		};
+	};
+	readonly catalog: Getter<{ readonly clock?: { readonly unix_origin_us: number } } | undefined>;
+}
+
+export function cameraHud(
+	scope: Effect,
+	hud: Pick<HTMLElement, "textContent">,
+	source: CameraHudSource,
+	fromTime?: bigint,
+	clocks: { monotonic?: () => number; wall?: () => number } = {},
+) {
+	const { broadcast, video, renderer, catalog } = source;
+	const monotonic = clocks.monotonic ?? (() => performance.now());
+	const wall = clocks.wall ?? (() => Date.now());
+	let lastBitrateAt = monotonic();
+	let bytes = 0;
+	let bitrate = "— kb/s";
+	let lastText = "";
+	let lastFrameAt: number | undefined;
+
+	// Record each painted frame's arrival wall-clock time without touching the DOM so the 4 Hz
+	// HUD reports true frame latency instead of adding up to one frame interval of sampling jitter.
+	scope.watch(renderer.out.timestamp, (pts) => {
+		lastFrameAt = pts ? wall() : undefined;
+	});
+
+	function render(
+		error: unknown,
+		config: { readonly codec: string } | undefined,
+		size: { readonly width: number; readonly height: number } | undefined,
+		status: string,
+	) {
+		let next: string;
+		if (error) {
+			next = message(error);
+		} else if (!size || !config) {
+			next = status;
+		} else {
+			const pts = renderer.out.timestamp.peek();
+			const origin = catalog.peek()?.clock?.unix_origin_us;
+			const now = wall();
+			const sampleAt = lastFrameAt !== undefined && now - lastFrameAt < BITRATE_INTERVAL_MS ? lastFrameAt : now;
+			const latency = pts && origin !== undefined ? Math.round(sampleAt - (origin + pts.asMicros()) / 1000) : undefined;
+			const time =
+				fromTime !== undefined
+					? pts
+						? `${pts.asSecs().toFixed(2)} s`
+						: "Seeking"
+					: latency === undefined || latency < 0
+						? "— ms"
+						: `${latency} ms`;
+			next = `${config.codec}  ·  ${size.width}×${size.height}  ·  ${bitrate}  ·  ${time}`;
+		}
+		if (next !== lastText) {
+			hud.textContent = next;
+			lastText = next;
+		}
+	}
+
+	// React immediately to errors, connection status, codec config, and display resolution,
+	// without subscribing to per-frame renderer timestamps (30-60 Hz per camera).
+	scope.run((effect) => {
+		const error =
+			effect.get(broadcast.out.error) ??
+			effect.get(video.source.out.error) ??
+			effect.get(video.out.error) ??
+			effect.get(renderer.out.error);
+		if (error) {
+			render(error, undefined, undefined, "");
+			return;
+		}
+		const config = effect.get(video.source.out.config);
+		const size = effect.get(video.out.display);
+		const status = !size || !config ? effect.get(broadcast.out.status) : "";
+		render(undefined, config, size, status);
+	});
+
+	// Refresh time/latency at 4 Hz and bitrate once a second; identical HUD strings skip DOM writes.
+	scope.interval(() => {
+		const now = monotonic();
+		if (now - lastBitrateAt >= BITRATE_INTERVAL_MS) {
+			const next = video.out.stats.peek()?.bytes ?? 0;
+			bitrate = `${Math.round((Math.max(0, next - bytes) * 8) / (now - lastBitrateAt))} kb/s`;
+			lastBitrateAt = now;
+			bytes = next;
+		}
+		const error =
+			broadcast.out.error.peek() ??
+			video.source.out.error.peek() ??
+			video.out.error.peek() ??
+			renderer.out.error.peek();
+		const config = video.source.out.config.peek();
+		const size = video.out.display.peek();
+		render(error, config, size, broadcast.out.status.peek());
+	}, HUD_INTERVAL);
+}
 
 export function cameras(scope: Effect, grid: HTMLElement, view: View, timeline: Timeline) {
 	const tiles = new Map<string, HTMLElement>();
@@ -103,43 +228,10 @@ function mount(scope: Effect, tile: HTMLElement, { connection, robot, fromTime }
 	}
 	tile.append(watch, hud);
 	const { video, renderer, broadcast } = watch;
-	let last = performance.now();
-	let bytes = 0;
-	let bitrate = "— kb/s";
-	scope.interval(() => {
-		const now = performance.now();
-		if (now <= last) return;
-		const next = video.out.stats.peek()?.bytes ?? 0;
-		bitrate = `${Math.round((Math.max(0, next - bytes) * 8) / (now - last))} kb/s`;
-		last = now;
-		bytes = next;
-		update();
-	}, Duration.secs(1));
 	function failure() {
 		return (
 			broadcast.out.error.peek() ?? video.source.out.error.peek() ?? video.out.error.peek() ?? renderer.out.error.peek()
 		);
 	}
-	function update() {
-		const error = failure();
-		const config = video.source.out.config.peek();
-		const size = video.out.display.peek();
-		const pts = renderer.out.timestamp.peek();
-		const origin = robot.catalog.peek()?.clock?.unix_origin_us;
-		const latency = pts && origin !== undefined ? Math.round(Date.now() - (origin + pts.asMicros()) / 1000) : undefined;
-		const time =
-			fromTime !== undefined
-				? pts
-					? `${pts.asSecs().toFixed(2)} s`
-					: "Seeking"
-				: latency === undefined || latency < 0
-					? "— ms"
-					: `${latency} ms`;
-		hud.textContent = error
-			? message(error)
-			: !size || !config
-				? broadcast.out.status.peek()
-				: [config.codec, `${size.width}×${size.height}`, bitrate, time].join("  ·  ");
-	}
-	scope.watch(renderer.out.timestamp, update);
+	cameraHud(scope, hud, { broadcast, video, renderer, catalog: robot.catalog }, fromTime);
 }
