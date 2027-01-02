@@ -1,0 +1,186 @@
+//! ROS graph names and RTPS identities. No discovery or socket state.
+use core::slice::copy_chunk_at;
+
+pub(crate) fn join(a: &str, b: &str, c: &str, d: &str) -> Option<String> {
+    let mut out = String::new();
+    out.try_push_str(a).ok()?;
+    out.try_push_str(b).ok()?;
+    out.try_push_str(c).ok()?;
+    out.try_push_str(d).ok()?;
+    Some(out)
+}
+
+pub fn dds_topic_name(s: &str) -> Option<String> {
+    if !s.starts_with('/') || s.len() > 4096 || s.contains("..") || s.contains('\0') { return None; }
+    join("rt", s, "", "")
+}
+
+pub fn ros_topic_name(s: &str) -> Option<String> {
+    let rest = s.strip_prefix("rt/")?;
+    if rest.is_empty() || rest.len() >= 4096 || rest.contains("..") { return None; }
+    join("/", rest, "", "")
+}
+
+pub fn dds_type_name(s: &str) -> Option<String> {
+    let (pkg, ty) = s.split_once("/msg/")?;
+    if pkg.is_empty() || ty.is_empty() || pkg.contains('/') || ty.contains('/') || ty.contains("..") { return None; }
+    join(pkg, "::msg::dds_::", ty, "_")
+}
+
+pub fn ros_type_name(s: &str) -> Option<String> {
+    let (pkg, ty) = s.split_once("::msg::dds_::")?;
+    let ty = ty.strip_suffix('_')?;
+    if pkg.is_empty() || ty.is_empty() || pkg.contains('/') || ty.contains('/') { return None; }
+    join(pkg, "/msg/", ty, "")
+}
+
+pub fn ros_service_type_name(s: &str) -> Option<String> {
+    let (pkg, ty) = s.split_once("::srv::dds_::")?;
+    let ty = ty.strip_suffix('_')?;
+    let name = ty.strip_suffix("_Request").or_else(|| ty.strip_suffix("_Response")).unwrap_or(ty);
+    if pkg.is_empty() || name.is_empty() || name.contains('/') { return None; }
+    join(pkg, "/srv/", name, "")
+}
+
+pub fn ros_action_type_name(s: &str) -> Option<String> {
+    let (pkg, ty) = s.split_once("::action::dds_::")?;
+    let ty = ty.strip_suffix('_')?;
+    let name = ty.strip_suffix("_SendGoal_Request")
+        .or_else(|| ty.strip_suffix("_SendGoal_Response"))
+        .or_else(|| ty.strip_suffix("_GetResult_Request"))
+        .or_else(|| ty.strip_suffix("_GetResult_Response"))
+        .or_else(|| ty.strip_suffix("_CancelGoal_Request"))
+        .or_else(|| ty.strip_suffix("_FeedbackMessage"))
+        .or_else(|| ty.strip_suffix("_Goal"))
+        .or_else(|| ty.strip_suffix("_Result"))
+        .or_else(|| ty.strip_suffix("_Feedback")).unwrap_or(ty);
+    if pkg.is_empty() || name.is_empty() || name.contains('/') { return None; }
+    join(pkg, "/action/", name, "")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServiceKind { Request, Reply }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind { SendGoal, GetResult, CancelGoal, Feedback, Status }
+
+fn endpoint(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains("..") { return None; }
+    join("/", name, "", "")
+}
+
+pub fn service_endpoint(topic: &str) -> Option<(String, ServiceKind)> {
+    let s = topic.strip_prefix("rt/").unwrap_or(topic);
+    let (prefix, suffix) = s.split_once('/')?;
+    match prefix {
+        "rq" => Some((endpoint(suffix.strip_suffix("Request")?)?, ServiceKind::Request)),
+        "rr" => Some((endpoint(suffix.strip_suffix("Reply")?)?, ServiceKind::Reply)),
+        _ => None,
+    }
+}
+
+pub fn action_endpoint(topic: &str) -> Option<(String, ActionKind)> {
+    let s = topic.strip_prefix("rt/").unwrap_or(topic);
+    let s = s.strip_prefix("rq/").or_else(|| s.strip_prefix("rr/")).unwrap_or(s);
+    let (name, op) = s.split_once("/_action/")?;
+    let operation = if matches!(op, "feedback" | "status") { op }
+        else { op.strip_suffix("Request").or_else(|| op.strip_suffix("Reply"))? };
+    let kind = match operation {
+        "send_goal" => ActionKind::SendGoal, "get_result" => ActionKind::GetResult,
+        "cancel_goal" => ActionKind::CancelGoal, "feedback" => ActionKind::Feedback,
+        "status" => ActionKind::Status, _ => return None,
+    };
+    Some((endpoint(name)?, kind))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LocatorKind { Udpv4, Udpv6, SharedMemory, Unknown }
+
+pub fn fastdds(guid: &[u8]) -> bool { guid.starts_with(&[1, 15]) }
+
+pub fn locator_kind(fast: bool, kind: i32) -> LocatorKind {
+    match kind {
+        1 => LocatorKind::Udpv4, 2 => LocatorKind::Udpv6,
+        16..=31 if fast => LocatorKind::SharedMemory, _ => LocatorKind::Unknown,
+    }
+}
+
+pub fn locator(mask: u8, kind: LocatorKind, local: bool) -> u8 {
+    if !local { return mask; }
+    match kind {
+        LocatorKind::SharedMemory => mask | 1, LocatorKind::Udpv4 => mask | 2,
+        LocatorKind::Udpv6 => mask | 4, LocatorKind::Unknown => mask,
+    }
+}
+
+// The live writer must have no UDP locators. The monitor diagnoses
+// absence of UDPv4 on the local participant and warns only once.
+pub fn shm_only(fast: bool, mask: u8) -> bool { fast && mask == 1 }
+pub fn warn(warned: bool, local: bool, mask: u8, samples: u64) -> bool
+    ensures { result ≡ true → (warned ≡ false) × (local ≡ true) × (samples ≡ 0) }
+{ !warned && local && mask & 3 == 1 && samples == 0 }
+
+pub fn in_band_header(guid: &[u8]) -> bool { guid.starts_with(&[1, 16]) }
+
+// Fast DDS SampleIdentity in little-endian inline QoS. The sequence
+// number is a signed high word followed by an unsigned low word.
+pub fn sample_identity(guid: &[u8], sequence: i64) -> Option<[u8; 24]> {
+    if guid.len() != 16 { return None; }
+    let mut out = [0u8; 24];
+    out[..16].copy_from_slice(guid);
+    let bytes = sequence.to_le_bytes();
+    out[16..20].copy_from_slice(&bytes[4..]);
+    out[20..].copy_from_slice(&bytes[..4]);
+    Some(out)
+}
+
+pub fn matches_reply(expected: &[u8], related: &[u8]) -> bool
+    ensures { result ≡ true → (length expected.now ≡ 24) × (length related.now ≡ 24) }
+{ expected.len() == 24 && related.len() == 24 && expected == related }
+
+pub fn request_header(data: &[u8]) -> Option<[u8; 16]>
+    ensures { (h : _) → result ≡ Some h → (20 ≤ length data.now) × (length data.now ≤ 4194304) }
+{
+    if data.len() < 20 || data.len() > 4194304 || !data.starts_with(&[0, 1, 0, 0]) { return None; }
+    Some(copy_chunk_at(data, 4))
+}
+
+pub fn strip_header(data: &[u8], header: &[u8]) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out + 16 ≡ length data.now }
+{
+    if data.len() < 20 || request_header(data)?.as_slice() != header { return None; }
+    let mut out = Vec::new();
+    out.try_extend_from_copies(&data[..4]).ok()?;
+    out.try_extend_from_copies(&data[20..]).ok()?;
+    if out.len() != data.len() - 16 { None } else { Some(out) }
+}
+
+pub fn encapsulate(data: &[u8], header: &[u8]) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out ≤ 4194304 }
+{
+    if header.len() != 16 || data.len() < 4 || data.len() > 4194304 - 16 || !data.starts_with(&[0, 1, 0, 0]) { return None; }
+    let mut out = Vec::new();
+    out.try_extend_from_copies(&data[..4]).ok()?;
+    out.try_extend_from_copies(header).ok()?;
+    if data.len() == 4 { out.try_push(0).ok()?; }
+    out.try_extend_from_copies(&data[4..]).ok()?;
+    if out.len() > 4194304 { None } else { Some(out) }
+}
+
+pub fn dds_service_type_name(ty: &str, suffix: &str) -> Option<String> {
+    let (pkg, name) = ty.split_once("/srv/")?;
+    if pkg.is_empty() || name.is_empty() || name.contains('/') { return None; }
+    let mut out = join(pkg, "::srv::dds_::", name, if name.ends_with(suffix) { "" } else { suffix })?;
+    out.try_push('_').ok()?;
+    Some(out)
+}
+
+pub fn dds_action_type_name(ty: &str, suffix: &str) -> Option<String> {
+    let (pkg, name) = ty.split_once("/action/")?;
+    if pkg.is_empty() || name.is_empty() || name.contains('/') { return None; }
+    let name = name.strip_suffix("_Goal").or_else(|| name.strip_suffix("_Result"))
+        .or_else(|| name.strip_suffix("_Feedback")).unwrap_or(name);
+    let mut out = join(pkg, "::action::dds_::", name, suffix)?;
+    out.try_push('_').ok()?;
+    Some(out)
+}

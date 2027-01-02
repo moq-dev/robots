@@ -1,0 +1,104 @@
+[
+	{
+		"type_name": "pkg/msg/Foo",
+		"type_hash": "RIHS01_53f23a3b855c2fc2b2efdb57cd181b994ce0eed45bb3d15e8b57a016d36aaa58",
+		"definition": {
+			"type_description": {
+				"type_name": "pkg/msg/Foo",
+				"fields": [
+					{
+						"name": "value",
+						"type": {
+							"type_id": 13,
+							"capacity": 0,
+							"string_capacity": 0,
+							"nested_type_name": ""
+						}
+					},
+					{
+						"name": "fixed",
+						"type": {
+							"type_id": 61,
+							"capacity": 2,
+							"string_capacity": 0,
+							"nested_type_name": ""
+						}
+					},
+					{
+						"name": "data",
+						"type": {
+							"type_id": 157,
+							"capacity": 0,
+							"string_capacity": 0,
+							"nested_type_name": ""
+						}
+					}
+				]
+			},
+			"referenced_type_descriptions": []
+		}
+	},
+	{
+		"type_name": "pkg/msg/Parent",
+		"type_hash": "RIHS01_254417ee209b4f4366f0dd084e43526fb6e0a07078031e9b31b54514636e1f6e",
+		"definition": {
+			"type_description": {
+				"type_name": "pkg/msg/Parent",
+				"fields": [
+					{
+						"name": "child",
+						"type": {
+							"type_id": 1,
+							"capacity": 0,
+							"string_capacity": 0,
+							"nested_type_name": "pkg/msg/Foo"
+						}
+					},
+					{
+						"name": "legacy",
+						"type": {
+							"type_id": 3,
+							"capacity": 0,
+							"string_capacity": 0,
+							"nested_type_name": ""
+						}
+					}
+				]
+			},
+			"referenced_type_descriptions": [
+				{
+					"type_name": "pkg/msg/Foo",
+					"fields": [
+						{
+							"name": "value",
+							"type": {
+								"type_id": 13,
+								"capacity": 0,
+								"string_capacity": 0,
+								"nested_type_name": ""
+							}
+						},
+						{
+							"name": "fixed",
+							"type": {
+								"type_id": 61,
+								"capacity": 2,
+								"string_capacity": 0,
+								"nested_type_name": ""
+							}
+						},
+						{
+							"name": "data",
+							"type": {
+								"type_id": 157,
+								"capacity": 0,
+								"string_capacity": 0,
+								"nested_type_name": ""
+							}
+						}
+					]
+				}
+			]
+		}
+	}
+]

@@ -1,0 +1,208 @@
+//! v1 is a closed, acyclic grammar. A single scratch buffer holds one
+//! decoded key or value. No DOM, peer-sized stack or per-field allocations.
+use ros_cdr::json::{decode_string, expect, integer, literal, peek, skip_space};
+use ros_cdr::error::CdrError;
+
+const BYTES: usize = 1048576;
+const ENTRIES: usize = 4096;
+const TEXT: usize = 4096;
+const FIELDS: usize = 512;
+
+pub fn catalog_bytes() -> usize { BYTES }
+pub fn catalog_entries() -> usize { ENTRIES }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Object {
+    Catalog, Clock, Type, Topic, Service, Action, Media,
+    Definition, Description, Field, FieldType,
+}
+
+#[derive(Clone, Copy)]
+enum Rule {
+    Record(Object), List(Object), Profiles, Version, Flag, Safe, Short, Text, Name, Hash,
+}
+
+// Each property has one bit in the object's presence mask. The low
+// bits are mandatory. Aliases (including escaped keys) share a bit.
+fn required(object: Object) -> u16 {
+    match object {
+        Object::Catalog => 127,
+        Object::Clock => 1,
+        Object::Type => 7,
+        Object::Topic | Object::FieldType => 15,
+        Object::Service => 31,
+        Object::Action => 127,
+        _ => 3,
+    }
+}
+
+fn property(object: Object, key: &str) -> Option<(u16, Rule)> {
+    use Object::*;
+    use Rule::*;
+    Some(match (object, key) {
+        (Catalog, "version") => (1, Version),
+        (Catalog, "types") => (2, List(Type)),
+        (Catalog, "topics") => (4, List(Topic)),
+        (Catalog, "services") => (8, List(Service)),
+        (Catalog, "actions") => (16, List(Action)),
+        (Catalog, "cameras") => (32, List(Media)),
+        (Catalog, "qos_profiles") => (64, Profiles),
+        (Catalog, "clock") => (128, Record(Clock)),
+        (Catalog, "audio") => (256, List(Media)),
+        (Clock, "unix_origin_us") => (1, Safe),
+        (Type, "type_name") => (1, Name),
+        (Type, "type_hash") => (2, Hash),
+        (Type, "definition") => (4, Record(Definition)),
+        (Topic, "name") => (1, Name),
+        (Topic, "type_name") => (2, Name),
+        (Topic, "type_hash") => (4, Hash),
+        (Topic, "qos_profile") => (8, Name),
+        (Topic, "publishable") => (16, Flag),
+        (Service, "name") => (1, Name),
+        (Service, "request_type") => (2, Name),
+        (Service, "response_type") => (4, Name),
+        (Service, "request_hash") => (8, Hash),
+        (Service, "response_hash") => (16, Hash),
+        (Action, "name") => (1, Name),
+        (Action, "goal_type") => (2, Name),
+        (Action, "result_type") => (4, Name),
+        (Action, "feedback_type") => (8, Name),
+        (Action, "goal_hash") => (16, Hash),
+        (Action, "result_hash") => (32, Hash),
+        (Action, "feedback_hash") => (64, Hash),
+        (Media, "name") => (1, Name),
+        (Media, "track") => (2, Name),
+        (Media, "source_kind") => (4, Name),
+        (Media, "source") => (8, Text),
+        (Definition, "type_description") => (1, Record(Description)),
+        (Definition, "referenced_type_descriptions") => (2, List(Description)),
+        (Description, "type_name") => (1, Name),
+        (Description, "fields") => (2, List(Field)),
+        (Field, "name") => (1, Name),
+        (Field, "type") => (2, Record(FieldType)),
+        (FieldType, "type_id") => (1, Short),
+        (FieldType, "capacity") => (2, Safe),
+        (FieldType, "string_capacity") => (4, Safe),
+        (FieldType, "nested_type_name") => (8, Text),
+        _ => return None,
+    })
+}
+
+fn read_text(b: &[u8], at: usize, scratch: &mut Vec<u8>) -> Result<usize, CdrError>
+    ensures { (end : _) → result ≡ Ok end → length scratch.new ≤ 4096 }
+{
+    scratch.clear();
+    let end = decode_string(scratch, b, at, TEXT, true).map_err(|_| CdrError::InvalidJson)?;
+    if scratch.len() > TEXT { return Err(CdrError::InvalidJson); }
+    Ok(end)
+}
+
+fn record(b: &[u8], start: usize, object: Object, scratch: &mut Vec<u8>, depth: usize) -> Result<usize, CdrError> {
+    let mut at = skip_space(b, expect(b, start, b'{')?);
+    let mut seen = 0u16;
+    'members: while at < b.len() {
+        let before = at;
+        at = read_text(b, at, scratch)?;
+        let key = core::str::from_utf8(scratch).map_err(|_| CdrError::InvalidJson)?;
+        let (bit, rule) = property(object, key).ok_or(CdrError::UnknownField)?;
+        if seen & bit != 0 { return Err(CdrError::DuplicateField); }
+        seen |= bit;
+        at = skip_space(b, expect(b, skip_space(b, at), b':')?);
+        at = skip_space(b, value(b, at, rule, scratch, depth)?);
+        if peek(b, at) == b'}' {
+            if seen & required(object) != required(object) { return Err(CdrError::MissingField); }
+            return expect(b, at, b'}');
+        }
+        at = skip_space(b, expect(b, at, b',')?);
+        if at <= before { return Err(CdrError::InvalidJson); }
+    }
+    Err(CdrError::InvalidJson)
+}
+
+fn list(b: &[u8], start: usize, item: Rule, limit: usize, scratch: &mut Vec<u8>, depth: usize) -> Result<(usize, usize), CdrError>
+    ensures { (end : _) → result ≡ Ok end → end.1 ≤ limit }
+{
+    let mut at = skip_space(b, expect(b, start, b'[')?);
+    if peek(b, at) == b']' { return Ok((expect(b, at, b']')?, 0)); }
+    let mut count = 0usize;
+    'items: while count < limit {
+        at = skip_space(b, value(b, at, item, scratch, depth)?);
+        count += 1;
+        if peek(b, at) == b']' { return Ok((expect(b, at, b']')?, count)); }
+        at = skip_space(b, expect(b, at, b',')?);
+    }
+    Err(if limit == ENTRIES { CdrError::PayloadTooLarge } else { CdrError::InvalidJson })
+}
+
+pub(crate) fn unsigned(b: &[u8], start: usize, max: u64) -> Result<(u64, usize), CdrError>
+    ensures { (it : _) → result ≡ Ok it → it.0 ≤ max }
+{
+    let (negative, n, end) = integer(b, start)?;
+    if negative || n > max { Err(CdrError::InvalidJson) } else { Ok((n, end)) }
+}
+
+fn value(b: &[u8], start: usize, rule: Rule, scratch: &mut Vec<u8>, depth: usize) -> Result<usize, CdrError> {
+    // Longest path: catalog/types/type/definition/references/description/fields/field/type/scalar.
+    if depth >= 10 { return Err(CdrError::InvalidJson); }
+    match rule {
+        Rule::Record(object) => record(b, start, object, scratch, depth + 1),
+        Rule::List(object) => {
+            let limit = if matches!(object, Object::Description | Object::Field) { FIELDS } else { ENTRIES };
+            Ok(list(b, start, Rule::Record(object), limit, scratch, depth + 1)?.0)
+        }
+        Rule::Profiles => Ok(list(b, start, Rule::Text, ENTRIES, scratch, depth + 1)?.0),
+        Rule::Version => expect(b, start, b'1'),
+        Rule::Safe => Ok(unsigned(b, start, 9007199254740991)?.1),
+        Rule::Short => Ok(unsigned(b, start, 65535)?.1),
+        Rule::Flag => match literal(b, start, b"true") {
+            Some(end) => Ok(end),
+            None => literal(b, start, b"false").ok_or(CdrError::InvalidJson),
+        },
+        _ => {
+            let end = read_text(b, start, scratch)?;
+            if matches!(rule, Rule::Name) && scratch.is_empty() { return Err(CdrError::InvalidJson); }
+            if matches!(rule, Rule::Hash) && !ros_bridge::mrpc::valid_hash(scratch) { return Err(CdrError::InvalidJson); }
+            Ok(end)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CatalogStatus { Valid, TooLarge, TooManyEntries, Invalid }
+ghost { from Rattle.ros_catalog.types use Valid };
+
+pub fn catalog_status(b: &[u8]) -> CatalogStatus
+    ensures { result ≡ Valid → length b.now ≤ 1048576 }
+{
+    if b.len() > BYTES { return CatalogStatus::TooLarge; }
+    if core::str::from_utf8(b).is_err() { return CatalogStatus::Invalid; }
+    let mut scratch = Vec::new();
+    match value(b, skip_space(b, 0), Rule::Record(Object::Catalog), &mut scratch, 0) {
+        Ok(end) if skip_space(b, end) == b.len() => CatalogStatus::Valid,
+        Err(CdrError::PayloadTooLarge) => CatalogStatus::TooManyEntries,
+        _ => CatalogStatus::Invalid,
+    }
+}
+
+pub fn decode_catalog(b: &[u8]) -> bool
+    ensures { result ≡ true → length b.now ≤ 1048576 }
+{ matches!(catalog_status(b), CatalogStatus::Valid) }
+
+/// Encode the host's JSON projection compactly without changing member
+/// order, escapes or integer tokens. Only a complete v1 value can leave.
+pub fn encode_catalog(b: &[u8]) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out ≤ 1048576 }
+{
+    if !decode_catalog(b) { return None; }
+    let mut out = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for byte in b {
+        if !quoted && matches!(*byte, b' ' | b'\t' | b'\n' | b'\r') { continue; }
+        if out.try_push(*byte).is_err() { return None; }
+        if escaped { escaped = false; }
+        else if *byte == b'\\' { escaped = true; }
+        else if *byte == b'"' { quoted = !quoted; }
+    }
+    if out.len() > BYTES { None } else { Some(out) }
+}

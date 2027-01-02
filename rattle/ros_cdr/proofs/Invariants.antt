@@ -35,8 +35,8 @@ json-emit_u64 = record {
   digits = λ now. (now.start ≤ 20) × (length now.digits ≡ 20);
   digits-measure = λ now. now.start;
 }
-abbrev pub json-emit_string {𝓁} : given.json-emit_string-given {𝓁, _}
-json-emit_string = record {
+abbrev pub json-quoted {𝓁} : given.json-quoted-given {𝓁, _}
+json-quoted = record {
   text = λ now. (now.start ≤ now.at) × (now.at ≤ length now.args.text.now);
   text-measure = λ now. length now.args.text - now.at;
 }
@@ -55,8 +55,8 @@ json-value_end = record {
   value = λ now. now.depth ≤ now.at;
   value-measure = λ now. length now.json - now.at;
 }
-abbrev pub json-unescape {𝓁} : given.json-unescape-given {𝓁, _}
-json-unescape = record {
+abbrev pub json-decode_string {𝓁} : given.json-decode_string-given {𝓁, _}
+json-decode_string = record {
   string = λ now. 0 ≤ now.at;
   string-measure = λ now. length now.json - now.at;
 }

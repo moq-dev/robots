@@ -1,22 +1,13 @@
 //! The bounded `ros/catalog` wire document.
 //!
-//! The relay treats this document as untrusted input.  Keep the byte check
-//! ahead of JSON deserialization and mirror the public JSON schema with
-//! deny-unknown-fields Rust types so a partially understood catalog is never
-//! admitted.
-
+//! Serde projects the host structs. The generated core gates both directions.
+use crate::ros_catalog;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 4096;
-const MAX_CATALOG_TEXT: usize = 4096;
-const MAX_DEFINITION_FIELDS: usize = 512;
-/// The largest integer JSON preserves exactly (2^53 - 1).
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogDocument {
     pub version: u8,
     /// Omitted while the robot's wall clock is unset, when its timestamps only
@@ -38,7 +29,6 @@ pub struct CatalogDocument {
 /// Maps the bridge clock to Unix time. Every `ros/*` frame timestamp and
 /// `lease.changed_at` reads that clock, as do the `cam/*.hang` broadcasts.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogClock {
     /// Unix time in microseconds at which the bridge clock reads zero.
     pub unix_origin_us: u64,
@@ -53,7 +43,6 @@ impl CatalogClock {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogType {
     pub type_name: String,
     pub type_hash: String,
@@ -61,7 +50,6 @@ pub struct CatalogType {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogTopic {
     pub name: String,
     pub type_name: String,
@@ -74,7 +62,6 @@ pub struct CatalogTopic {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogService {
     pub name: String,
     pub request_type: String,
@@ -84,7 +71,6 @@ pub struct CatalogService {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogAction {
     pub name: String,
     pub goal_type: String,
@@ -96,7 +82,6 @@ pub struct CatalogAction {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogCamera {
     pub name: String,
     pub track: String,
@@ -108,7 +93,6 @@ pub struct CatalogCamera {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogAudio {
     pub name: String,
     pub track: String,
@@ -119,21 +103,18 @@ pub struct CatalogAudio {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogDefinition {
     pub type_description: CatalogDescription,
     pub referenced_type_descriptions: Vec<CatalogDescription>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogDescription {
     pub type_name: String,
     pub fields: Vec<CatalogField>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogField {
     pub name: String,
     #[serde(rename = "type")]
@@ -141,7 +122,6 @@ pub struct CatalogField {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CatalogFieldType {
     pub type_id: u16,
     pub capacity: u64,
@@ -153,11 +133,7 @@ pub struct CatalogFieldType {
 pub enum CatalogError {
     TooLarge,
     InvalidJson(serde_json::Error),
-    InvalidVersion,
     TooManyEntries,
-    InvalidHash,
-    TextTooLong,
-    TooManyFields,
     InvalidValue(&'static str),
 }
 
@@ -166,11 +142,7 @@ impl fmt::Display for CatalogError {
         match self {
             Self::TooLarge => f.write_str("ros/catalog exceeds the 1 MiB bound"),
             Self::InvalidJson(error) => write!(f, "invalid ros/catalog JSON: {error}"),
-            Self::InvalidVersion => f.write_str("unsupported ros/catalog version"),
             Self::TooManyEntries => f.write_str("ros/catalog collection limit exceeded"),
-            Self::InvalidHash => f.write_str("ros/catalog contains an invalid RIHS01 hash"),
-            Self::TextTooLong => f.write_str("ros/catalog string exceeds the 4096-byte bound"),
-            Self::TooManyFields => f.write_str("ros/catalog definition collection limit exceeded"),
             Self::InvalidValue(message) => f.write_str(message),
         }
     }
@@ -179,127 +151,56 @@ impl fmt::Display for CatalogError {
 impl std::error::Error for CatalogError {}
 
 impl CatalogDocument {
-    /// Parse only after enforcing the peer-controlled byte bound.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CatalogError> {
-        if bytes.len() > MAX_CATALOG_BYTES {
-            return Err(CatalogError::TooLarge);
+        Self::check(bytes)?;
+        serde_json::from_slice(bytes).map_err(CatalogError::InvalidJson)
+    }
+
+    fn check(bytes: &[u8]) -> Result<(), CatalogError> {
+        use ros_catalog::CatalogStatus;
+        match ros_catalog::catalog_status(bytes) {
+            CatalogStatus::Valid => Ok(()),
+            CatalogStatus::TooLarge => Err(CatalogError::TooLarge),
+            CatalogStatus::TooManyEntries => Err(CatalogError::TooManyEntries),
+            CatalogStatus::Invalid => Err(CatalogError::InvalidValue(
+                "invalid ros/catalog v1 document",
+            )),
         }
-        let document: Self = serde_json::from_slice(bytes).map_err(CatalogError::InvalidJson)?;
-        document.validate()?;
-        Ok(document)
     }
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, CatalogError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(CatalogError::InvalidJson)?;
-        if bytes.len() > MAX_CATALOG_BYTES {
-            return Err(CatalogError::TooLarge);
+        // Stop serde before it can allocate an oversized local projection.
+        #[derive(Default)]
+        struct Projection(Vec<u8>);
+        impl std::io::Write for Projection {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > MAX_CATALOG_BYTES.saturating_sub(self.0.len()) {
+                    return Err(std::io::ErrorKind::FileTooLarge.into());
+                }
+                self.0
+                    .try_reserve(bytes.len())
+                    .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        Ok(bytes)
+        let mut out = Projection::default();
+        serde_json::to_writer(&mut out, self).map_err(|error| {
+            if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+                CatalogError::TooLarge
+            } else {
+                CatalogError::InvalidJson(error)
+            }
+        })?;
+        Self::check(&out.0)?;
+        Ok(out.0)
     }
 
     pub fn validate(&self) -> Result<(), CatalogError> {
-        if self.version != 1 {
-            return Err(CatalogError::InvalidVersion);
-        }
-        if self
-            .clock
-            .is_some_and(|clock| clock.unix_origin_us > MAX_SAFE_INTEGER)
-        {
-            return Err(CatalogError::InvalidValue("clock origin is out of range"));
-        }
-        if self.types.len() > MAX_CATALOG_ENTRIES
-            || self.topics.len() > MAX_CATALOG_ENTRIES
-            || self.services.len() > MAX_CATALOG_ENTRIES
-            || self.actions.len() > MAX_CATALOG_ENTRIES
-            || self.cameras.len() > MAX_CATALOG_ENTRIES
-            || self.audio.len() > MAX_CATALOG_ENTRIES
-            || self.qos_profiles.len() > MAX_CATALOG_ENTRIES
-        {
-            return Err(CatalogError::TooManyEntries);
-        }
-        for value in &self.types {
-            validate_name(&value.type_name)?;
-            validate_hash(&value.type_hash)?;
-            validate_definition(&value.definition)?;
-        }
-        for value in &self.topics {
-            validate_name(&value.name)?;
-            validate_name(&value.type_name)?;
-            validate_hash(&value.type_hash)?;
-            validate_name(&value.qos_profile)?;
-        }
-        for value in &self.services {
-            validate_name(&value.name)?;
-            validate_name(&value.request_type)?;
-            validate_name(&value.response_type)?;
-            validate_hash(&value.request_hash)?;
-            validate_hash(&value.response_hash)?;
-        }
-        for value in &self.actions {
-            validate_name(&value.name)?;
-            validate_name(&value.goal_type)?;
-            validate_name(&value.result_type)?;
-            validate_name(&value.feedback_type)?;
-            validate_hash(&value.goal_hash)?;
-            validate_hash(&value.result_hash)?;
-            validate_hash(&value.feedback_hash)?;
-        }
-        for value in &self.cameras {
-            validate_name(&value.name)?;
-            validate_name(&value.track)?;
-            if let Some(source_kind) = &value.source_kind {
-                validate_name(source_kind)?;
-            }
-            if let Some(source) = &value.source {
-                validate_text(source)?;
-            }
-        }
-        for value in &self.audio {
-            validate_name(&value.name)?;
-            validate_name(&value.track)?;
-            if let Some(source_kind) = &value.source_kind {
-                validate_name(source_kind)?;
-            }
-            if let Some(source) = &value.source {
-                validate_text(source)?;
-            }
-        }
-        for value in &self.qos_profiles {
-            validate_text(value)?;
-        }
-        Ok(())
-    }
-}
-
-fn validate_definition(value: &CatalogDefinition) -> Result<(), CatalogError> {
-    if value.referenced_type_descriptions.len() > MAX_DEFINITION_FIELDS {
-        return Err(CatalogError::TooManyFields);
-    }
-    validate_description(&value.type_description)?;
-    for description in &value.referenced_type_descriptions {
-        validate_description(description)?;
-    }
-    Ok(())
-}
-
-fn validate_description(value: &CatalogDescription) -> Result<(), CatalogError> {
-    validate_name(&value.type_name)?;
-    if value.fields.len() > MAX_DEFINITION_FIELDS {
-        return Err(CatalogError::TooManyFields);
-    }
-    for field in &value.fields {
-        validate_name(&field.name)?;
-        validate_text(&field.field_type.nested_type_name)?;
-    }
-    Ok(())
-}
-
-fn validate_text(value: &str) -> Result<(), CatalogError> {
-    if value.len() > MAX_CATALOG_TEXT {
-        Err(CatalogError::TextTooLong)
-    } else {
-        Ok(())
+        self.to_json_bytes().map(drop)
     }
 }
 
@@ -307,33 +208,21 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-fn validate_name(value: &str) -> Result<(), CatalogError> {
-    if value.is_empty() {
-        return Err(CatalogError::InvalidValue(
-            "catalog names must not be empty",
-        ));
-    }
-    validate_text(value)
-}
-
-fn validate_hash(value: &str) -> Result<(), CatalogError> {
-    if value.len() != 71
-        || !value.starts_with("RIHS01_")
-        || !value[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(CatalogError::InvalidHash);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
     #[test]
     fn validates_golden_catalog() {
         let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/valid.json");
-        assert!(CatalogDocument::from_json_bytes(bytes).is_ok());
+        let doc = CatalogDocument::from_json_bytes(bytes).unwrap();
+        assert_eq!(
+            doc.to_json_bytes().unwrap(),
+            include_bytes!("../../../tests/fixtures/ros_catalog/encoded.bin")
+        );
+        assert_eq!(ros_catalog::catalog_bytes(), MAX_CATALOG_BYTES);
+        assert_eq!(ros_catalog::catalog_entries(), MAX_CATALOG_ENTRIES);
     }
 
     #[test]

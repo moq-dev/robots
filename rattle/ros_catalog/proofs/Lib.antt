@@ -1,0 +1,7 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers, with_exact_clones
+from Rattle.std.specs.Lemmas.Streams use bytes
+from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
+from native.Numerals use order
+pub ruleset default_tactic = (auto, with_elements, with_lists, with_powers, with_exact_clones, bytes, signed, order)

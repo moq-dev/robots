@@ -1,8 +1,7 @@
 import { Duration, sleep, timeoutSignal } from "@moq/clock";
 import { type Datagram, type Origin, Path, Time, type Track } from "@moq/net";
 import { Effect, type Getter, Signal } from "@moq/signals";
-import { validCommand } from "./command.js";
-import type { Core } from "./core.js";
+import { type Core, lend, loadedCatalog } from "./core.js";
 import { type Lease, operatorKey } from "./lease.js";
 import { MessageType, TWIST } from "./message.js";
 import { until } from "./wait.js";
@@ -588,31 +587,28 @@ export class Teleop {
 
 /** A `lease` frame. */
 function commandFrame({ kind, epoch, grant }: LeaseCommand, identity: string | undefined): Uint8Array {
-	// E-stop must reach even a new robot that has never echoed a lease to us.
-	if (kind !== "estop" && !identity) throw new Error("missing command identity");
-	const command = {
-		kind,
-		expected_lease_epoch: epoch ?? null,
-		grant_id: grant ?? null,
-		...(kind === "estop" ? {} : { expected_broadcast_identity: identity }),
-	};
-	if (!validCommand(command)) throw new Error("invalid lease command");
-	const fence = kind === "estop" ? "" : `,"expected_broadcast_identity":${JSON.stringify(identity)}`;
-	// By hand, since JSON.stringify can't write a u64.
-	return new TextEncoder().encode(
-		`{"kind":"${kind}","expected_lease_epoch":${epoch ?? null},"grant_id":${grant ?? null}${fence}}`,
-	);
+	const api = loadedCatalog();
+	return api.arena(() => {
+		const result = api.types.Option_Vec_u8.split(
+			api.ros_catalog.encode_command(
+				lend(api, kind),
+				lend(api, String(epoch ?? null)),
+				lend(api, String(grant ?? null)),
+				lend(api, identity ?? ""),
+			),
+		);
+		if (result.tag === "None") throw new Error("invalid lease command");
+		return api.copyBytes(result.fields._0);
+	});
 }
 
-/**
- * A `cmd_vel` datagram: the little-endian lease epoch, then the CDR frame.
- *
- * @internal
- */
+/** Encode a cmd_vel datagram. @internal */
 export function motionFrame(epoch: bigint, cdr: Uint8Array): Uint8Array {
 	if (cdr.byteLength > MAX_CDR_BYTES) throw new RangeError(`command is ${cdr.byteLength} bytes`);
-	const frame = new Uint8Array(8 + cdr.byteLength);
-	new DataView(frame.buffer).setBigUint64(0, epoch, true);
-	frame.set(cdr, 8);
-	return frame;
+	const api = loadedCatalog();
+	return api.arena(() => {
+		const result = api.types.Option_Vec_u8.split(api.ros_catalog.encode_motion(epoch, lend(api, cdr)));
+		if (result.tag === "None") throw new Error("invalid cmd_vel frame");
+		return api.copyBytes(result.fields._0);
+	});
 }

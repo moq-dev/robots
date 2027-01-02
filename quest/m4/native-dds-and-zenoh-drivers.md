@@ -29,10 +29,6 @@ Implementation guidance:
    - Verify live interop on Linux against real ROS 2 Humble (CycloneDDS) and ROS 2 Jazzy (FastDDS UDPv4 + `rmw_zenohd`)—covering volatile topics, multi-MB fragmented `DATA_FRAG` payloads, `TRANSIENT_LOCAL` latched topics, Services, Actions (including mid-goal cancel), FastDDS SHM diagnostic hint, and cross-distro RIHS01 hashes—plus macOS `aarch64-darwin` local loopback SPDP/SEDP discovery tests.
    - Prove library crates on Linux, publish MIR via `just upload`, and verify hosted builds on Linux `x86_64`/`aarch64` and macOS `aarch64-darwin`.
 
-## Required
-
-- [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - provides `SchemaIndex`, naming, and `SampleIdentity` codecs
-
 ## Waiting
 
 - kixel-ai/rattle: https://github.com/kixel-ai/rattle/issues/255 lands `IP_MULTICAST_IF`/`IPV6_MULTICAST_IF` and safe pre-bind `UdpSocket` reuse/buffer options, `quest/m1/linux-quic-tcp-sockopts-affinity-netlink.md` lands read-only `NETLINK_ROUTE` `RTM_GETADDR`, and https://github.com/kixel-ai/rattle/issues/252 lands macOS `kqueue`/BSD networking primitives

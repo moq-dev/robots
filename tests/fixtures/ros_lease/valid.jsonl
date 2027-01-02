@@ -1,0 +1,5 @@
+{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000,"extra":{"owner":"1","ttl_ms":1e3,"lease_epoch":-1,"flags":[null,false,{}]}}
+{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"o\u0077ner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000,"lease_epoch":9007199254740992}
+{"broadcast_identity":"\"owner\":1,","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { compile } from "../src/catalog.js";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { catalogSchema, loadedCatalog } from "../src/core.js";
 import { CatalogError, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, parseCatalog } from "../src/index.js";
 import { random } from "./random.js";
 
@@ -19,10 +20,10 @@ test("reads the fixtures as the Rust reader does", async () => {
 	}
 });
 
-test("a closed object without properties accepts only the empty object", () => {
-	const check = compile({ type: "object", additionalProperties: false });
-	check({}, "");
-	expect(() => check({ extra: true }, "")).toThrow(CatalogError);
+test("pre-copy bounds are the core bounds", () => {
+	const api = loadedCatalog();
+	expect(Number(api.ros_catalog.catalog_bytes())).toBe(MAX_CATALOG_BYTES);
+	expect(Number(api.ros_catalog.catalog_entries())).toBe(MAX_CATALOG_ENTRIES);
 });
 
 test("the byte bound holds before anything is parsed", () => {
@@ -45,11 +46,18 @@ test("the entry bound holds for every collection", () => {
 		return bytes(value);
 	};
 	expect(parseCatalog(many(MAX_CATALOG_ENTRIES)).qos_profiles).toHaveLength(MAX_CATALOG_ENTRIES);
-	expect(() => parseCatalog(many(MAX_CATALOG_ENTRIES + 1))).toThrow("more than 4096 items");
+	expect(() => parseCatalog(many(MAX_CATALOG_ENTRIES + 1))).toThrow("TooManyEntries");
 	for (const key of ["types", "topics", "services", "actions", "cameras", "audio"]) {
 		const value = document();
-		value[key] = Array.from({ length: MAX_CATALOG_ENTRIES + 1 }, () => 0);
-		expect(() => parseCatalog(bytes(value))).toThrow(`/${key} has more than 4096 items`);
+		value[key] = Array(MAX_CATALOG_ENTRIES).fill(value[key][0]);
+		const atLimit = bytes(value);
+		// Some full arrays already exceed the byte budget, even with a single repeated entry.
+		if (atLimit.byteLength <= MAX_CATALOG_BYTES) expect(parseCatalog(atLimit)).toEqual(value);
+		value[key].push(value[key][0]);
+		const above = bytes(value);
+		expect(() => parseCatalog(above), key).toThrow(
+			above.byteLength > MAX_CATALOG_BYTES ? "byte bound" : "TooManyEntries",
+		);
 	}
 });
 
@@ -71,10 +79,12 @@ test("everything the schema rules out is refused", () => {
 		["is not of type integer", (value) => (value.clock.unix_origin_us = 2 ** 60)],
 		["is not of type integer", (value) => (value.clock.unix_origin_us = 1.5)],
 	];
+	const validate = new Ajv2020().compile(catalogSchema as object);
 	for (const [message, mutate] of cases) {
 		const value = document();
 		mutate(value);
-		expect(() => parseCatalog(bytes(value))).toThrow(message);
+		if (message !== "is not valid Unicode") expect(validate(value), message).toBe(false);
+		expect(() => parseCatalog(bytes(value)), message).toThrow(CatalogError);
 	}
 	for (const text of ["", "null", "[]", "1", "{", '{"version":1}', `${"[".repeat(500_000)}`]) {
 		expect(() => parseCatalog(bytes(text))).toThrow(CatalogError);

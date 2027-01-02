@@ -3,14 +3,16 @@
 //! The public shape mirrors `moq-net`'s producer/consumer hierarchy.  Replacing
 //! `MockRelay` with a `moq-tokio` session does not change the bridge reducer.
 
-use crate::ros_bridge::{self as proven, Lease};
+use crate::catalog::MAX_CATALOG_ENTRIES;
+use crate::ros_bridge as proven;
+pub use crate::ros_catalog::CommandKind;
+use crate::ros_catalog::{self, Lease};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
 const MAX_TOPICS: usize = 4096;
 const MAX_FRAMES_PER_TOPIC: usize = 4096;
-const MAX_CATALOG_ENTRIES: usize = 4096;
 /// Maximum raw CDR payload accepted on the newest-first cmd_vel track.
 pub const MAX_CMD_VEL_CDR_BYTES: usize = 64 * 1024;
 pub const CMD_VEL_FRAME_HEADER_BYTES: usize = 8;
@@ -63,17 +65,6 @@ impl From<Lease> for LeaseSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CommandKind {
-    Claim,
-    Heartbeat,
-    Release,
-    Takeover,
-    Estop,
-    ClearEstop,
-    Twist,
-}
-
 /// The two command tracks carried by every operator command broadcast.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommandTrack {
@@ -110,43 +101,21 @@ pub struct CmdVelFrame {
 impl CmdVelFrame {
     pub fn new(lease_epoch: u64, cdr: impl Into<Vec<u8>>) -> Result<Self, RelayError> {
         let cdr = cdr.into();
-        if cdr.len() < 4 || cdr.len() > MAX_CMD_VEL_CDR_BYTES {
-            return Err(RelayError::InvalidCmdVelFrame);
-        }
-        // A CDR encapsulation is four bytes. An encapsulation without a body is
-        // rejected so an empty Twist can never pass the wire gate.
-        if cdr[0..4] != [0, 1, 0, 0]
-            && cdr[0..4] != [0, 0, 0, 0]
-            && cdr[0..4] != [0, 6, 0, 0]
-            && cdr[0..4] != [0, 7, 0, 0]
-        {
-            return Err(RelayError::InvalidCmdVelFrame);
-        }
-        if cdr.len() == 4 {
+        if !ros_catalog::valid_twist(&cdr) {
             return Err(RelayError::InvalidCmdVelFrame);
         }
         Ok(Self { lease_epoch, cdr })
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, RelayError> {
-        let mut output = Vec::with_capacity(CMD_VEL_FRAME_HEADER_BYTES + self.cdr.len());
-        output.extend_from_slice(&self.lease_epoch.to_le_bytes());
-        output.extend_from_slice(&self.cdr);
-        Ok(output)
+        ros_catalog::encode_motion(self.lease_epoch, &self.cdr)
+            .ok_or(RelayError::InvalidCmdVelFrame)
     }
 
     pub fn decode(frame: &[u8]) -> Result<Self, RelayError> {
-        if frame.len() < CMD_VEL_FRAME_HEADER_BYTES + 5
-            || frame.len() > CMD_VEL_FRAME_HEADER_BYTES + MAX_CMD_VEL_CDR_BYTES
-        {
-            return Err(RelayError::InvalidCmdVelFrame);
-        }
-        let epoch = u64::from_le_bytes(
-            frame[..CMD_VEL_FRAME_HEADER_BYTES]
-                .try_into()
-                .map_err(|_| RelayError::InvalidCmdVelFrame)?,
-        );
-        Self::new(epoch, frame[CMD_VEL_FRAME_HEADER_BYTES..].to_vec())
+        let ros_catalog::CmdVelFrame { lease_epoch, cdr } =
+            ros_catalog::decode_motion(frame).ok_or(RelayError::InvalidCmdVelFrame)?;
+        Ok(Self { lease_epoch, cdr })
     }
 }
 
@@ -199,26 +168,10 @@ impl CommandMessage {
         payload: impl Into<Vec<u8>>,
     ) -> Result<Self, RelayError> {
         let path = path.into();
-        let suffix = path
-            .strip_prefix(".ros/cmd/")
-            .or_else(|| path.split_once("/.ros/cmd/").map(|(_, suffix)| suffix))
-            .ok_or(RelayError::UnauthorizedPath)?;
-        let parsed = proven::parse_command_path(suffix.as_bytes());
-        if !parsed.valid {
-            return Err(RelayError::UnauthorizedPath);
-        }
-        let encoded_operator = suffix
-            .rsplit('/')
-            .next()
-            .ok_or(RelayError::UnauthorizedPath)?
-            .as_bytes();
-        let operator = proven::unescape_topic(encoded_operator);
-        if operator.is_empty() || operator.len() > 256 {
-            return Err(RelayError::UnauthorizedPath);
-        }
+        let parsed = ros_catalog::command_operator(&path).ok_or(RelayError::UnauthorizedPath)?;
         Ok(Self {
             path,
-            operator,
+            operator: parsed.name,
             rank: parsed.rank,
             kind,
             expected_lease_epoch: None,

@@ -2,7 +2,7 @@
 
 Discover, subscribe to, and drive ROS 2 robots over [Media over QUIC](https://moq.dev) from browsers, Node, Bun, and Deno. The robot runs `moq-ros up <url>`. It sends compact CDR, and only what someone reads.
 
-Exact 64-bit lease values require `JSON.parse` reviver `context.source`. Use Chrome or Edge 114+, Firefox 135+, Safari 18.4+ on macOS or iOS, Node 21+, or another runtime that supports this feature. Without it, `Robot.connect` rejects before connecting and `parseLease` throws on a lease.
+Lease integers come straight from the WASM decoder as `bigint`, including leases in MRPC status frames.
 
 ```ts
 import { Robot } from "@moq/ros";
@@ -62,7 +62,7 @@ While an operator holds the lease, the robot only takes calls from them. Calls a
 
 ## Bundlers
 
-The package loads the bridge WASM at module initialization so `operatorKey` stays synchronous. If that download fails, `operatorKey` throws the load error until a successful `Robot.connect` loads the bridge again. `Robot.connect` also loads the schema and CDR modules. All three use `new URL("./index.wasm", import.meta.url)`. Vite and native ES modules both find them. Vite's dev server pre-bundles dependencies without their assets, so exclude this one:
+The package loads the bridge and catalog WASM at module initialization so `operatorKey`, `parseCatalog`, and `parseLease` stay synchronous. If that download fails, `operatorKey` throws the load error until a successful `Robot.connect` loads the bridge again. `Robot.connect` also loads the schema and CDR modules. All four use `new URL("./index.wasm", import.meta.url)`. Vite and native ES modules both find them. Vite's dev server pre-bundles dependencies without their assets, so exclude this one:
 
 ```ts
 export default { optimizeDeps: { exclude: ["@moq/ros"] } };

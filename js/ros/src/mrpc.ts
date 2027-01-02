@@ -5,7 +5,7 @@
  * @internal
  */
 import { lend, loadedBridge, utf8 } from "./core.js";
-import { checkLease, type Lease, LeaseError, reviveLease } from "./lease.js";
+import { type Lease, leaseText, readLease } from "./lease.js";
 
 /** The largest frame body. Its four byte length comes on top. */
 export const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024;
@@ -80,11 +80,7 @@ function statusText(status: RpcStatus | undefined): string {
 	if (!status) return "null";
 	const { code, message, lease } = status;
 	if (!lease) return JSON.stringify({ code, message, lease: null });
-	// `JSON.stringify` has no form for a bigint, so the integers go in by hand in the field order of the Rust struct.
-	const text =
-		`{"broadcast_identity":${JSON.stringify(lease.broadcast_identity)},"lease_epoch":${lease.lease_epoch}` +
-		`,"owner":${lease.owner},"rank":${lease.rank},"estop":${lease.estop},"estop_rank":${lease.estop_rank}` +
-		`,"changed_at":${lease.changed_at},"ttl_ms":${lease.ttl_ms}}`;
+	const text = leaseText(lease);
 	return `{"code":"${code}","message":${JSON.stringify(message)},"lease":${text}}`;
 }
 
@@ -123,9 +119,8 @@ export function encodeFrame(frame: RpcFrame): Uint8Array {
 function decodeStatus(bytes: Uint8Array): RpcStatus | undefined {
 	let value: unknown;
 	try {
-		value = JSON.parse(utf8(bytes), reviveLease);
+		value = JSON.parse(utf8(bytes));
 	} catch (cause) {
-		if (cause instanceof LeaseError) throw cause;
 		throw new MrpcError("RPC status is not JSON", { cause });
 	}
 	if (value === null) return undefined;
@@ -134,7 +129,7 @@ function decodeStatus(bytes: Uint8Array): RpcStatus | undefined {
 	return {
 		code: code as RpcStatusCode,
 		message,
-		...(lease === null || lease === undefined ? {} : { lease: checkLease(lease) }),
+		...(lease === null || lease === undefined ? {} : { lease: readLease(bytes, true) }),
 	};
 }
 

@@ -6,9 +6,9 @@ use crate::error::CdrError;
 use crate::wire::{MAX_JSON_BYTES, append};
 
 /// Append JSON text, up to `MAX_JSON_BYTES` in all.
-pub(crate) fn emit(out: &mut Vec<u8>, value: &[u8]) -> Result<(), CdrError> { append(out, value, MAX_JSON_BYTES) }
+pub fn emit(out: &mut Vec<u8>, value: &[u8]) -> Result<(), CdrError> { append(out, value, MAX_JSON_BYTES) }
 
-pub(crate) fn emit_u64(out: &mut Vec<u8>, value: u64) -> Result<(), CdrError> {
+pub fn emit_u64(out: &mut Vec<u8>, value: u64) -> Result<(), CdrError> {
     let mut digits = [b'0'; 20];
     let mut start = 20usize;
     let mut rest = value;
@@ -34,6 +34,12 @@ fn hex_digit(value: u8) -> u8
 
 /// Append a JSON string. Runs of plain bytes are copied at once.
 pub(crate) fn emit_string(out: &mut Vec<u8>, text: &[u8]) -> Result<(), CdrError> {
+    quoted(out, text, false)
+}
+
+/// Snapshot writers use the JSON short forms for backspace and form feed.
+/// Preserve the CDR codec's existing choice of six-byte Unicode escapes.
+pub fn quoted(out: &mut Vec<u8>, text: &[u8], short: bool) -> Result<(), CdrError> {
     emit(out, b"\"")?;
     let mut start = 0usize;
     let mut at = 0usize;
@@ -44,6 +50,8 @@ pub(crate) fn emit_string(out: &mut Vec<u8>, text: &[u8]) -> Result<(), CdrError
             match byte {
                 b'"' => emit(out, b"\\\"")?,
                 b'\\' => emit(out, b"\\\\")?,
+                8 if short => emit(out, b"\\b")?,
+                12 if short => emit(out, b"\\f")?,
                 b'\n' => emit(out, b"\\n")?,
                 b'\r' => emit(out, b"\\r")?,
                 b'\t' => emit(out, b"\\t")?,
@@ -58,13 +66,13 @@ pub(crate) fn emit_string(out: &mut Vec<u8>, text: &[u8]) -> Result<(), CdrError
 }
 
 /// The byte at an offset, or 0 at the end, which no JSON token starts with.
-pub(crate) fn peek(json: &[u8], at: usize) -> u8
+pub fn peek(json: &[u8], at: usize) -> u8
     ensures { 0 < result → at < length json.now }
 {
     if at < json.len() { json[at] } else { 0 }
 }
 
-pub(crate) fn skip_space(json: &[u8], start: usize) -> usize
+pub fn skip_space(json: &[u8], start: usize) -> usize
     ensures { start ≤ result }
     ensures within { start ≤ length json.now → result ≤ length json.now }
 {
@@ -74,14 +82,14 @@ pub(crate) fn skip_space(json: &[u8], start: usize) -> usize
 }
 
 /// Step over one byte that has to be there.
-pub(crate) fn expect(json: &[u8], at: usize, byte: u8) -> Result<usize, CdrError>
+pub fn expect(json: &[u8], at: usize, byte: u8) -> Result<usize, CdrError>
     ensures { (end : _) → result ≡ Ok end → (at < end) × (end ≤ length json.now) }
 {
     if at < json.len() && json[at] == byte { Ok(at + 1) } else { Err(CdrError::InvalidJson) }
 }
 
 /// Step over `true`, `false` or `null` if it is there.
-pub(crate) fn literal(json: &[u8], at: usize, word: &[u8]) -> Option<usize> {
+pub fn literal(json: &[u8], at: usize, word: &[u8]) -> Option<usize> {
     if at > json.len() || json.len() - at < word.len() { return None; }
     let end = at + word.len();
     if &json[at..end] == word { Some(end) } else { None }
@@ -103,7 +111,7 @@ fn string_end(json: &[u8], start: usize) -> Result<usize, CdrError>
 
 /// Find where a value ends. This only pairs brackets by their number: whoever reads the value checks its
 /// grammar, and that it ends here.
-pub(crate) fn value_end(json: &[u8], start: usize) -> Result<usize, CdrError> {
+pub fn value_end(json: &[u8], start: usize) -> Result<usize, CdrError> {
     let mut at = start;
     let mut depth = 0usize;
     'value: while at < json.len() {
@@ -181,6 +189,11 @@ fn unicode_escape(json: &[u8], start: usize) -> Result<(char, usize), CdrError> 
 /// Append the bytes that a string stands for, and return where the string ends. NUL is refused, since no CDR
 /// string and no field name can have it.
 pub(crate) fn unescape(out: &mut Vec<u8>, json: &[u8], start: usize, limit: usize) -> Result<usize, CdrError> {
+    decode_string(out, json, start, limit, false)
+}
+
+/// JSON envelopes permit escaped NUL. CDR strings do not.
+pub fn decode_string(out: &mut Vec<u8>, json: &[u8], start: usize, limit: usize, allow_nul: bool) -> Result<usize, CdrError> {
     let mut at = expect(json, start, b'"')?;
     let mut run = at;
     'string: while at < json.len() {
@@ -194,7 +207,7 @@ pub(crate) fn unescape(out: &mut Vec<u8>, json: &[u8], start: usize, limit: usiz
         if byte == b'\\' {
             append(out, slice(json, run, at)?, limit)?;
             let (value, end) = escape(json, at + 1)?;
-            if value == '\0' { return Err(CdrError::InvalidJson); }
+            if !allow_nul && value == '\0' { return Err(CdrError::InvalidJson); }
             let mut buffer = [0u8; 4];
             append(out, value.encode_utf8(&mut buffer).as_bytes(), limit)?;
             at = end;
@@ -234,7 +247,7 @@ fn digits_end(json: &[u8], start: usize) -> Result<usize, CdrError>
 }
 
 /// Find where a number of JSON's grammar ends: no leading zeros, plus signs or bare points.
-pub(crate) fn number_end(json: &[u8], start: usize) -> Result<usize, CdrError> {
+pub fn number_end(json: &[u8], start: usize) -> Result<usize, CdrError> {
     let mut at = start;
     if peek(json, at) == b'-' { at += 1; }
     if peek(json, at) == b'0' { at += 1; } else { at = digits_end(json, at)?; }
@@ -248,7 +261,7 @@ pub(crate) fn number_end(json: &[u8], start: usize) -> Result<usize, CdrError> {
 }
 
 /// Read an integer without a point or an exponent: its sign, its magnitude and where it ends.
-pub(crate) fn integer(json: &[u8], start: usize) -> Result<(bool, u64, usize), CdrError> {
+pub fn integer(json: &[u8], start: usize) -> Result<(bool, u64, usize), CdrError> {
     let negative = peek(json, start) == b'-';
     let first = if negative { expect(json, start, b'-')? } else { start };
     if peek(json, first) == b'0' { return Ok((negative, 0, expect(json, first, b'0')?)); }

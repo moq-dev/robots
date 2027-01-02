@@ -53,7 +53,7 @@ moq-ros topic echo https://relay.example.com/fleet/bot-42 /imu/data_raw
 moq-ros join https://relay.example.com/fleet/bot-42 --prefix /bot42
 ```
 
-- `rattle/` — proven `#![never_panics]` Rattle core (`ros_schema`, `ros_cdr`, `ros_bridge`, `rtps`, `ros_mcap`, `ros_bag_core`) emitting Rust and browser WASM.
+- `rattle/` — proven `#![never_panics]` Rattle core (`ros_schema`, `ros_cdr`, `ros_bridge`, `ros_catalog`, `rtps`, `ros_mcap`, `ros_bag_core`) emitting Rust and browser WASM.
 - `rs/` — Rust IO shell and static `moq-ros` CLI/bridge binary (`moq-net`, `moq-tokio`, `moq-video`, `moq-audio`, `moq-archive`, RTPS/DDS, Zenoh).
 - `js/` — [`@moq/ros`](js/ros/README.md) TypeScript/WASM SDK and the [`<moq-ros>`](js/cockpit/README.md) embeddable web cockpit.
 

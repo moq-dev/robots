@@ -103,15 +103,8 @@ pub fn normalize_nested(value: &str) -> Result<String, ParseError> {
     Ok(name)
 }
 
-/// REP-2011 gives `char` two ids: `.msg` treats it as `uint8`, while IDL keeps
-/// a distinct character type.
-const MSG_CHAR_ID: u16 = 3;
-const IDL_CHAR_ID: u16 = 13;
-
 /// Parse one ROS field type, including array and sequence bounds.
-pub fn parse_type(value: &str) -> Result<FieldType, ParseError> { parse_type_with_char(value, MSG_CHAR_ID) }
-
-fn parse_type_with_char(value: &str, char_id: u16) -> Result<FieldType, ParseError> {
+pub fn parse_type(value: &str) -> Result<FieldType, ParseError> {
     if value.len() > MAX_TEXT_BYTES { return Err(ParseError::TextTooLong); }
     let (base_with_bound, shape, bound_text) = if let Some((base, rest)) = value.split_once('[') {
         let inner = rest.strip_suffix(']').ok_or(ParseError::InvalidType)?;
@@ -134,7 +127,13 @@ fn parse_type_with_char(value: &str, char_id: u16) -> Result<FieldType, ParseErr
         if parsed == 0 { return Err(ParseError::InvalidBound); }
         (base, parsed, bound)
     } else { (base_with_bound, 0usize, "") };
-    let primitive = if base == "char" { Some(char_id) } else { primitive_id(base) };
+    // REP-2011 distinguishes IDL char from .msg char (uint8). The
+    // normalized spelling cannot collide with a relative message name.
+    let (base, primitive) = match base {
+        "idl::char" => ("char", Some(13u16)),
+        "char" => ("char", Some(3u16)),
+        _ => (base, primitive_id(base)),
+    };
     let (name, type_id, nested) = if let Some(mut id) = primitive {
         if !string_bound_text.is_empty() { id = if base == "string" { 21 } else { 22 }; }
         (copy_string(base).ok_or(ParseError::OutOfMemory)?, id, String::new())
@@ -177,9 +176,7 @@ fn strip_comment(value: &str) -> Option<String> {
 }
 
 /// Parse one bounded ROS `.msg` definition. Comments and constants are discarded.
-pub fn parse_msg(type_name: &str, input: &str) -> Result<Message, ParseError> { parse_fields(type_name, input, MSG_CHAR_ID) }
-
-fn parse_fields(type_name: &str, input: &str, char_id: u16) -> Result<Message, ParseError> {
+pub fn parse_msg(type_name: &str, input: &str) -> Result<Message, ParseError> {
     if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
     let type_name = normalize_nested(type_name)?;
     let mut fields: Vec<Field> = Vec::new();
@@ -213,11 +210,11 @@ fn parse_fields(type_name: &str, input: &str, char_id: u16) -> Result<Message, P
             (false, after_name)
         };
         if is_constant {
-            let parsed_type = match parse_type_with_char(ty, char_id) {
+            let parsed_type = match parse_type(ty) {
                 Ok(field_type) => field_type,
                 Err(ParseError::InvalidType) if !ty.contains('/') => {
                     let qualified = qualify_relative(&type_name, ty).ok_or(ParseError::OutOfMemory)?;
-                    parse_type_with_char(&qualified, char_id)?
+                    parse_type(&qualified)?
                 }
                 Err(error) => return Err(error),
             };
@@ -233,11 +230,11 @@ fn parse_fields(type_name: &str, input: &str, char_id: u16) -> Result<Message, P
         for existing in fields.iter() {
             if existing.name == name { return Err(ParseError::InvalidIdentifier); }
         }
-        let parsed_type = match parse_type_with_char(ty, char_id) {
+        let parsed_type = match parse_type(ty) {
             Ok(field_type) => field_type,
             Err(ParseError::InvalidType) if !ty.contains('/') => {
                 let qualified = qualify_relative(&type_name, ty).ok_or(ParseError::OutOfMemory)?;
-                parse_type_with_char(&qualified, char_id)?
+                parse_type(&qualified)?
             }
             Err(error) => return Err(error),
         };
@@ -343,7 +340,7 @@ fn strip_idl_annotations(value: &str) -> Result<String, ParseError> {
 fn idl_scalar_type(value: &str) -> Option<&'static str> {
     match value {
         "boolean" | "bool" => Some("bool"), "octet" | "byte" => Some("byte"),
-        "char" => Some("char"), "wchar" => Some("wchar"), "short" | "int16" => Some("int16"),
+        "char" => Some("idl::char"), "wchar" => Some("wchar"), "short" | "int16" => Some("int16"),
         "unsigned short" | "uint16" => Some("uint16"), "long" | "int32" => Some("int32"),
         "unsigned long" | "uint32" => Some("uint32"), "long long" | "int64" => Some("int64"),
         "unsigned long long" | "uint64" => Some("uint64"), "int8" => Some("int8"),
@@ -695,6 +692,11 @@ fn idl_body(name: &str, input: &str) -> Result<(String, String), ParseError> {
 /// Parse the bounded ROS IDL struct subset used by generated interfaces.
 /// Comments, module wrappers, and annotations are ignored at this boundary.
 pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
+    parse_msg(type_name, &idl_as_msg(type_name, input)?)
+}
+
+/// The selected struct in the field grammar shared with workspace references.
+pub fn idl_as_msg(type_name: &str, input: &str) -> Result<String, ParseError> {
     if input.len() > MAX_INPUT_BYTES { return Err(ParseError::InputTooLarge); }
     let name = type_name.rsplit_once('/').ok_or(ParseError::InvalidType)?.1;
     let (prefix, body) = idl_body(name, input)?;
@@ -737,7 +739,7 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
                 "unsigned long long" | "unsignedlonglong" | "uint64" => "uint64",
                 "short" | "int16" => "int16", "unsigned short" | "unsignedshort" | "uint16" => "uint16",
                 "int8" => "int8", "uint8" => "uint8", "octet" | "byte" => "byte",
-                "char" => "char", "wchar" => "wchar", "string" | "wstring" => scalar_inner,
+                "char" => "idl::char", "wchar" => "wchar", "string" | "wstring" => scalar_inner,
                 _ => {
                     let nested = normalize_idl_name(inner.trim())?;
                     let mut value = String::new();
@@ -790,8 +792,7 @@ pub fn parse_idl(type_name: &str, input: &str) -> Result<Message, ParseError> {
         }
         if !push_bytes(&mut msg, b"\n") { return Err(ParseError::OutOfMemory); }
     }
-    let msg = String::from_utf8(msg).map_err(|_| ParseError::InvalidType)?;
-    parse_fields(type_name, &msg, IDL_CHAR_ID)
+    String::from_utf8(msg).map_err(|_| ParseError::InvalidType)
 }
 
 /// Only a missing definition is skippable when discovering IDL by file name.
