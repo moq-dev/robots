@@ -819,11 +819,15 @@ impl MonotonicTimestamp {
         }
     }
 
-    fn next(&mut self) -> Result<moq_net::Timestamp, CliError> {
-        let now = self.clock.as_ref().map_or_else(
+    fn now(&self) -> Result<u64, CliError> {
+        self.clock.as_ref().map_or_else(
             || now_micros().map(|value| value.value()),
             |clock| Ok(clock.now().value()),
-        )?;
+        )
+    }
+
+    fn next(&mut self) -> Result<moq_net::Timestamp, CliError> {
+        let now = self.now()?;
         let value = self
             .last
             .map_or(now, |last| now.max(last.saturating_add(1)));
@@ -1126,6 +1130,11 @@ fn qos_with_override(
 }
 
 const MAX_LOCAL_TOPICS: usize = 4096;
+/// Upper bound on concurrent `.ros/cmd/**` operator routes in `up`.
+const MAX_COMMAND_PATHS: usize = 256;
+/// Bounded wait for a reliable final release or E-stop to drain after a
+/// `.ros/cmd/**` route withdraws, so dead clients without FIN don't leak tasks.
+const COMMAND_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The catalog `up` publishes before it has discovered any DDS endpoint.
 fn initial_catalog(
@@ -1355,18 +1364,51 @@ fn command_subscription() -> moq_net::track::Subscription {
 type RawCdrReader = rustdds::no_key::DataReader<Vec<u8>, RawCdrAdapter>;
 type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
+struct LiveTopicHandle {
+    refresh: Arc<tokio::sync::Notify>,
+    retired: Arc<AtomicBool>,
+    /// When the last other node using it left.
+    departed: Option<std::time::Instant>,
+}
+
+/// Make room for the `active` topics, out of `limit`, by retiring those that no
+/// other node uses any more, the ones that left first going first. The rest stay
+/// listed: their history is still readable, and a node that returns continues
+/// its track. A retired topic stays listed until its own task next runs.
+fn retire_departed(
+    topics: &mut BTreeMap<String, LiveTopicHandle>,
+    active: &BTreeSet<String>,
+    now: std::time::Instant,
+    limit: usize,
+) {
+    let mut departed = Vec::new();
+    for (name, topic) in topics.iter_mut() {
+        if active.contains(name) {
+            topic.departed = None;
+        } else {
+            departed.push((*topic.departed.get_or_insert(now), topic));
+        }
+    }
+    let excess = (active.len() + departed.len()).saturating_sub(limit);
+    departed.sort_by_key(|(since, _)| *since);
+    for (_, topic) in departed.into_iter().take(excess) {
+        topic.retired.store(true, Ordering::Release);
+        topic.refresh.notify_one();
+    }
+}
+
 struct LiveTopic {
     demand: moq_net::track::Demand,
     // Lifecycle follows the last delivered edges. A fresh snapshot can disagree
     // with a watch that coalesced a departure and return between polls.
     raw_wanted: bool,
     refresh: Arc<tokio::sync::Notify>,
+    retired: Arc<AtomicBool>,
     ringed: bool,
     topic: graph::Topic,
     track: moq_net::track::Producer,
     reader: Option<graph::Reader>,
     timestamp: MonotonicTimestamp,
-    catalog_index: usize,
     retained: retained::Retained,
     last_emit_micros: Option<u64>,
     max_rate_hz: u64,
@@ -1377,6 +1419,9 @@ impl LiveTopic {
     // One outstanding future per discovered topic. FuturesUnordered only polls
     // the readers and demand watches that woke, including the initial demand.
     async fn ready(mut self) -> Result<(Self, Option<graph::Sample>), CliError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Ok((self, None));
+        }
         let sample = tokio::select! {
             biased;
             change = self.demand.wanted_changed() => {
@@ -1399,7 +1444,7 @@ impl LiveTopic {
         mut sample: Option<graph::Sample>,
         budget: Option<&bag::Budget>,
         retained_bytes: &mut u64,
-        catalog_topics: &mut [CatalogTopic],
+        catalog_entry: Option<&mut CatalogTopic>,
     ) -> Result<bool, CliError> {
         use futures_util::FutureExt;
         let mut catalog_dirty = false;
@@ -1490,17 +1535,16 @@ impl LiveTopic {
                     warn(error);
                     continue;
                 }
+                let now = self.timestamp.now()?;
                 let allowed = self.max_rate_hz == 0
                     || self.last_emit_micros.is_none_or(|last| {
-                        now_micros().ok().is_some_and(|now| {
-                            now.value() >= last.saturating_add(1_000_000 / self.max_rate_hz)
-                        })
+                        now >= last.saturating_add(1_000_000 / self.max_rate_hz)
                     });
                 if allowed {
                     self.track
                         .write_frame(moq_net::frame::Frame::new(self.timestamp.next()?, payload))
                         .map_err(session_error)?;
-                    self.last_emit_micros = Some(now_micros()?.value());
+                    self.last_emit_micros = Some(now);
                 }
             }
         }
@@ -1509,8 +1553,9 @@ impl LiveTopic {
             // join multiplexes every source writer onto one local writer.
             // Its history must hold the whole group for a second reader.
             let profile = qos_profile(&self.topic.qos, retained.len());
-            let entry = &mut catalog_topics[self.catalog_index];
-            if entry.qos_profile != profile {
+            if let Some(entry) = catalog_entry
+                && entry.qos_profile != profile
+            {
                 entry.qos_profile = profile;
                 catalog_dirty = true;
             }
@@ -3242,7 +3287,7 @@ async fn consume_command_track(
 async fn consume_cmd_vel_track(
     consumer: &moq_net::origin::Consumer,
     mut broadcast: moq_net::broadcast::Consumer,
-    sender: &tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+    sender: &motion::VelocitySlot,
     trusted_path: &str,
 ) {
     use moq_net::{Error, StreamError, origin::RouteKind};
@@ -3265,6 +3310,8 @@ async fn consume_cmd_vel_track(
         match lookup.await {
             Ok(mut datagrams) => {
                 while let Ok(Some(datagram)) = datagrams.recv().await {
+                    // A flood is always ready. Yield so this path's E-stop is read too.
+                    tokio::task::consume_budget().await;
                     // QUIC datagrams can arrive out of order. Keep the newest timestamp
                     // across a source handover so a late packet cannot move the robot
                     // backward in command time.
@@ -3282,7 +3329,7 @@ async fn consume_cmd_vel_track(
                             .map(|command| command.with_expected_epoch(frame.lease_epoch))
                         })
                         .map_err(|error| CliError::Session(error.to_string()));
-                    if sender.send(command).await.is_err() {
+                    if !sender.send(command) {
                         return;
                     }
                 }
@@ -3330,7 +3377,8 @@ async fn consume_cmd_vel_track(
         }
         // A datagram subscription ends with its source. A replacement serving
         // the same identity can keep the same listing, without another Added.
-        // Resolve the current source before looking up the track again.
+        // Resolve the current source and refresh its track listing before
+        // looking up `cmd_vel` again.
         let Some(identity) = broadcast.info().identity.clone() else {
             if broadcast.is_closed() {
                 return;
@@ -3340,14 +3388,19 @@ async fn consume_cmd_vel_track(
         let Ok(current) = consumer.request(trusted_path, identity).await else {
             return;
         };
+        let Ok(next_tracks) = current.tracks() else {
+            return;
+        };
         broadcast = current;
+        tracks = next_tracks;
     }
 }
 
 async fn consume_command_path(
     consumer: moq_net::origin::Consumer,
     path: String,
-    sender: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+    control_tx: tokio::sync::mpsc::Sender<Result<CommandMessage, CliError>>,
+    velocity_slot: motion::VelocitySlot,
     robot: moq_net::Identity,
     mut withdrawn: tokio::sync::oneshot::Receiver<()>,
 ) {
@@ -3376,21 +3429,23 @@ async fn consume_command_path(
                 drain = Fuse::terminated();
                 let commands = broadcast.clone();
                 lookup = Box::pin(async move { subscribe_commands(&commands).await }).fuse();
-                velocity = Box::pin(consume_cmd_vel_track(&consumer, broadcast, &sender, &path)).fuse();
+                velocity = Box::pin(consume_cmd_vel_track(&consumer, broadcast, &velocity_slot, &path)).fuse();
             }
             Some(ordered) = &mut lookup => {
-                drain = Box::pin(consume_command_track(ordered, &sender, &path, &robot)).fuse();
+                drain = Box::pin(consume_command_track(ordered, &control_tx, &path, &robot)).fuse();
             }
             _ = &mut velocity => {}
             _ = &mut drain => {}
         }
     }
     // A withdrawn path takes no new lookups or velocities, but the last
-    // reliable release or E-stop can still be in flight.
+    // reliable release or E-stop can still be in flight. Bound the wait so
+    // dead clients without FIN cannot leak route tasks.
     drop(lookup);
     drop(velocity);
+    drop(velocity_slot);
     if !drain.is_terminated() {
-        drain.await;
+        let _ = tokio::time::timeout(COMMAND_DRAIN_TIMEOUT, drain).await;
     }
 }
 
@@ -3480,13 +3535,13 @@ async fn run_up(
     let mut catalog_clock = MonotonicTimestamp::with_clock(shared_media_clock.clone());
     let mut lease_clock = MonotonicTimestamp::with_clock(shared_media_clock.clone());
     let mut catalog = snapshot_producer(catalog_track);
-    let mut live_topics = BTreeMap::<String, Arc<tokio::sync::Notify>>::new();
-    let mut latched = Vec::<Arc<tokio::sync::Notify>>::new();
+    let mut live_topics = BTreeMap::<String, LiveTopicHandle>::new();
+    let mut latched = BTreeMap::<String, Arc<tokio::sync::Notify>>::new();
     let mut topics = futures_util::stream::FuturesUnordered::new();
     // Share one maximum CDR frame of retained data across all publishers.
     // Reserve a second frame for a replacement before evicting its predecessor.
     let mut retained_bytes = 0u64;
-    let mut catalog_topics = Vec::<CatalogTopic>::new();
+    let mut catalog_topics = BTreeMap::<String, CatalogTopic>::new();
     let mut catalog_inputs = Vec::new();
     // Direct camera tracks are announced in the ROS catalog before opening a
     // device. The hang catalog on each camera route is authoritative for media
@@ -3522,6 +3577,7 @@ async fn run_up(
 
     let shared_allocator = connection.allocator();
     let mut camera_routes = Vec::with_capacity(cameras.len());
+    let mut camera_tasks = tokio::task::JoinSet::new();
     for camera in cameras {
         let path = moq_ros_dds::ros_bridge::camera_path(b"", camera.name.as_bytes());
         let camera_route = origin
@@ -3546,7 +3602,7 @@ async fn run_up(
         let mut generation = 0u64;
         let device = camera.clone();
         let camera_allocator = shared_allocator.clone();
-        tokio::spawn(async move {
+        camera_tasks.spawn(async move {
             let mut retry = std::time::Duration::from_millis(100);
             loop {
                 let mut capture = moq_video::encode::Capture::default();
@@ -3604,7 +3660,8 @@ async fn run_up(
         handler,
     )
     .map_err(session_error)?;
-    let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(64);
+    let (velocity_slots, mut velocity_rx) = motion::velocity_slots();
     let mut relay = relay::Relay::new(connection.monitor());
     let mut routes = tokio::task::JoinSet::new();
     let mut announcements = remote_consumer
@@ -3612,8 +3669,9 @@ async fn run_up(
         .map_err(session_error)?
         .announced();
     let mut command_paths = BTreeMap::<String, tokio::sync::oneshot::Sender<()>>::new();
+    let mut waiting_paths = BTreeSet::<String>::new();
     let cmd_writer = if schemas.get("geometry_msgs/msg/Twist").is_some() {
-        Some(graph.publisher(
+        Some(graph.motion_publisher(
             "/cmd_vel",
             "geometry_msgs/msg/Twist",
             &remote_topic_qos(Some("volatile"), Some("reliable"), Some(32)),
@@ -3640,23 +3698,42 @@ async fn run_up(
         gate: rpc_gate,
         clock: shared_media_clock.clone(),
         robot: robot.clone(),
-        leases: lease_producer,
+        leases: Some(lease_producer),
+        finished_leases: None,
         lease_clock,
         writer: cmd_writer,
         unsent_stop: false,
     };
     let serve = async {
-        use futures_util::StreamExt;
+        use futures_util::{FutureExt, StreamExt};
         // Discovery only maintains graph metadata and transient writer histories.
         let mut discovery_timer = tokio::time::interval(std::time::Duration::from_millis(250));
         discovery_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if shutdown.as_mut().now_or_never().is_some() {
+                break;
+            }
             tokio::task::consume_budget().await;
+            // An operator past the limit waits for another to leave.
+            while routes.len() < MAX_COMMAND_PATHS
+                && let Some(path) = waiting_paths.pop_first()
+            {
+                let (hold, withdrawn) = tokio::sync::oneshot::channel();
+                routes.spawn(consume_command_path(
+                    remote_consumer.clone(),
+                    path.clone(),
+                    control_tx.clone(),
+                    velocity_slots.slot(),
+                    robot.clone(),
+                    withdrawn,
+                ));
+                command_paths.insert(path, hold);
+            }
             if catalog_dirty {
                 // A subscription alone contributes schema metadata, never a live
                 // track. A later publisher chooses that track's offered QoS.
                 let topics: Vec<_> = catalog_topics
-                    .iter()
+                    .values()
                     .chain(&catalog_inputs)
                     .cloned()
                     .collect();
@@ -3691,15 +3768,19 @@ async fn run_up(
             }
 
             tokio::select! {
+                _ = &mut shutdown => break,
                 Some(result) = workers.join_next(), if !workers.is_empty() => {
                     if let Err(error) = result.map_err(session_error).and_then(|status| status) {
                         eprintln!("moq-ros: disabling ring, live bridge remains active: {error}");
                         workers.shutdown().await;
                         if let Some(b) = budget.take() {
                             b.disable();
-                            for refresh in live_topics.values() { refresh.notify_one(); }
+                            for handle in live_topics.values() { handle.refresh.notify_one(); }
                         }
                     }
+                    continue;
+                }
+                Some(_) = camera_tasks.join_next(), if !camera_tasks.is_empty() => {
                     continue;
                 }
                 result = connection.closed() => {
@@ -3712,15 +3793,18 @@ async fn run_up(
                     motion.expire()?;
                     continue;
                 }
-                input = motion::input(&mut relay, &mut command_rx) => {
+                input = motion::input(&mut relay, &motion, &mut control_rx, &mut velocity_rx) => {
                     match input? {
                         motion::Input::Lost => {
                             motion.relay_lost().await?;
                         }
-                        motion::Input::Command(command) => motion.command(command)?,
+                        motion::Input::StopFailed(error) => {
+                            motion.unsent_stop = true;
+                            return Err(session_error(format!("failed to stop /cmd_vel: {error}")));
+                        }
+                        motion::Input::Control(command) => motion.command(command)?,
+                        motion::Input::Velocity(command) => motion.apply_twist(command)?,
                     }
-                    // Even a continuously ready channel must let shutdown run.
-                    tokio::task::yield_now().await;
                     continue;
                 }
                 Some(done) = routes.join_next(), if !routes.is_empty() => {
@@ -3732,14 +3816,15 @@ async fn run_up(
                     match event.ok_or_else(|| session_error("command announcements closed"))? {
                         Event::Present(announce) => {
                             let path = format!(".ros/cmd/{}", announce.prefix);
-                            command_paths.entry(path.clone()).or_insert_with(|| {
-                                let (hold, withdrawn) = tokio::sync::oneshot::channel();
-                                routes.spawn(consume_command_path(remote_consumer.clone(), path, command_tx.clone(), robot.clone(), withdrawn));
-                                hold
-                            });
+                            command_paths.retain(|_, hold| !hold.is_closed());
+                            if !command_paths.contains_key(&path) {
+                                waiting_paths.insert(path);
+                            }
                         }
                         Event::Absent(announce) => {
-                            command_paths.remove(&format!(".ros/cmd/{}", announce.prefix));
+                            let path = format!(".ros/cmd/{}", announce.prefix);
+                            waiting_paths.remove(&path);
+                            command_paths.remove(&path);
                         }
                         _ => {}
                     }
@@ -3747,13 +3832,32 @@ async fn run_up(
                 }
                 Some(ready) = topics.next(), if !topics.is_empty() => {
                     let (mut live, sample): (LiveTopic, _) = ready?;
+                    if live.retired.load(Ordering::Acquire) {
+                        live.retained.prune(&BTreeSet::new(), &mut retained_bytes);
+                        let name = live.topic.name.clone();
+                        drop(live);
+                        live_topics.remove(&name);
+                        latched.remove(&name);
+                        catalog_topics.remove(&name);
+                        catalog_cameras.retain(|c| !(c.source_kind.as_deref() == Some("topic") && c.name == name));
+                        catalog_audio.retain(|a| !(a.source_kind.as_deref() == Some("topic") && a.name == name));
+                        catalog_dirty = true;
+                        continue;
+                    }
                     if live.media.as_ref().is_some_and(|m| m.unsupported.load(Ordering::Acquire)) {
                         live.media = None;
                         catalog_cameras.retain(|camera| camera.name != live.topic.name);
                         catalog_audio.retain(|audio| audio.name != live.topic.name);
                         catalog_dirty = true;
                     }
-                    catalog_dirty |= live.forward(&graph, &mut discovery, sample, budget.as_ref(), &mut retained_bytes, &mut catalog_topics)?;
+                    catalog_dirty |= live.forward(
+                        &graph,
+                        &mut discovery,
+                        sample,
+                        budget.as_ref(),
+                        &mut retained_bytes,
+                        catalog_topics.get_mut(&live.topic.name),
+                    )?;
                     topics.push(live.ready());
                     continue;
                 }
@@ -3761,15 +3865,36 @@ async fn run_up(
             }
 
             graph.observe(&mut discovery)?;
-            for refresh in &latched {
+            for refresh in latched.values() {
                 refresh.notify_one();
             }
             let mut inputs = Vec::new();
             let previous_services = catalog_services.clone();
             let previous_actions = catalog_actions.clone();
-            for discovered in
-                graph.discover(&discovery, &mut catalog_services, &mut catalog_actions)?
-            {
+            let discovered =
+                graph.discover(&discovery, &mut catalog_services, &mut catalog_actions)?;
+            let allowed = |t: &&graph::Topic| {
+                schemas.get(&t.ty).is_some()
+                    && config_file.as_ref().is_none_or(|f| f.allows_topic(&t.name))
+            };
+            let active: BTreeSet<String> = discovered
+                .iter()
+                .filter(allowed)
+                .filter(|t| !t.input_only && !t.departed)
+                .map(|t| t.name.clone())
+                .collect();
+            let input_count = discovered
+                .iter()
+                .filter(allowed)
+                .filter(|t| t.input_only && !live_topics.contains_key(&t.name))
+                .count();
+            retire_departed(
+                &mut live_topics,
+                &active,
+                std::time::Instant::now(),
+                MAX_LOCAL_TOPICS.saturating_sub(input_count),
+            );
+            for discovered in discovered {
                 let remote_name = discovered.name;
                 if live_topics.contains_key(&remote_name)
                     || config_file
@@ -3782,7 +3907,11 @@ async fn run_up(
                 let Some(schema) = schemas.get(&type_name) else {
                     continue;
                 };
-                if live_topics.len() >= MAX_LOCAL_TOPICS {
+                if live_topics.len() + inputs.len() >= MAX_LOCAL_TOPICS {
+                    if discovered.departed || active.len() + input_count <= MAX_LOCAL_TOPICS {
+                        // Departed topics are retiring. Add it on a later pass.
+                        continue;
+                    }
                     return Err(CliError::Session("local ROS topic limit exceeded".into()));
                 }
                 let qos = qos_with_override(&discovered.qos, &remote_name, config_file.as_ref());
@@ -3818,13 +3947,16 @@ async fn run_up(
                 let track =
                     create_topic_track(route.broadcast(), &remote_name, &policy, track_info())?;
                 let profile = qos_profile(&qos, 0);
-                catalog_topics.push(CatalogTopic {
-                    name: remote_name.clone(),
-                    type_hash: schema.type_hash.clone(),
-                    qos_profile: profile,
-                    publishable,
-                    type_name: type_name.clone(),
-                });
+                catalog_topics.insert(
+                    remote_name.clone(),
+                    CatalogTopic {
+                        name: remote_name.clone(),
+                        type_hash: schema.type_hash.clone(),
+                        qos_profile: profile,
+                        publishable,
+                        type_name: type_name.clone(),
+                    },
+                );
                 let media = if let Some(kind) = media_kind(&type_name) {
                     let path = media_route_path(&remote_name)?;
                     let media_route = origin
@@ -3917,15 +4049,24 @@ async fn run_up(
                     .as_ref()
                     .map(|m| m.refresh.clone())
                     .unwrap_or_default();
+                let retired = Arc::new(AtomicBool::new(false));
                 if qos.durability() == Some(rustdds::dds::qos::policy::Durability::TransientLocal) {
-                    latched.push(refresh.clone());
+                    latched.insert(remote_name.clone(), refresh.clone());
                 }
-                live_topics.insert(remote_name.clone(), refresh.clone());
+                live_topics.insert(
+                    remote_name.clone(),
+                    LiveTopicHandle {
+                        refresh: refresh.clone(),
+                        retired: retired.clone(),
+                        departed: None,
+                    },
+                );
                 topics.push(
                     LiveTopic {
                         demand: track.demand(),
                         raw_wanted: false,
                         refresh,
+                        retired,
                         ringed,
                         topic: graph::Topic {
                             name: remote_name,
@@ -3933,11 +4074,11 @@ async fn run_up(
                             qos,
                             retained_limit: discovered.retained_limit,
                             input_only: false,
+                            departed: false,
                         },
                         track,
                         reader: None,
                         timestamp: MonotonicTimestamp::with_clock(shared_media_clock.clone()),
-                        catalog_index: catalog_topics.len() - 1,
                         retained: retained::Retained::new(),
                         last_emit_micros: None,
                         max_rate_hz: policy.max_rate_hz,
@@ -3955,14 +4096,26 @@ async fn run_up(
         }
         Ok(())
     };
-    let result = tokio::select! {
-        biased;
-        _ = &mut shutdown => Ok(()),
-        result = serve => result,
-    };
-    // Revoke the fence before closing sockets. Keep Tokio alive for the
-    // detached ROS cancellation exchanges, even with no /cmd_vel reader.
+    let result = serve.await;
+    // Trip the RPC fence synchronously before closing sockets so even
+    // owner == 0 rejects new mutations immediately, then stop the robot and
+    // await any detached ROS cancellation exchanges.
+    motion.gate.close();
     tokio::join!(biased; motion.shutdown(), rpc_server.shutdown());
+    routes.shutdown().await;
+    camera_tasks.shutdown().await;
+    workers.shutdown().await;
+    drop(topics);
+    drop(camera_routes);
+    let _finished_catalog = catalog.finish().ok();
+    // Flush the finished lease snapshot to the relay before closing the
+    // transport, keeping `motion` (holding `finished_leases`) and `route` alive.
+    if let Err(error) = connection.drain(motion::ACK_TIMEOUT).await {
+        eprintln!("moq-ros: connection drain incomplete: {error}");
+    }
+    drop(motion);
+    drop(route);
+    graph.close().await;
     result
 }
 
@@ -4541,6 +4694,38 @@ mod tests {
         assert_eq!(tasks.keys().collect::<Vec<_>>(), ["kept"]);
         aborted.await.unwrap();
         tasks["kept"].abort();
+    }
+
+    #[test]
+    fn departed_topics_stay_until_others_need_the_room() {
+        let start = std::time::Instant::now();
+        let mut topics: BTreeMap<_, _> = ["/a", "/b", "/c"]
+            .map(|name| {
+                let handle = LiveTopicHandle {
+                    refresh: Default::default(),
+                    retired: Default::default(),
+                    departed: None,
+                };
+                (name.to_owned(), handle)
+            })
+            .into();
+        let mut pass = |active: &[&str], at: u64, limit| {
+            let active = active.iter().map(|name| name.to_string()).collect();
+            let now = start + std::time::Duration::from_secs(at);
+            retire_departed(&mut topics, &active, now, limit);
+            topics
+                .iter()
+                .filter(|(_, topic)| topic.retired.load(Ordering::Acquire))
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(pass(&["/b", "/c"], 0, 3).is_empty());
+        // `/a` returns, so `/c` has now been gone the longest.
+        assert!(pass(&["/a", "/b"], 1, 3).is_empty());
+        assert!(pass(&["/a"], 2, 3).is_empty());
+        assert!(pass(&[], 3, 3).is_empty());
+        assert_eq!(pass(&["/d"], 4, 3), ["/c"]);
+        assert_eq!(pass(&["/d", "/e"], 5, 3), ["/b", "/c"]);
     }
 
     #[test]

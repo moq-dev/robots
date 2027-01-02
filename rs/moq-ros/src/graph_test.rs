@@ -142,6 +142,7 @@ async fn demand_and_data_flow_without_discovery_ticks() {
         demand: track.demand(),
         raw_wanted: false,
         refresh: Default::default(),
+        retired: Default::default(),
         ringed: false,
         topic: Topic {
             name: name.into(),
@@ -149,11 +150,11 @@ async fn demand_and_data_flow_without_discovery_ticks() {
             qos: qos.clone(),
             retained_limit: 1,
             input_only: false,
+            departed: false,
         },
         track,
         reader: None,
         timestamp: Default::default(),
-        catalog_index: 0,
         retained: retained::Retained::new(),
         last_emit_micros: None,
         max_rate_hz: 0,
@@ -176,7 +177,7 @@ async fn demand_and_data_flow_without_discovery_ticks() {
             sample,
             None,
             &mut retained_bytes,
-            &mut catalog,
+            Some(&mut catalog[0]),
         )
         .unwrap();
     };
@@ -257,7 +258,7 @@ async fn demand_and_data_flow_without_discovery_ticks() {
         sample,
         None,
         &mut retained_bytes,
-        &mut catalog,
+        Some(&mut catalog[0]),
     )
     .unwrap();
     assert_eq!(retained_bytes, latched.len() as u64);
@@ -331,6 +332,7 @@ async fn zenoh_match_and_inbox_wake_without_discovery_ticks() {
             qos,
             retained_limit: 1,
             input_only: false,
+            departed: false,
         },
     )
     .unwrap();
@@ -353,4 +355,159 @@ async fn zenoh_match_and_inbox_wake_without_discovery_ticks() {
         .await
         .unwrap();
     assert_eq!(sample.await.unwrap(), (gid, 1, payload));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_topic_rate_limit_uses_monotonic_bridge_clock() {
+    use kio::clock::sim;
+    use std::time::Duration;
+
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
+    let schemas = SchemaCatalog::new();
+    let (graph, mut discovery) = open(Rmw::Dds, &config, &schemas, true).await.unwrap();
+    let qos = remote_topic_qos(Some("volatile"), Some("reliable"), Some(32));
+    let payload = moq_ros_dds::zero_twist_payload();
+    // Under simulated monotonic time (`kio::clock::sim`), wall-clock `SystemTime` does not
+    // advance by 100 ms in a few microseconds of real execution. Only a monotonic clock limiter
+    // admits the sample after `sim::advance(100 ms)` and drops the sample at `t = 50 ms`.
+    let received = sim::run(async {
+        let broadcast = moq_net::broadcast::Info::new().produce();
+        let track = broadcast
+            .create_track(
+                "rate_limited",
+                moq_net::track::Info::default()
+                    .with_timescale(moq_net::Timescale::MICRO)
+                    .with_max_age(None),
+            )
+            .unwrap();
+        let consumer = track.consume();
+        let sub = consumer
+            .subscribe(moq_net::track::Subscription::from(
+                moq_net::track::Start::Oldest,
+            ))
+            .await
+            .unwrap();
+        let mut ordered = sub.ordered();
+        let mut live = LiveTopic {
+            demand: track.demand(),
+            raw_wanted: true,
+            refresh: Default::default(),
+            retired: Default::default(),
+            ringed: false,
+            topic: Topic {
+                name: "/rate".into(),
+                ty: "geometry_msgs/msg/Twist".into(),
+                qos,
+                retained_limit: 1,
+                input_only: false,
+                departed: false,
+            },
+            track,
+            reader: None,
+            timestamp: MonotonicTimestamp::with_clock(moq_mux::Clock::new()),
+            retained: retained::Retained::new(),
+            last_emit_micros: None,
+            max_rate_hz: 10, // 100 ms minimum interval
+            media: None,
+        };
+        let mut retained_bytes = 0;
+        let writer = [1u8; 16];
+        let mut received = Vec::new();
+        // t = 0 ms -> emitted
+        live.forward(
+            &graph,
+            &mut discovery,
+            Some((writer, 1, payload.clone())),
+            None,
+            &mut retained_bytes,
+            None,
+        )
+        .unwrap();
+        let mut first = ordered.next_group().await.unwrap().expect("t=0 sample");
+        while let Some(frame) = first.read_frame().await.unwrap() {
+            received.push(frame.payload.to_vec());
+        }
+        // t = 50 ms -> rate-limited (dropped)
+        sim::advance(Duration::from_millis(50)).await;
+        live.forward(
+            &graph,
+            &mut discovery,
+            Some((writer, 2, vec![0, 1, 0, 0, 2])),
+            None,
+            &mut retained_bytes,
+            None,
+        )
+        .unwrap();
+        // t = 100 ms -> emitted
+        sim::advance(Duration::from_millis(50)).await;
+        live.forward(
+            &graph,
+            &mut discovery,
+            Some((writer, 3, vec![0, 1, 0, 0, 3])),
+            None,
+            &mut retained_bytes,
+            None,
+        )
+        .unwrap();
+        let _finished = live.track.finish().unwrap();
+        while let Some(mut group) = ordered.next_group().await.unwrap() {
+            while let Some(frame) = group.read_frame().await.unwrap() {
+                received.push(frame.payload.to_vec());
+            }
+        }
+        received
+    });
+
+    assert_eq!(received, vec![payload, vec![0, 1, 0, 0, 3]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dds_topic_departs_with_its_last_other_user() {
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
+    let schemas = SchemaCatalog::new();
+    let (graph, discovery) = open(Rmw::Dds, &config, &schemas, true).await.unwrap();
+    let (peer, _) = open(Rmw::Dds, &config, &schemas, false).await.unwrap();
+    let qos = remote_topic_qos(Some("volatile"), Some("reliable"), Some(8));
+    let discovered = async |departed| {
+        let wait = async {
+            loop {
+                let topics = graph
+                    .discover(&discovery, &mut Vec::new(), &mut Vec::new())
+                    .unwrap();
+                if let Some(topic) = topics.into_iter().find(|t| t.departed == departed) {
+                    return topic;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+            .await
+            .unwrap_or_else(|_| panic!("no topic with departed={departed}"))
+    };
+
+    let writer = peer
+        .publisher("/ephemeral", "geometry_msgs/msg/Twist", &qos)
+        .unwrap();
+    let topic = discovered(false).await;
+    // The bridge reading a topic does not keep it in use. Another node does.
+    let _bridge = graph.subscribe(&topic).unwrap();
+    let reader = peer.subscribe(&topic).unwrap();
+    drop(writer);
+    discovered(false).await;
+    drop(reader);
+    assert_eq!(discovered(true).await.name, "/ephemeral");
+
+    // Topics in use come first, so they win the last free slots.
+    let _active = peer
+        .publisher("/unfinished", "geometry_msgs/msg/Twist", &qos)
+        .unwrap();
+    discovered(false).await;
+    let topics = graph
+        .discover(&discovery, &mut Vec::new(), &mut Vec::new())
+        .unwrap();
+    let mut names: Vec<_> = topics.iter().map(|t| t.name.as_str()).collect();
+    names.dedup(); // one entry for each node that describes it
+    assert_eq!(names, ["/unfinished", "/ephemeral"]);
 }

@@ -851,3 +851,157 @@ fn image(width: u32, height: u32) -> Vec<u8> {
     cdr.resize(cdr.len() + (width * 3 * height) as usize, 90);
     cdr
 }
+
+type Catalogs = moq_json::snapshot::Consumer<serde_json::Value>;
+type StringWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
+
+async fn catalogs(relay: &Relay) -> Catalogs {
+    let path = moq_ros_dds::ros_bridge::broadcast_path(b"");
+    let ros = relay
+        .origin
+        .consume()
+        .follow(path, None)
+        .unwrap()
+        .available()
+        .await
+        .unwrap()
+        .unwrap();
+    Catalogs::new(ros.track("catalog").unwrap(), Default::default())
+}
+
+/// Read catalogs until one lists the topic, or until one does not.
+async fn until_listed(catalogs: &mut Catalogs, name: &str, listed: bool) {
+    timeout(DEADLINE, async {
+        loop {
+            let doc = catalogs.next().await.unwrap().unwrap().value;
+            let topics = doc["topics"].as_array().unwrap();
+            if topics.iter().any(|t| t["name"] == name) == listed {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} never became listed={listed}"));
+}
+
+fn string_writer(node: &rustdds::DomainParticipant, name: &str) -> StringWriter {
+    let qos = rustdds::QosPolicyBuilder::new()
+        .reliable(Duration::from_millis(100).into())
+        .build();
+    let ty = moq_ros_dds::dds_type_name("std_msgs/msg/String").unwrap();
+    let topic = node
+        .create_topic(format!("rt{name}"), ty, &qos, rustdds::TopicKind::NoKey)
+        .unwrap();
+    node.create_publisher(&qos)
+        .unwrap()
+        .create_datawriter_no_key(&topic, Some(qos))
+        .unwrap()
+}
+
+/// Wait until the bridge reads this writer.
+async fn subscribed(writer: &StringWriter) {
+    use futures_util::StreamExt;
+    use rustdds::{StatusEvented, dds::statusevents::DataWriterStatus};
+    let mut events = writer.as_async_status_stream();
+    timeout(DEADLINE, async {
+        loop {
+            if let DataWriterStatus::PublicationMatched { current, .. } =
+                events.next().await.unwrap()
+                && current.count() > 0
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the bridge never subscribed");
+}
+
+/// A driver that restarts must not cost its viewers or a recording their
+/// subscription.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returning_node_continues_its_track() {
+    let domain = dds::claim_dds_domain();
+    let relay = Relay::new().await;
+    let _robot = up(&relay, domain.id()).await;
+    let mut catalogs = catalogs(&relay).await;
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
+    let writer = string_writer(&node, "/driver");
+    until_listed(&mut catalogs, "/driver", true).await;
+    let ros = relay
+        .origin
+        .consume()
+        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+        .await
+        .unwrap();
+    let mut samples = ros
+        .track("t/%2Fdriver")
+        .unwrap()
+        .subscribe(None)
+        .await
+        .unwrap()
+        .ordered();
+    for (writer, text) in [(Some(writer), b"one\0"), (None, b"two\0")] {
+        let writer = writer.unwrap_or_else(|| string_writer(&node, "/driver"));
+        subscribed(&writer).await;
+        let sample = [b"\x00\x01\0\0\x04\0\0\0", &text[..]].concat();
+        writer.write(sample.clone(), None).unwrap();
+        let mut group = timeout(DEADLINE, samples.next_group())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.read_frame().await.unwrap().unwrap().payload, sample);
+        drop(writer);
+        // Discovery reports one node's changes in order, so once a later topic
+        // is listed the bridge has also seen the writer leave.
+        let later = format!("/after_{}", text[0]);
+        let _writer = string_writer(&node, &later);
+        until_listed(&mut catalogs, &later, true).await;
+    }
+}
+
+fn dump(relay: &Relay, out: &std::path::Path) -> Process {
+    Process::spawn(
+        Command::new(BIN)
+            .args(["dump", &relay.url, "--from", "-30s", "--out"])
+            .arg(out),
+    )
+}
+
+/// The flight recorder exists for incidents, so a node that crashes must not
+/// take its last messages with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dump_keeps_the_last_messages_of_a_departed_node() {
+    let domain = dds::claim_dds_domain();
+    let relay = Relay::new().await;
+    let (_robot, _) = start_up(&relay.url, domain.id(), &["--ring", "30s"]).await;
+    let mut catalogs = catalogs(&relay).await;
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
+
+    let writer = string_writer(&node, "/crashing");
+    subscribed(&writer).await;
+    let last = b"\x00\x01\0\0\x05\0\0\0last\0\0\0\0".to_vec();
+    writer.write(last.clone(), None).unwrap();
+    assert!(writer.async_wait_for_acknowledgments().await.unwrap());
+    drop(writer);
+    // Discovery reports one node's changes in order, so once a later topic is
+    // listed the bridge has also seen the first writer leave.
+    for name in ["/later", "/latest"] {
+        let _writer = string_writer(&node, name);
+        until_listed(&mut catalogs, name, true).await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incident.mcap");
+    let (code, log) = timeout(DEADLINE, dump(&relay, &path).exit()).await.unwrap();
+    assert_eq!(code, Some(0), "{log}");
+    let bytes = std::fs::read(path).unwrap();
+    let kept: Vec<_> = mcap::MessageStream::new(&bytes)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|m| m.channel.topic == "/crashing")
+        .map(|m| m.data.into_owned())
+        .collect();
+    assert_eq!(kept, [last]);
+}

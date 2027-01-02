@@ -1394,3 +1394,76 @@ pub(in crate::rpc) async fn accept_during_shutdown(
     // Keep writers alive for delivery, but deliberately withhold GetResult.
     proxy
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zenoh_service_and_action_exit_cleanly_when_session_closes() {
+    let config = zenoh::Config::from_json5(
+        r#"{mode:"router",listen:{endpoints:["tcp/127.0.0.1:0"]},
+            scouting:{multicast:{enabled:false},gossip:{enabled:false}}}"#,
+    )
+    .unwrap();
+    let router = zenoh::open(config).await.unwrap();
+    let locator = router.info().locators().await[0].to_string();
+    let port = locator.rsplit(':').next().unwrap().parse().unwrap();
+    let schemas = move_schemas();
+    let srv_def = moq_ros_dds::CatalogService {
+        name: "/cancel_test".into(),
+        ..schemas.services()[0].clone()
+    };
+    let tokens = router
+        .liveliness()
+        .declare_subscriber("@ros2_lv/0/**")
+        .history(true)
+        .await
+        .unwrap();
+    let graph = z::Graph::open(0, &schemas, port, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let srv_graph = graph.clone();
+    let act_graph = graph.clone();
+    let srv_task =
+        tokio::spawn(async move { zenoh_service(&srv_graph, Offline, "", srv_def, lease()).await });
+    let act_task = tokio::spawn(async move {
+        let spec = result_spec(std::future::pending::<()>);
+        zenoh_action(&act_graph, &Offline, "", &action(), &spec, &lease()).await
+    });
+
+    // Wait until both proxies have declared their queryables and parked in select!.
+    let mut seen_srv = false;
+    let mut seen_act = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(seen_srv && seen_act) {
+            let token = tokens.recv_async().await.unwrap();
+            let key = token.key_expr().as_str();
+            if key.contains("%cancel_test/") {
+                seen_srv = true;
+            }
+            // The last endpoint that an action proxy declares.
+            if key.contains("%_action%feedback/") {
+                seen_act = true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Closing the Zenoh session closes every queryable stream; neither proxy may panic.
+    graph.close().await;
+    let srv_result = tokio::time::timeout(Duration::from_secs(5), srv_task)
+        .await
+        .expect("zenoh_service did not exit on close")
+        .expect("zenoh_service panicked on close");
+    assert!(srv_result.is_ok(), "{srv_result:?}");
+    let act_result = tokio::time::timeout(Duration::from_secs(5), act_task)
+        .await
+        .expect("zenoh_action did not exit on close")
+        .expect("zenoh_action panicked on close");
+    assert!(
+        act_result.is_ok()
+            || act_result
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("Zenoh server stopped")),
+        "{act_result:?}"
+    );
+}

@@ -70,11 +70,14 @@ pub(super) struct Topic {
     pub qos: rustdds::QosPolicies,
     pub retained_limit: usize,
     pub input_only: bool,
+    /// Only this bridge still uses it.
+    pub departed: bool,
 }
 
 pub(super) trait LocalGraph: Send + Sync {
     fn rpc(&self) -> RpcGraph;
     fn observe(&self, discovery: &mut Discovery) -> Result<(), CliError>;
+    /// The topics in the graph, those that other nodes use first.
     fn discover(
         &self,
         discovery: &Discovery,
@@ -90,7 +93,14 @@ pub(super) trait LocalGraph: Send + Sync {
         ty: &str,
         qos: &rustdds::QosPolicies,
     ) -> Result<Writer, CliError>;
+    fn motion_publisher(
+        &self,
+        name: &str,
+        ty: &str,
+        qos: &rustdds::QosPolicies,
+    ) -> Result<Writer, CliError>;
     fn media(&self, name: &str, ty: &str, depth: u16) -> Result<Media, CliError>;
+    fn close(&self) -> futures_util::future::BoxFuture<'_, ()>;
 }
 
 async fn select(
@@ -204,7 +214,23 @@ impl LocalGraph for Dds {
             services,
             actions,
         );
-        Ok(self
+        let local = self.participant.guid().prefix;
+        let writers = self.participant.discovered_writers();
+        let readers = self.participant.discovered_readers();
+        let used: BTreeSet<&str> = writers
+            .iter()
+            .map(|w| &w.publication_topic_data)
+            .filter(|w| w.key.prefix != local && !d.ignored.contains(&w.key))
+            .map(|w| w.topic_name.as_str())
+            .chain(
+                readers
+                    .iter()
+                    .map(|r| &r.subscription_topic_data)
+                    .filter(|r| r.key().prefix != local)
+                    .map(|r| r.topic_name().as_str()),
+            )
+            .collect();
+        let mut topics: Vec<Topic> = self
             .participant
             .discovered_topics()
             .into_iter()
@@ -220,9 +246,13 @@ impl LocalGraph for Dds {
                     qos: discovered_qos(&t.topic_data.qos()),
                     retained_limit: retained_limit(&t.topic_data.qos()),
                     input_only: false,
+                    departed: !used.contains(t.topic_name().as_str()),
                 })
             })
-            .collect())
+            .collect();
+        // At the topic limit, a departed topic must not take the slot back.
+        topics.sort_by_key(|t| t.departed);
+        Ok(topics)
     }
     fn subscribe(&self, t: &Topic) -> Result<Reader, CliError> {
         let topic = self.topic(&t.name, &t.ty, &t.qos)?;
@@ -261,6 +291,14 @@ impl LocalGraph for Dds {
                 .map_err(session_error)?,
         )))
     }
+    fn motion_publisher(
+        &self,
+        name: &str,
+        ty: &str,
+        qos: &rustdds::QosPolicies,
+    ) -> Result<Writer, CliError> {
+        self.publisher(name, ty, qos)
+    }
     fn media(&self, name: &str, ty: &str, depth: u16) -> Result<Media, CliError> {
         let (name, ty) = names(name, ty)?;
         Ok(Media::Dds(Box::new(MediaWriter::new(
@@ -270,6 +308,9 @@ impl LocalGraph for Dds {
             ty,
             depth,
         )?)))
+    }
+    fn close(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
     }
 }
 
@@ -344,6 +385,7 @@ impl LocalGraph for z::Graph {
             .chain(snapshot.inputs.into_iter().map(|entry| (entry, true)))
             .map(|((name, (ty, q)), input_only)| Topic {
                 input_only,
+                departed: false,
                 name,
                 ty,
                 retained_limit: q.history_depth.clamp(1, MAX_RETAINED_PER_WRITER as u64) as usize,
@@ -378,6 +420,17 @@ impl LocalGraph for z::Graph {
                 .map_err(session_error)?,
         )))
     }
+    fn motion_publisher(
+        &self,
+        name: &str,
+        ty: &str,
+        qos: &rustdds::QosPolicies,
+    ) -> Result<Writer, CliError> {
+        Ok(Writer::ZenohMotion(Box::new(
+            self.motion_publisher(name, ty, profile(qos))
+                .map_err(session_error)?,
+        )))
+    }
     fn media(&self, name: &str, ty: &str, depth: u16) -> Result<Media, CliError> {
         Ok(Media::Zenoh(Box::new(
             self.publisher(
@@ -391,6 +444,9 @@ impl LocalGraph for z::Graph {
             )
             .map_err(session_error)?,
         )))
+    }
+    fn close(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(self.close())
     }
 }
 
@@ -447,22 +503,44 @@ impl Reader {
 pub(super) enum Writer {
     Dds(Box<RawCdrWriter>),
     Zenoh(Box<z::Publisher>),
+    ZenohMotion(Box<z::MotionPublisher>),
 }
 impl Writer {
     pub fn write(&self, data: Vec<u8>) -> Result<(), CliError> {
         match self {
             Self::Dds(w) => w.write(data, None).map_err(session_error),
             Self::Zenoh(w) => w.write(data).map_err(session_error),
+            Self::ZenohMotion(w) => w.write_twist(data).map_err(session_error),
+        }
+    }
+    pub fn write_stop(&self, data: Vec<u8>) -> Result<(), CliError> {
+        match self {
+            Self::Dds(w) => w.write(data, None).map_err(session_error),
+            Self::Zenoh(w) => w.write(data).map_err(session_error),
+            Self::ZenohMotion(w) => w.write_stop(data).map_err(session_error),
+        }
+    }
+    pub fn stop_state(&self) -> z::StopState {
+        match self {
+            Self::ZenohMotion(w) => w.stop_state(),
+            Self::Dds(_) | Self::Zenoh(_) => z::StopState::Idle,
+        }
+    }
+    pub async fn stop_failed(&self) -> String {
+        match self {
+            Self::ZenohMotion(w) => w.stop_failed().await,
+            Self::Dds(_) | Self::Zenoh(_) => std::future::pending().await,
         }
     }
     pub fn guid(&self) -> Option<rustdds::GUID> {
         match self {
             Self::Dds(w) => Some(w.guid()),
-            Self::Zenoh(_) => None,
+            Self::Zenoh(_) | Self::ZenohMotion(_) => None,
         }
     }
-    /// Wait until every matched reliable reader has acknowledged everything written so far, and return whether they did
-    /// in time. It returns at once when there is no such reader, and for Zenoh, which has no acknowledgements.
+    /// Wait until every matched reliable reader has acknowledged everything written so far, or
+    /// until the dedicated Zenoh motion writer has accepted the latest stop, and return whether it
+    /// completed in time.
     pub async fn wait_for_ack(&self, timeout: std::time::Duration) -> bool {
         match self {
             Self::Dds(w) => matches!(
@@ -470,17 +548,26 @@ impl Writer {
                 Ok(Ok(true))
             ),
             Self::Zenoh(_) => true,
+            Self::ZenohMotion(w) => w.wait_for_stop(timeout).await,
         }
     }
     pub async fn matched(&self) {
-        if let Self::Dds(w) = self {
-            let mut status = w.as_async_status_stream();
-            while let Some(event) = futures_util::StreamExt::next(&mut status).await {
-                if let DataWriterStatus::PublicationMatched { current, .. } = event
-                    && current.count() > 0
-                {
-                    break;
+        match self {
+            Self::Dds(w) => {
+                let mut status = w.as_async_status_stream();
+                while let Some(event) = futures_util::StreamExt::next(&mut status).await {
+                    if let DataWriterStatus::PublicationMatched { current, .. } = event
+                        && current.count() > 0
+                    {
+                        break;
+                    }
                 }
+            }
+            Self::Zenoh(w) => {
+                let _ = w.wait_matched().await;
+            }
+            Self::ZenohMotion(w) => {
+                let _ = w.wait_matched().await;
             }
         }
     }

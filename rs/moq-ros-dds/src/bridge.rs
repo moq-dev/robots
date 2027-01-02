@@ -116,6 +116,17 @@ impl LiveCommandBridge {
         ros_catalog::expires_at(self.lease)
     }
 
+    /// Validate a Twist command without mutating the lease state.
+    /// Delegates directly to proven `ros_catalog::apply`.
+    pub fn admit_twist(&self, command: &CommandMessage, now: u64) -> Result<bool, BridgeError> {
+        if command.kind != CommandKind::Twist {
+            return Err(BridgeError::InvalidCommand);
+        }
+        let result = self.config.apply(self.lease, command, now)?;
+        debug_assert!(!result.state_changed && !result.emit_zero_twist);
+        Ok(result.accepted)
+    }
+
     pub fn apply(
         &mut self,
         command: &CommandMessage,

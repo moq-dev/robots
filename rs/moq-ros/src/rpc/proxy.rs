@@ -39,24 +39,30 @@ impl<T> Drop for Proxy<T> {
     }
 }
 
-// RpcCall owns the join handle (and consumes its result). Keep the
-// cancellation handles until even a dropped call's exchange has stopped.
+// RpcCall owns the join handle (and consumes its result). Keep completion
+// channels until even a dropped call's exchange has stopped and dropped its
+// route and shared socket permit.
 #[derive(Clone)]
 struct ProxyTransport {
     socket: rpc::MoqSocketTransport,
-    exchanges: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    exchanges: Arc<std::sync::Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>>,
 }
 
 impl RpcTransport for ProxyTransport {
     fn dial(&self, path: &str, request: rpc::RpcFrame) -> Result<rpc::RpcCall, rpc::RpcError> {
         let mut exchanges = self.exchanges.lock().map_err(|_| rpc::RpcError::Closed)?;
-        exchanges.retain(|task| !task.is_finished());
+        exchanges.retain_mut(|done| {
+            matches!(
+                done.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        });
         if exchanges.len() >= rpc::MAX_RPC_CONCURRENCY {
             return Err(rpc::RpcError::Busy);
         }
-        let call = self.socket.dial(path, request)?;
-        if let Some(task) = &call.task {
-            exchanges.push(task.abort_handle());
+        let mut call = self.socket.dial(path, request)?;
+        if let Some(done) = call.take_done() {
+            exchanges.push(done);
         }
         Ok(call)
     }
@@ -115,8 +121,9 @@ impl Proxies {
     pub(crate) async fn shutdown(mut self) {
         self.tasks.shutdown().await;
         // No proxy can dial again. RpcCall::drop has already requested
-        // cancellation. Tokio reports completion only after dropping the
-        // exchange future, including its route and shared socket permit.
+        // cancellation; await each completion channel, which closes only
+        // after the exchange future (including its route and socket permit)
+        // has been dropped.
         let exchanges = std::mem::take(
             &mut *self
                 .transport
@@ -124,10 +131,8 @@ impl Proxies {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for task in exchanges {
-            while !task.is_finished() {
-                tokio::task::yield_now().await;
-            }
+        for done in exchanges {
+            let _ = done.await;
         }
     }
 
@@ -1349,7 +1354,10 @@ async fn drive_action<F: Future<Output = ()>>(
             }
             // A full set of peer checks leaves further controls in their bounded
             // queues. Once dequeued, a request must be answered or owned by a peer.
-            Some((kind,id,data)) = controls.next(), if fallbacks.len() < rpc::MAX_RPC_CONCURRENCY => {
+            control = controls.next(), if fallbacks.len() < rpc::MAX_RPC_CONCURRENCY => {
+                let Some((kind, id, data)) = control else {
+                    return Ok(());
+                };
                 let Some(uuid) = data.get(4..20).and_then(|d| Uuid::try_from(d).ok()) else { continue };
                 if let ActionInputs::Dds{endpoint,..}=inputs && let Ticket::Dds(key,_)=&id {
                     endpoint.discovery.fresh().await?;
@@ -1659,7 +1667,8 @@ async fn zenoh_service(
     let mut calls = FuturesUnordered::new();
     loop {
         tokio::select! {
-            Some(q) = server.next(), if calls.len() < rpc::MAX_RPC_CONCURRENCY => {
+            q = server.next(), if calls.len() < rpc::MAX_RPC_CONCURRENCY => {
+                let Some(q) = q else { break; };
                 let frame = q.data().map_err(session_error).and_then(|data| {
                     request_frame(&lease, rpc::RpcKind::ServiceRequest, &def.request_hash, data)
                 });
@@ -1681,6 +1690,7 @@ async fn zenoh_service(
             }
         }
     }
+    Ok(())
 }
 
 async fn zenoh_action<F: Future<Output = ()>>(
@@ -1712,8 +1722,14 @@ async fn zenoh_action<F: Future<Output = ()>>(
     let controls = async_stream::stream! {
         loop {
             let (kind, q) = tokio::select! {
-                Some(q) = cancel.next() => (Control::Cancel as fn(Uuid) -> Control, q),
-                Some(q) = result.next() => (Control::Result as fn(Uuid) -> Control, q),
+                q = cancel.next() => {
+                    let Some(q) = q else { break; };
+                    (Control::Cancel as fn(Uuid) -> Control, q)
+                }
+                q = result.next() => {
+                    let Some(q) = q else { break; };
+                    (Control::Result as fn(Uuid) -> Control, q)
+                }
             };
             if let Ok(data) = q.data() {
                 yield (kind, Ticket::Zenoh(q), data)

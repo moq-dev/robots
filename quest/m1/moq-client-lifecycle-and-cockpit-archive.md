@@ -31,6 +31,5 @@ Implementation guidance:
 
 ## Related
 
-- [Fix Zenoh proxy panics, separate E-stop control plane, drain shutdowns, and harden RPC dispatch](/quest/m1/bridge-control-plane-and-rpc-safety.md) - touches overlapping `run_up` shutdown handling
 - [Harden @moq/ros framing and WASM init, cockpit E-stop preemption, and moq-ros mcp bounds](/quest/m2/js-cockpit-estop-and-mcp-hardening.md) - keeps cockpit E-stop preemption intact alongside `Watch.Archive` updates
 - [Consolidate robot cameras and audio into the single ros broadcast as named Hang catalog tracks](/quest/m1/single-broadcast-media-catalog-tracks.md) - supersedes Foxglove's sibling camera follow once single-broadcast media lands

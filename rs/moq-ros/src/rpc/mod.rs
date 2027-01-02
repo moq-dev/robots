@@ -294,6 +294,25 @@ pub struct RpcCall {
     incoming: mpsc::Receiver<RpcFrame>,
     cancel: mpsc::Sender<()>,
     task: Option<tokio::task::JoinHandle<Result<(), RpcError>>>,
+    done: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+struct TrackedFuture<F> {
+    future: std::pin::Pin<Box<F>>,
+    // Struct fields drop in declaration order, so `_done` closes only after
+    // `future` (and its route/socket permit) has been dropped completely.
+    _done: tokio::sync::oneshot::Sender<()>,
+}
+
+impl<F: std::future::Future> std::future::Future for TrackedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.future.as_mut().poll(cx)
+    }
 }
 
 impl RpcCall {
@@ -305,11 +324,21 @@ impl RpcCall {
     {
         let (tx, incoming) = mpsc::channel(1);
         let (cancel, rx) = mpsc::channel(1);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let tracked = TrackedFuture {
+            future: Box::pin(start(tx, rx)),
+            _done: done_tx,
+        };
         Self {
             incoming,
             cancel,
-            task: Some(tokio::spawn(start(tx, rx))),
+            task: Some(tokio::spawn(tracked)),
+            done: Some(done_rx),
         }
+    }
+
+    pub(super) fn take_done(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.done.take()
     }
 
     pub fn cancel(&mut self) {
@@ -395,6 +424,7 @@ struct GateState {
     snapshot: LeaseSnapshot,
     active_actions: BTreeMap<u64, ActiveAction>,
     next_action: u64,
+    closed: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FenceRejection {
@@ -439,6 +469,7 @@ fn status_message(code: RpcStatusCode) -> &'static str {
 }
 fn fence_check(
     snapshot: &LeaseSnapshot,
+    closed: bool,
     dialer: &str,
     fence: Option<&CausalFence>,
 ) -> Result<(), FenceRejection> {
@@ -451,6 +482,12 @@ fn fence_check(
     if snapshot.estop {
         return Err(FenceRejection {
             code: RpcStatusCode::EstopActive,
+            lease: snapshot.clone(),
+        });
+    }
+    if closed {
+        return Err(FenceRejection {
+            code: RpcStatusCode::Cancelled,
             lease: snapshot.clone(),
         });
     }
@@ -487,7 +524,20 @@ impl FenceGate {
                 snapshot,
                 active_actions: BTreeMap::new(),
                 next_action: 1,
+                closed: false,
             })),
+        }
+    }
+    /// Trip the fail-closed shutdown bit synchronously so in-flight RPCs and
+    /// new action registrations are rejected even when `lease.owner == 0`.
+    pub fn close(&self) {
+        let mut state = self.state.lock().expect("fence gate lock");
+        state.closed = true;
+        for action in state.active_actions.values() {
+            action
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+            action.wake.notify_one();
         }
     }
     pub fn snapshot(&self) -> LeaseSnapshot {
@@ -502,7 +552,8 @@ impl FenceGate {
         let mut state = self.state.lock().expect("fence gate lock");
         let (out, snapshot) = apply();
         for action in state.active_actions.values() {
-            if snapshot.estop
+            if state.closed
+                || snapshot.estop
                 || (snapshot.owner != 0 && !owner_matches(snapshot.owner, &action.operator))
             {
                 action
@@ -523,7 +574,7 @@ impl FenceGate {
         write: impl FnOnce() -> T,
     ) -> Result<T, FenceRejection> {
         let state = self.state.lock().expect("fence gate lock");
-        fence_check(&state.snapshot, operator, Some(fence))?;
+        fence_check(&state.snapshot, state.closed, operator, Some(fence))?;
         #[cfg(test)]
         if let Some(entered) = &self.before_enqueue {
             entered.send(()).unwrap();
@@ -532,7 +583,7 @@ impl FenceGate {
     }
     pub fn check(&self, dialer: &str, fence: Option<&CausalFence>) -> Result<(), FenceRejection> {
         let state = self.state.lock().expect("fence gate lock");
-        fence_check(&state.snapshot, dialer, fence)
+        fence_check(&state.snapshot, state.closed, dialer, fence)
     }
     pub fn check_and_register_action(
         &self,
@@ -549,7 +600,7 @@ impl FenceGate {
     ) -> Result<(u64, Arc<std::sync::atomic::AtomicBool>), FenceRejection> {
         let mut state = self.state.lock().expect("fence gate lock");
         let snapshot = state.snapshot.clone();
-        fence_check(&snapshot, operator, fence)?;
+        fence_check(&snapshot, state.closed, operator, fence)?;
         if state.active_actions.len() >= MAX_RPC_CONCURRENCY {
             return Err(FenceRejection {
                 code: RpcStatusCode::Timeout,
