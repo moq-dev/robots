@@ -329,6 +329,7 @@ export class Teleop {
 	#stamp = 0;
 	#closing?: Promise<void>;
 	#abortRelease?: AbortController;
+	#sentStopTrack?: Track.Producer;
 
 	/** @internal */
 	constructor(
@@ -572,11 +573,16 @@ export class Teleop {
 	#dispatch(event: TeleopEvent): void {
 		const previous = this.#state.peek();
 		const { state, send } = teleopStep(previous, event);
+		if (state.status !== "stopping") this.#sentStopTrack = undefined;
 		if (send) {
 			// Without a track there is no robot to miss it: a grant is already lost, and an E-stop is sent again.
 			// A release after a restart still belongs to the original grant.
 			const identity = previous.base?.identity ?? previous.lease?.broadcast_identity ?? state.lease?.broadcast_identity;
-			this.#tracks.peek()?.lease.writeFrame({ timestamp: this.#now(), payload: commandFrame(send, identity) });
+			const lease = this.#tracks.peek()?.lease;
+			if (lease) {
+				lease.writeFrame({ timestamp: this.#now(), payload: commandFrame(send, identity) });
+				if (send.kind === "estop") this.#sentStopTrack = lease;
+			}
 		}
 		this.#state.set(state);
 		this.#status.set(state.status);
@@ -589,6 +595,12 @@ export class Teleop {
 	#beat(effect: Effect): void {
 		const status = effect.get(this.#status);
 		if (status !== "active" && status !== "stopping") return;
+		const tracks = effect.get(this.#tracks);
+		if (!tracks) return;
+		// If E-stop was triggered before the command track existed (fresh handle or reconnect), transmit it at once.
+		if (status === "stopping" && this.#sentStopTrack !== tracks.lease) {
+			this.#dispatch({ kind: "beat" });
+		}
 		const period = Duration.millis(ttlOf(this.#lease.peek()) / BEATS);
 		const { abort } = effect;
 		effect.spawn(async () => {

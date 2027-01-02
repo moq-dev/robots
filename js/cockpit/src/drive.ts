@@ -54,11 +54,21 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		claim?.abort();
 		update();
 		try {
-			await view.estop();
+			const previous = session.peek();
+			const echo = view.estop();
+			if (previous?.status.peek() === "closed") {
+				// Wait for the preempted close microtask so session tracks the new active handle immediately.
+				await previous.close().catch(() => {});
+			}
+			if (!view.signal.aborted) session.set(view.control());
+			await echo;
 		} catch (error) {
 			fail(error);
 		} finally {
 			stopping = false;
+			if (!view.signal.aborted && session.peek()?.status.peek() === "closed") {
+				session.set(undefined);
+			}
 			update();
 		}
 	}
@@ -107,24 +117,60 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 			fail(error);
 		} finally {
 			releasing = false;
+			if (session.peek() === handle && handle.status.peek() === "closed") {
+				session.set(undefined);
+			}
 			update();
 		}
 	}
 	const emergency = button("■  E-stop  ·  Space", stop, "stop");
 	const help = node("small", "Hold WASD / arrows or RT + left stick");
 	bar.replaceChildren(status, latency, take, release, help, emergency, note);
+	const active = () => session.peek()?.status.peek() === "active";
+	function deepActiveElement(): Element | null {
+		let current = document.activeElement;
+		while (current?.shadowRoot?.activeElement) current = current.shadowRoot.activeElement;
+		return current;
+	}
+	function editing(target: EventTarget | undefined) {
+		return (
+			(target instanceof HTMLInputElement &&
+				!["range", "checkbox", "radio", "button", "submit", "reset"].includes(target.type)) ||
+			target instanceof HTMLTextAreaElement ||
+			target instanceof HTMLSelectElement ||
+			(target instanceof HTMLElement && target.isContentEditable)
+		);
+	}
+	function interactive(target: EventTarget | undefined): boolean {
+		if (!(target instanceof Element)) return false;
+		if (target === emergency) return false;
+		return (
+			editing(target) ||
+			target instanceof HTMLButtonElement ||
+			target instanceof HTMLInputElement ||
+			target instanceof HTMLAnchorElement ||
+			target instanceof HTMLDetailsElement ||
+			target.tagName === "SUMMARY" ||
+			target.closest("button, a[href], summary, input, textarea, select, [contenteditable]") !== null
+		);
+	}
+	function spaceActive(target?: EventTarget): boolean {
+		if (active() || claim || releasing || stopping) return true;
+		return !interactive(target ?? deepActiveElement() ?? undefined);
+	}
 	function update() {
 		const lease = robot.lease.peek();
 		const handle = session.peek();
 		const state = handle?.status.peek();
-		const active = state === "active";
-		if (!active) reset();
-		help.hidden = !active;
-		release.hidden = !active;
-		take.hidden = active;
+		const isActive = state === "active";
+		if (!isActive) reset();
+		help.hidden = !isActive;
+		release.hidden = !isActive;
+		take.hidden = isActive;
 		take.textContent = lease?.estop ? "Clear E-stop" : "Take control";
 		take.disabled = !lease || !!claim || releasing || stopping || (!!state && state !== "idle" && state !== "closed");
-		const owner = active ? `You · ${handle?.operator}` : lease?.owner ? `Owner ${lease.owner}` : "Unclaimed";
+		emergency.textContent = spaceActive() ? "■  E-stop  ·  Space" : "■  E-stop";
+		const owner = isActive ? `You · ${handle?.operator}` : lease?.owner ? `Owner ${lease.owner}` : "Unclaimed";
 		status.textContent =
 			stopping || state === "stopping"
 				? "Stopping · awaiting echo"
@@ -144,7 +190,6 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		const rtt = effect.get(connection.probe)?.rtt ?? effect.get(connection.sample)?.rtt;
 		latency.textContent = rtt ? `${Math.round(rtt.asMillis())} ms RTT` : "— ms RTT";
 	});
-	const active = () => session.peek()?.status.peek() === "active";
 	function lost() {
 		if (active() || claim) stop();
 	}
@@ -153,15 +198,6 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 	scope.event(window, "gamepaddisconnected", (event) => {
 		if (event.gamepad.index === padIndex) lost();
 	});
-	function editing(target: EventTarget | undefined) {
-		return (
-			(target instanceof HTMLInputElement &&
-				!["range", "checkbox", "radio", "button", "submit", "reset"].includes(target.type)) ||
-			target instanceof HTMLTextAreaElement ||
-			target instanceof HTMLSelectElement ||
-			(target instanceof HTMLElement && target.isContentEditable)
-		);
-	}
 	function clearKeys() {
 		if (!held.size) return;
 		held.clear();
@@ -171,10 +207,13 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		const target = event.composedPath()[0];
 		const local = target instanceof Node && target.getRootNode() === bar.getRootNode();
 		if (event.metaKey || event.key === "Meta") clearKeys();
-		if (event.code === "Space" && (active() || claim || releasing || stopping)) {
-			event.preventDefault();
-			stop();
-			return;
+		if (event.code === "Space") {
+			const controlling = active() || claim || releasing || stopping;
+			if (controlling || (!event.ctrlKey && !event.metaKey && !event.altKey && !interactive(target))) {
+				event.preventDefault();
+				stop();
+				return;
+			}
 		}
 		if (
 			!active() ||
@@ -201,12 +240,20 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 	const root = bar.getRootNode();
 	scope.event(root, "focusin", (event) => {
 		if (editing(event.composedPath()[0]) && (active() || claim)) void giveBack();
+		update();
+	});
+	scope.event(root, "focusout", (event) => {
+		if (!(event as FocusEvent).relatedTarget) queueMicrotask(update);
 	});
 	scope.event(window, "focusin", (event) => {
 		const target = event.composedPath()[0];
 		if (!(target instanceof Node) || target.getRootNode() === root) return;
 		if (editing(target) && (active() || claim)) void giveBack();
 		else lost();
+		update();
+	});
+	scope.event(window, "focusout", (event) => {
+		if (!(event as FocusEvent).relatedTarget) queueMicrotask(update);
 	});
 	function send() {
 		const handle = session.peek();

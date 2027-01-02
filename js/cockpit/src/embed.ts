@@ -127,12 +127,18 @@ export class Cockpit {
 				async estop() {
 					signal.throwIfAborted();
 					if (teleop?.status.peek() !== "closed") return control().estop();
-					dispatch ??= teleop.close().then(() => ({ echo: control().estop() }));
-					try {
-						return (await dispatch).echo;
-					} finally {
-						dispatch = undefined;
+					if (!dispatch) {
+						const closing = teleop;
+						const current = closing.close({ signal: AbortSignal.abort() }).then(() => {
+							signal.throwIfAborted();
+							return { echo: control().estop() };
+						});
+						dispatch = current;
+						void current.finally(() => {
+							if (dispatch === current) dispatch = undefined;
+						});
 					}
+					return (await dispatch).echo;
 				},
 			};
 		};

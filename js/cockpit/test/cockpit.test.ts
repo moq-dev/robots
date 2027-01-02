@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
-import { Connection } from "@moq/net";
+import { Duration } from "@moq/clock";
+import { Connection, Identity, Origin, Path, Time } from "@moq/net";
+import { operatorKey, ready } from "@moq/ros";
 import { Cockpit, type View } from "@moq/ros-cockpit/embed";
+import { Effect, Signal } from "@moq/signals";
 import fc from "fast-check";
 import { chromium } from "playwright-core";
 import { motion } from "../src/drive.js";
@@ -53,6 +56,104 @@ test("an archive uses a separate connection and returns to the original on live"
 		connection.close();
 	}
 });
+
+test("cockpit E-stop preempts a stalled Release immediately instead of waiting for ttl_ms", async () => {
+	await ready();
+	const table = new Origin.Producer();
+	const origin = new Signal<Origin.Table | undefined>(table);
+	const connection = { origin, error: new Signal<Error | undefined>(undefined) } as unknown as Connection;
+	const identity = "robot-1";
+	const micro = { timescale: Time.Timescale.MICRO, maxAge: null };
+	const route = table.route(Path.from("bot", "ros"), {
+		identity: { id: Identity.parse(identity), epoch: 0n },
+	});
+	const catalogTrack = route.broadcast.createTrack("catalog", micro);
+	const leaseTrack = route.broadcast.createTrack("lease", micro);
+	if (!catalogTrack || !leaseTrack) throw new Error("failed to create tracks");
+	let seq = 1;
+	const write = (track: typeof leaseTrack, doc: unknown) =>
+		track.writeFrame({
+			timestamp: Time.Timestamp.fromMicros(seq++),
+			payload: new TextEncoder().encode(JSON.stringify(doc)),
+		});
+	write(catalogTrack, {
+		version: 1,
+		types: [],
+		topics: [],
+		services: [],
+		actions: [],
+		cameras: [],
+		qos_profiles: [],
+	});
+	let epoch = 0;
+	const publishLease = (state: { owner: string; rank: number; estop: boolean; estop_rank: number }) =>
+		leaseTrack.writeFrame({
+			timestamp: Time.Timestamp.fromMicros(seq++),
+			payload: new TextEncoder().encode(
+				`{"broadcast_identity":"${identity}","lease_epoch":${epoch},"owner":${state.owner},"rank":${state.rank},"estop":${state.estop},"estop_rank":${state.estop_rank},"changed_at":0,"ttl_ms":60000}`,
+			),
+		});
+	publishLease({ owner: "0", rank: 0, estop: false, estop_rank: 0 });
+	route.announce();
+
+	const seen: string[] = [];
+	const effect = new Effect();
+	const cmdPath = "bot/.ros/cmd/alice";
+	effect.run((sub) => {
+		const following = table.follow(Path.from(cmdPath));
+		sub.cleanup(() => following.close());
+		sub.run((inner) => {
+			const broadcast = inner.get(following.active);
+			if (!broadcast) return;
+			const live = { live: { min: Duration.ZERO, max: null } };
+			const lease = broadcast
+				.track("lease")
+				.subscribe({ ranges: [{ start: live, order: "ascending" }] })
+				.ordered();
+			const motion = broadcast.datagrams("cmd_vel");
+			inner.cleanup(() => {
+				lease.close();
+				motion.close();
+			});
+			inner.spawn(async () => {
+				for (let frame = await lease.readFrame(); frame; frame = await lease.readFrame()) {
+					const cmd = JSON.parse(new TextDecoder().decode(frame.payload)) as { kind: string };
+					seen.push(cmd.kind);
+					if (cmd.kind === "claim") {
+						epoch++;
+						publishLease({ owner: String(operatorKey("alice")), rank: 0, estop: false, estop_rank: 0 });
+					} else if (cmd.kind === "estop") {
+						epoch++;
+						publishLease({ owner: "0", rank: 0, estop: true, estop_rank: 0 });
+					}
+					// Deliberately drop "release" echoes to simulate a stalled release wait.
+				}
+			});
+		});
+	});
+
+	const cockpit = new Cockpit({ connection, prefix: "bot", commandPath: cmdPath });
+	try {
+		const view = await cockpit.play();
+		if (!view) throw new Error("missing view");
+		const teleop = view.control();
+		await teleop.claim();
+		// Start Release (stalled because the robot drops the release echo for 60 s).
+		const closing = teleop.close();
+		const started = performance.now();
+		await view.estop();
+		const elapsed = performance.now() - started;
+		await closing;
+		expect(elapsed).toBeLessThan(500);
+		expect(seen).toContain("release");
+		expect(seen).toContain("estop");
+		expect(view.robot.lease.peek()?.estop).toBe(true);
+	} finally {
+		await cockpit.close();
+		effect.close();
+		route.close();
+	}
+}, 5000);
 
 test("opposing keys cancel and gamepad needs a dead-man trigger", () => {
 	expect(motion(new Set(["KeyW", "ArrowDown", "KeyA", "KeyD"]))).toEqual(motion(new Set()));
@@ -623,6 +724,212 @@ test("cameraHud throttles per-frame timestamps to 4 Hz, skips unchanged writes, 
 		expect(result.dvrSeekingText).toBe("vp8  ·  1280×720  ·  — kb/s  ·  Seeking");
 		expect(result.dvrBeforeTickText).toBe("vp8  ·  1280×720  ·  — kb/s  ·  Seeking");
 		expect(result.dvrAfterTickText).toBe("vp8  ·  1280×720  ·  — kb/s  ·  1.25 s");
+	} finally {
+		await browser.close();
+	}
+});
+
+test("drive Space shortcut works while monitoring, hides Space cue on interactive focus, and syncs session on preempted Release", async () => {
+	const bundle = await Bun.build({ entrypoints: [`${import.meta.dir}/widgets.ts`], target: "browser" });
+	const url = `data:text/javascript;base64,${Buffer.from(await bundle.outputs[0].arrayBuffer()).toString("base64")}`;
+	const browser = await chromium.launch({ executablePath: process.env.RIG_CHROME });
+	try {
+		const page = await browser.newPage();
+		const result = await page.evaluate(async (url) => {
+			const { drive, Effect, Signal } = (await import(url)) as typeof import("./widgets.js");
+			const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+			const lease = new Signal<{
+				broadcast_identity: string;
+				lease_epoch: bigint;
+				owner: bigint;
+				rank: number;
+				estop: boolean;
+				estop_rank: number;
+				changed_at: bigint;
+				ttl_ms: bigint;
+			}>({
+				broadcast_identity: "robot-1",
+				lease_epoch: 0n,
+				owner: 0n,
+				rank: 0,
+				estop: false,
+				estop_rank: 0,
+				changed_at: 0n,
+				ttl_ms: 60_000n,
+			});
+
+			let handles = 0;
+			let estops = 0;
+			let activeHandle:
+				| {
+						id: number;
+						operator: string;
+						status: InstanceType<typeof Signal<string>>;
+						claim: () => Promise<bigint>;
+						clearEstop: () => Promise<void>;
+						estop: () => Promise<void>;
+						close: (opts?: { signal?: AbortSignal }) => Promise<void>;
+						send: () => void;
+				  }
+				| undefined;
+
+			let resolveClose: (() => void) | undefined;
+			let resolveEstop: (() => void) | undefined;
+
+			const makeHandle = () => {
+				const id = ++handles;
+				const status = new Signal("idle");
+				let closing: Promise<void> | undefined;
+				const handle = {
+					id,
+					operator: "alice",
+					status,
+					async claim() {
+						status.set("active");
+						lease.set({ ...lease.peek(), lease_epoch: lease.peek().lease_epoch + 1n, owner: 1n, estop: false });
+						return lease.peek().lease_epoch;
+					},
+					async clearEstop() {
+						lease.set({ ...lease.peek(), lease_epoch: lease.peek().lease_epoch + 1n, owner: 0n, estop: false });
+					},
+					async estop() {
+						estops++;
+						status.set("stopping");
+						await new Promise<void>((resolve) => {
+							resolveEstop = () => {
+								lease.set({ ...lease.peek(), lease_epoch: lease.peek().lease_epoch + 1n, owner: 0n, estop: true });
+								status.set("idle");
+								resolve();
+							};
+						});
+					},
+					close(opts?: { signal?: AbortSignal }) {
+						status.set("closed");
+						closing ??= new Promise<void>((resolve) => {
+							resolveClose = resolve;
+						});
+						if (opts?.signal?.aborted) resolveClose?.();
+						return closing;
+					},
+					send() {},
+				};
+				return handle;
+			};
+
+			const controller = new AbortController();
+			const control = () => {
+				if (!activeHandle || activeHandle.status.peek() === "closed") activeHandle = makeHandle();
+				return activeHandle;
+			};
+			const view = {
+				signal: controller.signal,
+				robot: { lease },
+				connection: { probe: new Signal(undefined), sample: new Signal(undefined) },
+				control,
+				async estop() {
+					if (activeHandle?.status.peek() !== "closed") return control().estop();
+					await activeHandle.close({ signal: AbortSignal.abort() });
+					return control().estop();
+				},
+			};
+
+			const topicBtn = document.createElement("button");
+			topicBtn.textContent = "/chatter";
+			const input = document.createElement("input");
+			const bar = document.createElement("footer");
+			document.body.append(topicBtn, input, bar);
+
+			const scope = new Effect();
+			drive(scope, bar, view as never);
+			await flush();
+
+			const buttons = Array.from(bar.querySelectorAll("button"));
+			const takeBtn = buttons.find((b) => b.classList.contains("primary")) as HTMLButtonElement;
+			const releaseBtn = buttons.find((b) => b.textContent === "Release") as HTMLButtonElement;
+			const stopBtn = buttons.find((b) => b.classList.contains("stop")) as HTMLButtonElement;
+			const statusSpan = bar.querySelector("span") as HTMLSpanElement;
+
+			// 1. Idle with focus on body: label promises Space, and Space triggers E-stop.
+			const idleLabel = stopBtn.textContent;
+			window.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+			await flush();
+			const estopsAfterIdleSpace = estops;
+			resolveEstop?.();
+			await flush();
+
+			// Clear estop so we can test interactive focus while idle.
+			lease.set({ ...lease.peek(), lease_epoch: lease.peek().lease_epoch + 1n, estop: false });
+			await flush();
+
+			// 2. Focus on interactive button while idle: label drops "· Space" and Space does NOT fire E-stop.
+			topicBtn.focus();
+			await flush();
+			const buttonFocusLabel = stopBtn.textContent;
+			topicBtn.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+			await flush();
+			const estopsAfterButtonSpace = estops;
+
+			// 3. Focus on text input while idle: label drops "· Space" and Space does NOT fire E-stop.
+			input.focus();
+			await flush();
+			const inputFocusLabel = stopBtn.textContent;
+			input.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+			await flush();
+			const estopsAfterInputSpace = estops;
+
+			// Blur back to body: label restores "· Space".
+			input.blur();
+			await flush();
+			const blurLabel = stopBtn.textContent;
+
+			// 4. Take control -> click Release (stalled) -> click E-stop -> preempts immediately and syncs session.
+			takeBtn.click();
+			await flush();
+			const handleBeforeRelease = activeHandle?.id;
+			releaseBtn.click();
+			await flush();
+			// Release is now stalled waiting on resolveClose; click E-stop.
+			stopBtn.click();
+			await flush();
+			const handleAfterPreempt = activeHandle?.id;
+			const statusWhileStopping = statusSpan.textContent;
+			resolveEstop?.();
+			await flush();
+			const statusAfterEcho = statusSpan.textContent;
+			const takeDisabledAfterEcho = takeBtn.disabled;
+			const takeLabelAfterEcho = takeBtn.textContent;
+
+			scope.close();
+			return {
+				idleLabel,
+				estopsAfterIdleSpace,
+				buttonFocusLabel,
+				estopsAfterButtonSpace,
+				inputFocusLabel,
+				estopsAfterInputSpace,
+				blurLabel,
+				handleBeforeRelease,
+				handleAfterPreempt,
+				statusWhileStopping,
+				statusAfterEcho,
+				takeDisabledAfterEcho,
+				takeLabelAfterEcho,
+			};
+		}, url);
+
+		expect(result.idleLabel).toBe("■  E-stop  ·  Space");
+		expect(result.estopsAfterIdleSpace).toBe(1);
+		expect(result.buttonFocusLabel).toBe("■  E-stop");
+		expect(result.estopsAfterButtonSpace).toBe(1);
+		expect(result.inputFocusLabel).toBe("■  E-stop");
+		expect(result.estopsAfterInputSpace).toBe(1);
+		expect(result.blurLabel).toBe("■  E-stop  ·  Space");
+		expect(result.handleAfterPreempt).toBe((result.handleBeforeRelease ?? 0) + 1);
+		expect(result.statusWhileStopping).toBe("Stopping · awaiting echo");
+		expect(result.statusAfterEcho).toBe("E-stop acknowledged · rank 0");
+		expect(result.takeDisabledAfterEcho).toBe(false);
+		expect(result.takeLabelAfterEcho).toBe("Clear E-stop");
 	} finally {
 		await browser.close();
 	}
