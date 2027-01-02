@@ -234,3 +234,49 @@ fn well_framed_non_ros_messages_do_not_end_the_session() {
         assert_eq!(state.held, 0);
     }
 }
+
+#[test]
+fn mixed_transport_boundaries_match_zenoh_codec() {
+    use zenoh_protocol::transport::{Close, KeepAlive};
+    let mut stream = &include_bytes!("../../../tests/fixtures/zenoh/edges-rx.bin")[..];
+    let mut next = || {
+        let size = u16::from_le_bytes(stream[..2].try_into().unwrap()) as usize;
+        let (batch, rest) = stream.split_at(size + 2);
+        stream = rest;
+        let mut reader = &batch[2..];
+        let message: TransportMessage = Zenoh080.read(&mut reader).unwrap();
+        assert!(reader.is_empty());
+        message
+    };
+    let (_init, _open, _first, last, frame) = (next(), next(), next(), next(), next());
+    let keep = TransportMessage::from(KeepAlive);
+    let close = TransportMessage::from(Close {
+        session: true,
+        reason: 0,
+    });
+    for (tail, expected) in [
+        (&last, wire::Kind::Fragment),
+        (&close, wire::Kind::Close),
+        (&keep, wire::Kind::KeepAlive),
+        (&frame, wire::Kind::Frame),
+    ] {
+        let mut batch = vec![0; 2];
+        for message in [&keep, &frame, tail] {
+            Zenoh080.write(&mut batch, message).unwrap();
+        }
+        let len = u16::try_from(batch.len() - 2).unwrap();
+        batch[..2].copy_from_slice(&len.to_le_bytes());
+        let mut reader = &batch[2..];
+        let mut at = 2;
+        for kind in [wire::Kind::KeepAlive, wire::Kind::Frame, expected] {
+            let _: TransportMessage = Zenoh080.read(&mut reader).unwrap();
+            let parsed = wire::transport_at(&batch, at).unwrap();
+            assert_eq!(
+                (parsed.header.kind, parsed.end),
+                (kind, batch.len() - reader.len())
+            );
+            at = parsed.end;
+        }
+        assert_eq!(at, batch.len());
+    }
+}

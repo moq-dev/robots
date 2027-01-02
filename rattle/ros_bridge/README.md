@@ -10,12 +10,12 @@ Path builders use bounded, single-pass percent encoding and fallible `String` al
 | --- | --- |
 | Public state transitions terminate without panics. | **Proven** on MIR by `total`, `never_panics`, and the default `no_more` allowance. |
 | Operator keys never equal the unowned sentinel. | **Proven** by a MIR postcondition. Standard 64-bit FNV-1a is **tested** against known vectors. |
-| MRPC v1 carries at most 4 MiB plus the length word. | **Proven** by MIR postconditions on encoded and accepted lengths. Golden frames and malformed inputs are **tested** in Rust and WASM. |
+| MRPC v1 carries at most 4 MiB plus the length word. Decoded hash, identity, payload and status ranges fit the input. | **Proven** by MIR postconditions on encoded and accepted lengths and decoded offsets. Golden frames and malformed inputs are **tested** in Rust and WASM. |
 | Accepted snapshot updates stay within writer, frame, and byte caps. | **Proven** by MIR postconditions and **tested** with oversized first-writer and replacement updates. |
 | Accepted latched snapshots respect optional per-writer history depth in addition to aggregate caps. | **Proven** by MIR postconditions and **tested** at the generated Rust/WASM boundary. |
 | QoS classes preserve control priorities and latched reliability. | **Tested** by generated Rust and WASM policy tests. |
 | Policy overrides preserve the latched-snapshot safety boundary, datagram and reliable forcing, and deny behavior. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM policy tests. |
-| Removing a writer is monotonically non-increasing in writer, frame, and byte counts. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM snapshot tests. |
+| Removing a writer subtracts exactly its frame and byte counts. Underflow rejects the entire removal and preserves all totals. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM snapshot tests. |
 | Lease epoch, rank ceiling, verified-rank dead-man fencing, optional epoch fences for claims, heartbeats and releases, mandatory current epoch for E-stop clears, timeout fencing, and zero-twist ownership-loss signals are deterministic. Callers retain the returned state whenever `state_changed` is true, including rejected timeout claims. | **Proven** by MIR postconditions and **tested** by generated Rust/WASM transition tests. |
 | Dead-man and latched E-stop admission gates reject unsafe commands. | **Proven** by MIR postconditions and **tested** by randomized Rust/WASM transition sequences. |
 | A heartbeat or release with the wrong epoch or grant leaves the state unchanged and emits no stop, even past expiry. Omitted grant IDs match only legacy claims. Motion requires the owning rank. | **Proven** by MIR postconditions and **tested** in Rust and WASM. |
@@ -27,7 +27,7 @@ Path builders use bounded, single-pass percent encoding and fallible `String` al
 | An accepted path is valid UTF-8 before and after percent-decoding, while the canonical `%2F` of a topic segment stays legal. | **Tested** against the standard library's decoder on random paths and every two-byte lead, and by Rust/WASM parity. |
 | A caller's prefix also can't percent-encode `.`, `/` or `\`, in any path builder. | **Proven** by a MIR postcondition on the shared prefix check and **tested** in every builder by Rust/WASM parity. |
 | `escape_topic` returns at most 4096 bytes, and `unescape_topic` at most the length of its input. | **Proven** by MIR postconditions. |
-| An empty allowlist prefix matches no topic. | **Proven** by a MIR postcondition and **tested** by Rust/WASM parity. |
+| An empty allowlist prefix matches no topic. Root grants every absolute topic. A match of unequal lengths requires a slash at the segment boundary. | **Proven** by MIR postconditions and **tested** by Rust/WASM parity. |
 | Every lease transition keeps `last_heartbeat` monotonic. A regressed clock is refused by claims, heartbeats, timeouts, E-stop clears and command admission. | **Proven** by MIR postconditions and **tested** by randomized clocks and Rust/WASM parity. |
 | A disconnect by the owner, an owner release matching the grant and optional epoch, or an E-stop by any operator, is accepted and emits a zero twist at any clock, clamped to the last heartbeat, unless the 64-bit epoch is exhausted. | **Proven** by MIR postconditions and **tested** by randomized clocks and Rust/WASM parity. |
 | Snapshot updates conserve frames and bytes exactly. A replacement is rejected without a live writer, above the writer cap, or when it would underflow. | **Proven** by MIR postconditions and **tested** by Rust/WASM parity. |

@@ -27,11 +27,14 @@ fn locate(g: &Discovery, id: [u8; 16]) -> Option<usize> {
 
 /// An incompatible or malformed token cannot create an endpoint. Losing an
 /// admissible endpoint (including OOM) poisons all reads until a new snapshot.
-pub fn observe(g: &mut Discovery, token: &str, channel: u32, expected_key: &str, put: bool) -> Result<(), Error> {
+pub fn observe(g: &mut Discovery, token: &str, channel: u32, expected_key: &str, bridge_node: &str, put: bool) -> Result<(), Error>
+    ensures { result ≡ Ok tt → (length g.new.endpoints ≤ 4096) × (g.new.bytes ≤ 1048576) }
+{
     if g.overflow || g.endpoints.len() > 4096 || g.bytes > 1048576 { g.overflow = true; return Err(Error::Limit); }
     let id = gid(token.as_bytes()).ok_or(Error::Invalid)?;
-    if let Some(i) = locate(g, id) {
-        if put { return Ok(()); }
+    let existing = locate(g, id);
+    if !put {
+        let i = match existing { Some(i) => i, None => return Ok(()) };
         if i >= g.endpoints.len() { return Err(Error::Invalid); }
         let size = g.endpoints[i].bytes;
         if size > g.bytes || size != token.len() { g.overflow = true; return Err(Error::Invalid); }
@@ -42,7 +45,6 @@ pub fn observe(g: &mut Discovery, token: &str, channel: u32, expected_key: &str,
         }
         return Err(Error::Invalid);
     }
-    if !put { return Ok(()); }
     let t = match parse_token(token) {
         Ok(t) => t,
         Err(e) => { if e == Error::OutOfMemory { g.overflow = true; } return Err(e); }
@@ -53,13 +55,17 @@ pub fn observe(g: &mut Discovery, token: &str, channel: u32, expected_key: &str,
         Err(e) => { if e == Error::OutOfMemory { g.overflow = true; } return Err(e); }
     };
     if key.as_str() != expected_key { return Err(Error::Invalid); }
+    let endpoint = Endpoint { gid: id, zid: rank(&t.zid).ok_or(Error::Invalid)?, channel, kind: t.kind,
+        bridge: t.node.as_str() == bridge_node, bytes: token.len(), qos: t.qos.ok_or(Error::Invalid)?,
+        control: t.name.ends_with("/_action/get_result") || t.name.ends_with("/_action/cancel_goal") };
+    if let Some(i) = existing {
+        if i >= g.endpoints.len() || g.endpoints[i] != endpoint { return Err(Error::Invalid); }
+        return Ok(());
+    }
     let used = Budget { count: g.endpoints.len(), bytes: g.bytes };
     let admission = charge(used, Budget { count: 0, bytes: 0 }, Budget { count: 1, bytes: token.len() },
         Budget { count: 4096, bytes: 1048576 });
     if !admission.accepted { g.overflow = true; return Err(Error::Limit); }
-    let endpoint = Endpoint { gid: id, zid: rank(&t.zid).ok_or(Error::Invalid)?, channel, kind: t.kind,
-        bridge: t.node.as_str() == "moq_ros_bridge", bytes: token.len(), qos: t.qos.ok_or(Error::Invalid)?,
-        control: t.name.ends_with("/_action/get_result") || t.name.ends_with("/_action/cancel_goal") };
     if g.endpoints.try_push(endpoint).is_err() { g.overflow = true; return Err(Error::OutOfMemory); }
     g.bytes = admission.used.bytes;
     Ok(())

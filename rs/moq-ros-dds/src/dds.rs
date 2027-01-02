@@ -284,11 +284,13 @@ impl DdsTopic {
     }
 }
 
-fn valid_type_hash(value: &str) -> bool {
-    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        || (value.len() == 71
-            && value.starts_with("RIHS01_")
-            && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+pub(crate) fn valid_type_hash(value: &str) -> bool {
+    // Raw DDS envelopes also allow the bare digest.
+    crate::ros_bridge::valid_hash(value.as_bytes())
+        || (value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -555,6 +557,15 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn dds_hashes_are_lowercase() {
+        for prefix in ["", "RIHS01_"] {
+            let hash = format!("{prefix}{}", "a".repeat(64));
+            assert!(valid_type_hash(&hash));
+            assert!(!valid_type_hash(&hash.to_uppercase()));
+        }
     }
 
     #[test]

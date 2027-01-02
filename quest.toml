@@ -124,6 +124,7 @@ paths = [
   "schemas/**",
   "tests/fixtures/**",
   "tests/ros_cdr.rs",
+  "tests/fail_alloc.rs",
   "rattle/ros_schema/**",
   "rattle/ros_cdr/**",
   "rattle/ros_bridge/**",
@@ -146,6 +147,7 @@ tags = ["test"]
 paths = [
   "rattle/ros_bridge/**",
   "tests/ros_bridge.*",
+  "tests/fail_alloc.rs",
   "tests/fixtures/ros_rpc/**",
   "snek.toml",
 ]
@@ -289,6 +291,7 @@ tags = ["test"]
 paths = [
   "rattle/ros_schema/**",
   "tests/ros_schema.*",
+  "tests/fail_alloc.rs",
   "tests/fixtures/ros_schema/**",
   "snek.toml",
 ]
@@ -302,6 +305,7 @@ paths = [
   "rattle/ros_cdr/**",
   "rattle/ros_schema/**",
   "tests/ros_cdr.*",
+  "tests/fail_alloc.rs",
   "tests/fixtures/ros_cdr/**",
   "tests/fixtures/ros_schema/**",
   "snek.toml",

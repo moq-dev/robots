@@ -7,7 +7,10 @@ exact ROS data key. Check against the local wrapper RIHS01, including for
 service and action types. Never reuse an index while an endpoint or call
 still refers to it.
 
-* Parse the resolved live token and call `observe` with the catalog key.
+* Parse the resolved live token and call `observe` with the catalog key
+  and configured bridge node name. Use the same name throughout the snapshot.
+  Repeated puts must agree with the key and stored endpoint, including the
+  channel and bridge classification.
   Names use `%` in the token and `/` on the data path. The GID is seedless
   XXH3-128 in little-endian order over the original token bytes. The
   implementation accepts 17 through 65,535 bytes, covering all tokens.
@@ -47,6 +50,7 @@ still refers to it.
 | All paths terminate without panic on MIR. | **Proven** by `total`, `never_panics` and the fail-closed allowance list. String and vector growth is fallible. |
 | Accepted endpoint tokens fit the 65,535-byte key bound. KeepLast maps zero to 42 and preserves positive depths before the catalog cap. | **Proven** by `parse_endpoint` and `keep_last` postconditions. |
 | Successful attachment decoding requires exactly 33 bytes. | **Proven** by `decode_attachment`. The length byte and contents are **tested** against zenoh-ext and the [captured publisher](../../tests/fixtures/zenoh/README.md). |
+| Successful discovery updates leave at most 4,096 endpoints and 1 MiB of charged token bytes. | **Proven** by `observe` postconditions. |
 | Writer and RPC admission bound payload sizes, history depth is within 1 through 4,096, and write permission requires both matches and an intact graph. | **Proven** by `writer`, `matches_reply`, `history_depth` and `reader` postconditions. |
 | The rank comparison is lexicographic. Both election flags equal the OR of the corresponding votes over the complete endpoint list. Only same-channel services on another ZID vote. A native service or smaller bridge vetoes new work. | **Proven** by `precedes`, `elect`, `vote`, `election`, `route` and the `fold` loop invariant. |
 | A bridge client cannot forward. A blocked candidate can only reject or check ownership of an existing goal. Overflow rejects all calls. | **Proven** by `route_from`, `decision` and `route`. Client lookup and end-to-end routing are **tested** for all permutations of the small graphs. |

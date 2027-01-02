@@ -6,49 +6,7 @@ use ros_schema::{
     msg_dependencies_text, parse_action_text, parse_srv_text, srv_part_canonical_json_text,
     srv_part_dependencies_text, srv_part_hash_text,
 };
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::ptr;
-
-struct FailAlloc;
-
-thread_local! {
-    // usize::MAX disables failure. Otherwise exactly this allocation attempt
-    // fails. Track live bytes independently for each test thread.
-    static LIVE: Cell<isize> = const { Cell::new(0) };
-    static FAIL_ALLOCATIONS: Cell<usize> = const { Cell::new(usize::MAX) };
-    static ALLOCATION_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
-}
-
-unsafe impl GlobalAlloc for FailAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let attempt = ALLOCATION_ATTEMPTS.with(|count| {
-            let value = count.get();
-            count.set(value.saturating_add(1));
-            value
-        });
-        let fail_at = FAIL_ALLOCATIONS.with(Cell::get);
-        if attempt == fail_at {
-            ptr::null_mut()
-        } else {
-            let pointer = unsafe { System.alloc(layout) };
-            if !pointer.is_null() {
-                LIVE.set(LIVE.get() + layout.size() as isize);
-            }
-            pointer
-        }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        LIVE.set(LIVE.get() - layout.size() as isize);
-        unsafe {
-            System.dealloc(pointer, layout);
-        }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: FailAlloc = FailAlloc;
+mod fail_alloc;
 
 fn msg_hash(name: &str, source: &str) -> String {
     hash_msg_with_references_text(name, source, "")
@@ -496,20 +454,7 @@ fn canonical_output_is_capped_while_it_grows() {
 
 /// Force exactly one allocation failure per run, including the first allocation.
 fn sweep<T: PartialEq + std::fmt::Debug>(call: impl Fn() -> T, rejected: T) -> T {
-    ALLOCATION_ATTEMPTS.set(0);
-    let success = call();
-    let attempts = ALLOCATION_ATTEMPTS.get();
-    assert!(attempts > 0);
-    let live = LIVE.get();
-    for failure in 0..attempts {
-        ALLOCATION_ATTEMPTS.set(0);
-        FAIL_ALLOCATIONS.set(failure);
-        let result = call();
-        FAIL_ALLOCATIONS.set(usize::MAX);
-        assert_eq!(result, rejected, "allocation {failure}");
-        assert_eq!(LIVE.get(), live, "leaked at allocation {failure}");
-    }
-    success
+    fail_alloc::sweep("schema", call, rejected)
 }
 
 #[test]
@@ -545,10 +490,7 @@ fn idl_allocation_failure_cannot_skip_a_struct_or_alias() {
 
 #[test]
 fn bounded_parser_fails_closed_when_allocator_refuses_memory() {
-    ALLOCATION_ATTEMPTS.with(|value| value.set(0));
-    FAIL_ALLOCATIONS.with(|value| value.set(0));
-    let result = msg_hash("example/msg/Oom", "string data\n");
-    FAIL_ALLOCATIONS.with(|value| value.set(usize::MAX));
+    let result = fail_alloc::without_heap(|| msg_hash("example/msg/Oom", "string data\n"));
     assert!(result.is_empty());
 }
 

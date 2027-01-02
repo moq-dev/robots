@@ -1,24 +1,6 @@
+mod fail_alloc;
+use fail_alloc::without_heap;
 use ros_bridge::*;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::ptr;
-
-struct FailAlloc;
-thread_local! { static FAIL_ALLOCATIONS: Cell<bool> = const { Cell::new(false) }; }
-unsafe impl GlobalAlloc for FailAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if FAIL_ALLOCATIONS.with(Cell::get) {
-            ptr::null_mut()
-        } else {
-            unsafe { System.alloc(layout) }
-        }
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
-#[global_allocator]
-static ALLOCATOR: FailAlloc = FailAlloc;
 
 #[test]
 fn paths_are_bounded_and_fail_closed() {
@@ -64,12 +46,12 @@ fn paths_are_bounded_and_fail_closed() {
 }
 #[test]
 fn allocating_paths_fail_closed_on_oom() {
-    FAIL_ALLOCATIONS.with(|flag| flag.set(true));
-    assert_eq!(escape_topic(b"/scan"), "");
-    assert_eq!(unescape_topic(b"%2Fscan"), "");
-    assert_eq!(track_path(b"fleet", b"/scan"), "");
-    assert_eq!(camera_path(b"fleet", b"front"), "");
-    FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+    without_heap(|| {
+        assert_eq!(escape_topic(b"/scan"), "");
+        assert_eq!(unescape_topic(b"%2Fscan"), "");
+        assert_eq!(track_path(b"fleet", b"/scan"), "");
+        assert_eq!(camera_path(b"fleet", b"front"), "");
+    });
 }
 
 #[test]
@@ -245,7 +227,7 @@ fn qos_preserves_control_priority_and_latching() {
     let updated = writer_update(replaced.snapshot, slot, 7, 1, 10, 4, 2, 4, 100);
     assert!(updated.accepted && updated.snapshot.frames == 1 && updated.snapshot.bytes == 10);
     assert_eq!(
-        snapshot_remove(kept.snapshot, 2, 20),
+        snapshot_remove(kept.snapshot, 2, 20).snapshot,
         SnapshotBounds {
             writers: 1,
             frames: 1,
@@ -746,7 +728,24 @@ fn snapshot_accounting_rejects_underflow() {
     assert!(!writer_update(snapshot, slot, 7, 1, 10, 0, 2, 100, 1000).accepted);
     assert!(!snapshot_upsert(snapshot, 7, 7, 6, 50, 1, 10, 0, 2, 100, 1000).accepted);
     let added = snapshot_add(snapshot, 3, 30, 0, 3, 100, 1000);
-    assert!(added.accepted && snapshot_remove(added.snapshot, 3, 30) == snapshot);
+    let removed = snapshot_remove(added.snapshot, 3, 30);
+    assert!(added.accepted && removed.accepted && removed.snapshot == snapshot);
+    for (before, frames, bytes) in [
+        (
+            SnapshotBounds {
+                writers: 0,
+                ..snapshot
+            },
+            0,
+            0,
+        ),
+        (snapshot, snapshot.frames + 1, 0),
+        (snapshot, 0, snapshot.bytes + 1),
+    ] {
+        let rejected = snapshot_remove(before, frames, bytes);
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.snapshot, before);
+    }
 }
 
 #[test]
@@ -967,13 +966,13 @@ fn every_rank_and_the_last_broadcast_byte_fit() {
 
 #[test]
 fn operator_keys_use_standard_fnv1a_without_allocating() {
-    FAIL_ALLOCATIONS.with(|flag| flag.set(true));
-    let keys = [
-        operator_key(""),
-        operator_key("foobar"),
-        operator_key("robot-é"),
-    ];
-    FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+    let keys = without_heap(|| {
+        [
+            operator_key(""),
+            operator_key("foobar"),
+            operator_key("robot-é"),
+        ]
+    });
     assert_eq!(
         keys,
         [0xcbf29ce484222325, 0x85944171f73967e8, 0x27ae41bd015e07d2]
@@ -994,11 +993,12 @@ fn mrpc_fixture_roundtrips_and_refuses_truncations() {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect::<Vec<_>>();
         for end in 0..bytes.len() {
-            assert!(decode_frame(&bytes[..end]).is_err());
+            assert_eq!(
+                decode_frame(&bytes[..end]).err(),
+                Some(FrameError::Truncated)
+            );
         }
-        FAIL_ALLOCATIONS.with(|flag| flag.set(true));
-        let decoded = decode_frame(&bytes);
-        FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+        let decoded = without_heap(|| decode_frame(&bytes));
         let f = decoded.unwrap();
         kinds[usize::from(f.kind) - 1] = true;
         let code = if f.has_status {
@@ -1024,9 +1024,7 @@ fn mrpc_fixture_roundtrips_and_refuses_truncations() {
             )
         };
         assert_eq!(encode().unwrap(), bytes);
-        FAIL_ALLOCATIONS.with(|flag| flag.set(true));
-        let failed = encode();
-        FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+        let failed = without_heap(encode);
         assert_eq!(failed, Err(FrameError::OutOfMemory));
     }
     assert_eq!(kinds, [true; 9]);
@@ -1056,4 +1054,28 @@ fn mrpc_length_excludes_only_the_length_word() {
     assert_eq!(bytes.len(), max + 4);
     assert_eq!(decode_frame(&bytes).unwrap().epoch, u64::MAX);
     assert_eq!(encode(available + 1), Err(FrameError::TooLarge));
+}
+
+#[test]
+fn mrpc_length_status_and_hash_errors_are_distinct() {
+    let hash = format!("RIHS01_{}", "a".repeat(64));
+    let encode =
+        |status: &[u8], code: &str| encode_frame(6, hash.as_bytes(), b"id", 1, b"", status, code);
+    for absent in [b"".as_slice(), b"null"] {
+        assert_eq!(encode(absent, "ABORTED"), Err(FrameError::Invalid));
+        let mut bytes = encode(absent, "").unwrap();
+        assert!(!decode_frame(&bytes).unwrap().has_status);
+        bytes.push(0);
+        assert_eq!(decode_frame(&bytes).err(), Some(FrameError::Invalid));
+        bytes[..4].copy_from_slice(&4194305u32.to_be_bytes());
+        assert_eq!(decode_frame(&bytes).err(), Some(FrameError::TooLarge));
+    }
+    assert_eq!(
+        encode(br#"{"code":"ABORTED"}"#, ""),
+        Err(FrameError::Invalid)
+    );
+    let mut bytes = encode(b"null", "").unwrap();
+    let start = decode_frame(&bytes).unwrap().hash_start;
+    bytes[start + 7] = b'A';
+    assert_eq!(decode_frame(&bytes).err(), Some(FrameError::InvalidHash));
 }

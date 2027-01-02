@@ -21,6 +21,12 @@ const compact = fixture("ros_catalog/encoded.bin");
 const stop = fixture("ros_command/stop.bin");
 api.arena(() => {
 	assert.deepEqual(bytes(r.encode_catalog(input(fixture("ros_catalog/valid.json")))), new Uint8Array(compact));
+	const uppercase = fixture("ros_catalog/valid.json").toString().replaceAll("RIHS01_0", "RIHS01_A");
+	assert.equal(r.decode_catalog(input(uppercase)), false);
+	const schema = JSON.parse(readFileSync(new URL("../schemas/ros-catalog.v1.schema.json", import.meta.url)));
+	const hash = new RegExp(schema.$defs.hash.pattern);
+	assert.equal(hash.test(`RIHS01_${"a".repeat(64)}`), true);
+	assert.equal(hash.test(`RIHS01_${"A".repeat(64)}`), false);
 	for (const bad of ["malformed", "unknown-root-field", "unknown-clock-field"])
 		assert.equal(r.decode_catalog(input(fixture(`ros_catalog/${bad}.json`))), false);
 	for (const line of lines("ros_command/invalid.jsonl")) assert.equal(cmd(line), undefined, line);

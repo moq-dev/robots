@@ -14,6 +14,10 @@ fn golden_bytes() {
     assert_eq!(catalog_entries(), 4096);
     assert_eq!(lease_bytes(), 1048576);
     assert_eq!(encode_catalog(CATALOG).unwrap(), COMPACT);
+    let uppercase = std::str::from_utf8(CATALOG)
+        .unwrap()
+        .replace("RIHS01_0", "RIHS01_A");
+    assert!(!decode_catalog(uppercase.as_bytes()));
     for bad in [
         include_bytes!("fixtures/ros_catalog/malformed.json").as_slice(),
         include_bytes!("fixtures/ros_catalog/unknown-root-field.json"),

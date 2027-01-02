@@ -44,13 +44,13 @@ fn captured_attachment_and_publisher() {
     }
     let mut g = discovery();
     let key = topic_key(t.domain, &t.name, &t.ty, &t.hash).unwrap();
-    observe(&mut g, publisher, 0, &key, true).unwrap();
+    observe(&mut g, publisher, 0, &key, "moq_ros_bridge", true).unwrap();
     assert!(writer(&g, a.gid, 0, 14));
     assert!(writer(&g, a.gid, 0, 67108864));
     assert!(!writer(&g, a.gid, 0, 67108865));
     assert!(!writer(&g, a.gid, 1, 14));
     assert!(!writer(&g, [1; 16], 0, 14));
-    observe(&mut g, publisher, 0, &key, false).unwrap();
+    observe(&mut g, publisher, 0, &key, "moq_ros_bridge", false).unwrap();
     assert!(!writer(&g, a.gid, 0, 14));
     for i in 0..33 {
         assert_eq!(decode_attachment(&wire[..i]), None);
@@ -205,11 +205,18 @@ fn only_the_expected_wrapper_can_create_a_route() {
             assert_eq!(parse_token(&s).unwrap(), t);
             let mut g = discovery();
             assert_eq!(
-                observe(&mut g, &s, 1, &key.replace(hash, HASH), true),
+                observe(
+                    &mut g,
+                    &s,
+                    1,
+                    &key.replace(hash, HASH),
+                    "moq_ros_bridge",
+                    true
+                ),
                 Err(Error::Invalid)
             );
             assert_eq!(g.endpoints.len(), 0);
-            observe(&mut g, &s, 1, &key, true).unwrap();
+            observe(&mut g, &s, 1, &key, "moq_ros_bridge", true).unwrap();
             assert_eq!(g.endpoints[0].kind, kind);
         }
     }
@@ -239,35 +246,52 @@ fn accounting_and_both_write_conditions() {
     let mut g = discovery();
     assert!(!reader(&g, 7, true).writable);
     assert_eq!(
-        observe(&mut g, &s.replace("df668c", "df668d"), 7, &key, true),
+        observe(
+            &mut g,
+            &s.replace("df668c", "df668d"),
+            7,
+            &key,
+            "moq_ros_bridge",
+            true
+        ),
         Err(Error::Invalid)
     );
     for _ in 0..2 {
-        observe(&mut g, &s, 7, &key, true).unwrap();
+        observe(&mut g, &s, 7, &key, "moq_ros_bridge", true).unwrap();
+    }
+    for (channel, key, node) in [
+        (8, key.as_str(), "moq_ros_bridge"),
+        (7, "other", "moq_ros_bridge"),
+        (7, &key, "talker"),
+    ] {
+        assert_eq!(
+            observe(&mut g, &s, channel, key, node, true),
+            Err(Error::Invalid)
+        );
     }
     assert_eq!((g.endpoints.len(), g.bytes), (1, s.len()));
     assert!(reader(&g, 7, true).writable);
     assert!(!reader(&g, 7, false).writable);
     assert!(!reader(&g, 8, true).writable);
-    observe(&mut g, &s, 7, &key, false).unwrap();
+    observe(&mut g, &s, 7, &key, "moq_ros_bridge", false).unwrap();
     assert_eq!((g.endpoints.len(), g.bytes), (0, 0));
-    observe(
-        &mut g,
-        &s.replace("talker", "moq_ros_bridge"),
-        7,
-        &key,
-        true,
-    )
-    .unwrap();
+    observe(&mut g, &s, 7, &key, "talker", true).unwrap();
     assert!(!reader(&g, 7, true).liveliness);
+    observe(&mut g, &s, 7, &key, "talker", false).unwrap();
     g.bytes = 1048576 - s.len() + 1;
-    assert_eq!(observe(&mut g, &s, 7, &key, true), Err(Error::Limit));
+    assert_eq!(
+        observe(&mut g, &s, 7, &key, "moq_ros_bridge", true),
+        Err(Error::Limit)
+    );
     assert!(g.overflow);
-    assert_eq!(observe(&mut g, &s, 7, &key, false), Err(Error::Limit));
+    assert_eq!(
+        observe(&mut g, &s, 7, &key, "moq_ros_bridge", false),
+        Err(Error::Limit)
+    );
     assert!(!reader(&g, 7, true).writable);
     let mut g = discovery();
     assert_eq!(
-        fail_alloc::without_heap(|| observe(&mut g, &s, 7, &key, true)),
+        fail_alloc::without_heap(|| observe(&mut g, &s, 7, &key, "moq_ros_bridge", true)),
         Err(Error::OutOfMemory)
     );
     assert!(g.overflow);
@@ -300,7 +324,7 @@ fn small_graphs_are_order_independent_and_do_not_loop() {
             t.zid = "5".into();
             let client = format_token(&t).unwrap();
             let id = gid(client.as_bytes()).unwrap();
-            observe(&mut g, &client, 1, &key, true).unwrap();
+            observe(&mut g, &client, 1, &key, "moq_ros_bridge", true).unwrap();
             t.kind = Kind::Service;
             for (i, zid) in peers.into_iter().chain(["6"]).enumerate() {
                 if mask & (1 << i) == 0 {
@@ -308,7 +332,15 @@ fn small_graphs_are_order_independent_and_do_not_loop() {
                 }
                 t.node = if i == 4 { "native" } else { "moq_ros_bridge" }.into();
                 t.zid = zid.into();
-                observe(&mut g, &format_token(&t).unwrap(), 1, &key, true).unwrap();
+                observe(
+                    &mut g,
+                    &format_token(&t).unwrap(),
+                    1,
+                    &key,
+                    "moq_ros_bridge",
+                    true,
+                )
+                .unwrap();
             }
             fn permutations(g: &mut Discovery, start: usize, check: &impl Fn(&Discovery)) {
                 if start == g.endpoints.len() {

@@ -19,7 +19,7 @@ abbrev pub transport-transport_at {𝓁} : given.transport-transport_at-given {�
 transport-transport_at = record { frame = λ now. now.at ≤ length now.b.now; frame-measure = λ now. length now.b - now.at }
 
 abbrev pub session-advance {𝓁} : given.session-advance-given {𝓁, _}
-session-advance = record { frames = λ now. now.at ≤ length now.b.now; frames-measure = λ now. length now.b - now.at }
+session-advance = record { messages = λ now. now.at ≤ length now.b.now; messages-measure = λ now. length now.b - now.at }
 
 abbrev pub network-extensions {𝓁} : given.network-extensions-given {𝓁, _}
 network-extensions = record { chain = λ now. now.pos ≤ length now.b.now; chain-measure = λ now. length now.b - now.pos }

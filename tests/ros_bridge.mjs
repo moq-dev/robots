@@ -107,12 +107,17 @@ api.arena(() => {
 		100n,
 	);
 	assert.equal(r.SnapshotResult.split(added).fields.accepted, true);
-	const removed = r.SnapshotBounds.split(
+	const removal = r.SnapshotResult.split(
 		r.snapshot_remove(r.SnapshotBounds.make({ writers: 2n, frames: 3n, bytes: 30n }), 1n, 10n),
 	).fields;
+	assert.equal(removal.accepted, true);
+	const removed = r.SnapshotBounds.split(removal.snapshot).fields;
 	assert.equal(removed.writers, 1n);
 	assert.equal(removed.frames, 2n);
 	assert.equal(removed.bytes, 20n);
+	const refused = r.SnapshotResult.split(r.snapshot_remove(r.SnapshotBounds.make(removed), 1n, 21n)).fields;
+	assert.equal(refused.accepted, false);
+	assert.deepEqual(r.SnapshotBounds.split(refused.snapshot).fields, removed);
 
 	const none = () => api.types.Option_u64.make("None", {});
 	const expiredBase = r.claim(r.empty_lease(100n), 7n, 5, 5, api.types.Option_u64.make("Some", { _0: 0n }), none(), 0n);
@@ -350,6 +355,8 @@ api.arena(() => {
 
 	assert.equal(r.prefix_matches(bytes("/cmd_vel"), bytes("")), false);
 	assert.equal(r.prefix_matches(bytes("/scan/raw"), bytes("/scan")), true);
+	assert.equal(r.prefix_matches(bytes("/scan"), bytes("/")), true);
+	assert.equal(r.prefix_matches(bytes("/scanner"), bytes("/scan")), false);
 
 	const transported = (transport) => {
 		const base = r.policy(
@@ -461,6 +468,26 @@ api.arena(() => {
 const fixtures = JSON.parse(readFileSync(new URL("fixtures/ros_rpc/mrpc.json", import.meta.url), "utf8"));
 const read = (bytes) =>
 	api.types.Result_ros_bridge_mrpc_Frame_ros_bridge_mrpc_FrameError.split(r.decode_frame(lend(bytes)));
+api.arena(() => {
+	const bytes = Buffer.from(fixtures.valid[0].hex, "hex");
+	const error = (b) => r.FrameError.split(read(b).fields._0).tag;
+	assert.equal(error(bytes.subarray(0, -1)), "Truncated");
+	assert.equal(error(Buffer.concat([bytes, Buffer.alloc(1)])), "Invalid");
+	bytes.writeUInt32BE(4194305);
+	assert.equal(error(bytes), "TooLarge");
+	const hash = fixtures.valid[0].type_hash;
+	for (const [status, code] of [
+		["{}", ""],
+		["", "ABORTED"],
+		["null", "ABORTED"],
+	]) {
+		const encoded = api.types.Result_Vec_u8_ros_bridge_mrpc_FrameError.split(
+			r.encode_frame(6, lend(hash), lend("id"), 1n, lend(""), lend(status), lend(code)),
+		);
+		assert.equal(encoded.tag, "Err");
+		assert.equal(r.FrameError.split(encoded.fields._0).tag, "Invalid");
+	}
+});
 const kinds = [
 	"ServiceRequest",
 	"ServiceResponse",
