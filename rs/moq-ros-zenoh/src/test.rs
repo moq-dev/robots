@@ -323,6 +323,8 @@ async fn a_stop_sent_while_the_router_is_away_arrives_once_it_returns() {
     let writer = graph
         .motion_publisher("/cmd_vel", ty, DdsQos::default())
         .unwrap();
+    // A ring, recorder or viewer makes the bridge read the topic itself.
+    let _own = graph.subscribe("/cmd_vel", ty, DdsQos::default()).unwrap();
     let base = router
         .declare_subscriber(format!("0/cmd_vel/geometry_msgs::msg::dds_::Twist_/{hash}"))
         .await

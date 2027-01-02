@@ -77,6 +77,7 @@ pub(super) struct Topic {
 pub(super) trait LocalGraph: Send + Sync {
     fn rpc(&self) -> RpcGraph;
     fn observe(&self, discovery: &mut Discovery) -> Result<(), CliError>;
+    /// The topics in the graph, those that other nodes use first.
     fn discover(
         &self,
         discovery: &Discovery,
@@ -229,7 +230,7 @@ impl LocalGraph for Dds {
                     .map(|r| r.topic_name().as_str()),
             )
             .collect();
-        Ok(self
+        let mut topics: Vec<Topic> = self
             .participant
             .discovered_topics()
             .into_iter()
@@ -248,7 +249,10 @@ impl LocalGraph for Dds {
                     departed: !used.contains(t.topic_name().as_str()),
                 })
             })
-            .collect())
+            .collect();
+        // At the topic limit, a departed topic must not take the slot back.
+        topics.sort_by_key(|t| t.departed);
+        Ok(topics)
     }
     fn subscribe(&self, t: &Topic) -> Result<Reader, CliError> {
         let topic = self.topic(&t.name, &t.ty, &t.qos)?;

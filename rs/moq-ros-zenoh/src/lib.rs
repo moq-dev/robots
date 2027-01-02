@@ -20,7 +20,7 @@ use zenoh::{
     key_expr::KeyExpr,
     liveliness::LivelinessToken,
     qos::{CongestionControl, Priority},
-    sample::{Sample, SampleKind},
+    sample::{Locality, Sample, SampleKind},
 };
 use zenoh_ext::{AdvancedPublisherBuilderExt, CacheConfig, z_deserialize, z_serialize};
 
@@ -428,7 +428,14 @@ impl Graph {
             Reliability::Reliable => CongestionControl::Block,
             Reliability::BestEffort => CongestionControl::Drop,
         };
-        self.declare_publisher(name, ty, profile, congestion, Priority::DEFAULT)
+        self.declare_publisher(
+            name,
+            ty,
+            profile,
+            congestion,
+            Priority::DEFAULT,
+            Locality::Any,
+        )
     }
 
     /// Dedicated `/cmd_vel` motion publisher on a blocking OS thread with
@@ -449,6 +456,9 @@ impl Graph {
             profile,
             CongestionControl::Block,
             Priority::RealTime,
+            // A match must mean that a robot hears the stop, not that this
+            // bridge reads the topic too.
+            Locality::Remote,
         )?;
         MotionPublisher::spawn(publisher)
     }
@@ -467,6 +477,7 @@ impl Graph {
             profile,
             CongestionControl::Drop,
             Priority::DataLow,
+            Locality::Any,
         )
     }
 
@@ -477,6 +488,7 @@ impl Graph {
         profile: DdsQos,
         congestion: CongestionControl,
         priority: Priority,
+        destination: Locality,
     ) -> Result<Publisher> {
         let qos = qos(profile);
         let declaration = self.declare(Kind::Publisher, name, ty, qos)?;
@@ -486,6 +498,7 @@ impl Graph {
             .declare_publisher(declaration.key.clone())
             .congestion_control(congestion)
             .priority(priority)
+            .allowed_destination(destination)
             .advanced();
         if profile.durability == Durability::TransientLocal {
             publisher = publisher

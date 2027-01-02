@@ -502,4 +502,16 @@ async fn a_dds_topic_departs_with_its_last_other_user() {
     discovered(false).await;
     drop(reader);
     assert_eq!(discovered(true).await.name, "/ephemeral");
+
+    // Topics in use come first, so they win the last free slots.
+    let _active = peer
+        .publisher("/unfinished", "geometry_msgs/msg/Twist", &qos)
+        .unwrap();
+    discovered(false).await;
+    let topics = graph
+        .discover(&discovery, &mut Vec::new(), &mut Vec::new())
+        .unwrap();
+    let mut names: Vec<_> = topics.iter().map(|t| t.name.as_str()).collect();
+    names.dedup(); // one entry for each node that describes it
+    assert_eq!(names, ["/unfinished", "/ephemeral"]);
 }
