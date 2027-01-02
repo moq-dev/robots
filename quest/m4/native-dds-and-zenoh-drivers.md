@@ -11,7 +11,7 @@ Non-goals: replacing the MoQ relay client or `moq-ros` CLI binary yet (tracked i
 Decided 2027-01-01 with the maintainer (`/quest-plan` Rattle/snek rewrite):
 
 - **Drive both RTPS/DDS (`rattle/ros_dds`) and `rmw_zenoh` (`rattle/ros_zenoh`) natively over Rattle `std::net` / `std::fs` + hosted `mir2llvm` networking across Linux and macOS, retiring `rustdds` and `zenoh` completely.** ✅ Gives `moq-ros` zero-Rust, zero-C local ROS 2 graph transports with identical Linux and macOS Apple Silicon support (rejected: keeping `rustdds` or `zenoh` via Rust/C FFI; restricting DDS discovery to Linux only).
-- **Retire `rustdds 0.15.1`'s `EDEADLK` discovery-thread shutdown race (`#119`) directly via `rattle/ros_dds` (Decided 2027-01-02, afk, `/quest-afk`).** ✅ `rustdds 0.15.1` exposes no shutdown API and its `"RustDDS discovery thread"` can drop the last `Arc<Mutex<DomainParticipantDisc>>` and self-join during teardown (`rs/moq-ros/tests/up.rs:606`); retiring `rustdds` permanently fixes the root cause without an external `Atostek/RustDDS` report or temporary workaround (rejected: patching `rustdds` locally; filing an upstream `Atostek/RustDDS` issue).
+- **Retire `rustdds 0.15.1`'s `EDEADLK` discovery-thread shutdown race (`#119`) by replacing `rustdds` with `rattle/ros_dds` and deleting `rs/` in `/quest/m4/retire-rust-workspace-and-release-cutover.md` (Decided 2027-01-02, afk, `/quest-afk`).** ✅ `rustdds 0.15.1` exposes no shutdown API and its `"RustDDS discovery thread"` can drop the last `Arc<Mutex<DomainParticipantDisc>>` and self-join during teardown (`rs/moq-ros/tests/up.rs:606`); retiring `rustdds` permanently fixes the root cause without an external `Atostek/RustDDS` report or temporary workaround, and `#119` closes only when `retire-rust-workspace-and-release-cutover.md` removes `rustdds` from the shipped binary (rejected: patching `rustdds` locally; filing an upstream `Atostek/RustDDS` issue).
 
 Implementation guidance:
 
@@ -41,6 +41,6 @@ Implementation guidance:
 - linux - required for `snek prove --write`, `just upload`, and ROS 2 Humble/Jazzy + `rmw_zenohd` container interop
 - macos - verifies hosted `aarch64-darwin` UDP multicast discovery and `getifaddrs`
 
-## Closes
+## Related
 
-- [#119](https://github.com/moq-dev/robots/issues/119)
+- [#119](https://github.com/moq-dev/robots/issues/119) - closed by `/quest/m4/retire-rust-workspace-and-release-cutover.md` once `rs/` and `rustdds 0.15.1` are removed from the shipped `moq-ros` binary

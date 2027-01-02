@@ -11,6 +11,7 @@ Non-goals: dropping `@moq/ros` / `@moq/ros-cockpit` npm publishing, dropping `sn
 Decided 2027-01-01 with the maintainer (`/quest-plan` Rattle/snek rewrite):
 
 - **Cut over all Nix, OCI, tarball, installer, and CI release artifacts to the native Rattle `moq-ros` executable and delete the `rs/` Cargo workspace (`rs/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`) in one clean, revertible final step, keeping a minimal Nix `rustc`/`cargo` solely for `just test-crate` (`tests/*.rs` parity) and `snek rs verify-package`.** ✅ Retires the hand-written Rust workspace (`cargo-zigbuild`, 70 `.rs` files in `rs/`) only after full end-to-end parity and `snek`/`mir2rs` crates.io publishing are verified, without breaking Rust↔WASM parity verification for published crates (rejected: keeping a shadow Rust workspace after cutover; removing `rustc` and dropping `tests/*.rs` / `snek rs verify-package`; cutting over before portable glibc 2.31 + `dlopen` Linux release builds work).
+- **Close `#119` here once `rs/` and `rustdds 0.15.1` are deleted from the shipped binary (Decided 2027-01-02, afk, `/quest-afk`).** ✅ Keeps `#119` open until `rustdds 0.15.1`'s `EDEADLK` discovery-thread teardown race is actually gone from `moq-ros` and live tests, rather than closing it prematurely when `rattle/ros_dds` first lands alongside `rs/`.
 
 Implementation guidance:
 
@@ -47,3 +48,7 @@ Implementation guidance:
 
 - linux - required for Linux `x86_64`/`aarch64` glibc-floor binary, OCI image, and full `just ci --all` verification
 - macos - verifies macOS `aarch64-darwin` native Rattle release tarball and signing
+
+## Closes
+
+- [#119](https://github.com/moq-dev/robots/issues/119)
