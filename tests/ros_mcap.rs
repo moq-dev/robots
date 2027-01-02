@@ -186,25 +186,48 @@ fn reject_truncation_corruption_and_excessive_lengths() {
 
 #[test]
 fn crc_agrees_with_bitwise_ieee_including_all_table_entries() {
-    for lane in 0..4 {
-        for b in 0..=255u8 {
-            // Set the index in exactly one lane, including the last table.
-            let mut message = [0xff; 4];
-            message[lane] ^= b;
-            let mut bits = !0u32;
-            let mut state = 0;
-            for next in message {
-                bits ^= u32::from(next);
-                for _ in 0..8 {
-                    bits = (bits >> 1) ^ if bits & 1 != 0 { 0xedb88320 } else { 0 };
-                }
-                state = crc32(state, &[next]);
-                assert_eq!(state, !bits);
+    let bitwise = |seed: u32, data: &[u8]| -> u32 {
+        let mut bits = !seed;
+        for &next in data {
+            bits ^= u32::from(next);
+            for _ in 0..8 {
+                bits = (bits >> 1) ^ if bits & 1 != 0 { 0xedb88320 } else { 0 };
             }
-            assert_eq!(crc32(0, &message), !bits);
+        }
+        !bits
+    };
+    for lane in 0..16 {
+        for b in 0..=255u8 {
+            // Set the index in exactly one lane across all 16 slice tables.
+            let mut message = [0xff; 16];
+            message[lane] ^= b;
+            let expected = bitwise(0, &message);
+            assert_eq!(crc32(0, &message), expected, "lane={lane} b={b}");
         }
     }
+    assert_eq!(crc32(0, &[]), 0);
+    assert_eq!(crc32(0x1234_5678, &[]), 0x1234_5678);
     assert_eq!(crc32(0, b"123456789"), 0xcbf43926);
+    // Exercise every length 0..=64 and every unaligned start offset 0..16.
+    let mut sample = [0u8; 80];
+    for (i, slot) in sample.iter_mut().enumerate() {
+        *slot = (i as u8).wrapping_mul(37).wrapping_add(13);
+    }
+    for offset in 0..16 {
+        for len in 0..=64 {
+            let slice = &sample[offset..offset + len];
+            assert_eq!(
+                crc32(0, slice),
+                bitwise(0, slice),
+                "offset={offset} len={len}"
+            );
+            assert_eq!(
+                crc32(0xdead_beef, slice),
+                bitwise(0xdead_beef, slice),
+                "seeded offset={offset} len={len}"
+            );
+        }
+    }
     for split in (0..CAPTURE.len()).step_by(151) {
         assert_eq!(
             crc32(crc32(0, &CAPTURE[..split]), &CAPTURE[split..]),
