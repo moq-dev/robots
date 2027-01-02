@@ -1,7 +1,7 @@
 # moq-ros-dds
 
 Pure Rust RTPS/DDS raw-sample edges and the MoQ ROS bridge reducer. The shell keeps
-CDR bytes and writer GIDs intact. Schema and lease/QoS/demand functions come from
+CDR bytes and writer GIDs intact. Schema and lease/QoS functions come from
 the shared `moq-ros-rattle` build-time bindings, which are emitted from the
 proven Rattle crates without committing generated source trees here.
 
@@ -22,6 +22,10 @@ The nonce stays off lease snapshots and velocity datagrams. Two publishers
 sharing the exact same operator and rank cannot distinguish their motion on
 that path. A `twist` JSON object is invalid on this track and cannot bypass
 the motion gate.
+
+The lease `owner` is standard 64-bit FNV-1a over the UTF-8 operator ID, with zero
+mapped to one. Zero signals an unowned lease. Upgrade robots and clients together.
+Pre-release builds with the truncated offset basis derive different owner IDs.
 
 **Upgrade `moq-ros up` on the robot before deploying grant-aware clients.**
 Older robots ignore `grant_id`. A release sent before the claim echo can then
@@ -47,7 +51,7 @@ zero-Twist CDR sample on ownership loss.
 <!-- proven -->
 | Invariant | MIR proves | Tests cover |
 | --- | --- | --- |
-| Demand and source-bridge fences | `ros_bridge` reducer supplies the loop predicate | lazy upload, attach/detach, and mirrored-source filtering |
+| Demand and source-bridge fences | Outside MIR | lazy upload, attach/detach, and mirrored-source filtering |
 | Lease rank, grant and epoch fencing | `ros_bridge` reducer | rank escalation, E-Stop clear, timeout/release zero twist |
 | RIHS01 schema hashing | `ros_schema` hash functions | local definitions and catalog registration |
 | RTPS/CDR boundary | Rust envelope checks | bounded encode/decode and truncation behavior |

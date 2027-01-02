@@ -161,7 +161,10 @@ impl Writer {
         Self { track, group: None }
     }
     fn send(&mut self, frame: &RpcFrame) -> Result<(), RpcError> {
-        let data = wire(frame.encode()?);
+        self.send_bytes(frame.encode()?)
+    }
+    fn send_bytes(&mut self, bytes: Vec<u8>) -> Result<(), RpcError> {
+        let data = wire(bytes);
         if let Some(group) = &mut self.group {
             group.write_frame(data)?;
         } else {
@@ -219,6 +222,28 @@ pub struct MoqSocketTransport {
     calls: Arc<Semaphore>,
 }
 
+/// Keep only the metadata needed for response checks and cancellation
+/// once the request body has been handed to the outgoing track.
+struct Outbound {
+    kind: RpcKind,
+    type_hash: String,
+    fence: CausalFence,
+    bytes: Vec<u8>,
+}
+
+impl TryFrom<RpcFrame> for Outbound {
+    type Error = RpcError;
+
+    fn try_from(frame: RpcFrame) -> Result<Self, RpcError> {
+        Ok(Self {
+            bytes: frame.encode()?,
+            kind: frame.kind,
+            type_hash: frame.type_hash,
+            fence: frame.fence,
+        })
+    }
+}
+
 impl MoqSocketTransport {
     pub fn new(
         origin: origin::Producer,
@@ -238,7 +263,7 @@ impl MoqSocketTransport {
     async fn exchange(
         &self,
         path: String,
-        request: RpcFrame,
+        request: Outbound,
         frames: mpsc::Sender<RpcFrame>,
         mut cancel: mpsc::Receiver<()>,
     ) -> Result<(), RpcError> {
@@ -270,7 +295,7 @@ impl MoqSocketTransport {
                 .ok_or(RpcError::Busy)?
                 .accept(info());
             let mut writer = Writer::new(track);
-            writer.send(&request)?;
+            writer.send_bytes(request.bytes)?;
             route.announce()?;
             let (output, finished) = if action {
                 (Some(writer), None)
@@ -355,7 +380,7 @@ impl RpcTransport for MoqSocketTransport {
         };
         Ok(RpcCall::spawn(move |tx, rx| async move {
             let _permit = permit;
-            timeout(limit, this.exchange(path, request, tx, rx))
+            timeout(limit, this.exchange(path, request.try_into()?, tx, rx))
                 .await
                 .map_err(|_| RpcError::Transport("RPC timed out".into()))?
         }))

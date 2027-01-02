@@ -1,6 +1,6 @@
 # ROS bridge core
 
-`ros_bridge` is the sans-IO state machine shared by the Rust bridge and browser WASM bindings. It contains canonical path validation, lazy demand transitions, DDS QoS to MoQ track policy, bounded latched-writer accounting, and rank-fenced teleoperation leases with dead-man E-stop behavior.
+`ros_bridge` is the sans-IO state machine shared by the Rust bridge and browser WASM bindings. It contains canonical path validation, MRPC v1 framing, DDS QoS to MoQ track policy, bounded latched-writer accounting, and rank-fenced teleoperation leases with dead-man E-stop behavior.
 
 All transitions are deterministic and accept caller-provided clocks. The bridge never performs network or filesystem I/O.
 
@@ -9,8 +9,8 @@ Path builders use bounded, single-pass percent encoding and fallible `String` al
 | Claim | Evidence |
 | --- | --- |
 | Public state transitions terminate without panics. | **Proven** on MIR by `total`, `never_panics`, and the default `no_more` allowance. |
-| Demand attach and detach decisions are derived from subscriber/reader edge counts. | **Tested** by generated Rust and WASM boundary tests. |
-| Local-origin demand never subscribes upstream or advertises a mirrored publication, and remote-origin demand never attaches a local DDS subscription. | **Proven** by MIR postconditions and **tested** by Rust/WASM parity. |
+| Operator keys never equal the unowned sentinel. | **Proven** by a MIR postcondition. Standard 64-bit FNV-1a is **tested** against known vectors. |
+| MRPC v1 carries at most 4 MiB plus the length word. | **Proven** by MIR postconditions on encoded and accepted lengths. Golden frames and malformed inputs are **tested** in Rust and WASM. |
 | Accepted snapshot updates stay within writer, frame, and byte caps. | **Proven** by MIR postconditions and **tested** with oversized first-writer and replacement updates. |
 | Accepted latched snapshots respect optional per-writer history depth in addition to aggregate caps. | **Proven** by MIR postconditions and **tested** at the generated Rust/WASM boundary. |
 | QoS classes preserve control priorities and latched reliability. | **Tested** by generated Rust and WASM policy tests. |

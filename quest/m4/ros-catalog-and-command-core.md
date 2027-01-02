@@ -34,6 +34,5 @@ Implementation guidance:
 
 ## Related
 
-- [Consolidate operator_key and MRPC into ros_bridge, prune demand.rt, and wire prefix_matches + snapshot bounds](/quest/m0/rattle-bridge-boundary.md) - touches `rattle/ros_bridge` and `rs/moq-ros-dds/src/bridge.rs`
 - [Delete legacy .ros/cmd CommandKind::Publish and enforce .ros/pub + Foxglove write guards](/quest/m1/remove-legacy-cmd-publish.md) - removes `CommandKind::Publish` from `schemas/ros-command.v1.schema.json`
 - [Delete dead moq-ros-dds mocks, split lib.rs, extract moq-ros-client, and feature-gate operator tools](/quest/m1/split-moq-ros-and-delete-mocks.md) - removes dead mock code in `rs/moq-ros-dds`

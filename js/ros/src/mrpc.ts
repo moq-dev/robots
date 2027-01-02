@@ -1,20 +1,16 @@
 /**
  * MRPC v1, the envelope that carries one service, action, or publish message, byte for byte as
- * `rs/moq-ros/src/rpc/mod.rs` writes it. Payloads stay opaque CDR. `tests/fixtures/ros_rpc/` holds both sides to it.
+ * `ros_bridge` writes it. Payloads stay opaque CDR. `tests/fixtures/ros_rpc/` holds both sides to it.
  *
  * @internal
  */
-import { utf8 } from "./core.js";
-import { checkLease, isIdentity, type Lease, LeaseError, reviveLease } from "./lease.js";
+import { lend, loadedBridge, utf8 } from "./core.js";
+import { checkLease, type Lease, LeaseError, reviveLease } from "./lease.js";
 
 /** The largest frame body. Its four byte length comes on top. */
 export const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024;
 /** The largest MoQ frame that can hold an MRPC frame. */
 export const MAX_RPC_FRAME_BYTES = MAX_RPC_BODY_BYTES + 4;
-
-const MAGIC = 0x4d525043;
-const VERSION = 1;
-const HASH = /^RIHS01_[0-9a-fA-F]{64}$/;
 
 const KINDS = {
 	ServiceRequest: 1,
@@ -80,8 +76,6 @@ export class MrpcError extends Error {
 	override readonly name = "MrpcError";
 }
 
-const encoder = new TextEncoder();
-
 function statusText(status: RpcStatus | undefined): string {
 	if (!status) return "null";
 	const { code, message, lease } = status;
@@ -95,47 +89,35 @@ function statusText(status: RpcStatus | undefined): string {
 }
 
 export function encodeFrame(frame: RpcFrame): Uint8Array {
-	if (!HASH.test(frame.typeHash)) throw new MrpcError("invalid RIHS01 type hash");
-	if (!isIdentity(frame.fence.identity)) throw new MrpcError("invalid causal fence");
-	const hash = encoder.encode(frame.typeHash);
-	const identity = encoder.encode(frame.fence.identity);
-	const status = encoder.encode(statusText(frame.status));
-	const body = 8 + 2 + hash.length + 2 + identity.length + 8 + 4 + frame.payload.length + 4 + status.length;
-	if (body > MAX_RPC_BODY_BYTES) throw new MrpcError(`RPC frame is ${body} bytes, above ${MAX_RPC_BODY_BYTES}`);
-
-	const output = new Uint8Array(4 + body);
-	const view = new DataView(output.buffer);
-	let at = 0;
-	const u8 = (value: number) => view.setUint8(at++, value);
-	const u16 = (value: number) => {
-		view.setUint16(at, value);
-		at += 2;
-	};
-	const u32 = (value: number) => {
-		view.setUint32(at, value);
-		at += 4;
-	};
-	const bytes = (value: Uint8Array) => {
-		output.set(value, at);
-		at += value.length;
-	};
-	u32(body);
-	u32(MAGIC);
-	u8(VERSION);
-	u8(KINDS[frame.kind]);
-	u8(frame.status ? 1 : 0);
-	u8(0);
-	u16(hash.length);
-	bytes(hash);
-	u16(identity.length);
-	bytes(identity);
-	view.setBigUint64(at, frame.fence.epoch);
-	at += 8;
-	u32(frame.payload.length);
-	bytes(frame.payload);
-	u32(status.length);
-	bytes(status);
-	return output;
+	const { kind, typeHash, fence, payload, status } = frame;
+	const json = statusText(status);
+	// Bound the copies into WASM before lending any large buffers.
+	if (
+		payload.length > MAX_RPC_BODY_BYTES ||
+		json.length > MAX_RPC_BODY_BYTES ||
+		typeHash.length > 71 ||
+		fence.identity.length > 256
+	) {
+		throw new MrpcError("RPC frame above size limit");
+	}
+	const bridge = loadedBridge();
+	return bridge.arena(() => {
+		const result = bridge.ros_bridge.encode_frame(
+			KINDS[kind],
+			lend(bridge, typeHash),
+			lend(bridge, fence.identity),
+			fence.epoch,
+			lend(bridge, payload),
+			lend(bridge, json),
+			lend(bridge, status?.code ?? ""),
+		);
+		const { tag, fields } = bridge.types.Result_Vec_u8_ros_bridge_mrpc_FrameError.split(result);
+		if (tag === "Err") {
+			const error = bridge.ros_bridge.FrameError.split(fields._0).tag;
+			throw new MrpcError(error === "TooLarge" ? "RPC frame above size limit" : `invalid RPC frame: ${error}`);
+		}
+		return bridge.copyBytes(fields._0);
+	});
 }
 
 function decodeStatus(bytes: Uint8Array): RpcStatus | undefined {
@@ -156,54 +138,35 @@ function decodeStatus(bytes: Uint8Array): RpcStatus | undefined {
 	};
 }
 
-function statusFits({ kind, payload, status }: RpcFrame): boolean {
-	if (kind === "Status") return status !== undefined && payload.length === 0;
-	if (kind === "ActionCancel") return payload.length === 0;
-	if (kind === "ActionResult" && status) return status.code === "CANCELLED" || status.code === "ABORTED";
-	return status === undefined;
-}
+// An identity is an opaque UTF-8 string, including any initial U+FEFF.
+const identityDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Decode one whole frame. Its payload is a view of `input`. */
 export function decodeFrame(input: Uint8Array): RpcFrame {
-	const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
-	if (input.byteLength < 4) throw new MrpcError("truncated RPC frame");
-	if (input.byteLength > MAX_RPC_FRAME_BYTES || view.getUint32(0) !== input.byteLength - 4) {
-		throw new MrpcError("RPC frame has the wrong length");
-	}
-	let at = 4;
-	const take = (length: number) => {
-		if (length > input.byteLength - at) throw new MrpcError("truncated RPC frame");
-		at += length;
-		return at - length;
-	};
-	const bytes = (length: number) => {
-		const start = take(length);
-		return input.subarray(start, start + length);
-	};
-	const text = (length: number) => {
-		try {
-			return utf8(bytes(length));
-		} catch (cause) {
-			throw new MrpcError("RPC text is not UTF-8", { cause });
+	if (input.length > MAX_RPC_FRAME_BYTES) throw new MrpcError("RPC frame has the wrong length");
+	const bridge = loadedBridge();
+	return bridge.arena(() => {
+		const r = bridge.ros_bridge;
+		const result = bridge.types.Result_ros_bridge_mrpc_Frame_ros_bridge_mrpc_FrameError.split(
+			r.decode_frame(lend(bridge, input)),
+		);
+		if (result.tag === "Err") throw new MrpcError(`invalid RPC frame: ${r.FrameError.split(result.fields._0).tag}`);
+		const { fields: frame } = r.Frame.split(result.fields._0);
+		const kind = KIND_NAMES.get(frame.kind);
+		if (!kind) throw new MrpcError("unknown RPC frame kind");
+		const status = decodeStatus(input.subarray(Number(frame.status_start)));
+		if (!r.decode_status(frame.kind, frame.has_status, lend(bridge, status?.code ?? ""))) {
+			throw new MrpcError("inconsistent RPC status");
 		}
-	};
-	if (view.getUint32(take(4)) !== MAGIC || view.getUint8(take(1)) !== VERSION) {
-		throw new MrpcError("unsupported RPC frame");
-	}
-	const kind = KIND_NAMES.get(view.getUint8(take(1)));
-	if (!kind) throw new MrpcError("unknown RPC frame kind");
-	const hasStatus = view.getUint8(take(1));
-	if (hasStatus > 1 || view.getUint8(take(1)) !== 0) throw new MrpcError("invalid RPC flags");
-	const typeHash = text(view.getUint16(take(2)));
-	const identity = text(view.getUint16(take(2)));
-	const epoch = view.getBigUint64(take(8));
-	const payload = bytes(view.getUint32(take(4)));
-	const status = decodeStatus(bytes(view.getUint32(take(4))));
-	if (at !== input.byteLength) throw new MrpcError("trailing RPC bytes");
-
-	const frame: RpcFrame = { kind, typeHash, fence: { identity, epoch }, payload, ...(status ? { status } : {}) };
-	if (!HASH.test(typeHash)) throw new MrpcError("invalid RIHS01 type hash");
-	if (!isIdentity(identity)) throw new MrpcError("invalid causal fence");
-	if (hasStatus !== (status ? 1 : 0) || !statusFits(frame)) throw new MrpcError("inconsistent RPC status");
-	return frame;
+		return {
+			kind,
+			typeHash: utf8(input.subarray(Number(frame.hash_start), Number(frame.hash_end))),
+			fence: {
+				identity: identityDecoder.decode(input.subarray(Number(frame.identity_start), Number(frame.identity_end))),
+				epoch: frame.epoch,
+			},
+			payload: input.subarray(Number(frame.payload_start), Number(frame.payload_end)),
+			...(status ? { status } : {}),
+		};
+	});
 }

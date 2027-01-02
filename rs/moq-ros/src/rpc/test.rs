@@ -435,17 +435,37 @@ async fn relay_all_endpoints_enforce_the_verified_operator_and_fresh_fence() {
         .unwrap();
     let transport = MoqSocketTransport::new(client.local, client.remote, "pilot").unwrap();
     for (path, kind) in endpoints {
+        gate.update(lease());
+        let mut request = frame(kind, 1);
+        let mut outbound = Outbound::try_from(request.clone()).unwrap();
+        request.fence.expected_broadcast_identity.clear();
+        assert_eq!(request.encode(), Err(RpcError::InvalidFence));
+
+        // The shared encoder refuses invalid fences. Corrupt a valid identity
+        // on the wire to exercise the server's refusal and fresh fence echo.
+        let layout = mrpc::decode_frame(&outbound.bytes).unwrap();
+        outbound.bytes[layout.identity_start] = 0;
+        outbound.fence = request.fence;
+        let client = transport.clone();
+        let endpoint = path.clone();
+        let call = RpcCall::spawn(move |tx, rx| async move {
+            client.exchange(endpoint, outbound, tx, rx).await
+        });
+        let refusal = call.single().await.unwrap();
+        assert_eq!(refusal.fence, CausalFence::new("robot-1", 7).unwrap());
+        let status = refusal.status.unwrap();
+        assert_eq!(status.code, RpcStatusCode::MissingFence);
+        assert_eq!(status.lease, Some(lease()));
+
         for code in [
-            RpcStatusCode::MissingFence,
             RpcStatusCode::StaleFence,
             RpcStatusCode::RobotRestarted,
             RpcStatusCode::EstopActive,
             RpcStatusCode::LeaseHeld,
         ] {
             let mut current = lease();
-            let mut request = frame(kind, 1);
+            let request = frame(kind, 1);
             match code {
-                RpcStatusCode::MissingFence => request.fence.expected_broadcast_identity.clear(),
                 RpcStatusCode::StaleFence => current.lease_epoch += 1,
                 RpcStatusCode::RobotRestarted => current.broadcast_identity = "robot-2".into(),
                 RpcStatusCode::EstopActive => current.estop = true,

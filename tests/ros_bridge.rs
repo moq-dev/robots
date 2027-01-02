@@ -58,13 +58,9 @@ fn paths_are_bounded_and_fail_closed() {
     assert!(!parse_command_path(b"rank-7/a/b").valid);
     assert!(!parse_command_path(b"rank-7/../x").valid);
     assert!(!parse_command_path(b"rank-7/%zz").valid);
-    assert!(!check_segments(4097, 1).valid);
     let huge = [0u8; 4097];
     assert_eq!(escape_topic(&huge), "");
     assert_eq!(unescape_topic(&huge), "");
-    assert!(!check_path_contract(2, 1, false, true, false).valid);
-    assert!(!check_path_contract(2, 1, false, false, true).valid);
-    assert!(check_segments(7, 2).valid);
 }
 #[test]
 fn allocating_paths_fail_closed_on_oom() {
@@ -74,72 +70,6 @@ fn allocating_paths_fail_closed_on_oom() {
     assert_eq!(track_path(b"fleet", b"/scan"), "");
     assert_eq!(camera_path(b"fleet", b"front"), "");
     FAIL_ALLOCATIONS.with(|flag| flag.set(false));
-}
-
-#[test]
-fn demand_edges_conserve_subscriptions() {
-    let state = Demand {
-        remote_subscribers: 0,
-        local_readers: 0,
-        local_attached: false,
-        remote_attached: false,
-        latched: false,
-        ring: false,
-        origin: DemandOrigin::Local,
-        local_pub_advertised: false,
-    };
-    let (next, actions) = demand_step(state, 1, 1);
-    assert!(actions.attach_local && !actions.subscribe_remote);
-    let mirrored = Demand {
-        origin: DemandOrigin::Remote,
-        ..state
-    };
-    let (remote, remote_actions) = demand_step(mirrored, 1, 1);
-    assert!(!remote_actions.attach_local && remote_actions.subscribe_remote);
-    assert!(next.local_attached && remote.remote_attached);
-    assert!(!demand_actions(remote, 1, 1).advertise_local_pub);
-    let (gone, _) = demand_step(next, 0, 0);
-    assert!(!gone.local_attached && !gone.remote_attached);
-    let local_attached = Demand {
-        local_attached: true,
-        ..state
-    };
-    assert!(demand_actions(local_attached, 0, 0).detach_local);
-    let remote_attached = Demand {
-        origin: DemandOrigin::Remote,
-        remote_attached: true,
-        ..state
-    };
-    assert!(demand_actions(remote_attached, 0, 0).unsubscribe_remote);
-}
-
-#[test]
-fn latched_and_ring_topics_keep_local_subscription() {
-    for state in [
-        Demand {
-            remote_subscribers: 0,
-            local_readers: 0,
-            local_attached: false,
-            remote_attached: false,
-            latched: true,
-            ring: false,
-            origin: DemandOrigin::Local,
-            local_pub_advertised: false,
-        },
-        Demand {
-            remote_subscribers: 0,
-            local_readers: 0,
-            local_attached: false,
-            remote_attached: false,
-            latched: false,
-            ring: true,
-            origin: DemandOrigin::Local,
-            local_pub_advertised: false,
-        },
-    ] {
-        let (next, _) = demand_step(state, 0, 0);
-        assert!(next.local_attached);
-    }
 }
 
 #[test]
@@ -1005,4 +935,117 @@ fn grant_and_epoch_fences_precede_expiry_and_survive_reordering() {
     rejected(exhausted, timeout(exhausted, 13));
     rejected(exhausted, disconnect(exhausted, 7, 3));
     rejected(exhausted, estop(exhausted, 7, 5, 3));
+}
+
+#[test]
+fn every_rank_and_the_last_broadcast_byte_fit() {
+    for rank in 0..=255 {
+        let suffix = if rank == 0 {
+            "op".to_owned()
+        } else {
+            format!("rank-{rank}/op")
+        };
+        assert_eq!(command_path(b"", rank, b"op"), format!(".ros/cmd/{suffix}"));
+        let decoded = parse_command_path(suffix.as_bytes());
+        assert!(decoded.valid);
+        assert_eq!(decoded.rank, rank);
+    }
+    assert_eq!(
+        broadcast_path(&[b'a'; 4092]),
+        format!("{}/ros", "a".repeat(4092))
+    );
+    assert_eq!(broadcast_path(&[b'a'; 4093]), "");
+}
+
+#[test]
+fn operator_keys_use_standard_fnv1a_without_allocating() {
+    FAIL_ALLOCATIONS.with(|flag| flag.set(true));
+    let keys = [
+        operator_key(""),
+        operator_key("foobar"),
+        operator_key("robot-é"),
+    ];
+    FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+    assert_eq!(
+        keys,
+        [0xcbf29ce484222325, 0x85944171f73967e8, 0x27ae41bd015e07d2]
+    );
+}
+
+#[test]
+fn mrpc_fixture_roundtrips_and_refuses_truncations() {
+    // This harness builds with rustc alone. The host suites deserialize all
+    // JSON fields, including invalid status and lease cases.
+    let fixture = include_str!("fixtures/ros_rpc/mrpc.json");
+    let valid = fixture.split_once("\"invalid\"").unwrap().0;
+    let mut kinds = [false; 9];
+    for row in valid.split("\"hex\": \"").skip(1) {
+        let hex = row.split_once('"').unwrap().0;
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        for end in 0..bytes.len() {
+            assert!(decode_frame(&bytes[..end]).is_err());
+        }
+        FAIL_ALLOCATIONS.with(|flag| flag.set(true));
+        let decoded = decode_frame(&bytes);
+        FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+        let f = decoded.unwrap();
+        kinds[usize::from(f.kind) - 1] = true;
+        let code = if f.has_status {
+            row.split_once("\"code\": \"")
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0
+        } else {
+            ""
+        };
+        assert!(decode_status(f.kind, f.has_status, code));
+        let encode = || {
+            encode_frame(
+                f.kind,
+                &bytes[f.hash_start..f.hash_end],
+                &bytes[f.identity_start..f.identity_end],
+                f.epoch,
+                &bytes[f.payload_start..f.payload_end],
+                &bytes[f.status_start..],
+                code,
+            )
+        };
+        assert_eq!(encode().unwrap(), bytes);
+        FAIL_ALLOCATIONS.with(|flag| flag.set(true));
+        let failed = encode();
+        FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+        assert_eq!(failed, Err(FrameError::OutOfMemory));
+    }
+    assert_eq!(kinds, [true; 9]);
+    assert!(!decode_status(6, true, "OK"));
+    assert!(!decode_status(6, false, "CANCELLED"));
+    assert!(decode_status(6, true, "ABORTED"));
+}
+
+#[test]
+fn mrpc_length_excludes_only_the_length_word() {
+    let hash = format!("RIHS01_{}", "0".repeat(64));
+    let max = 4 * 1024 * 1024;
+    let payload = vec![0; max];
+    let encode = |n| {
+        encode_frame(
+            1,
+            hash.as_bytes(),
+            b"r",
+            u64::MAX,
+            &payload[..n],
+            b"null",
+            "",
+        )
+    };
+    let available = max + 4 - encode(0).unwrap().len();
+    let bytes = encode(available).unwrap();
+    assert_eq!(bytes.len(), max + 4);
+    assert_eq!(decode_frame(&bytes).unwrap().epoch, u64::MAX);
+    assert_eq!(encode(available + 1), Err(FrameError::TooLarge));
 }

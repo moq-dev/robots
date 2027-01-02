@@ -1637,7 +1637,7 @@ mod tests {
     use super::*;
 
     /// The owner id the robot derives for operator `alice`.
-    const ALICE: u64 = 12291101616808316325;
+    const ALICE: u64 = 5803779529149266183;
 
     #[test]
     fn claim_and_active_echo_require_the_command_rank() {

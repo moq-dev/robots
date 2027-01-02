@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { load } from "../.tmp/crates/ros_bridge/wasm32/index.mjs";
 
 const api = await load();
 api.arena(() => {
 	const r = api.ros_bridge;
-	const check = r.check_segments(7n, 2n);
+	const check = r.check_path(api.copy(new TextEncoder().encode("bot/ros")));
 	const checked = r.PathCheck.split(check);
 	assert.equal(checked.fields.valid, true);
 	assert.equal(checked.fields.segments, 2n);
@@ -35,68 +36,6 @@ api.arena(() => {
 		r.CommandPath.split(r.parse_command_path(api.copy(new TextEncoder().encode("rank-7/operator")))).fields.rank,
 		7,
 	);
-	const demand = r.Demand.make({
-		remote_subscribers: 0n,
-		local_readers: 0n,
-		local_attached: false,
-		remote_attached: false,
-		latched: false,
-		ring: false,
-		origin: r.DemandOrigin.make("Local", {}),
-		local_pub_advertised: false,
-	});
-	const actions = r.demand_actions(demand, 1n, 1n);
-	const fields = r.DemandActions.split(actions).fields;
-	assert.equal(fields.attach_local, true);
-	assert.equal(fields.subscribe_remote, false);
-	const mirrored = r.Demand.make({
-		remote_subscribers: 0n,
-		local_readers: 0n,
-		local_attached: false,
-		remote_attached: false,
-		latched: false,
-		ring: false,
-		origin: r.DemandOrigin.make("Remote", {}),
-		local_pub_advertised: false,
-	});
-	const remoteFields = r.DemandActions.split(r.demand_actions(mirrored, 1n, 1n)).fields;
-	assert.equal(remoteFields.attach_local, false);
-	assert.equal(remoteFields.subscribe_remote, true);
-	assert.equal(remoteFields.advertise_local_pub, true);
-	const advertisedRemote = r.Demand.make({
-		remote_subscribers: 0n,
-		local_readers: 1n,
-		local_attached: false,
-		remote_attached: true,
-		latched: false,
-		ring: false,
-		origin: r.DemandOrigin.make("Remote", {}),
-		local_pub_advertised: true,
-	});
-	assert.equal(r.DemandActions.split(r.demand_actions(advertisedRemote, 1n, 1n)).fields.advertise_local_pub, false);
-	const localAttached = r.Demand.make({
-		remote_subscribers: 0n,
-		local_readers: 0n,
-		local_attached: true,
-		remote_attached: false,
-		latched: false,
-		ring: false,
-		origin: r.DemandOrigin.make("Local", {}),
-		local_pub_advertised: false,
-	});
-	assert.equal(r.DemandActions.split(r.demand_actions(localAttached, 0n, 0n)).fields.detach_local, true);
-	const remoteAttached = r.Demand.make({
-		remote_subscribers: 0n,
-		local_readers: 0n,
-		local_attached: false,
-		remote_attached: true,
-		latched: false,
-		ring: false,
-		origin: r.DemandOrigin.make("Remote", {}),
-		local_pub_advertised: true,
-	});
-	assert.equal(r.DemandActions.split(r.demand_actions(remoteAttached, 0n, 0n)).fields.unsubscribe_remote, true);
-
 	const reliability = r.Reliability.make("Reliable", {});
 	const durability = r.Durability.make("Volatile", {});
 	const cls = r.TopicClass.make("Lease", {});
@@ -495,4 +434,74 @@ api.arena(() => {
 		assert.equal(state.last_heartbeat, 1050n);
 	}
 });
+
+const encoder = new TextEncoder();
+function lend(value) {
+	const bytes = typeof value === "string" ? encoder.encode(value) : value;
+	const region = api.reserve(bytes.length);
+	region.write(bytes);
+	return region;
+}
+const r = api.ros_bridge;
+api.arena(() => {
+	assert.equal(r.operator_key(lend("")), 0xcbf29ce484222325n);
+	assert.equal(r.operator_key(lend("foobar")), 0x85944171f73967e8n);
+	assert.equal(r.operator_key(lend("robot-é")), 0x27ae41bd015e07d2n);
+	assert.equal(api.copyText(r.broadcast_path(lend("a".repeat(4092)))), `${"a".repeat(4092)}/ros`);
+	assert.equal(api.copyText(r.broadcast_path(lend("a".repeat(4093)))), "");
+});
+const fixtures = JSON.parse(readFileSync(new URL("fixtures/ros_rpc/mrpc.json", import.meta.url), "utf8"));
+const read = (bytes) =>
+	api.types.Result_ros_bridge_mrpc_Frame_ros_bridge_mrpc_FrameError.split(r.decode_frame(lend(bytes)));
+const kinds = [
+	"ServiceRequest",
+	"ServiceResponse",
+	"ActionGoal",
+	"ActionAccepted",
+	"ActionFeedback",
+	"ActionResult",
+	"ActionCancel",
+	"TopicPublish",
+	"Status",
+];
+for (const test of fixtures.valid) {
+	api.arena(() => {
+		const bytes = Buffer.from(test.hex, "hex");
+		const result = read(bytes);
+		assert.equal(result.tag, "Ok", test.name);
+		const { fields: f } = r.Frame.split(result.fields._0);
+		assert.equal(kinds[f.kind - 1], test.kind);
+		assert.equal(bytes.toString("utf8", Number(f.hash_start), Number(f.hash_end)), test.type_hash);
+		assert.equal(bytes.toString("utf8", Number(f.identity_start), Number(f.identity_end)), test.identity);
+		assert.equal(f.epoch, BigInt(test.epoch));
+		assert.equal(bytes.toString("hex", Number(f.payload_start), Number(f.payload_end)), test.payload);
+		const code = test.status?.code ?? "";
+		assert.equal(r.decode_status(f.kind, f.has_status, lend(code)), true);
+		const output = api.types.Result_Vec_u8_ros_bridge_mrpc_FrameError.split(
+			r.encode_frame(
+				f.kind,
+				lend(test.type_hash),
+				lend(test.identity),
+				f.epoch,
+				lend(Buffer.from(test.payload, "hex")),
+				lend(bytes.subarray(Number(f.status_start))),
+				lend(code),
+			),
+		);
+		assert.equal(output.tag, "Ok");
+		assert.equal(Buffer.from(api.copyBytes(output.fields._0)).toString("hex"), test.hex);
+	});
+}
+// JSON shape and integer ranges are checked by the SDK and Rust host suites.
+for (const test of fixtures.invalid) {
+	if (["status code", "status is not JSON", "lease epoch above u64", "rank above u8"].includes(test.name)) continue;
+	api.arena(() => {
+		const bytes = Buffer.from(test.hex, "hex");
+		const result = read(bytes);
+		if (result.tag === "Err") return;
+		const { fields: f } = r.Frame.split(result.fields._0);
+		const code = JSON.parse(bytes.toString("utf8", Number(f.status_start)))?.code ?? "";
+		assert.equal(r.decode_status(f.kind, f.has_status, lend(code)), false, test.name);
+	});
+}
 console.log("ros_bridge wasm32 parity passed");

@@ -1,0 +1,132 @@
+//! MRPC v1. The length word counts the body only. CDR stays opaque and
+//! the hosts deserialize the status JSON before calling decode_status.
+use core::slice::copy_chunk_at;
+
+const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const ACTION_RESULT: u8 = 6;
+const ACTION_CANCEL: u8 = 7;
+const STATUS: u8 = 9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FrameError { Invalid, InvalidHash, InvalidFence, Truncated, TooLarge, OutOfMemory }
+
+/// Half-open ranges in the caller's frame, so decode needs no allocation.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub kind: u8,
+    pub has_status: bool,
+    pub epoch: u64,
+    pub hash_start: usize,
+    pub hash_end: usize,
+    pub identity_start: usize,
+    pub identity_end: usize,
+    pub payload_start: usize,
+    pub payload_end: usize,
+    pub status_start: usize,
+}
+
+pub fn valid_hash(hash: &[u8]) -> bool
+    ensures { result ≡ true → length hash.now ≡ 71 }
+{
+    if hash.len() != 71 || !hash.starts_with(b"RIHS01_") { return false; }
+    for byte in &hash[7..] {
+        let b = *byte;
+        if !(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F') { return false; }
+    }
+    true
+}
+
+fn valid_identity(identity: &[u8]) -> bool
+    ensures { result ≡ true → length identity.now ≤ 256 }
+{
+    if identity.is_empty() || identity.len() > 256 || core::str::from_utf8(identity).is_err() { return false; }
+    for byte in identity { if *byte == 0 { return false; } }
+    true
+}
+
+fn valid_kind(kind: u8, payload: usize, has_status: bool) -> bool {
+    if kind == STATUS { payload == 0 && has_status }
+    else if kind == ACTION_CANCEL { payload == 0 }
+    else { kind >= 1 && kind < STATUS && (!has_status || kind == ACTION_RESULT) }
+}
+
+/// The host supplies the typed status code, or the empty string for JSON null.
+pub fn decode_status(kind: u8, has_status: bool, code: &str) -> bool {
+    if !has_status { return code.is_empty(); }
+    if kind == ACTION_RESULT { code.as_bytes() == b"CANCELLED" || code.as_bytes() == b"ABORTED" }
+    else { (kind == STATUS || kind == ACTION_CANCEL) && !code.is_empty() }
+}
+
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), FrameError> {
+    if out.len() > MAX_RPC_FRAME_BYTES + 4 || bytes.len() > MAX_RPC_FRAME_BYTES + 4 - out.len() { return Err(FrameError::TooLarge); }
+    match out.try_extend_from_copies(bytes) { Ok(()) => Ok(()), Err(_) => Err(FrameError::OutOfMemory) }
+}
+
+pub fn encode_frame(kind: u8, hash: &[u8], identity: &[u8], epoch: u64, payload: &[u8], status: &[u8], code: &str) -> Result<Vec<u8>, FrameError>
+    ensures { (out : _) → result ≡ Ok out → length out ≤ 4194308 }
+{
+    if !valid_hash(hash) { return Err(FrameError::InvalidHash); }
+    if !valid_identity(identity) { return Err(FrameError::InvalidFence); }
+    let has_status = !code.is_empty();
+    if !valid_kind(kind, payload.len(), has_status) || !decode_status(kind, has_status, code) { return Err(FrameError::Invalid); }
+    // Magic, version/kind/flags, two u16 lengths, epoch and two u32 lengths.
+    let body = 28usize.saturating_add(hash.len()).saturating_add(identity.len()).saturating_add(payload.len()).saturating_add(status.len());
+    if body > MAX_RPC_FRAME_BYTES { return Err(FrameError::TooLarge); }
+    let mut out = Vec::new();
+    append(&mut out, &(body as u32).to_be_bytes())?;
+    append(&mut out, b"MRPC")?;
+    append(&mut out, &[1, kind, if has_status { 1 } else { 0 }, 0])?;
+    append(&mut out, &(hash.len() as u16).to_be_bytes())?;
+    append(&mut out, hash)?;
+    append(&mut out, &(identity.len() as u16).to_be_bytes())?;
+    append(&mut out, identity)?;
+    append(&mut out, &epoch.to_be_bytes())?;
+    append(&mut out, &(payload.len() as u32).to_be_bytes())?;
+    append(&mut out, payload)?;
+    append(&mut out, &(status.len() as u32).to_be_bytes())?;
+    append(&mut out, status)?;
+    if out.len() != body + 4 { return Err(FrameError::Invalid); }
+    Ok(out)
+}
+
+fn take<'a>(bytes: &'a [u8], at: &mut usize, count: usize) -> Result<&'a [u8], FrameError>
+    ensures { (part : _) → result ≡ Ok part → length part.now ≡ count }
+{
+    let start = *at;
+    if start > bytes.len() || count > bytes.len() - start { return Err(FrameError::Truncated); }
+    *at = start + count;
+    Ok(&bytes[start..start + count])
+}
+
+pub fn decode_frame(bytes: &[u8]) -> Result<Frame, FrameError>
+    ensures { (frame : _) → result ≡ Ok frame → length bytes.now ≤ 4194308 }
+{
+    if bytes.len() > MAX_RPC_FRAME_BYTES + 4 { return Err(FrameError::TooLarge); }
+    let mut at = 0usize;
+    let body = u32::from_be_bytes(copy_chunk_at(take(bytes, &mut at, 4)?, 0)) as usize;
+    if body > MAX_RPC_FRAME_BYTES || body + 4 != bytes.len() { return Err(FrameError::TooLarge); }
+    if take(bytes, &mut at, 4)? != b"MRPC" { return Err(FrameError::Invalid); }
+    let header = take(bytes, &mut at, 4)?;
+    if header[0] != 1 || header[2] > 1 || header[3] != 0 { return Err(FrameError::Invalid); }
+    let kind = header[1];
+    let has_status = header[2] == 1;
+    let hash_len = u16::from_be_bytes(copy_chunk_at(take(bytes, &mut at, 2)?, 0)) as usize;
+    let hash_start = at;
+    if !valid_hash(take(bytes, &mut at, hash_len)?) { return Err(FrameError::InvalidHash); }
+    let hash_end = at;
+    let identity_len = u16::from_be_bytes(copy_chunk_at(take(bytes, &mut at, 2)?, 0)) as usize;
+    let identity_start = at;
+    if !valid_identity(take(bytes, &mut at, identity_len)?) { return Err(FrameError::InvalidFence); }
+    let identity_end = at;
+    let epoch = u64::from_be_bytes(copy_chunk_at(take(bytes, &mut at, 8)?, 0));
+    let payload_len = u32::from_be_bytes(copy_chunk_at(take(bytes, &mut at, 4)?, 0)) as usize;
+    if !valid_kind(kind, payload_len, has_status) { return Err(FrameError::Invalid); }
+    let payload_start = at;
+    take(bytes, &mut at, payload_len)?;
+    let payload_end = at;
+    let status_len = u32::from_be_bytes(copy_chunk_at(take(bytes, &mut at, 4)?, 0)) as usize;
+    let status_start = at;
+    take(bytes, &mut at, status_len)?;
+    if at != bytes.len() { return Err(FrameError::Invalid); }
+    Ok(Frame { kind, has_status, epoch, hash_start, hash_end, identity_start, identity_end, payload_start, payload_end, status_start })
+}

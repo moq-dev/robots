@@ -11,6 +11,7 @@ mod codec;
 pub(crate) mod dispatch;
 pub(crate) mod proxy;
 mod socket;
+use moq_ros_rattle::ros_bridge as mrpc;
 use serde::{Deserialize, Serialize};
 pub use socket::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,8 +23,6 @@ pub const MAX_RPC_FRAME_BYTES: usize = moq_ros_dds::rpc::MAX_RPC_BYTES;
 pub const MAX_RPC_PATH_BYTES: usize = 4096;
 pub const MAX_RPC_ACCEPTED_INCARNATIONS: usize = 1024;
 pub const MAX_RPC_CONCURRENCY: usize = 64;
-const MAGIC: &[u8; 4] = b"MRPC";
-const VERSION: u8 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,40 +181,27 @@ impl fmt::Display for RpcError {
 }
 impl std::error::Error for RpcError {}
 
-fn valid_hash(hash: &str) -> bool {
-    hash.len() == 71
-        && hash.starts_with("RIHS01_")
-        && hash[7..].bytes().all(|b| b.is_ascii_hexdigit())
-}
-fn put_u16(out: &mut Vec<u8>, value: usize) -> Result<(), RpcError> {
-    out.extend_from_slice(
-        &u16::try_from(value)
-            .map_err(|_| RpcError::TooLarge)?
-            .to_be_bytes(),
-    );
-    Ok(())
-}
-fn put_u32(out: &mut Vec<u8>, value: usize) -> Result<(), RpcError> {
-    out.extend_from_slice(
-        &u32::try_from(value)
-            .map_err(|_| RpcError::TooLarge)?
-            .to_be_bytes(),
-    );
-    Ok(())
-}
-fn take<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], RpcError> {
-    if input.len() < length {
-        return Err(RpcError::Truncated);
+impl From<mrpc::FrameError> for RpcError {
+    fn from(error: mrpc::FrameError) -> Self {
+        match error {
+            mrpc::FrameError::TooLarge => Self::TooLarge,
+            mrpc::FrameError::Truncated => Self::Truncated,
+            mrpc::FrameError::InvalidHash => Self::InvalidHash,
+            mrpc::FrameError::InvalidFence => Self::InvalidFence,
+            mrpc::FrameError::Invalid => Self::InvalidFrame("invalid MRPC v1 frame"),
+            mrpc::FrameError::OutOfMemory => Self::InvalidFrame("RPC allocation failed"),
+        }
     }
-    let (head, tail) = input.split_at(length);
-    *input = tail;
-    Ok(head)
 }
-fn take_u16(input: &mut &[u8]) -> Result<usize, RpcError> {
-    Ok(u16::from_be_bytes(take(input, 2)?.try_into().unwrap()) as usize)
-}
-fn take_u32(input: &mut &[u8]) -> Result<usize, RpcError> {
-    Ok(u32::from_be_bytes(take(input, 4)?.try_into().unwrap()) as usize)
+
+fn status_code(status: &Option<RpcStatus>) -> Result<String, RpcError> {
+    let Some(status) = status else {
+        return Ok(String::new());
+    };
+    match serde_json::to_value(status.code) {
+        Ok(serde_json::Value::String(code)) => Ok(code),
+        _ => Err(RpcError::InvalidFrame("invalid RPC status code")),
+    }
 }
 
 impl RpcFrame {
@@ -226,7 +212,7 @@ impl RpcFrame {
         payload: Vec<u8>,
     ) -> Result<Self, RpcError> {
         let type_hash = type_hash.into();
-        if !valid_hash(&type_hash) {
+        if !mrpc::valid_hash(type_hash.as_bytes()) {
             return Err(RpcError::InvalidHash);
         }
         if payload.len() > MAX_RPC_FRAME_BYTES {
@@ -263,88 +249,47 @@ impl RpcFrame {
         }
     }
     pub fn encode(&self) -> Result<Vec<u8>, RpcError> {
-        if !valid_hash(&self.type_hash) {
-            return Err(RpcError::InvalidHash);
-        }
-        if self.fence.expected_broadcast_identity.len() > 256
-            || self.payload.len() > MAX_RPC_FRAME_BYTES
-        {
-            return Err(RpcError::TooLarge);
-        }
-        let mut body = Vec::with_capacity(self.payload.len() + 128);
-        body.extend_from_slice(MAGIC);
-        body.push(VERSION);
-        body.push(self.kind as u8);
-        body.push(self.status.is_some() as u8);
-        body.push(0);
-        put_u16(&mut body, self.type_hash.len())?;
-        body.extend_from_slice(self.type_hash.as_bytes());
-        put_u16(&mut body, self.fence.expected_broadcast_identity.len())?;
-        body.extend_from_slice(self.fence.expected_broadcast_identity.as_bytes());
-        body.extend_from_slice(&self.fence.expected_lease_epoch.to_be_bytes());
-        put_u32(&mut body, self.payload.len())?;
-        body.extend_from_slice(&self.payload);
         let status = serde_json::to_vec(&self.status)
             .map_err(|_| RpcError::InvalidFrame("status encoding failed"))?;
-        put_u32(&mut body, status.len())?;
-        body.extend_from_slice(&status);
-        if body.len() > MAX_RPC_FRAME_BYTES {
-            return Err(RpcError::TooLarge);
-        }
-        let mut output = Vec::with_capacity(body.len() + 4);
-        output.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        output.extend_from_slice(&body);
-        Ok(output)
+        Ok(mrpc::encode_frame(
+            self.kind as u8,
+            self.type_hash.as_bytes(),
+            self.fence.expected_broadcast_identity.as_bytes(),
+            self.fence.expected_lease_epoch,
+            &self.payload,
+            &status,
+            &status_code(&self.status)?,
+        )?)
     }
+
     pub fn decode(input: &[u8]) -> Result<Self, RpcError> {
-        if input.len() < 4 {
-            return Err(RpcError::Truncated);
-        }
-        let length = u32::from_be_bytes(input[..4].try_into().unwrap()) as usize;
-        if length > MAX_RPC_FRAME_BYTES || input.len() != length + 4 {
-            return Err(RpcError::TooLarge);
-        }
-        let mut body = &input[4..];
-        if take(&mut body, 4)? != MAGIC || take(&mut body, 1)?[0] != VERSION {
-            return Err(RpcError::InvalidFrame("unsupported RPC frame"));
-        }
-        let kind = RpcKind::decode(take(&mut body, 1)?[0])?;
-        let flags = take(&mut body, 2)?;
-        if flags[0] > 1 || flags[1] != 0 {
-            return Err(RpcError::InvalidFrame("invalid RPC flags"));
-        }
-        let hash_len = take_u16(&mut body)?;
-        let hash = String::from_utf8(take(&mut body, hash_len)?.to_vec())
-            .map_err(|_| RpcError::InvalidHash)?;
-        let identity_len = take_u16(&mut body)?;
-        let identity = String::from_utf8(take(&mut body, identity_len)?.to_vec())
-            .map_err(|_| RpcError::InvalidFence)?;
-        let epoch = u64::from_be_bytes(take(&mut body, 8)?.try_into().unwrap());
-        let payload_len = take_u32(&mut body)?;
-        let payload = take(&mut body, payload_len)?.to_vec();
-        let status_len = take_u32(&mut body)?;
-        let status_bytes = take(&mut body, status_len)?;
-        if !body.is_empty() {
-            return Err(RpcError::InvalidFrame("trailing RPC bytes"));
-        }
-        let status: Option<RpcStatus> = serde_json::from_slice(status_bytes)
+        let frame = mrpc::decode_frame(input)?;
+        let status = serde_json::from_slice(&input[frame.status_start..])
             .map_err(|_| RpcError::InvalidFrame("invalid RPC status"))?;
-        let valid = match (kind, status.as_ref().map(|s| s.code)) {
-            (RpcKind::Status, Some(_)) => payload.is_empty(),
-            (RpcKind::Status, None) => false,
-            (RpcKind::ActionCancel, _) => payload.is_empty(),
-            (RpcKind::ActionResult, Some(RpcStatusCode::Cancelled | RpcStatusCode::Aborted)) => {
-                true
-            }
-            (_, None) => true,
-            _ => false,
-        };
-        if flags[0] != u8::from(status.is_some()) || !valid {
+        if !mrpc::decode_status(frame.kind, frame.has_status, &status_code(&status)?) {
             return Err(RpcError::InvalidFrame("inconsistent RPC status"));
         }
-        Self::new(kind, hash, CausalFence::new(identity, epoch)?, payload).map(|mut frame| {
-            frame.status = status;
-            frame
+        let mut payload = Vec::new();
+        let data = &input[frame.payload_start..frame.payload_end];
+        payload
+            .try_reserve_exact(data.len())
+            .map_err(|_| mrpc::FrameError::OutOfMemory)?;
+        payload.extend_from_slice(data);
+        Ok(Self {
+            kind: RpcKind::decode(frame.kind)?,
+            type_hash: std::str::from_utf8(&input[frame.hash_start..frame.hash_end])
+                .map_err(|_| RpcError::InvalidHash)?
+                .to_owned(),
+            fence: CausalFence {
+                expected_broadcast_identity: std::str::from_utf8(
+                    &input[frame.identity_start..frame.identity_end],
+                )
+                .map_err(|_| RpcError::InvalidFence)?
+                .to_owned(),
+                expected_lease_epoch: frame.epoch,
+            },
+            payload,
+            status,
         })
     }
 }

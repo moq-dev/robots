@@ -1,6 +1,6 @@
 pub mod Allows
 
-from Rattle.ros_bridge.types use demand-DemandOrigin, qos-TrackKind, qos-TransportOverride, lease-Lease
+from Rattle.ros_bridge.types use qos-TrackKind, qos-TransportOverride, lease-Lease
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
 from std.Option use Option, none, some
 from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌*◌
@@ -8,14 +8,6 @@ from RattleGenerated.Prelude use cond, eqb
 from std.Path use ◌≡◌
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
-
-abbrev pub OriginLocal : demand-DemandOrigin → Type 0
-OriginLocal Rattle.ros_bridge.types.Local = Unit
-OriginLocal Rattle.ros_bridge.types.Remote = ⊥
-
-abbrev pub OriginRemote : demand-DemandOrigin → Type 0
-OriginRemote Rattle.ros_bridge.types.Local = ⊥
-OriginRemote Rattle.ros_bridge.types.Remote = Unit
 
 abbrev pub KindLatched : qos-TrackKind → Type 0
 KindLatched Rattle.ros_bridge.types.Datagram = ⊥

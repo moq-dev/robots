@@ -30,7 +30,6 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
 
 ## Required
 
-- [Consolidate operator_key and MRPC into ros_bridge, prune demand.rt, and wire prefix_matches + snapshot bounds](/quest/m0/rattle-bridge-boundary.md) - fixes `operator_key`'s truncated FNV-1a constant on `ros/lease` before `v0.1.0`
 - [Delete legacy .ros/cmd CommandKind::Publish and enforce .ros/pub + Foxglove write guards](/quest/m1/remove-legacy-cmd-publish.md) - removes legacy `publish` from `ros-command.v1.schema.json` before `v0.1.0`
 
 ## Waiting

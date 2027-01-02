@@ -135,7 +135,12 @@ run = "just --no-deps test-js-ros"
 [tests.ros_bridge]
 tier = "gate"
 tags = ["test"]
-paths = ["rattle/ros_bridge/**", "tests/ros_bridge.*", "snek.toml"]
+paths = [
+  "rattle/ros_bridge/**",
+  "tests/ros_bridge.*",
+  "tests/fixtures/ros_rpc/**",
+  "snek.toml",
+]
 run = "just test-crate ros_bridge"
 
 [tests.zenoh_wire]

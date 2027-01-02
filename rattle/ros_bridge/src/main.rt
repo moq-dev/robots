@@ -2,7 +2,7 @@
 #![never_panics]
 
 pub mod paths;
-pub mod demand;
+pub mod mrpc;
 pub mod qos;
 pub mod lease;
 

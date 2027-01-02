@@ -8,7 +8,7 @@ use Rattle.ros_bridge.crate.given as given
 abbrev pub paths-skip-size {𝓁} : given.paths-skip-size-type {𝓁}
 paths-skip-size bytes count = count
 abbrev pub paths-parse_rank-size {𝓁} : given.paths-parse_rank-size-type {𝓁}
-paths-parse_rank-size bytes rank digits leading_zero fuel = fuel
+paths-parse_rank-size bytes rank digits leading_zero = length bytes.now
 abbrev pub paths-unescape_topic {𝓁} : given.paths-unescape_topic-given {𝓁, _}
 paths-unescape_topic = record {
   loop-byte = λ now. length now.out + length now.byte-iterator ≤ length now.bytes.now;

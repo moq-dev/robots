@@ -11,21 +11,27 @@ fn schema_binding_hashes_message_text() {
 }
 
 #[test]
-fn bridge_binding_advances_demand() {
-    let state = ros_bridge::Demand {
-        remote_subscribers: 0,
-        local_readers: 0,
-        local_attached: false,
-        remote_attached: false,
-        latched: false,
-        ring: false,
-        origin: ros_bridge::DemandOrigin::Local,
-        local_pub_advertised: false,
-    };
-    let (next, actions) = ros_bridge::demand_step(state, 1, 1);
-    assert!(next.local_attached);
-    assert!(actions.attach_local);
-    assert!(!actions.subscribe_remote);
+fn bridge_binding_frames_operator_payloads() {
+    let hash = format!("RIHS01_{}", "a".repeat(64));
+    let key = ros_bridge::operator_key("alice");
+    assert_eq!(key, 0x508b2abb65a03907);
+    let bytes = ros_bridge::encode_frame(
+        1,
+        hash.as_bytes(),
+        b"robot",
+        u64::MAX,
+        &key.to_be_bytes(),
+        b"null",
+        "",
+    )
+    .unwrap();
+    let frame = ros_bridge::decode_frame(&bytes).unwrap();
+    assert_eq!(frame.epoch, u64::MAX);
+    assert_eq!(
+        &bytes[frame.payload_start..frame.payload_end],
+        &key.to_be_bytes()
+    );
+    assert!(ros_bridge::decode_status(frame.kind, frame.has_status, ""));
 }
 
 #[test]

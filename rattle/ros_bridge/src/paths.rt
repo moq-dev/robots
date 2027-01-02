@@ -118,23 +118,9 @@ pub fn check_path(bytes: &[u8]) -> PathCheck
     }
 }
 
-pub fn check_segments(bytes: u64, segments: u64) -> PathCheck { check_path_contract(bytes, segments, false, false, false) }
-
-pub fn check_path_contract(bytes: u64, segments: u64, empty_segment: bool, navigation: bool, invalid_escape: bool) -> PathCheck {
-    if bytes > MAX_PATH_BYTES { result(false, segments, bytes, PathError::TooLong) }
-    else if bytes == 0 { result(false, segments, bytes, PathError::Empty) }
-    else if invalid_escape { result(false, segments, bytes, PathError::InvalidEscape) }
-    else if navigation { result(false, segments, bytes, PathError::Navigation) }
-    else if empty_segment || segments == 0 { result(false, segments, bytes, PathError::EmptySegment) }
-    else if segments > MAX_PATH_SEGMENTS { result(false, segments, bytes, PathError::TooDeep) }
-    else { result(true, segments, bytes, PathError::Empty) }
-}
-
 fn is_safe_topic_byte(byte: u8) -> bool {
     (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' && byte <= b'9') || byte == b'-' || byte == b'_' || byte == b'~'
 }
-
-pub fn escaped_byte_len(byte: u8) -> u8 { if is_safe_topic_byte(byte) { 1 } else { 3 } }
 
 fn hex_digit(value: u8) -> u8 {
     if value < 10 { b'0' + value } else if value < 16 { b'A' + value - 10 } else { b'0' }
@@ -247,7 +233,6 @@ fn valid_prefix(prefix: &[u8]) -> bool
     ensures { result ≡ true → (prefix.now ≡ []) ⊎ ((specs.NavigationFree prefix.now) × (specs.ControlFree prefix.now) × (specs.StructureFree prefix.now)) }
 {
     if prefix.is_empty() { true }
-    else if prefix.len() as u64 >= MAX_PATH_BYTES.saturating_sub(16) { false }
     else { check_path(prefix).valid && prefix_escapes(prefix) }
 }
 
@@ -305,19 +290,18 @@ pub fn camera_path(prefix: &[u8], name: &[u8]) -> String {
     finish_path(out, escaped, true, b".hang")
 }
 
-fn rank_text(rank: u8) -> &'static str { match rank { 0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", 9 => "9", 10 => "10", 11 => "11", 12 => "12", 13 => "13", 14 => "14", 15 => "15", 16 => "16", 17 => "17", 18 => "18", 19 => "19", 20 => "20", 21 => "21", 22 => "22", 23 => "23", 24 => "24", 25 => "25", 26 => "26", 27 => "27", 28 => "28", 29 => "29", 30 => "30", 31 => "31", 32 => "32", 33 => "33", 34 => "34", 35 => "35", 36 => "36", 37 => "37", 38 => "38", 39 => "39", 40 => "40", 41 => "41", 42 => "42", 43 => "43", 44 => "44", 45 => "45", 46 => "46", 47 => "47", 48 => "48", 49 => "49", 50 => "50", 51 => "51", 52 => "52", 53 => "53", 54 => "54", 55 => "55", 56 => "56", 57 => "57", 58 => "58", 59 => "59", 60 => "60", 61 => "61", 62 => "62", 63 => "63", 64 => "64", 65 => "65", 66 => "66", 67 => "67", 68 => "68", 69 => "69", 70 => "70", 71 => "71", 72 => "72", 73 => "73", 74 => "74", 75 => "75", 76 => "76", 77 => "77", 78 => "78", 79 => "79", 80 => "80", 81 => "81", 82 => "82", 83 => "83", 84 => "84", 85 => "85", 86 => "86", 87 => "87", 88 => "88", 89 => "89", 90 => "90", 91 => "91", 92 => "92", 93 => "93", 94 => "94", 95 => "95", 96 => "96", 97 => "97", 98 => "98", 99 => "99", 100 => "100", 101 => "101", 102 => "102", 103 => "103", 104 => "104", 105 => "105", 106 => "106", 107 => "107", 108 => "108", 109 => "109", 110 => "110", 111 => "111", 112 => "112", 113 => "113", 114 => "114", 115 => "115", 116 => "116", 117 => "117", 118 => "118", 119 => "119", 120 => "120", 121 => "121", 122 => "122", 123 => "123", 124 => "124", 125 => "125", 126 => "126", 127 => "127", 128 => "128", 129 => "129", 130 => "130", 131 => "131", 132 => "132", 133 => "133", 134 => "134", 135 => "135", 136 => "136", 137 => "137", 138 => "138", 139 => "139", 140 => "140", 141 => "141", 142 => "142", 143 => "143", 144 => "144", 145 => "145", 146 => "146", 147 => "147", 148 => "148", 149 => "149", 150 => "150", 151 => "151", 152 => "152", 153 => "153", 154 => "154", 155 => "155", 156 => "156", 157 => "157", 158 => "158", 159 => "159", 160 => "160", 161 => "161", 162 => "162", 163 => "163", 164 => "164", 165 => "165", 166 => "166", 167 => "167", 168 => "168", 169 => "169", 170 => "170", 171 => "171", 172 => "172", 173 => "173", 174 => "174", 175 => "175", 176 => "176", 177 => "177", 178 => "178", 179 => "179", 180 => "180", 181 => "181", 182 => "182", 183 => "183", 184 => "184", 185 => "185", 186 => "186", 187 => "187", 188 => "188", 189 => "189", 190 => "190", 191 => "191", 192 => "192", 193 => "193", 194 => "194", 195 => "195", 196 => "196", 197 => "197", 198 => "198", 199 => "199", 200 => "200", 201 => "201", 202 => "202", 203 => "203", 204 => "204", 205 => "205", 206 => "206", 207 => "207", 208 => "208", 209 => "209", 210 => "210", 211 => "211", 212 => "212", 213 => "213", 214 => "214", 215 => "215", 216 => "216", 217 => "217", 218 => "218", 219 => "219", 220 => "220", 221 => "221", 222 => "222", 223 => "223", 224 => "224", 225 => "225", 226 => "226", 227 => "227", 228 => "228", 229 => "229", 230 => "230", 231 => "231", 232 => "232", 233 => "233", 234 => "234", 235 => "235", 236 => "236", 237 => "237", 238 => "238", 239 => "239", 240 => "240", 241 => "241", 242 => "242", 243 => "243", 244 => "244", 245 => "245", 246 => "246", 247 => "247", 248 => "248", 249 => "249", 250 => "250", 251 => "251", 252 => "252", 253 => "253", 254 => "254", 255 => "255" } }
-
 fn append_rank(out: &mut String, rank: u8) -> bool {
-    out.try_push_str("rank-").is_ok() && out.try_push_str(rank_text(rank)).is_ok()
+    if out.try_push_str("/rank-").is_err() { return false; }
+    if rank >= 100 && out.try_push((b'0' + rank / 100) as char).is_err() { return false; }
+    if rank >= 10 && out.try_push((b'0' + rank / 10 % 10) as char).is_err() { return false; }
+    out.try_push((b'0' + rank % 10) as char).is_ok()
 }
 
 pub fn command_path(prefix: &[u8], rank: u8, operator: &[u8]) -> String {
     if rank == 0 { return unranked_command_path(prefix, operator); }
     let escaped = escape_topic(operator); if escaped.is_empty() { return String::new(); }
     let mut out = match start_path(prefix, b".ros/cmd") { Some(value) => value, None => return String::new() };
-    if rank != 0 {
-        if out.try_push('/').is_err() || !append_rank(&mut out, rank) { return String::new(); }
-    }
+    if !append_rank(&mut out, rank) { return String::new(); }
     finish_path(out, escaped, true, b"")
 }
 
@@ -347,8 +331,7 @@ fn skip(bytes: &[u8], count: u64) -> &[u8] {
     if count == 0 { bytes } else { match bytes.split_first() { None => &[], Some((_, rest)) => skip(rest, count.saturating_sub(1)) } }
 }
 
-fn parse_rank(bytes: &[u8], rank: u64, digits: u64, leading_zero: bool, fuel: u64) -> CommandPath {
-    if fuel == 0 { return CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::TooLong }; }
+fn parse_rank(bytes: &[u8], rank: u64, digits: u64, leading_zero: bool) -> CommandPath {
     match bytes.split_first() {
         None => CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::EmptySegment },
         Some((byte, rest)) => {
@@ -363,7 +346,7 @@ fn parse_rank(bytes: &[u8], rank: u64, digits: u64, leading_zero: bool, fuel: u6
                     else { CommandPath { valid: true, rank: rank as u8, ranked: true, operator_bytes: operator.bytes, error: PathError::Empty } }
                 }
             } else if digits >= 3 || byte < b'0' || byte > b'9' { CommandPath { valid: false, rank: 0, ranked: true, operator_bytes: 0, error: PathError::InvalidEscape } }
-            else { parse_rank(rest, rank.saturating_mul(10).saturating_add((byte - b'0') as u64), digits.saturating_add(1), if digits == 0 { byte == b'0' } else { leading_zero }, fuel.saturating_sub(1)) }
+            else { parse_rank(rest, rank.saturating_mul(10).saturating_add((byte - b'0') as u64), digits.saturating_add(1), if digits == 0 { byte == b'0' } else { leading_zero }) }
         }
     }
 }
@@ -373,7 +356,7 @@ pub fn parse_command_path(bytes: &[u8]) -> CommandPath {
     let checked = check_path(bytes);
     if !checked.valid { CommandPath { valid: false, rank: 0, ranked: rank_prefix(bytes), operator_bytes: 0, error: checked.error } }
     else if rank_prefix(bytes) && checked.segments == 2 {
-        parse_rank(skip(bytes, 5), 0, 0, false, bytes.len() as u64)
+        parse_rank(skip(bytes, 5), 0, 0, false)
     } else if !rank_prefix(bytes) && checked.segments == 1 {
         let operator = canonical_topic(bytes);
         if !operator.valid { CommandPath { valid: false, rank: 0, ranked: false, operator_bytes: 0, error: operator.error } }

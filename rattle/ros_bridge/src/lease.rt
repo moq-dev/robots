@@ -24,7 +24,18 @@ pub fn empty_lease(ttl_ms: u64) -> Lease
     ensures { result.grant_id ≡ 0 }
 { Lease { lease_epoch: 0, grant_id: 0, owner: 0, owner_rank: 0, verified_owner_rank: 0, estop: false, estop_rank: 0, changed_at: 0, ttl_ms, last_heartbeat: 0 } }
 
-pub fn max_rank(a: u8, b: u8) -> u8
+/// FNV-1a over UTF-8. Zero is reserved for an unowned lease.
+pub fn operator_key(operator: &str) -> u64
+    ensures { 1 ≤ result }
+{
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in operator.as_bytes() {
+        hash = (hash ^ (*byte as u64)).wrapping_mul(0x100000001b3);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+fn max_rank(a: u8, b: u8) -> u8
     ensures { result ≥ a }
     ensures { result ≥ b }
 { if a > b { a } else { b } }

@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,26 +7,23 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const temporary = mkdtempSync(join(tmpdir(), "moq-ros-"));
+const installed = join(temporary, "node_modules/@moq/ros");
+const run = (command: string, ...args: string[]) =>
+	execFileSync(command, args, { cwd: temporary, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
 afterAll(() => rmSync(temporary, { recursive: true, force: true }));
 
-test("the npm tarball works in a project of its own", () => {
-	const run = (command: string, ...args: string[]) =>
-		execFileSync(command, args, { cwd: temporary, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+beforeAll(() => {
 	execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--quiet", "--destination", temporary], { cwd: root });
-	const installed = join(temporary, "node_modules/@moq/ros");
 	mkdirSync(installed, { recursive: true });
 	run("tar", "-xzf", "moq-ros-0.1.0.tgz", "--strip-components=1", "-C", installed);
-	const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
-	const files = run("find", installed, "-type", "f");
-	for (const crate of ["ros_schema", "ros_cdr", "ros_bridge"]) {
-		expect(files).toContain(`/dist/core/${crate}/index.wasm`);
-	}
-	expect(files).not.toContain("/test/");
 
 	// Only what the package declares is there to import.
+	const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
 	for (const name of Object.keys(manifest.dependencies)) {
 		symlinkSync(join(root, "node_modules", name), join(temporary, "node_modules", name));
 	}
+	writeFileSync(join(temporary, "package.json"), '{"type":"module"}');
 	writeFileSync(
 		join(temporary, "use.ts"),
 		`import { Origin } from "@moq/net";
@@ -40,9 +37,59 @@ console.log(teleop.commandPath, catalog);
 await robot.close();
 `,
 	);
-	expect(run("node", "use.ts").trim()).toBe(".ros/cmd/rank-3/alice undefined");
-	// The declarations have to stand alone as well, without the internals they strip.
-	writeFileSync(join(temporary, "package.json"), '{"type":"module"}');
+});
+
+test("the npm tarball ships all three WASM modules and no tests", () => {
+	const files = run("find", installed, "-type", "f");
+	for (const crate of ["ros_schema", "ros_cdr", "ros_bridge"]) {
+		expect(files).toContain(`/dist/core/${crate}/index.wasm`);
+	}
+	expect(files).not.toContain("/test/");
+});
+
+test("the npm tarball runs in Node and closes without keeping a timer alive", () => {
+	const output = run(
+		"node",
+		"--input-type=module",
+		"--eval",
+		`
+import assert from "node:assert/strict";
+import "./use.ts";
+assert(!process.getActiveResourcesInfo().includes("Timeout"), "Robot.close() left a timer running");
+`,
+	);
+	expect(output.trim()).toBe(".ros/cmd/rank-3/alice undefined");
+});
+
+test("the npm tarball recovers from a failed bridge download in the same module cache", () => {
+	writeFileSync(
+		join(temporary, "retry.mjs"),
+		`
+import assert from "node:assert/strict";
+import { renameSync } from "node:fs";
+import { Origin } from "@moq/net";
+import { Signal } from "@moq/signals";
+const wasm = "node_modules/@moq/ros/dist/core/ros_bridge/index.wasm";
+const origin = new Signal(new Origin.Producer());
+let sdk;
+const connect = () => sdk.Robot.connect({ connection: { origin } });
+renameSync(wasm, wasm + ".offline");
+try {
+	sdk = await import("@moq/ros");
+	assert.throws(() => sdk.operatorKey("alice"), { code: "ENOENT" });
+	await assert.rejects(connect(), { code: "ENOENT" });
+} finally {
+	renameSync(wasm + ".offline", wasm);
+}
+const robot = await connect();
+assert.equal(sdk.operatorKey("alice"), 5803779529149266183n);
+await robot.close();
+`,
+	);
+	run("node", "retry.mjs");
+});
+
+test("the npm declarations stand alone without the stripped internals", () => {
 	writeFileSync(
 		join(temporary, "tsconfig.json"),
 		JSON.stringify({

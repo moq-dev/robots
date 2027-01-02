@@ -135,7 +135,7 @@ async fn demand_and_the_first_queued_write_flow_without_discovery() {
         reader: None,
         timestamp: Default::default(),
         catalog_index: 0,
-        retained: BTreeMap::new(),
+        retained: retained::Retained::new(),
         last_emit_micros: None,
         max_rate_hz: 0,
         media: None,
@@ -236,8 +236,18 @@ async fn demand_and_the_first_queued_write_flow_without_discovery() {
     // A previous writer disappeared before the replacement's sample woke
     // the reader. Prune it before publishing this group, without a refresh.
     let stale = Bytes::from(moq_ros_dds::zero_twist_payload());
-    retained_bytes += stale.len();
-    live.retained.insert([0; 16], VecDeque::from([(1, stale)]));
+    assert!(
+        live.retained
+            .insert(
+                &mut retained_bytes,
+                [0; 16],
+                live.topic.retained_limit,
+                1,
+                stale,
+                |_| Ok(()),
+            )
+            .unwrap()
+    );
     live.forward(
         &graph,
         &mut discovery,
@@ -247,7 +257,7 @@ async fn demand_and_the_first_queued_write_flow_without_discovery() {
         &mut catalog,
     )
     .unwrap();
-    assert_eq!(retained_bytes, latched.len());
+    assert_eq!(retained_bytes, latched.len() as u64);
     let mut late = consumer.subscribe(None).await.unwrap().ordered();
     let mut group = late.next_group().await.unwrap().unwrap();
     assert_eq!(group.read_frame().await.unwrap().unwrap().payload, latched);

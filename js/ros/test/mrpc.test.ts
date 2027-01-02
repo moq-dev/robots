@@ -127,3 +127,11 @@ test("a body above the bound is refused on both sides", () => {
 	expect(() => encodeFrame(frame)).toThrow("above");
 	expect(() => decodeFrame(new Uint8Array(MAX_RPC_BODY_BYTES + 5))).toThrow("wrong length");
 });
+
+test("a leading U+FEFF is part of a causal identity", () => {
+	const frame = decodeFrame(unhex(golden.valid[0].hex));
+	for (const identity of ["\ufeff", "\ufeffrobot"]) {
+		frame.fence.identity = identity;
+		expect(decodeFrame(encodeFrame(frame))).toEqual(frame);
+	}
+});

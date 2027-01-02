@@ -36,5 +36,4 @@ Implementation guidance:
 
 ## Related
 
-- [Consolidate operator_key and MRPC into ros_bridge, prune demand.rt, and wire prefix_matches + snapshot bounds](/quest/m0/rattle-bridge-boundary.md) - moves MRPC v1 framing into `rattle/ros_bridge`
 - [Delete dead moq-ros-dds mocks, split lib.rs, extract moq-ros-client, and feature-gate operator tools](/quest/m1/split-moq-ros-and-delete-mocks.md) - splits `rs/moq-ros/src/lib.rs` and unifies CLI parsing

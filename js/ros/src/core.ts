@@ -34,11 +34,33 @@ export type ByteMode = "numbers" | "base64" | "metadata";
 const DECODE = { numbers: "cdr_to_json", base64: "cdr_to_json_base64", metadata: "cdr_to_json_metadata" } as const;
 const ENCODE = { numbers: "json_to_cdr", base64: "json_to_cdr_base64" } as const;
 
+// operatorKey is synchronous even before Robot.connect. Keep a failed
+// download out of the module cache so the next connection can load it.
+let bridge: Crates["ros_bridge"] | undefined;
+let bridgeError: unknown;
+try {
+	bridge = await core.ros_bridge();
+} catch (error) {
+	bridgeError = error;
+}
+
+/** @internal */
+export function loadedBridge(): Crates["ros_bridge"] {
+	if (!bridge) throw bridgeError;
+	return bridge;
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-/** Regions live until the surrounding `arena` ends, so nothing outlives a call in WASM memory. */
-function lend<R>(api: { reserve(length: number): R & { write(bytes: Uint8Array): void } }, value: string | Uint8Array) {
+/**
+ * Regions live until the surrounding `arena` ends, so nothing outlives a call in WASM memory.
+ * @internal
+ */
+export function lend<R>(
+	api: { reserve(length: number): R & { write(bytes: Uint8Array): void } },
+	value: string | Uint8Array,
+) {
 	const bytes = typeof value === "string" ? encoder.encode(value) : value;
 	const region = api.reserve(bytes.byteLength);
 	region.write(bytes);
@@ -59,8 +81,12 @@ export class Core {
 
 	/** Load the WASM that ships beside this package, once per realm. A failed load is retried by the next caller. */
 	static load(): Promise<Core> {
-		Core.#shared ??= Promise.all([core.ros_schema(), core.ros_cdr(), core.ros_bridge()])
-			.then(([ros_schema, ros_cdr, ros_bridge]) => new Core({ ros_schema, ros_cdr, ros_bridge }))
+		Core.#shared ??= Promise.all([core.ros_schema(), core.ros_cdr(), bridge ?? core.ros_bridge()])
+			.then(([ros_schema, ros_cdr, ros_bridge]) => {
+				bridge = ros_bridge;
+				bridgeError = undefined;
+				return new Core({ ros_schema, ros_cdr, ros_bridge });
+			})
 			.catch((error) => {
 				Core.#shared = undefined;
 				throw error;

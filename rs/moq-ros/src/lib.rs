@@ -13,6 +13,7 @@ use moq_ros_dds::{
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
 use moq_ros_dds::{action_endpoint, service_endpoint};
 
+use moq_ros_rattle::ros_bridge::prefix_matches;
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
@@ -55,6 +56,7 @@ pub use graph::Rmw;
 mod mcp;
 mod media_writer;
 mod motion;
+mod retained;
 pub mod rpc;
 mod topic_forward;
 use media_writer::MediaWriter;
@@ -208,11 +210,11 @@ impl BridgeConfigFile {
             || self
                 .include_prefixes
                 .iter()
-                .any(|prefix| topic == prefix || topic.starts_with(&format!("{prefix}/")));
+                .any(|prefix| prefix_matches(topic.as_bytes(), prefix.as_bytes()));
         let excluded = self
             .exclude_prefixes
             .iter()
-            .any(|prefix| topic == prefix || topic.starts_with(&format!("{prefix}/")));
+            .any(|prefix| prefix_matches(topic.as_bytes(), prefix.as_bytes()));
         included && !excluded
     }
 
@@ -302,9 +304,7 @@ impl BridgeConfigFile {
         if let Some(specific) = self
             .topic_overrides
             .iter()
-            .filter(|(prefix, _)| {
-                topic == prefix.as_str() || topic.starts_with(&format!("{prefix}/"))
-            })
+            .filter(|(prefix, _)| prefix_matches(topic.as_bytes(), prefix.as_bytes()))
             .max_by_key(|(prefix, _)| prefix.len())
             .map(|(_, value)| value)
         {
@@ -1350,7 +1350,7 @@ struct LiveTopic {
     reader: Option<graph::Reader>,
     timestamp: MonotonicTimestamp,
     catalog_index: usize,
-    retained: BTreeMap<[u8; 16], VecDeque<(i64, Bytes)>>,
+    retained: retained::Retained,
     last_emit_micros: Option<u64>,
     max_rate_hz: u64,
     media: Option<MediaIngress>,
@@ -1395,7 +1395,7 @@ impl LiveTopic {
         discovery: &mut graph::Discovery,
         mut sample: Option<graph::Sample>,
         budget: Option<&bag::Budget>,
-        retained_bytes: &mut usize,
+        retained_bytes: &mut u64,
         catalog_topics: &mut [CatalogTopic],
     ) -> Result<bool, CliError> {
         use futures_util::FutureExt;
@@ -1413,7 +1413,7 @@ impl LiveTopic {
             media.mark_discontinuity();
             // A latched sample is already consumed from DDS, so replay it
             // for a viewer that arrived after it was published.
-            for payload in self.retained.values().flatten().map(|(_, payload)| payload) {
+            for payload in self.retained.samples() {
                 media.send(payload);
             }
         }
@@ -1433,25 +1433,9 @@ impl LiveTopic {
             if sample.is_none() {
                 reader.history(&writers)?;
             }
-            self.retained.retain(|id, samples| {
-                let keep = writers.contains(id);
-                if !keep {
-                    *retained_bytes -= samples.iter().map(|(_, b)| b.len()).sum::<usize>();
-                }
-                keep
-            });
+            self.retained.prune(&writers, retained_bytes);
         }
         let mut changed = false;
-        // A transient-local publication includes every retained writer.
-        let mut pending_bytes = if budget.is_some() && transient_local {
-            self.retained
-                .values()
-                .flatten()
-                .map(|(_, payload)| payload.len() as u64)
-                .sum()
-        } else {
-            0u64
-        };
         // Bound the drain even if a publisher continuously fills the queue.
         for _ in 0..MAX_RETAINED_FRAMES {
             let next = match sample.take() {
@@ -1466,12 +1450,7 @@ impl LiveTopic {
             if discovery.ignored(writer_guid)? {
                 continue;
             }
-            if transient_local
-                && self
-                    .retained
-                    .get(&writer_guid)
-                    .is_some_and(|samples| samples.iter().any(|(sn, _)| *sn == sequence))
-            {
+            if transient_local && self.retained.contains(&writer_guid, sequence) {
                 continue;
             }
             if media_wanted && let Some(media) = self.media.as_ref() {
@@ -1480,90 +1459,34 @@ impl LiveTopic {
             if !raw_wanted && !transient_local {
                 continue;
             }
-            if let Some(budget) = budget {
-                let size = sample_payload.len() as u64;
-                let needed = if transient_local {
-                    pending_bytes.saturating_add(size)
-                } else {
-                    size
-                };
-                if let Err(error) = budget.prepare(needed) {
-                    static WARN: std::sync::Once = std::sync::Once::new();
-                    WARN.call_once(|| {
-                        eprintln!(
-                            "moq-ros: dropping CDR sample on {}: {error}",
-                            self.topic.name
-                        )
-                    });
-                    continue;
-                }
-                pending_bytes = needed;
-            }
+            let prepare = |bytes| budget.map_or(Ok(()), |budget| budget.prepare(bytes));
+            let warn = |error: CliError| {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    eprintln!(
+                        "moq-ros: dropping CDR sample on {}: {error}",
+                        self.topic.name
+                    )
+                });
+            };
             let payload = Bytes::from(sample_payload);
             if transient_local {
-                // Account for an eviction before admitting a replacement.
-                // A full graph must not shut down command processing or
-                // erase the last good snapshot.
-                let previous = self.retained.get(&writer_guid);
-                let replaced = previous
-                    .filter(|q| q.len() == self.topic.retained_limit)
-                    .and_then(|q| q.front());
-                if replaced.is_some_and(|(sn, _)| sequence <= *sn) {
-                    continue;
+                match self.retained.insert(
+                    retained_bytes,
+                    writer_guid,
+                    self.topic.retained_limit,
+                    sequence,
+                    payload,
+                    prepare,
+                ) {
+                    Ok(accepted) => changed |= accepted,
+                    Err(error) => warn(error),
                 }
-                let reclaimed = replaced.map_or(0, |(_, b)| b.len());
-                if *retained_bytes - reclaimed + payload.len() > moq_ros_dds::dds::MAX_RAW_CDR_BYTES
-                {
-                    static WARN: std::sync::Once = std::sync::Once::new();
-                    WARN.call_once(|| {
-                        eprintln!(
-                            "moq-ros: transient history full, dropping sample on {}",
-                            self.topic.name
-                        )
-                    });
-                    pending_bytes = pending_bytes.saturating_sub(payload.len() as u64);
-                    continue;
-                }
-                *retained_bytes += payload.len();
-                let writer_samples = self.retained.entry(writer_guid).or_default();
-                // A historical reply can race a newer live publication.
-                let pos = writer_samples.partition_point(|(sn, _)| *sn < sequence);
-                writer_samples.insert(pos, (sequence, payload));
-                while writer_samples.len() > self.topic.retained_limit {
-                    if let Some((_, removed)) = writer_samples.pop_front() {
-                        *retained_bytes -= removed.len();
-                        pending_bytes = pending_bytes.saturating_sub(removed.len() as u64);
-                    }
-                }
-                while self.retained.values().map(VecDeque::len).sum::<usize>() > MAX_RETAINED_FRAMES
-                {
-                    let Some((oldest_writer, _)) = self
-                        .retained
-                        .iter()
-                        .filter_map(|(guid, samples)| {
-                            samples.front().map(|(sequence, _)| (*guid, *sequence))
-                        })
-                        .min_by_key(|(_, sequence)| *sequence)
-                    else {
-                        break;
-                    };
-                    let remove_writer =
-                        self.retained
-                            .get_mut(&oldest_writer)
-                            .is_some_and(|samples| {
-                                if let Some((_, removed)) = samples.pop_front() {
-                                    *retained_bytes -= removed.len();
-                                    pending_bytes =
-                                        pending_bytes.saturating_sub(removed.len() as u64);
-                                }
-                                samples.is_empty()
-                            });
-                    if remove_writer {
-                        self.retained.remove(&oldest_writer);
-                    }
-                }
-                changed = true;
             } else {
+                if let Err(error) = prepare(payload.len() as u64) {
+                    warn(error);
+                    continue;
+                }
                 let allowed = self.max_rate_hz == 0
                     || self.last_emit_micros.is_none_or(|last| {
                         now_micros().ok().is_some_and(|now| {
@@ -1579,11 +1502,7 @@ impl LiveTopic {
             }
         }
         if transient_local && changed {
-            let retained = self
-                .retained
-                .values()
-                .flat_map(|samples| samples.iter().map(|(_, payload)| payload.clone()))
-                .collect::<Vec<_>>();
+            let retained = self.retained.samples().cloned().collect::<Vec<_>>();
             // join multiplexes every source writer onto one local writer.
             // Its history must hold the whole group for a second reader.
             let profile = qos_profile(&self.topic.qos, retained.len());
@@ -3703,7 +3622,7 @@ async fn run_up(
     let mut topics = futures_util::stream::FuturesUnordered::new();
     // Share one maximum CDR frame of retained data across all publishers.
     // Reserve a second frame for a replacement before evicting its predecessor.
-    let mut retained_bytes = 0usize;
+    let mut retained_bytes = 0u64;
     let mut catalog_topics = Vec::<CatalogTopic>::new();
     let mut catalog_inputs = Vec::new();
     // Direct camera tracks are announced in the ROS catalog before opening a
@@ -4157,7 +4076,7 @@ async fn run_up(
                         reader: None,
                         timestamp: MonotonicTimestamp::with_clock(shared_media_clock.clone()),
                         catalog_index: catalog_topics.len() - 1,
-                        retained: BTreeMap::new(),
+                        retained: retained::Retained::new(),
                         last_emit_micros: None,
                         max_rate_hz: policy.max_rate_hz,
                         media,
@@ -5668,6 +5587,31 @@ mod tests {
         assert!(!output.contains("secret"));
         let command = parse_args(["up", "https://relay.example/path?token=secret"]).unwrap();
         assert!(!execute(command).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn root_prefix_includes_excludes_and_overrides_entire_segments() {
+        let config = BridgeConfigFile::parse(
+            r#"
+            include_prefixes = ["/"]
+            exclude_prefixes = ["/private"]
+            [topic_overrides."/"]
+            priority = 1
+            [topic_overrides."/scan"]
+            priority = 2
+        "#,
+        )
+        .unwrap();
+        assert!(config.allows_topic("/scan"));
+        assert!(!config.allows_topic("/private/x"));
+        assert!(config.allows_topic("/private2"));
+        assert_eq!(config.override_for("/scan/raw").priority, Some(2));
+        assert_eq!(config.override_for("/scanner").priority, Some(1));
+        assert!(
+            !BridgeConfigFile::parse(r#"exclude_prefixes = ["/"]"#)
+                .unwrap()
+                .allows_topic("/scan")
+        );
     }
 
     #[test]

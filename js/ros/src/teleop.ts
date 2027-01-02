@@ -479,7 +479,7 @@ export class Teleop {
 	}
 
 	async #shutdown(): Promise<void> {
-		const limit = timeoutSignal(Duration.millis(ttlOf(this.#lease.peek())));
+		const limit = timeoutSignal(Duration.millis(ttlOf(this.#lease.peek())), { signal: this.#effect.abort });
 		const give = () => {};
 		if (this.#state.peek().status === "stopping") {
 			await until(this.#state, (state) => state.status !== "stopping" || undefined, limit).catch(give);

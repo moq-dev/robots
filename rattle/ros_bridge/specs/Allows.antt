@@ -21,5 +21,7 @@ allowances = [
     ("paths::bounded_path", fallible_allocations),
     ("paths::push_bytes", fallible_allocations),
     ("paths::append_rank", fallible_allocations),
+    ("mrpc::append", fallible_allocations),
+    ("mrpc::encode_frame", fallible_allocations),
     ("", no_more)
 ]

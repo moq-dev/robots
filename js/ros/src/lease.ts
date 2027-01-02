@@ -1,4 +1,4 @@
-import { utf8 } from "./core.js";
+import { lend, loadedBridge, utf8 } from "./core.js";
 
 /** A lease frame is a handful of integers and one identity. */
 export const MAX_LEASE_BYTES = 4096;
@@ -104,9 +104,6 @@ export function parseLease(bytes: Uint8Array): Lease {
 
 /** The lease `owner` of an operator ID: its FNV-1a hash, never zero. */
 export function operatorKey(operator: string): bigint {
-	let hash = 1469598103934665603n;
-	for (const byte of new TextEncoder().encode(operator)) {
-		hash = ((hash ^ BigInt(byte)) * 1099511628211n) & U64;
-	}
-	return hash === 0n ? 1n : hash;
+	const bridge = loadedBridge();
+	return bridge.arena(() => bridge.ros_bridge.operator_key(lend(bridge, operator)));
 }

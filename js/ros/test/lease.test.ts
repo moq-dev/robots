@@ -3,21 +3,21 @@ import { LeaseError, operatorKey, parseLease, Robot } from "../src/index.js";
 import { decodeFrame, encodeFrame } from "../src/mrpc.js";
 
 const text =
-	'{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":12291101616808316325,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}';
+	'{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}';
 const parse = (json: string) => parseLease(new TextEncoder().encode(json));
 
 test("64-bit fields keep every digit", () => {
 	expect(parse(text)).toEqual({
 		broadcast_identity: "robot-1",
 		lease_epoch: 9007199254740993n,
-		owner: 12291101616808316325n,
+		owner: 5803779529149266183n,
 		rank: 5,
 		estop: false,
 		estop_rank: 0,
 		changed_at: (1n << 64n) - 1n,
 		ttl_ms: 2000n,
 	});
-	expect(operatorKey("alice")).toBe(12291101616808316325n);
+	expect(operatorKey("alice")).toBe(5803779529149266183n);
 });
 
 test("only the lease's own numeric fields require unquoted u64 tokens", () => {
@@ -34,7 +34,7 @@ test("only the lease's own numeric fields require unquoted u64 tokens", () => {
 
 test("escaped keys and duplicates use the last JSON member's original token", () => {
 	expect(parse(text.replace("owner", "o\\u0077ner"))).toEqual(parse(text));
-	expect(() => parse(text.replace('"owner":12291101616808316325', '"o\\u0077ner":"0"'))).toThrow(LeaseError);
+	expect(() => parse(text.replace(/"owner":[0-9]+/, '"o\\u0077ner":"0"'))).toThrow(LeaseError);
 	// These adjacent integers would be the same Number.
 	expect(parse(text.replace("}", ',"lease_epoch":9007199254740992}')).lease_epoch).toBe(9007199254740992n);
 	expect(parse(text.replace("}", ',"o\\u0077ner":9007199254740993}')).owner).toBe(9007199254740993n);
@@ -82,5 +82,5 @@ test("a lease that is not exactly one is refused", () => {
 	}
 	// An identity can look like a field without becoming one.
 	const quoted = text.replace("robot-1", '\\"owner\\":1,');
-	expect(parse(quoted)).toMatchObject({ broadcast_identity: '"owner":1,', owner: 12291101616808316325n });
+	expect(parse(quoted)).toMatchObject({ broadcast_identity: '"owner":1,', owner: 5803779529149266183n });
 });
