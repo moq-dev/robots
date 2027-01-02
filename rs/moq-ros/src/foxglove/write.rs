@@ -343,7 +343,7 @@ impl Publication {
             .ok_or_else(|| session_error("missing publication schema"))?;
         Ok(Self {
             topic: Some(topic.clone()),
-            schema: cli::catalog_schema(entry, &entry.definition)?,
+            schema: cli::catalog_schema(entry)?,
         })
     }
 }
@@ -790,7 +790,7 @@ impl State<'_> {
                 })
             })
             .ok_or_else(|| session_error("missing service request type"))?;
-        cli::catalog_schema(entry, &entry.definition)?
+        cli::catalog_schema(entry)?
             .decode_metadata(&data)
             .map_err(session_error)?;
         let fence = CausalFence::new(&self.lease.broadcast_identity, self.lease.lease_epoch)

@@ -19,10 +19,13 @@ The host supplies the authenticated path and wall clock. The core calls
 [ros_bridge](../ros_bridge/README.md) for lease transitions.
 
 For workspace lookup, enumerate files and apply prefix overlays on the
-host. Submit the selected records in type name order with `index_source`.
-An IDL file without a matching struct can be skipped. Discard the index
-on any other error. `references_for` walks package-relative dependencies,
-rejects cycles and emits each reachable definition after its dependencies.
+host. Submit the selected records in type name order with `index_source`,
+which normalizes `.idl` via `ros_schema::ast::idl_as_msg` and precomputes
+each record's direct dependencies via `ros_schema` (`msg_dependencies_text`,
+and `.srv`/`.action` part dependency helpers dispatched by file extension). An IDL file without a matching struct can be
+skipped. Discard the index on any other error. `references_for_deps`,
+`references_for`, and `file_references` walk precomputed dependencies,
+reject cycles and emit each reachable definition after its dependencies.
 The schema compiler handles missing dependencies. In normalized text
 `idl::char` preserves IDL type 13 through references and catalog
 reconstruction. Plain `char` remains the .msg alias for uint8 (type 3).
@@ -33,7 +36,7 @@ reconstruction. Plain `char` remains the .msg alias for uint8 (type 3).
 | All paths terminate without panic on Rattle MIR. Vector and string growth is fallible. | **Proven** by `total`, `never_panics`, the allowance list and the recursion and loop measures in `proofs/Invariants.antt`. |
 | Accepted catalog, command and lease inputs fit 1 MiB. A present command grant is positive. | **Proven** by `catalog_status`, `decode_catalog`, `decode_command` and `decode_lease`. |
 | A successful catalog string read leaves at most 4,096 bytes in scratch. A list returns a count within its supplied limit. Parsed unsigned values fit the supplied maximum. | **Proven** by `read_text`, `list`, `unsigned` and `number`. Which limits apply to each field is **tested**. |
-| Encoded catalogs and reference text fit 1 MiB. Encoded snapshots fit 4 KiB. A motion frame admitted for decoding is 13 to 65,544 bytes. Encoding adds exactly eight bytes. | **Proven** by `encode_catalog`, `references_for`, `encode_lease`, `decode_motion` and `encode_motion`. |
+| Encoded catalogs and reference text fit 1 MiB. Encoded snapshots fit 4 KiB. A motion frame admitted for decoding is 13 to 65,544 bytes. Encoding adds exactly eight bytes. | **Proven** by `encode_catalog`, `references_for_deps`, `references_for`, `encode_lease`, `decode_motion` and `encode_motion`. |
 | A warning requires a local observation with zero samples and no previous warning. Matched inline identities are both 24 bytes. Cyclone header extraction needs 20 bytes through 4 MiB. Stripping removes 16 bytes and encapsulation stays within 4 MiB. | **Proven** by `warn`, `matches_reply`, `request_header`, `strip_header` and `encapsulate`. |
 | JSON acceptance, field values, byte order, DDS naming, header contents, dependency order, cycle refusal and allocation failure handling agree across targets. | **Tested** in [Rust](../../tests/ros_catalog.rs) and [WASM](../../tests/ros_catalog.mjs), with forced allocation failures in Rust. Schema equivalence, peak allocator usage and code generation are outside the proofs. |
 <!-- /proven -->

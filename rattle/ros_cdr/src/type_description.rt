@@ -1,0 +1,409 @@
+//! Bounded REP-2011 `TypeDescription` JSON parser, RIHS01 hasher, and `ros2msg` renderer.
+//!
+//! Reuses `crate::json`'s proven RFC 8259 lexer and `ros_schema`'s proven AST,
+//! graph validator, RIHS01 hasher, and JSON Schema generator directly without
+//! round-tripping through `.msg` text.
+
+use crate::error::CdrError;
+use crate::json::{decode_string, emit_u64, expect, integer, peek, skip_space};
+use ros_schema::ast::{
+    Field, FieldType, MAX_FIELDS, MAX_INPUT_BYTES, MAX_TEXT_BYTES, Message, ParseError, Shape,
+    copy_string, insert_reference, valid_identifier,
+};
+use ros_schema::descriptor::{self, DescriptorError, normalized_type_name, validate};
+use ros_schema::json_schema::json_schema_checked;
+use ros_schema::rihs01::{
+    MAX_REFERENCES, append_capped_checked, hash_checked, references_are_reachable,
+};
+
+const ROS2MSG_DIVIDER: &str =
+    "\n================================================================================\nMSG: ";
+
+fn descriptor_error(error: DescriptorError) -> CdrError {
+    match error {
+        DescriptorError::Invalid => CdrError::InvalidSchema,
+        DescriptorError::TooLarge => CdrError::PayloadTooLarge,
+        DescriptorError::OutOfMemory => CdrError::OutOfMemory,
+    }
+}
+
+fn parse_error(error: ParseError) -> CdrError {
+    descriptor_error(descriptor::parse_error(error))
+}
+
+fn read_key(json: &[u8], start: usize, scratch: &mut Vec<u8>) -> Result<usize, CdrError> {
+    scratch.clear();
+    decode_string(scratch, json, start, MAX_TEXT_BYTES, false)
+}
+
+fn read_text(json: &[u8], start: usize) -> Result<(String, usize), CdrError> {
+    let mut bytes = Vec::new();
+    let end = decode_string(&mut bytes, json, start, MAX_TEXT_BYTES, false)?;
+    let text = String::from_utf8(bytes).map_err(|_| CdrError::InvalidJson)?;
+    Ok((text, end))
+}
+
+fn read_u64(json: &[u8], start: usize) -> Result<(u64, usize), CdrError> {
+    let (negative, value, end) = integer(json, start)?;
+    if negative { return Err(CdrError::InvalidJson); }
+    Ok((value, end))
+}
+
+fn format_u32(value: u32) -> Result<String, CdrError> {
+    let mut bytes = Vec::new();
+    emit_u64(&mut bytes, value as u64)?;
+    String::from_utf8(bytes).map_err(|_| CdrError::InvalidSchema)
+}
+
+fn base_type_name(base_id: u16) -> Option<&'static str> {
+    Some(match base_id {
+        1 => "nested_type",
+        2 => "int8",
+        3 => "uint8",
+        4 => "int16",
+        5 => "uint16",
+        6 => "int32",
+        7 => "uint32",
+        8 => "int64",
+        9 => "uint64",
+        10 => "float32",
+        11 => "float64",
+        13 => "char",
+        14 => "wchar",
+        15 => "bool",
+        16 => "byte",
+        17 | 21 => "string",
+        18 | 22 => "wstring",
+        _ => return None,
+    })
+}
+
+fn build_field_type(
+    type_id: u16,
+    capacity: u32,
+    string_capacity: u32,
+    nested_type_name: String,
+) -> Result<FieldType, CdrError> {
+    let shape_id = type_id / 48;
+    let base_id = type_id % 48;
+    let shape = match shape_id {
+        0 => {
+            if capacity != 0 { return Err(CdrError::InvalidSchema); }
+            Shape::Scalar
+        }
+        1 => {
+            if capacity == 0 { return Err(CdrError::InvalidSchema); }
+            Shape::Array(capacity as usize)
+        }
+        2 => {
+            if capacity == 0 { return Err(CdrError::InvalidSchema); }
+            Shape::BoundedSequence(capacity as usize)
+        }
+        3 => {
+            if capacity != 0 { return Err(CdrError::InvalidSchema); }
+            Shape::Sequence
+        }
+        _ => return Err(CdrError::InvalidSchema),
+    };
+    let name_str = base_type_name(base_id).ok_or(CdrError::InvalidSchema)?;
+    if base_id == 21 || base_id == 22 {
+        if string_capacity == 0 { return Err(CdrError::InvalidSchema); }
+    } else if string_capacity != 0 {
+        return Err(CdrError::InvalidSchema);
+    }
+    if base_id == 1 {
+        if !normalized_type_name(&nested_type_name) { return Err(CdrError::InvalidSchema); }
+    } else if !nested_type_name.is_empty() {
+        return Err(CdrError::InvalidSchema);
+    }
+    let name = copy_string(name_str).ok_or(CdrError::OutOfMemory)?;
+    let capacity_text = format_u32(capacity)?;
+    let string_capacity_text = format_u32(string_capacity)?;
+    Ok(FieldType {
+        name,
+        type_id,
+        nested_type_name,
+        capacity: capacity as usize,
+        string_capacity: string_capacity as usize,
+        capacity_text,
+        string_capacity_text,
+        shape,
+    })
+}
+
+fn parse_field_type(json: &[u8], start: usize, scratch: &mut Vec<u8>) -> Result<(FieldType, usize), CdrError> {
+    let mut at = skip_space(json, expect(json, start, b'{')?);
+    let mut seen: u8 = 0;
+    let mut type_id: u16 = 0;
+    let mut capacity: u32 = 0;
+    let mut string_capacity: u32 = 0;
+    let mut nested_type_name = String::new();
+    for _ in 0..5 {
+        let next = read_key(json, at, scratch)?;
+        let member = match scratch.as_slice() {
+            b"type_id" => 1u8,
+            b"capacity" => 2u8,
+            b"string_capacity" => 4u8,
+            b"nested_type_name" => 8u8,
+            _ => return Err(CdrError::UnknownField),
+        };
+        if seen & member != 0 { return Err(CdrError::DuplicateField); }
+        seen |= member;
+        at = skip_space(json, expect(json, skip_space(json, next), b':')?);
+        match member {
+            1 => {
+                let (value, end) = read_u64(json, at)?;
+                type_id = u16::try_from(value).map_err(|_| CdrError::InvalidSchema)?;
+                at = end;
+            }
+            2 => {
+                let (value, end) = read_u64(json, at)?;
+                capacity = u32::try_from(value).map_err(|_| CdrError::InvalidSchema)?;
+                at = end;
+            }
+            4 => {
+                let (value, end) = read_u64(json, at)?;
+                string_capacity = u32::try_from(value).map_err(|_| CdrError::InvalidSchema)?;
+                at = end;
+            }
+            _ => {
+                let (value, end) = read_text(json, at)?;
+                nested_type_name = value;
+                at = end;
+            }
+        }
+        at = skip_space(json, at);
+        if peek(json, at) == b'}' {
+            if seen != 15 { return Err(CdrError::MissingField); }
+            let end = expect(json, at, b'}')?;
+            let ty = build_field_type(type_id, capacity, string_capacity, nested_type_name)?;
+            return Ok((ty, end));
+        }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    Err(CdrError::InvalidJson)
+}
+
+fn parse_field(json: &[u8], start: usize, scratch: &mut Vec<u8>) -> Result<(Field, usize), CdrError> {
+    let mut at = skip_space(json, expect(json, start, b'{')?);
+    let mut seen: u8 = 0;
+    let mut name = String::new();
+    let mut ty: Option<FieldType> = None;
+    for _ in 0..3 {
+        let next = read_key(json, at, scratch)?;
+        let member = match scratch.as_slice() {
+            b"name" => 1u8,
+            b"type" => 2u8,
+            _ => return Err(CdrError::UnknownField),
+        };
+        if seen & member != 0 { return Err(CdrError::DuplicateField); }
+        seen |= member;
+        at = skip_space(json, expect(json, skip_space(json, next), b':')?);
+        if member == 1 {
+            let (value, end) = read_text(json, at)?;
+            if !valid_identifier(&value) { return Err(CdrError::InvalidSchema); }
+            name = value;
+            at = end;
+        } else {
+            let (value, end) = parse_field_type(json, at, scratch)?;
+            ty = Some(value);
+            at = end;
+        }
+        at = skip_space(json, at);
+        if peek(json, at) == b'}' {
+            if seen != 3 { return Err(CdrError::MissingField); }
+            let end = expect(json, at, b'}')?;
+            let ty = ty.ok_or(CdrError::MissingField)?;
+            return Ok((Field { name, ty, default_value: String::new() }, end));
+        }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    Err(CdrError::InvalidJson)
+}
+
+fn parse_fields_array(json: &[u8], start: usize, scratch: &mut Vec<u8>) -> Result<(Vec<Field>, usize), CdrError> {
+    let mut fields: Vec<Field> = Vec::new();
+    let mut at = skip_space(json, expect(json, start, b'[')?);
+    if peek(json, at) == b']' {
+        return Err(CdrError::InvalidSchema);
+    }
+    for _ in 0..MAX_FIELDS {
+        let (field, next) = parse_field(json, at, scratch)?;
+        for existing in fields.iter() {
+            if existing.name == field.name { return Err(CdrError::InvalidSchema); }
+        }
+        fields.try_push(field).map_err(|_| CdrError::OutOfMemory)?;
+        at = skip_space(json, next);
+        if peek(json, at) == b']' {
+            return Ok((fields, expect(json, at, b']')?));
+        }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    if peek(json, at) == b'{' { Err(CdrError::PayloadTooLarge) } else { Err(CdrError::InvalidJson) }
+}
+
+fn parse_description(json: &[u8], start: usize, scratch: &mut Vec<u8>) -> Result<(Message, usize), CdrError> {
+    let mut at = skip_space(json, expect(json, start, b'{')?);
+    let mut seen: u8 = 0;
+    let mut type_name = String::new();
+    let mut fields: Option<Vec<Field>> = None;
+    for _ in 0..3 {
+        let next = read_key(json, at, scratch)?;
+        let member = match scratch.as_slice() {
+            b"type_name" => 1u8,
+            b"fields" => 2u8,
+            _ => return Err(CdrError::UnknownField),
+        };
+        if seen & member != 0 { return Err(CdrError::DuplicateField); }
+        seen |= member;
+        at = skip_space(json, expect(json, skip_space(json, next), b':')?);
+        if member == 1 {
+            let (value, end) = read_text(json, at)?;
+            if !normalized_type_name(&value) { return Err(CdrError::InvalidSchema); }
+            type_name = value;
+            at = end;
+        } else {
+            let (value, end) = parse_fields_array(json, at, scratch)?;
+            fields = Some(value);
+            at = end;
+        }
+        at = skip_space(json, at);
+        if peek(json, at) == b'}' {
+            if seen != 3 { return Err(CdrError::MissingField); }
+            let end = expect(json, at, b'}')?;
+            let fields = fields.ok_or(CdrError::MissingField)?;
+            return Ok((Message { type_name, fields }, end));
+        }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    Err(CdrError::InvalidJson)
+}
+
+fn parse_references_array(json: &[u8], start: usize, scratch: &mut Vec<u8>) -> Result<(Vec<Message>, usize), CdrError> {
+    let mut references = Vec::new();
+    let mut at = skip_space(json, expect(json, start, b'[')?);
+    if peek(json, at) == b']' {
+        return Ok((references, expect(json, at, b']')?));
+    }
+    for _ in 0..MAX_REFERENCES {
+        let (message, next) = parse_description(json, at, scratch)?;
+        insert_reference(&mut references, message).map_err(parse_error)?;
+        at = skip_space(json, next);
+        if peek(json, at) == b']' {
+            return Ok((references, expect(json, at, b']')?));
+        }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    if peek(json, at) == b'{' { Err(CdrError::PayloadTooLarge) } else { Err(CdrError::InvalidJson) }
+}
+
+/// Parse and validate a canonical REP-2011 `TypeDescription` JSON document.
+/// References may arrive in any order and are returned sorted by `type_name`.
+pub fn parse_type_description(input: &str) -> Result<(Message, Vec<Message>), CdrError> {
+    if input.len() > MAX_INPUT_BYTES { return Err(CdrError::PayloadTooLarge); }
+    let json = input.as_bytes();
+    let mut scratch = Vec::new();
+    let mut at = skip_space(json, expect(json, skip_space(json, 0), b'{')?);
+    let mut seen: u8 = 0;
+    let mut root: Option<Message> = None;
+    let mut references: Option<Vec<Message>> = None;
+    for _ in 0..3 {
+        let next = read_key(json, at, &mut scratch)?;
+        let member = match scratch.as_slice() {
+            b"type_description" => 1u8,
+            b"referenced_type_descriptions" => 2u8,
+            _ => return Err(CdrError::UnknownField),
+        };
+        if seen & member != 0 { return Err(CdrError::DuplicateField); }
+        seen |= member;
+        at = skip_space(json, expect(json, skip_space(json, next), b':')?);
+        if member == 1 {
+            let (value, end) = parse_description(json, at, &mut scratch)?;
+            root = Some(value);
+            at = end;
+        } else {
+            let (value, end) = parse_references_array(json, at, &mut scratch)?;
+            references = Some(value);
+            at = end;
+        }
+        at = skip_space(json, at);
+        if peek(json, at) == b'}' {
+            if seen != 3 { return Err(CdrError::MissingField); }
+            let end = expect(json, at, b'}')?;
+            if skip_space(json, end) != json.len() { return Err(CdrError::InvalidJson); }
+            let root = root.ok_or(CdrError::MissingField)?;
+            let references = references.ok_or(CdrError::MissingField)?;
+            if !validate(&root, &references) || !references_are_reachable(&root, &references) {
+                return Err(CdrError::InvalidSchema);
+            }
+            return Ok((root, references));
+        }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    Err(CdrError::InvalidJson)
+}
+
+/// Validate a REP-2011 `TypeDescription` JSON document and compute its exact RIHS01 hash.
+pub fn hash_type_description(input: &str) -> Result<String, CdrError> {
+    let (root, references) = parse_type_description(input)?;
+    hash_checked(&root, &references).map_err(descriptor_error)
+}
+
+fn append_ros2msg_message(message: &Message, out: &mut String) -> Result<(), DescriptorError> {
+    for field in message.fields.iter() {
+        if !field.ty.nested_type_name.is_empty() {
+            if let Some((pkg, name)) = field.ty.nested_type_name.split_once("/msg/") {
+                append_capped_checked(out, pkg)?;
+                append_capped_checked(out, "/")?;
+                append_capped_checked(out, name)?;
+            } else {
+                append_capped_checked(out, &field.ty.nested_type_name)?;
+            }
+        } else {
+            append_capped_checked(out, &field.ty.name)?;
+            if field.ty.string_capacity > 0 {
+                append_capped_checked(out, "<=")?;
+                append_capped_checked(out, &field.ty.string_capacity_text)?;
+            }
+        }
+        match field.ty.shape {
+            Shape::Scalar => {}
+            Shape::Array(_) => {
+                append_capped_checked(out, "[")?;
+                append_capped_checked(out, &field.ty.capacity_text)?;
+                append_capped_checked(out, "]")?;
+            }
+            Shape::BoundedSequence(_) => {
+                append_capped_checked(out, "[<=")?;
+                append_capped_checked(out, &field.ty.capacity_text)?;
+                append_capped_checked(out, "]")?;
+            }
+            Shape::Sequence => append_capped_checked(out, "[]")?,
+        }
+        append_capped_checked(out, " ")?;
+        append_capped_checked(out, &field.name)?;
+        append_capped_checked(out, "\n")?;
+    }
+    Ok(())
+}
+
+/// Validate a REP-2011 `TypeDescription` JSON document and render verified
+/// `ros2msg` schema text (root + sorted `MSG:` definitions) for Foxglove and MCAP.
+pub fn ros2msg_from_type_description(input: &str) -> Result<String, CdrError> {
+    let (root, references) = parse_type_description(input)?;
+    let mut out = String::new();
+    append_ros2msg_message(&root, &mut out).map_err(descriptor_error)?;
+    for reference in references.iter() {
+        append_capped_checked(&mut out, ROS2MSG_DIVIDER).map_err(descriptor_error)?;
+        append_capped_checked(&mut out, &reference.type_name).map_err(descriptor_error)?;
+        append_capped_checked(&mut out, "\n").map_err(descriptor_error)?;
+        append_ros2msg_message(reference, &mut out).map_err(descriptor_error)?;
+    }
+    Ok(out)
+}
+
+/// Validate a REP-2011 `TypeDescription` JSON document and emit its Draft 2020-12 JSON Schema.
+pub fn json_schema_from_type_description(input: &str) -> Result<String, CdrError> {
+    let (root, references) = parse_type_description(input)?;
+    json_schema_checked(&root, &references).map_err(descriptor_error)
+}

@@ -1,8 +1,9 @@
 //! A schema that is parsed and checked once, and what the codecs look up in it.
 
 use crate::error::CdrError;
+use crate::type_description::parse_type_description;
 use crate::wire::MAX_JSON_BYTES;
-use ros_schema::ast::{FieldType, Message, parse_msg};
+use ros_schema::ast::{FieldType, Message, parse_idl, parse_msg};
 use ros_schema::descriptor::{self, DescriptorError};
 
 /// How a scalar without fields of its own is encoded.
@@ -67,7 +68,19 @@ fn check_fields(message: &Message, types: Types<'_>) -> Result<(), CdrError> {
     Ok(())
 }
 
-/// Parse a root definition and its references once, and return a descriptor for each frame's conversion.
+/// Build the `RSC\x01` descriptor in one place after validating every field
+/// against the codec's supported primitives and the resolved reference graph.
+fn compile_messages(root: &Message, references: &[Message]) -> Result<Vec<u8>, CdrError> {
+    let types = Types { root, references };
+    check_fields(root, types)?;
+    for reference in references.iter() {
+        check_fields(reference, types)?;
+    }
+    // This refuses a cycle, and a reference with the name of the root.
+    descriptor::encode(root, references).map_err(|error| schema_error(error))
+}
+
+/// Parse a root `.msg` definition and its references once, and return a descriptor for each frame's conversion.
 ///
 /// The references may come in any order, such as `Header` before `Time`. Every type has to resolve to one
 /// message or a supported primitive, with no cycle.
@@ -75,16 +88,26 @@ pub fn compile_schema_text(type_name: &str, definition: &str, references_text: &
     let root = parse(type_name, definition)?;
     let references = ros_schema::ast::parse_reference_text(references_text, MAX_JSON_BYTES)
         .map_err(|error| schema_error(descriptor::parse_error(error)))?;
-    let types = Types { root: &root, references: &references };
-    check_fields(&root, types)?;
-    for reference in references.iter() {
-        check_fields(reference, types)?;
-    }
-    // This refuses a cycle, and a reference with the name of the root.
-    descriptor::encode(&root, &references).map_err(|error| schema_error(error))
+    compile_messages(&root, &references)
 }
 
-/// Read a descriptor of `compile_schema_text`.
+/// Parse a root `.idl` definition and its references once, preserving IDL `char` (`type_id = 13`).
+pub fn compile_idl_text(type_name: &str, definition: &str, references_text: &str) -> Result<Vec<u8>, CdrError> {
+    let root = parse_idl(type_name, definition)
+        .map_err(|error| schema_error(descriptor::parse_error(error)))?;
+    let references = ros_schema::ast::parse_reference_text(references_text, MAX_JSON_BYTES)
+        .map_err(|error| schema_error(descriptor::parse_error(error)))?;
+    compile_messages(&root, &references)
+}
+
+/// Parse a canonical REP-2011 `TypeDescription` JSON document directly into a descriptor,
+/// without round-tripping through `.msg` text.
+pub fn compile_type_description(input: &str) -> Result<Vec<u8>, CdrError> {
+    let (root, references) = parse_type_description(input)?;
+    compile_messages(&root, &references)
+}
+
+/// Read a descriptor built by [`compile_messages`].
 pub(crate) fn load(descriptor: &[u8]) -> Result<(Message, Vec<Message>), CdrError> {
     descriptor::decode(descriptor).map_err(|error| schema_error(error))
 }

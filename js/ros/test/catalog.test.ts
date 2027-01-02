@@ -80,6 +80,14 @@ test("everything the schema rules out is refused", () => {
 		["is not of type object", (value) => (value.clock = null)],
 		["is not of type integer", (value) => (value.clock.unix_origin_us = 2 ** 60)],
 		["is not of type integer", (value) => (value.clock.unix_origin_us = 1.5)],
+		[
+			"is not of type integer",
+			(value) => (value.types[0].definition.type_description.fields[0].type.capacity = 2 ** 53),
+		],
+		[
+			"is not of type integer",
+			(value) => (value.types[0].definition.type_description.fields[0].type.string_capacity = 2 ** 53),
+		],
 	];
 	const validate = new Ajv2020().compile(catalogSchema as object);
 	for (const [message, mutate] of cases) {

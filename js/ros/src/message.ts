@@ -6,8 +6,6 @@ export class MessageTypeError extends Error {
 	override readonly name = "MessageTypeError";
 }
 
-type Field = CatalogDescription["fields"][number];
-/** Replaces some fields of a message's JSON form, at any depth. */
 type Bytes = (value: unknown, base: number, field: string) => unknown;
 type Project = (value: unknown, bytes: Bytes) => unknown;
 
@@ -18,40 +16,9 @@ export const MAX_BULK_PAYLOAD_BYTES = 64 * 1024 * 1024;
 /** `rcl_interfaces` type IDs are a shape times 48 plus a base: a scalar, a fixed, a bounded, or an unbounded sequence. */
 const SHAPE = 48;
 const NESTED = 1;
-const PRIMITIVES: Record<number, string> = {
-	2: "int8",
-	3: "uint8",
-	4: "int16",
-	5: "uint16",
-	6: "int32",
-	7: "uint32",
-	8: "int64",
-	9: "uint64",
-	10: "float32",
-	11: "float64",
-	13: "char",
-	14: "wchar",
-	15: "bool",
-	16: "byte",
-	17: "string",
-	18: "wstring",
-	21: "string",
-	22: "wstring",
-};
 /** The one-byte bases, whose sequences the codec describes by position instead of copying. */
 const BYTES = new Set([2, 3, 13, 16]);
 const INT8 = 2;
-
-function fieldText({ name, type }: Field): string {
-	const base = type.type_id % SHAPE;
-	let text = base === NESTED ? type.nested_type_name : PRIMITIVES[base];
-	if (!text || type.type_id >= SHAPE * 4) throw new MessageTypeError(`${name} has unsupported type ID ${type.type_id}`);
-	if (base === 21 || base === 22 || type.string_capacity !== 0) text += `<=${type.string_capacity}`;
-	const suffix = ["", `[${type.capacity}]`, `[<=${type.capacity}]`, "[]"][Math.floor(type.type_id / SHAPE)];
-	return `${text}${suffix} ${name}\n`;
-}
-
-const definitionText = (description: CatalogDescription) => description.fields.map(fieldText).join("");
 
 /** Project every byte sequence in a message. Messages are copied, not changed. */
 function projector(
@@ -165,23 +132,30 @@ export class MessageType {
 	readonly #schema: Uint8Array;
 	readonly #views: Project | undefined;
 	readonly #definition: string;
-	readonly #references: string;
 
 	constructor(core: Core, type: CatalogType) {
 		const { type_description: root, referenced_type_descriptions: references } = type.definition;
 		this.#core = core;
 		this.name = type.type_name;
-		this.#definition = definitionText(root);
-		this.#references = [...references]
-			.sort((a, b) => (a.type_name < b.type_name ? -1 : a.type_name > b.type_name ? 1 : 0))
-			.map((reference) => `${reference.type_name}\n${definitionText(reference)}`)
-			.join("\n===\n");
-		this.hash = core.hash(this.name, this.#definition, this.#references);
+		if (root.type_name !== this.name) {
+			throw new MessageTypeError(`${this.name} does not match definition ${root.type_name}`);
+		}
+		this.#definition = JSON.stringify(type.definition);
+		try {
+			this.hash = core.hashTypeDescription(this.#definition);
+		} catch (error) {
+			if (error instanceof CdrError) {
+				throw new MessageTypeError(`${this.name} hashes to nothing (${error.code}), not ${type.type_hash}`, {
+					cause: error,
+				});
+			}
+			throw error;
+		}
 		if (this.hash !== type.type_hash) {
 			throw new MessageTypeError(`${this.name} hashes to ${this.hash || "nothing"}, not ${type.type_hash}`);
 		}
-		this.#schema = core.compile(this.name, this.#definition, this.#references);
-		const types = new Map([...references, { ...root, type_name: this.name }].map((entry) => [entry.type_name, entry]));
+		this.#schema = core.compileTypeDescription(this.#definition);
+		const types = new Map([...references, root].map((entry) => [entry.type_name, entry]));
 		this.#views = projector(this.name, types);
 	}
 
@@ -201,9 +175,14 @@ export class MessageType {
 
 	/** The JSON Schema of this type's JSON form. */
 	jsonSchema(): unknown {
-		const text = this.#core.jsonSchema(this.name, this.#definition, this.#references);
-		if (text === "") throw new MessageTypeError(`${this.name} has no JSON Schema`);
-		return JSON.parse(text);
+		try {
+			return JSON.parse(this.#core.jsonSchemaFromTypeDescription(this.#definition));
+		} catch (error) {
+			if (error instanceof CdrError) {
+				throw new MessageTypeError(`${this.name} has no JSON Schema (${error.code})`, { cause: error });
+			}
+			throw error;
+		}
 	}
 }
 

@@ -257,9 +257,9 @@ impl SchemaCatalog {
         self.entries.len()
     }
 
-    /// Compile one discovered message schema for repeated media boundary
-    /// conversion. The descriptor is bounded by the same parser used for
-    /// catalog generation. Service and action wrappers are unknown types.
+    /// Compile one discovered message schema (`.msg` or `.idl`) for repeated
+    /// media boundary conversion. The descriptor is bounded by the same parser
+    /// used for catalog generation. Service and action wrappers are unknown types.
     pub fn compiled(&self, type_name: &str) -> Result<moq_ros_rattle::CompiledSchema, SchemaError> {
         let entry = self
             .entries
@@ -291,60 +291,26 @@ impl SchemaCatalog {
             .filter(|e| valid_type_hash(&e.type_hash))
             .map(|e| (e.type_name.clone(), e.type_hash.clone()))
             .collect::<BTreeMap<_, _>>();
-        for entry in self.iter().filter(|e| e.type_name.contains("/action/")) {
-            let sections = split_interface_sections(&entry.definition, 3);
-            let [goal, result, feedback] = sections.as_slice() else {
-                continue;
-            };
+        for entry in self
+            .iter()
+            .filter(|e| e.type_name.contains("/action/") && !is_idl(&e.source))
+        {
             let base = &entry.type_name;
-            for (suffix, part, body, wrapper) in [
-                (
-                    "SendGoal",
-                    "Goal",
-                    goal,
-                    format!(
-                        "unique_identifier_msgs/UUID goal_id\n{base}_Goal goal\n---\nbool accepted\nbuiltin_interfaces/Time stamp\n"
-                    ),
-                ),
-                (
-                    "GetResult",
-                    "Result",
-                    result,
-                    format!(
-                        "unique_identifier_msgs/UUID goal_id\n---\nint8 status\n{base}_Result result\n"
-                    ),
-                ),
-                (
-                    "FeedbackMessage",
-                    "Feedback",
-                    feedback,
-                    format!("unique_identifier_msgs/UUID goal_id\n{base}_Feedback feedback\n"),
-                ),
+            for (suffix, part) in [
+                ("SendGoal", ros_schema::ActionPart::SendGoal),
+                ("GetResult", ros_schema::ActionPart::GetResult),
+                ("FeedbackMessage", ros_schema::ActionPart::FeedbackMessage),
             ] {
-                let name = format!("{base}_{suffix}");
-                let event = if part == "Feedback" {
-                    ""
-                } else {
-                    "service_msgs/ServiceEventInfo info"
-                };
-                let Some(refs) = core::references_for(
-                    &self.index,
-                    base,
-                    &format!("{body}\nunique_identifier_msgs/UUID goal_id\n{event}"),
-                ) else {
+                let Ok(deps) =
+                    ros_schema::action_part_dependencies_text(base, &entry.definition, part)
+                else {
                     continue;
                 };
-                let section = format!("{base}_{part}\n{body}");
-                let refs = if refs.is_empty() {
-                    section
-                } else {
-                    format!("{refs}\n===\n{section}")
+                let name = format!("{base}_{suffix}");
+                let Some(refs) = core::references_for_deps(&self.index, &name, &deps) else {
+                    continue;
                 };
-                let hash = if part == "Feedback" {
-                    ros_schema::hash_msg_with_references_text(&name, &wrapper, &refs)
-                } else {
-                    ros_schema::hash_srv_text(&name, &wrapper, &refs)
-                };
+                let hash = ros_schema::action_part_hash_text(base, &entry.definition, &refs, part);
                 if valid_type_hash(&hash) {
                     hashes.insert(name, hash);
                 }
@@ -359,29 +325,41 @@ impl SchemaCatalog {
     pub fn services(&self) -> Vec<CatalogService> {
         self.entries
             .values()
-            .filter(|entry| entry.type_name.contains("/srv/"))
+            .filter(|entry| entry.type_name.contains("/srv/") && !is_idl(&entry.source))
             .filter_map(|entry| {
-                let sections = split_interface_sections(&entry.definition, 2);
-                let [request, response] = sections.as_slice() else {
-                    return None;
-                };
                 let base = entry.type_name.as_str();
+                let req_deps = ros_schema::srv_part_dependencies_text(
+                    base,
+                    &entry.definition,
+                    ros_schema::SrvPart::Request,
+                )
+                .ok()?;
+                let resp_deps = ros_schema::srv_part_dependencies_text(
+                    base,
+                    &entry.definition,
+                    ros_schema::SrvPart::Response,
+                )
+                .ok()?;
                 let service_name = base.replace("/srv/", "/");
                 let package = base.split('/').next()?;
                 let name = base.rsplit('/').next()?;
                 let request_name = format!("{package}/srv/{name}_Request");
                 let response_name = format!("{package}/srv/{name}_Response");
-                let request_refs = core::references_for(&self.index, &request_name, request)?;
-                let response_refs = core::references_for(&self.index, &response_name, response)?;
-                let request_hash = ros_schema::hash_msg_with_references_text(
-                    &request_name,
-                    request,
+                let request_refs =
+                    core::references_for_deps(&self.index, &request_name, &req_deps)?;
+                let response_refs =
+                    core::references_for_deps(&self.index, &response_name, &resp_deps)?;
+                let request_hash = ros_schema::srv_part_hash_text(
+                    base,
+                    &entry.definition,
                     &request_refs,
+                    ros_schema::SrvPart::Request,
                 );
-                let response_hash = ros_schema::hash_msg_with_references_text(
-                    &response_name,
-                    response,
+                let response_hash = ros_schema::srv_part_hash_text(
+                    base,
+                    &entry.definition,
                     &response_refs,
+                    ros_schema::SrvPart::Response,
                 );
                 if request_hash.is_empty() || response_hash.is_empty() {
                     return None;
@@ -401,12 +379,26 @@ impl SchemaCatalog {
     pub fn actions(&self) -> Vec<CatalogAction> {
         self.entries
             .values()
-            .filter(|entry| entry.type_name.contains("/action/"))
+            .filter(|entry| entry.type_name.contains("/action/") && !is_idl(&entry.source))
             .filter_map(|entry| {
-                let sections = split_interface_sections(&entry.definition, 3);
-                let [goal, result, feedback] = sections.as_slice() else {
-                    return None;
-                };
+                let goal_deps = ros_schema::action_part_dependencies_text(
+                    &entry.type_name,
+                    &entry.definition,
+                    ros_schema::ActionPart::Goal,
+                )
+                .ok()?;
+                let result_deps = ros_schema::action_part_dependencies_text(
+                    &entry.type_name,
+                    &entry.definition,
+                    ros_schema::ActionPart::Result,
+                )
+                .ok()?;
+                let feedback_deps = ros_schema::action_part_dependencies_text(
+                    &entry.type_name,
+                    &entry.definition,
+                    ros_schema::ActionPart::Feedback,
+                )
+                .ok()?;
                 let base = entry
                     .type_name
                     .strip_suffix("_Goal")
@@ -420,17 +412,28 @@ impl SchemaCatalog {
                 let goal_name = format!("{package}/action/{name}_Goal");
                 let result_name = format!("{package}/action/{name}_Result");
                 let feedback_name = format!("{package}/action/{name}_Feedback");
-                let goal_refs = core::references_for(&self.index, &goal_name, goal)?;
-                let result_refs = core::references_for(&self.index, &result_name, result)?;
-                let feedback_refs = core::references_for(&self.index, &feedback_name, feedback)?;
-                let goal_hash =
-                    ros_schema::hash_msg_with_references_text(&goal_name, goal, &goal_refs);
-                let result_hash =
-                    ros_schema::hash_msg_with_references_text(&result_name, result, &result_refs);
-                let feedback_hash = ros_schema::hash_msg_with_references_text(
-                    &feedback_name,
-                    feedback,
+                let goal_refs = core::references_for_deps(&self.index, &goal_name, &goal_deps)?;
+                let result_refs =
+                    core::references_for_deps(&self.index, &result_name, &result_deps)?;
+                let feedback_refs =
+                    core::references_for_deps(&self.index, &feedback_name, &feedback_deps)?;
+                let goal_hash = ros_schema::action_part_hash_text(
+                    &entry.type_name,
+                    &entry.definition,
+                    &goal_refs,
+                    ros_schema::ActionPart::Goal,
+                );
+                let result_hash = ros_schema::action_part_hash_text(
+                    &entry.type_name,
+                    &entry.definition,
+                    &result_refs,
+                    ros_schema::ActionPart::Result,
+                );
+                let feedback_hash = ros_schema::action_part_hash_text(
+                    &entry.type_name,
+                    &entry.definition,
                     &feedback_refs,
+                    ros_schema::ActionPart::Feedback,
                 );
                 if goal_hash.is_empty() || result_hash.is_empty() || feedback_hash.is_empty() {
                     return None;
@@ -453,6 +456,9 @@ impl SchemaCatalog {
     pub fn catalog_rpc_types_for(&self, roots: &[String]) -> Result<Vec<CatalogType>, SchemaError> {
         let mut result = Vec::new();
         for entry in self.entries.values() {
+            if is_idl(&entry.source) {
+                continue;
+            }
             if !roots.iter().any(|root| {
                 root.strip_suffix("_Request")
                     .or_else(|| root.strip_suffix("_Response"))
@@ -463,60 +469,104 @@ impl SchemaCatalog {
             }) {
                 continue;
             }
-            let (suffixes, sections): (&[&str], Vec<String>) = if entry.type_name.contains("/srv/")
-            {
-                (
-                    &["_Request", "_Response"],
-                    split_interface_sections(&entry.definition, 2),
-                )
-            } else if entry.type_name.contains("/action/") {
-                (
-                    &["_Goal", "_Result", "_Feedback"],
-                    split_interface_sections(&entry.definition, 3),
-                )
-            } else {
-                continue;
-            };
             let Some(name) = entry.type_name.rsplit('/').next() else {
                 continue;
             };
-            for (suffix, section) in suffixes.iter().zip(sections) {
-                let type_name = format!(
-                    "{}/{}{}",
-                    entry
-                        .type_name
-                        .rsplit_once('/')
-                        .map(|(head, _)| head)
-                        .unwrap_or_default(),
-                    name,
-                    suffix
-                );
-                let refs = self.references(&type_name, &section)?;
-                let text =
-                    ros_schema::canonical_json_with_references_text(&type_name, &section, &refs);
-                if text.is_empty() {
-                    continue;
-                }
-                let definition =
-                    serde_json::from_str(&text).map_err(|_| SchemaError::InvalidDefinition {
-                        path: entry.source.clone(),
+            let head = entry
+                .type_name
+                .rsplit_once('/')
+                .map(|(head, _)| head)
+                .unwrap_or_default();
+            if entry.type_name.contains("/srv/") {
+                for (suffix, part) in [
+                    ("_Request", ros_schema::SrvPart::Request),
+                    ("_Response", ros_schema::SrvPart::Response),
+                ] {
+                    let Ok(deps) = ros_schema::srv_part_dependencies_text(
+                        &entry.type_name,
+                        &entry.definition,
+                        part,
+                    ) else {
+                        continue;
+                    };
+                    let type_name = format!("{head}/{name}{suffix}");
+                    let refs = self.references_for_deps(&type_name, &deps)?;
+                    let text = ros_schema::srv_part_canonical_json_text(
+                        &entry.type_name,
+                        &entry.definition,
+                        &refs,
+                        part,
+                    );
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let definition = serde_json::from_str(&text).map_err(|_| {
+                        SchemaError::InvalidDefinition {
+                            path: entry.source.clone(),
+                        }
                     })?;
-                let type_hash =
-                    ros_schema::hash_msg_with_references_text(&type_name, &section, &refs);
-                result.push(CatalogType {
-                    type_name,
-                    type_hash,
-                    definition,
-                });
+                    let type_hash = ros_schema::srv_part_hash_text(
+                        &entry.type_name,
+                        &entry.definition,
+                        &refs,
+                        part,
+                    );
+                    result.push(CatalogType {
+                        type_name,
+                        type_hash,
+                        definition,
+                    });
+                }
+            } else if entry.type_name.contains("/action/") {
+                for (suffix, part) in [
+                    ("_Goal", ros_schema::ActionPart::Goal),
+                    ("_Result", ros_schema::ActionPart::Result),
+                    ("_Feedback", ros_schema::ActionPart::Feedback),
+                ] {
+                    let Ok(deps) = ros_schema::action_part_dependencies_text(
+                        &entry.type_name,
+                        &entry.definition,
+                        part,
+                    ) else {
+                        continue;
+                    };
+                    let type_name = format!("{head}/{name}{suffix}");
+                    let refs = self.references_for_deps(&type_name, &deps)?;
+                    let text = ros_schema::action_part_canonical_json_text(
+                        &entry.type_name,
+                        &entry.definition,
+                        &refs,
+                        part,
+                    );
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let definition = serde_json::from_str(&text).map_err(|_| {
+                        SchemaError::InvalidDefinition {
+                            path: entry.source.clone(),
+                        }
+                    })?;
+                    let type_hash = ros_schema::action_part_hash_text(
+                        &entry.type_name,
+                        &entry.definition,
+                        &refs,
+                        part,
+                    );
+                    result.push(CatalogType {
+                        type_name,
+                        type_hash,
+                        definition,
+                    });
+                }
             }
         }
         Ok(result)
     }
 
     /// Materialize the proven RIHS01 TypeDescription documents needed by the
-    /// supplied message roots. Service and action wrapper definitions remain
-    /// represented by their topic hashes and can be added when their wire
-    /// tracks are enabled.
+    /// supplied message roots (`.msg` or `.idl`). Service and action wrapper
+    /// definitions remain represented by their topic hashes and can be added
+    /// when their wire tracks are enabled.
     pub fn catalog_types_for<I, S>(&self, roots: I) -> Result<Vec<CatalogType>, SchemaError>
     where
         I: IntoIterator<Item = S>,
@@ -588,25 +638,18 @@ impl SchemaCatalog {
             }
         })
     }
+
+    fn references_for_deps(&self, name: &str, deps: &str) -> Result<String, SchemaError> {
+        core::references_for_deps(&self.index, name, deps).ok_or_else(|| {
+            SchemaError::InvalidDefinition {
+                path: PathBuf::from(name),
+            }
+        })
+    }
 }
 
-fn split_interface_sections(definition: &str, expected: usize) -> Vec<String> {
-    let mut sections = Vec::with_capacity(expected);
-    let mut current = String::new();
-    for line in definition.lines() {
-        if line.trim() == "---" {
-            sections.push(std::mem::take(&mut current));
-        } else {
-            current.push_str(line);
-            current.push('\n');
-        }
-    }
-    sections.push(current);
-    if sections.len() == expected {
-        sections
-    } else {
-        Vec::new()
-    }
+fn is_idl(path: &Path) -> bool {
+    path.extension().and_then(|value| value.to_str()) == Some("idl")
 }
 
 fn collect_files(
@@ -891,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn references_for_excludes_service_and_action_entries() {
+    fn resolve_references_excludes_service_and_action_entries() {
         let mut definitions = BTreeMap::new();
         definitions.insert(
             "example/msg/Root".into(),
@@ -981,6 +1024,106 @@ mod tests {
                 .actions()
                 .iter()
                 .any(|action| action.name == "demo/Spin")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn idl_only_messages_with_char_and_nested_idl_work_end_to_end() {
+        let root = std::env::temp_dir().join(format!("moq-ros-idl-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("demo/msg")).unwrap();
+        fs::write(
+            root.join("demo/msg/Leaf.idl"),
+            "module demo { module msg { typedef\tstring<8>\nTag[2]; struct Leaf { char letter; Tag tags; }; }; };",
+        )
+        .unwrap();
+        fs::write(
+            root.join("demo/msg/Envelope.idl"),
+            "module demo { module msg { struct Envelope { demo::msg::Leaf leaf; sequence<char, 4> flags; }; }; };",
+        )
+        .unwrap();
+
+        let catalog = SchemaCatalog::from_prefixes([&root]).unwrap();
+        let entry = catalog.get("demo/msg/Envelope").unwrap();
+        let compiled = catalog.compiled("demo/msg/Envelope").unwrap();
+        let json = r#"{"leaf":{"letter":65,"tags":["ab","cd"]},"flags":[1,2]}"#;
+        let frame = compiled.encode(json).unwrap();
+        assert_eq!(compiled.decode(&frame).unwrap(), json);
+
+        let types = catalog.catalog_types_for(["demo/msg/Envelope"]).unwrap();
+        let envelope = types
+            .iter()
+            .find(|t| t.type_name == "demo/msg/Envelope")
+            .unwrap();
+        assert_eq!(envelope.type_hash, entry.type_hash);
+        let td_json = serde_json::to_string(&envelope.definition).unwrap();
+        assert_eq!(
+            moq_ros_rattle::ros_cdr::hash_type_description(&td_json).unwrap(),
+            entry.type_hash
+        );
+        // Verify IDL char (type_id = 13 / 109) is preserved in the catalog TypeDescription.
+        assert_eq!(
+            envelope.definition.type_description.fields[1]
+                .field_type
+                .type_id,
+            109
+        );
+        assert_eq!(
+            envelope.definition.referenced_type_descriptions[0].fields[0]
+                .field_type
+                .type_id,
+            13
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn loads_humble_generated_srv_msg_files_and_direct_srv_action_inserts() {
+        let root = std::env::temp_dir().join(format!("moq-ros-humble-srv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("pkg/msg")).unwrap();
+        fs::create_dir_all(root.join("pkg/srv")).unwrap();
+        fs::write(root.join("pkg/msg/Item.msg"), "uint32 id\n").unwrap();
+        fs::write(
+            root.join("pkg/srv/Foo.srv"),
+            "pkg/Item item\n---\nbool ok\n",
+        )
+        .unwrap();
+        fs::write(root.join("pkg/srv/Foo_Request.msg"), "pkg/Item item\n").unwrap();
+        fs::write(root.join("pkg/srv/Foo_Response.msg"), "bool ok\n").unwrap();
+
+        let mut catalog = SchemaCatalog::from_prefixes([&root]).unwrap();
+        assert!(catalog.get("pkg/srv/Foo").is_some());
+        assert_eq!(
+            catalog.get("pkg/srv/Foo_Request").unwrap().type_hash,
+            ros_schema::hash_msg_with_references_text(
+                "pkg/srv/Foo_Request",
+                "pkg/Item item\n",
+                "pkg/msg/Item\nuint32 id\n"
+            )
+        );
+        assert_eq!(
+            catalog.get("pkg/srv/Foo_Response").unwrap().type_hash,
+            ros_schema::hash_msg_with_references_text("pkg/srv/Foo_Response", "bool ok\n", "")
+        );
+        let direct_req = catalog
+            .insert_msg("std_srvs/srv/SetBool_Request", "bool data\n")
+            .unwrap();
+        assert_eq!(
+            direct_req.type_hash,
+            ros_schema::hash_msg_with_references_text(
+                "std_srvs/srv/SetBool_Request",
+                "bool data\n",
+                ""
+            )
+        );
+        let direct_goal = catalog
+            .insert_msg("example/action/Go_Goal", "float32 x\n")
+            .unwrap();
+        assert_eq!(
+            direct_goal.type_hash,
+            ros_schema::hash_msg_with_references_text("example/action/Go_Goal", "float32 x\n", "")
         );
         let _ = fs::remove_dir_all(root);
     }

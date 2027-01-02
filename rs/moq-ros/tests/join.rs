@@ -152,10 +152,18 @@ impl Rig {
             "../../../tests/fixtures/ros_catalog/valid.json"
         ))
         .unwrap();
-        // Give /move a concrete result so the action proxy can compile its codec.
-        let result = catalog["actions"][0]["result_type"].clone();
-        catalog["types"][0]["type_name"] = result.clone();
-        catalog["types"][0]["definition"]["type_description"]["type_name"] = result;
+        // Give /move a concrete result with a valid RIHS01 hash so the action
+        // proxy can verify and compile its codec.
+        let result = catalog["actions"][0]["result_type"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let result_hash =
+            moq_ros_dds::ros_schema::hash_msg_with_references_text(&result, "string data\n", "");
+        catalog["types"][0]["type_name"] = json!(result);
+        catalog["types"][0]["type_hash"] = json!(result_hash);
+        catalog["types"][0]["definition"]["type_description"]["type_name"] = json!(result);
+        catalog["actions"][0]["result_hash"] = json!(result_hash);
         catalog["cameras"] = json!([]);
         catalog["audio"] = json!([]);
         let qos = "best_effort|volatile|64";

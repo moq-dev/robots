@@ -670,3 +670,52 @@ async fn cross_rank_winner_survives_panel_close_before_or_after_echo() {
         assert_eq!(robot.kernel.lease(), winner.state);
     }
 }
+
+#[test]
+fn foxglove_advertises_idl_char_ros2msg_and_skips_tampered_hash() {
+    let idl = "module demo { struct CharTag { char code; char label[3]; }; };";
+    let canonical =
+        moq_ros_dds::ros_schema::idl_canonical_json_text("demo/msg/CharTag", idl, "").unwrap();
+    let hash = moq_ros_dds::ros_schema::hash_idl_text("demo/msg/CharTag", idl, "").unwrap();
+    let mut doc = crate::initial_catalog(None, Vec::new());
+    let entry = moq_ros_dds::CatalogType {
+        type_name: "demo/msg/CharTag".into(),
+        type_hash: hash.clone(),
+        definition: serde_json::from_str(&canonical).unwrap(),
+    };
+    doc.types.push(entry);
+    doc.topics.push(moq_ros_dds::CatalogTopic {
+        name: "/tag".into(),
+        type_name: "demo/msg/CharTag".into(),
+        type_hash: hash.clone(),
+        qos_profile: "volatile".into(),
+        publishable: false,
+    });
+    let mut graph = Graph::default();
+    let messages: Vec<Value> = graph
+        .update(doc.clone(), false)
+        .unwrap()
+        .iter()
+        .map(|m| serde_json::from_str(m.to_text().unwrap()).unwrap())
+        .collect();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["op"], "advertise");
+    let channel = &messages[0]["channels"][0];
+    assert_eq!(channel["schemaEncoding"], "ros2msg");
+    assert_eq!(channel["schemaName"], "demo/msg/CharTag");
+    assert_eq!(channel["schema"], "char code\nchar[3] label\n");
+
+    // Tampering the type_hash (even to a structurally valid RIHS01 hash) skips the topic.
+    let bad_hash = format!("RIHS01_{}", "f".repeat(64));
+    doc.types[0].type_hash = bad_hash.clone();
+    doc.topics[0].type_hash = bad_hash;
+    let mut graph2 = Graph::default();
+    let messages2: Vec<Value> = graph2
+        .update(doc, false)
+        .unwrap()
+        .iter()
+        .map(|m| serde_json::from_str(m.to_text().unwrap()).unwrap())
+        .collect();
+    assert_eq!(messages2[0]["channels"], json!([]));
+    assert_eq!(messages2[1]["op"], "status");
+}

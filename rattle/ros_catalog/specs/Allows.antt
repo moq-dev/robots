@@ -45,9 +45,10 @@ allowances = [
   ("dds::encapsulate", fallible_allocations),
   ("schema::type_name_for_path", fallible_allocations),
   ("schema::SchemaIndex::impl-Drop", fallible_allocations),
+  ("schema::index_deps", fallible_allocations),
   ("schema::index_source", fallible_allocations),
   ("schema::definition", fallible_allocations),
-  ("schema::child", fallible_allocations),
+  ("schema::references_for_deps", fallible_allocations),
   ("schema::references_for", fallible_allocations),
   ("schema::file_references", fallible_allocations),
   ("", no_more)

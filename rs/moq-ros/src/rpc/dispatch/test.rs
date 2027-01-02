@@ -257,6 +257,12 @@ async fn catalog_diff_preserves_registrations_and_closes_retired_readers() {
     let types = move_schemas()
         .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
         .unwrap();
+    action.result_hash = types
+        .iter()
+        .find(|entry| entry.type_name == action.result_type)
+        .unwrap()
+        .type_hash
+        .clone();
     let path = action_track_path("", &action.name).unwrap();
     let current = || dispatch.endpoints.lock().unwrap()[&path].clone();
     fn feedback(endpoint: &Endpoint) -> &FeedbackDemuxer {

@@ -142,6 +142,15 @@ fn no_memory_is_refusal() {
         )),
         Err(SourceError::OutOfMemory)
     );
+    assert_eq!(
+        fail_alloc::without_heap(|| index_source(
+            &mut index,
+            "pkg/msg/A.idl",
+            "pkg/msg/A",
+            "struct A { boolean a; };"
+        )),
+        Err(SourceError::OutOfMemory)
+    );
 }
 
 #[test]
@@ -182,6 +191,74 @@ fn workspace() {
     );
     assert_eq!(references_for(&index, "p/msg/C", "A parent"), None);
     assert_eq!(references_for(&index, "p/msg/A", "A self"), None);
+    assert_eq!(
+        references_for_deps(&index, "other/msg/Root", "p/msg/A\np/msg/C\n").unwrap(),
+        "p/msg/C\nbool value\n===\np/msg/B\nC child\n===\np/msg/A\nB[] sub"
+    );
+    let mut header_index = schema_index();
+    index_source(
+        &mut header_index,
+        "share/std_msgs/msg/Header.msg",
+        "std_msgs/msg/Header",
+        "string frame_id\n",
+    )
+    .unwrap();
+    assert_eq!(
+        references_for(
+            &header_index,
+            "sensor_msgs/msg/Image",
+            "string COLOR=\"#ff0000\" # comment\nstd_msgs/Header header\n",
+        )
+        .unwrap(),
+        "std_msgs/msg/Header\nstring frame_id\n"
+    );
+    let mut humble = schema_index();
+    index_source(&mut humble, "", "pkg/action/Go_Goal", "pkg/Item item\n").unwrap();
+    index_source(
+        &mut humble,
+        "share/pkg/msg/Item.msg",
+        "pkg/msg/Item",
+        "uint32 id\n",
+    )
+    .unwrap();
+    index_source(
+        &mut humble,
+        "share/pkg/srv/Foo.srv",
+        "pkg/srv/Foo",
+        "pkg/Item item\n---\nbool ok\n",
+    )
+    .unwrap();
+    index_source(
+        &mut humble,
+        "share/pkg/srv/Foo_Request.msg",
+        "pkg/srv/Foo_Request",
+        "pkg/Item item\n",
+    )
+    .unwrap();
+    index_source(
+        &mut humble,
+        "share/pkg/srv/Foo_Response.msg",
+        "pkg/srv/Foo_Response",
+        "bool ok\n",
+    )
+    .unwrap();
+    assert_eq!(
+        file_references(
+            &humble,
+            "share/pkg/srv/Foo_Request.msg",
+            "pkg/srv/Foo_Request"
+        )
+        .unwrap(),
+        "pkg/msg/Item\nuint32 id\n"
+    );
+    assert_eq!(
+        file_references(&humble, "share/pkg/srv/Foo.srv", "pkg/srv/Foo").unwrap(),
+        "pkg/msg/Item\nuint32 id\n"
+    );
+    assert_eq!(
+        file_references(&humble, "", "pkg/action/Go_Goal").unwrap(),
+        "pkg/msg/Item\nuint32 id\n"
+    );
     assert_eq!(
         type_name_for_path("share/p/idl/Test.idl").as_deref(),
         Some("p/msg/Test")

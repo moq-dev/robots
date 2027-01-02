@@ -116,6 +116,18 @@ export class Core {
 		);
 	}
 
+	/** Compile an `.idl` definition and its references, preserving IDL `char` (`type_id = 13`). */
+	compileIdl(typeName: string, definition: string, references: string): Uint8Array {
+		return this.#bytes(typeName, (api) =>
+			api.ros_cdr.compile_idl_text(lend(api, typeName), lend(api, definition), lend(api, references)),
+		);
+	}
+
+	/** Compile a canonical REP-2011 `TypeDescription` JSON document directly for {@link decode}. */
+	compileTypeDescription(definitionJson: string): Uint8Array {
+		return this.#bytes("TypeDescription", (api) => api.ros_cdr.compile_type_description(lend(api, definitionJson)));
+	}
+
 	/** Decode a CDR frame to JSON text. `metadata` shows each byte sequence as its `offset` and `length` in the frame. */
 	decode(schema: Uint8Array, frame: Uint8Array, bytes: ByteMode = "numbers"): string {
 		const api = this.#crates.ros_cdr;
@@ -161,6 +173,25 @@ export class Core {
 					lend(api, references),
 				),
 			),
+		);
+	}
+
+	/** The RIHS01 hash of a canonical REP-2011 `TypeDescription` JSON document. Throws {@link CdrError} when invalid. */
+	hashTypeDescription(definitionJson: string): string {
+		return this.#cdrText("TypeDescription", (api) => api.ros_cdr.hash_type_description(lend(api, definitionJson)));
+	}
+
+	/** Verified `ros2msg` schema text rendered from a canonical REP-2011 `TypeDescription` JSON document. */
+	ros2msgFromTypeDescription(definitionJson: string): string {
+		return this.#cdrText("TypeDescription", (api) =>
+			api.ros_cdr.ros2msg_from_type_description(lend(api, definitionJson)),
+		);
+	}
+
+	/** Draft 2020-12 JSON Schema rendered from a canonical REP-2011 `TypeDescription` JSON document. */
+	jsonSchemaFromTypeDescription(definitionJson: string): string {
+		return this.#cdrText("TypeDescription", (api) =>
+			api.ros_cdr.json_schema_from_type_description(lend(api, definitionJson)),
 		);
 	}
 
@@ -235,6 +266,18 @@ export class Core {
 		// The crate has no path for an input that could leave its namespace.
 		if (path === "") throw new TypeError(`no path for ${JSON.stringify(input)}`);
 		return path;
+	}
+
+	#cdrText(
+		context: string,
+		run: (api: Crates["ros_cdr"]) => ReturnType<Crates["ros_cdr"]["ros_cdr"]["hash_type_description"]>,
+	): string {
+		const api = this.#crates.ros_cdr;
+		return api.arena(() => {
+			const { tag, fields } = api.types.Result_String_ros_cdr_error_CdrError.split(run(api));
+			if (tag === "Err") throw new CdrError(api.ros_cdr.CdrError.split(fields._0).tag, context);
+			return api.copyText(fields._0);
+		});
 	}
 
 	#bytes(

@@ -203,15 +203,14 @@ fn empty_action_results_have_a_default() {
         ),
     ] {
         let name = "demo/action/Test_Result";
+        let canonical = moq_ros_dds::ros_schema::canonical_json_with_references_text(
+            name, definition, references,
+        );
+        let type_hash = moq_ros_rattle::ros_cdr::hash_type_description(&canonical).unwrap();
         let types = [moq_ros_dds::CatalogType {
             type_name: name.into(),
-            type_hash: String::new(),
-            definition: serde_json::from_str(
-                &moq_ros_dds::ros_schema::canonical_json_with_references_text(
-                    name, definition, references,
-                ),
-            )
-            .unwrap(),
+            type_hash: type_hash.clone(),
+            definition: serde_json::from_str(&canonical).unwrap(),
         }];
         let action = moq_ros_dds::CatalogAction {
             name: "/test".into(),
@@ -219,15 +218,53 @@ fn empty_action_results_have_a_default() {
             result_type: name.into(),
             feedback_type: "demo/action/Test_Feedback".into(),
             goal_hash: String::new(),
-            result_hash: String::new(),
+            result_hash: type_hash,
             feedback_hash: String::new(),
         };
-        let codec = action_result_codec(&types, &action).unwrap();
+        let codec = ActionResultCodec::compile(&types, &action).unwrap();
         let payload = action_result_default_payload(&types, &action, &codec).unwrap();
         assert_eq!(payload, frame);
         let response = action_result_response(&payload, &codec, 6).unwrap();
         assert_eq!(codec.full.decode(&response).unwrap(), json);
     }
+
+    // IDL char (type_id = 13) action results verify, compile, and build default payloads,
+    // while tampered result_hash values fail closed.
+    let idl = "module demo { struct Char_Result { char status_char; char tag[2]; }; };";
+    let name = "demo/action/Char_Result";
+    let canonical = moq_ros_dds::ros_schema::idl_canonical_json_text(name, idl, "").unwrap();
+    let hash = moq_ros_dds::ros_schema::hash_idl_text(name, idl, "").unwrap();
+    let types = [moq_ros_dds::CatalogType {
+        type_name: name.into(),
+        type_hash: hash.clone(),
+        definition: serde_json::from_str(&canonical).unwrap(),
+    }];
+    let action = moq_ros_dds::CatalogAction {
+        name: "/char".into(),
+        goal_type: "demo/action/Char_Goal".into(),
+        result_type: name.into(),
+        feedback_type: "demo/action/Char_Feedback".into(),
+        goal_hash: String::new(),
+        result_hash: hash,
+        feedback_hash: String::new(),
+    };
+    let codec = ActionResultCodec::compile(&types, &action).unwrap();
+    let payload = action_result_default_payload(&types, &action, &codec).unwrap();
+    assert_eq!(
+        codec.result.decode(&payload).unwrap(),
+        r#"{"status_char":0,"tag":[0,0]}"#
+    );
+    let response = action_result_response(&payload, &codec, 4).unwrap();
+    assert_eq!(
+        codec.full.decode(&response).unwrap(),
+        r#"{"status":4,"result":{"status_char":0,"tag":[0,0]}}"#
+    );
+    let mut tampered = types.clone();
+    tampered[0].type_hash = format!("RIHS01_{}", "0".repeat(64));
+    assert!(ActionResultCodec::compile(&tampered, &action).is_err());
+    let mut tampered_action = action;
+    tampered_action.result_hash = format!("RIHS01_{}", "0".repeat(64));
+    assert!(ActionResultCodec::compile(&tampered, &tampered_action).is_err());
 }
 
 // Exercise the actual RustDDS server loops. Control the remote completion at
