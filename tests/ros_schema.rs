@@ -1,7 +1,10 @@
 use ros_schema::{
-    IdlError, canonical_json_with_references_text, hash_action_text, hash_idl_text,
-    hash_msg_with_references_text, hash_srv_text, idl_dependencies_text,
-    json_schema_with_references_text, parse_action_text, parse_srv_text,
+    ActionPart, DescriptorError, IdlError, SrvPart, action_part_canonical_json_text,
+    action_part_dependencies_text, action_part_hash_text, canonical_json_with_references_text,
+    hash_action_text, hash_idl_text, hash_msg_with_references_text, hash_srv_text,
+    idl_canonical_json_text, idl_dependencies_text, json_schema_with_references_text,
+    msg_dependencies_text, parse_action_text, parse_srv_text, srv_part_canonical_json_text,
+    srv_part_dependencies_text, srv_part_hash_text,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -919,6 +922,155 @@ fn official_sources_are_parsed_before_fixture_hashes() {
         msg_hash(
             "unique_identifier_msgs/msg/UUID",
             include_str!("fixtures/ros_schema/jazzy/official/unique_identifier_msgs/msg/UUID.msg")
+        )
+    );
+}
+
+#[test]
+fn idl_typedef_handles_arbitrary_whitespace_and_bounded_strings() {
+    assert_idl_matches_msg(
+        "module example { typedef\tstring<10>\nAlias[4]; typedef\nwstring<6>\tWide[2]; typedef\tunsigned\nlong\tCounts[3]; struct Same { Alias names; Wide labels; Counts counts; }; };",
+        "string<=10[4] names\nwstring<=6[2] labels\nuint32[3] counts\n",
+    );
+    assert_idl_matches_msg(
+        "typedef string<8> Short; struct Same { Short label; Short list[3]; };",
+        "string<=8 label\nstring<=8[3] list\n",
+    );
+    for invalid in [
+        "typedef string<0> Bad[2]; struct Same { Bad a; };",
+        "typedef string<8> Bad[0]; struct Same { Bad a; };",
+        "typedef string<08> Bad[2]; struct Same { Bad a; };",
+        "typedef string<8> Bad[2; struct Same { Bad a; };",
+    ] {
+        assert_eq!(
+            hash_idl_text("example/msg/Same", invalid, ""),
+            Err(IdlError::InvalidDefinition),
+            "accepted {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn idl_rejects_malformed_type_names_as_invalid_definition() {
+    let valid_idl = "struct Valid { long value; };";
+    for bad_name in [
+        "",
+        "Valid",
+        "pkg/idl/Valid",
+        "pkg/msg/9Valid",
+        "pkg/msg/Valid/Extra",
+        "a-b/msg/Valid",
+    ] {
+        assert_eq!(
+            hash_idl_text(bad_name, valid_idl, ""),
+            Err(IdlError::InvalidDefinition),
+            "hash_idl_text {bad_name:?}"
+        );
+        assert_eq!(
+            idl_dependencies_text(bad_name, valid_idl),
+            Err(IdlError::InvalidDefinition),
+            "idl_dependencies_text {bad_name:?}"
+        );
+        assert_eq!(
+            idl_canonical_json_text(bad_name, valid_idl, ""),
+            Err(IdlError::InvalidDefinition),
+            "idl_canonical_json_text {bad_name:?}"
+        );
+    }
+    assert_eq!(
+        idl_canonical_json_text("pkg/srv/Missing", valid_idl, ""),
+        Err(IdlError::NoMatchingStruct)
+    );
+}
+
+#[test]
+fn idl_canonical_json_and_tagged_idl_references_preserve_char_type_id() {
+    let child_idl = "module example { struct Child { char code; char tag[4]; }; };";
+    let parent_idl = "module example { struct Parent { example::msg::Child child; sequence<char, 3> letters; sequence<char> stream; }; };";
+    let refs = format!("idl:example/msg/Child\n{child_idl}");
+    let canonical = idl_canonical_json_text("example/msg/Parent", parent_idl, &refs).unwrap();
+    let idl_hash = hash_idl_text("example/msg/Parent", parent_idl, &refs).unwrap();
+    assert!(idl_hash.starts_with("RIHS01_"));
+    assert!(canonical.contains("\"type_id\": 13,"), "{canonical}");
+    assert!(canonical.contains("\"type_id\": 61,"), "{canonical}");
+    assert!(canonical.contains("\"type_id\": 109,"), "{canonical}");
+    assert!(canonical.contains("\"type_id\": 157,"), "{canonical}");
+
+    // Must differ from `.msg` `char` (type_id 3/51/99/147).
+    let msg_hash_val = hash_msg_with_references_text(
+        "example/msg/Parent",
+        "example/msg/Child child\nchar[<=3] letters\nchar[] stream\n",
+        "example/msg/Child\nchar code\nchar[4] tag\n",
+    );
+    assert_ne!(idl_hash, msg_hash_val);
+}
+
+#[test]
+fn msg_srv_and_action_dependency_and_part_exports_work() {
+    assert_eq!(
+        msg_dependencies_text(
+            "geometry_msgs/msg/Pose",
+            "Point position\nQuaternion orientation\n# comment\nuint8 FLAG=1\n"
+        )
+        .unwrap(),
+        "geometry_msgs/msg/Point\ngeometry_msgs/msg/Quaternion\n"
+    );
+    assert_eq!(
+        msg_dependencies_text("bad", "uint8 a\n"),
+        Err(DescriptorError::Invalid)
+    );
+    let srv = "geometry_msgs/Point target\n---\nbool ok\n";
+    let point_ref = "geometry_msgs/msg/Point\nfloat64 x\nfloat64 y\nfloat64 z\n";
+    assert_eq!(
+        srv_part_dependencies_text("example/srv/Move", srv, SrvPart::Request).unwrap(),
+        "geometry_msgs/msg/Point\n"
+    );
+    assert_eq!(
+        srv_part_dependencies_text("example/srv/Move", srv, SrvPart::Response).unwrap(),
+        ""
+    );
+    assert_eq!(
+        srv_part_hash_text("example/srv/Move", srv, point_ref, SrvPart::Request),
+        hash_msg_with_references_text(
+            "example/srv/Move_Request",
+            "geometry_msgs/Point target\n",
+            point_ref
+        )
+    );
+    assert_eq!(
+        srv_part_canonical_json_text("example/srv/Move", srv, "", SrvPart::Response),
+        canonical_json_with_references_text("example/srv/Move_Response", "bool ok\n", "")
+    );
+
+    let action = "geometry_msgs/Point goal\n---\nint32 code\n---\nfloat32 progress\n";
+    assert_eq!(
+        action_part_dependencies_text("example/action/Go", action, ActionPart::Goal).unwrap(),
+        "geometry_msgs/msg/Point\n"
+    );
+    assert_eq!(
+        action_part_hash_text("example/action/Go", action, point_ref, ActionPart::Goal),
+        hash_msg_with_references_text(
+            "example/action/Go_Goal",
+            "geometry_msgs/Point goal\n",
+            point_ref
+        )
+    );
+    assert_eq!(
+        action_part_canonical_json_text("example/action/Go", action, "", ActionPart::Result),
+        canonical_json_with_references_text("example/action/Go_Result", "int32 code\n", "")
+    );
+    let uuid_ref = "unique_identifier_msgs/msg/UUID\nuint8[16] uuid\n";
+    assert_eq!(
+        action_part_hash_text(
+            "example/action/Go",
+            action,
+            uuid_ref,
+            ActionPart::FeedbackMessage
+        ),
+        hash_msg_with_references_text(
+            "example/action/Go_FeedbackMessage",
+            "unique_identifier_msgs/UUID goal_id\nexample/action/Go_Feedback feedback\n",
+            &format!("{uuid_ref}\n===\nexample/action/Go_Feedback\nfloat32 progress\n")
         )
     );
 }

@@ -151,11 +151,11 @@ async fn relay_restart_stops_motion_and_preserves_ring() {
 }
 
 async fn restart() {
-    const DOMAIN: u32 = 220;
+    let domain = dds::claim_dds_domain();
     let (mut relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}");
-    let (reader, node) = reader(DOMAIN, true);
-    let (_up, writer) = start_up(&url, DOMAIN, &["--ring", "30s"]).await;
+    let (reader, node) = reader(domain.id(), true);
+    let (_up, writer) = start_up(&url, domain.id(), &["--ring", "30s"]).await;
     // The operator sends a single datagram. Wait for this specific DDS
     // writer before driving so the first volatile sample is observable.
     let mut events = reader.as_async_status_stream();
@@ -245,10 +245,10 @@ async fn relay_restart_ends_the_recording_and_requires_a_fresh_prefix() {
 }
 
 async fn record() {
-    const DOMAIN: u32 = 223;
+    let domain = dds::claim_dds_domain();
     let (relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}");
-    let (_up, _) = start_up(&url, DOMAIN, &[]).await;
+    let (_up, _) = start_up(&url, domain.id(), &[]).await;
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("archive");
     let store = url::Url::from_directory_path(&archive).unwrap();
@@ -258,12 +258,7 @@ async fn record() {
     recording.until("moq-ros recording").await;
     // The new topic's demand comes from the archive writer alone. By the
     // time it arrives the recorder has both control tracks and a new catalog.
-    let node = open_rtps_participant(&DdsConfig {
-        domain_id: DOMAIN,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
     let _probe = publish_status(&node).await;
     recording.until("moq-ros recording").await;
     drop(relay);

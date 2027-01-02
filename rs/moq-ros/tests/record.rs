@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use futures_util::StreamExt;
-use moq_ros_dds::{DdsConfig, RawCdrAdapter, dds_topic_name, dds_type_name, open_rtps_participant};
+use moq_ros_dds::{RawCdrAdapter, dds_topic_name, dds_type_name, open_rtps_participant};
 use moq_ros_rattle::CompiledSchema;
 use rustdds::{StatusEvented, dds::statusevents::DataWriterStatus};
 use serde_json::{Value, json};
@@ -17,15 +17,17 @@ const H264: &[u8] = &[
     0x98, 0xff,
 ];
 
+#[path = "common/dds.rs"]
+mod dds;
 #[path = "common/process.rs"]
 mod process;
 use process::Process;
 
-fn start(args: &[&str]) -> Process {
+fn start(domain: u32, args: &[&str]) -> Process {
     Process(
         Command::new(env!("CARGO_BIN_EXE_moq-ros"))
             .args(args)
-            .env("ROS_DOMAIN_ID", "96")
+            .env("ROS_DOMAIN_ID", domain.to_string())
             .env("ROS_LOCALHOST_ONLY", "1")
             .env_remove("AMENT_PREFIX_PATH")
             .env_remove("MOQ_TOKEN")
@@ -185,6 +187,7 @@ async fn flight_recorder() {
 }
 
 async fn round_trip() {
+    let domain = dds::claim_dds_domain();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     for (ty, msg) in [
@@ -231,20 +234,18 @@ async fn round_trip() {
         }
     };
     let url = format!("{relay_url}/live");
-    let up = start(&[
-        "up",
-        &url,
-        "--ring",
-        "30s",
-        "--msg-path",
-        dir.to_str().unwrap(),
-    ]);
-    let dds = open_rtps_participant(&DdsConfig {
-        domain_id: 96,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let up = start(
+        domain.id(),
+        &[
+            "up",
+            &url,
+            "--ring",
+            "30s",
+            "--msg-path",
+            dir.to_str().unwrap(),
+        ],
+    );
+    let dds = open_rtps_participant(&domain.dds_config()).unwrap();
     let publisher = dds.create_publisher(&Default::default()).unwrap();
     let mut writers = vec![];
     let mut samples = BTreeMap::new();
@@ -395,16 +396,19 @@ async fn round_trip() {
     inspect_mcp(&url, false, &times);
     let dump = dir.join("dump.mcap");
     eprintln!("dumping history");
-    let mut process = start(&[
-        "dump",
-        &url,
-        "--from",
-        "-30s",
-        "--to",
-        "now",
-        "--out",
-        dump.to_str().unwrap(),
-    ]);
+    let mut process = start(
+        domain.id(),
+        &[
+            "dump",
+            &url,
+            "--from",
+            "-30s",
+            "--to",
+            "now",
+            "--out",
+            dump.to_str().unwrap(),
+        ],
+    );
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     while process.0.try_wait().unwrap().is_none() {
         tick.tick().await;
@@ -413,14 +417,17 @@ async fn round_trip() {
     let dumped = verify(&dump, &samples, &expected);
     let root = dir.join("recording");
     let store = url::Url::from_directory_path(&root).unwrap();
-    let mut record = start(&[
-        "record",
-        &url,
-        "--store",
-        store.as_str(),
-        "--retention",
-        "60s",
-    ]);
+    let mut record = start(
+        domain.id(),
+        &[
+            "record",
+            &url,
+            "--store",
+            store.as_str(),
+            "--retention",
+            "60s",
+        ],
+    );
     // Wait for the archive's own flush of every ROS and camera track before
     // requesting a clean shutdown. No assumptions about object upload latency.
     // Three topics plus catalog and lease. The mux emits Hang and MSF
@@ -451,16 +458,19 @@ async fn round_trip() {
     let export = dir.join("export.mcap");
     let scratch = dir.join("scratch");
     fs::create_dir(&scratch).unwrap();
-    let mut exporting = start(&[
-        "export",
-        "mcap",
-        store.as_str(),
-        "--out",
-        export.to_str().unwrap(),
-        "--scratch-dir",
-        scratch.to_str().unwrap(),
-        "--zstd",
-    ]);
+    let mut exporting = start(
+        domain.id(),
+        &[
+            "export",
+            "mcap",
+            store.as_str(),
+            "--out",
+            export.to_str().unwrap(),
+            "--scratch-dir",
+            scratch.to_str().unwrap(),
+            "--zstd",
+        ],
+    );
     while exporting.0.try_wait().unwrap().is_none() {
         tick.tick().await;
     }
@@ -468,7 +478,10 @@ async fn round_trip() {
     assert_eq!(verify(&export, &samples, &expected), dumped);
     assert_eq!(scratch.read_dir().unwrap().count(), 0);
     let replay_url = format!("{relay_url}/replay");
-    let _replay = start(&["replay", store.as_str(), "--url", &replay_url]);
+    let _replay = start(
+        domain.id(),
+        &["replay", store.as_str(), "--url", &replay_url],
+    );
     let (_replay_conn, recorded) = connect(&replay_url, moq_tokio::origin::spawn()).await;
     let replay_id = recorded.info().identity.as_ref().unwrap();
     assert!(!replay_id.is_minted());
@@ -511,23 +524,26 @@ async fn round_trip() {
         .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
         .unwrap()
         .async_sample_stream();
-    let _join = start(&[
-        "join",
-        &replay_url,
-        "--prefix",
-        "/past",
-        "--msg-path",
-        dir.to_str().unwrap(),
-    ]);
+    let _join = start(
+        domain.id(),
+        &[
+            "join",
+            &replay_url,
+            "--prefix",
+            "/past",
+            "--msg-path",
+            dir.to_str().unwrap(),
+        ],
+    );
     for data in [samples["/ticks"].clone(), next_tick()] {
         assert_eq!(stream.next().await.unwrap().unwrap().into_value(), data);
     }
-    foxglove(&replay_url, &dumped).await;
+    foxglove(&replay_url, domain.id(), &dumped).await;
 }
 
 /// A stock Foxglove client plays the recording through the bridge. Writes are
 /// allowed to check that the ended lease does not cut the client off either.
-async fn foxglove(url: &str, recorded: &[(u64, String, Vec<u8>)]) {
+async fn foxglove(url: &str, domain: u32, recorded: &[(u64, String, Vec<u8>)]) {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
     let address = std::net::TcpListener::bind("127.0.0.1:0")
@@ -535,7 +551,10 @@ async fn foxglove(url: &str, recorded: &[(u64, String, Vec<u8>)]) {
         .local_addr()
         .unwrap()
         .to_string();
-    let _bridge = start(&["foxglove", url, "--listen", &address, "--allow-write"]);
+    let _bridge = start(
+        domain,
+        &["foxglove", url, "--listen", &address, "--allow-write"],
+    );
     while tokio::net::TcpStream::connect(&address).await.is_err() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

@@ -73,4 +73,75 @@ EOF
     [ -f "$crate/README.md" ] || err "$crate/README.md is required"
 done
 
+if ! python3 - <<'PY'
+import pathlib
+import re
+import sys
+import tomllib
+
+fail = False
+
+
+def err(msg: str) -> None:
+    global fail
+    print(f"policy: {msg}", file=sys.stderr)
+    fail = True
+
+
+snek_path = pathlib.Path("snek.toml")
+if not snek_path.is_file():
+    err("snek.toml is required")
+else:
+    snek = tomllib.loads(snek_path.read_text(encoding="utf-8"))
+    external = snek.get("external", {})
+    if not isinstance(external, dict):
+        err("snek.toml [external] must be a table")
+    else:
+        for name, spec in sorted(external.items()):
+            if not isinstance(spec, dict):
+                err(f"snek.toml [external.{name}] must be a table")
+                continue
+            for floating in ("branch", "tag"):
+                if floating in spec:
+                    err(
+                        f"snek.toml [external.{name}] must not use floating {floating!r}; pin a 40-hex-character rev"
+                    )
+            rev = spec.get("rev")
+            if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", rev):
+                err(
+                    f"snek.toml [external.{name}] rev must be a full 40-hex-character commit SHA"
+                )
+
+quest_path = pathlib.Path("quest.toml")
+if not quest_path.is_file():
+    err("quest.toml is required")
+else:
+    quest = tomllib.loads(quest_path.read_text(encoding="utf-8"))
+    tests = quest.get("tests", {})
+    if not isinstance(tests, dict):
+        err("quest.toml [tests] must be a table")
+    else:
+        for crate_dir in sorted(pathlib.Path("rattle").iterdir()):
+            if not crate_dir.is_dir():
+                continue
+            crate_snek = crate_dir / "snek.toml"
+            has_rs = False
+            if crate_snek.is_file():
+                crate_meta = tomllib.loads(crate_snek.read_text(encoding="utf-8"))
+                has_rs = isinstance(crate_meta.get("rs"), dict)
+            if not (crate_dir / "src" / "lib.rt").is_file() and not has_rs:
+                continue
+            crate = crate_dir.name
+            gate = tests.get(crate)
+            if not isinstance(gate, dict) or gate.get("tier") != "gate":
+                err(
+                    f'rattle/{crate} library crate requires a [tests.{crate}] gate (tier = "gate") in quest.toml'
+                )
+
+sys.exit(1 if fail else 0)
+PY
+then
+    fail=1
+fi
+
 exit "$fail"

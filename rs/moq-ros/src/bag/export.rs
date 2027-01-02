@@ -1134,8 +1134,8 @@ pub async fn write(
             let schema = match schemas.get(&identity) {
                 Some(id) => *id,
                 None => {
-                    let (root, refs) = cli::verified_schema_text(ty, &ty.definition)?;
-                    let id = export.ros(&ty.type_name, &root, &refs)?;
+                    let definition = cli::verified_ros2msg(ty)?;
+                    let id = export.ros_schema(&ty.type_name, &definition)?;
                     schemas.insert(identity, id);
                     id
                 }

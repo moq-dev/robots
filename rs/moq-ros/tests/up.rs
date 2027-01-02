@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
+#[path = "common/dds.rs"]
+mod dds;
 #[path = "common/process.rs"]
 mod process;
 #[path = "up/restart.rs"]
@@ -200,8 +202,9 @@ async fn start_up(url: &str, domain: u32, args: &[&str]) -> (Process, rustdds::G
 
 #[tokio::test(flavor = "multi_thread")]
 async fn up_drops_a_raw_legacy_publish_on_the_lease_track() {
+    let domain = dds::claim_dds_domain();
     let relay = Relay::new().await;
-    let mut robot = up(&relay, 110).await;
+    let mut robot = up(&relay, domain.id()).await;
     let (_route, mut track) = command_path(&relay, ".ros/cmd/legacy");
     let payload = serde_json::json!({
         "kind":"publish","topic":"/command","type":"std_msgs/msg/String",
@@ -353,13 +356,9 @@ async fn topic_pub(relay: &Relay, topic: &str, extra: &[&str], expected: i32) ->
 
 #[tokio::test(flavor = "multi_thread")]
 async fn topic_pub_uses_one_fenced_session_and_waits_for_dds() {
+    let domain = dds::claim_dds_domain();
     let relay = Relay::new().await;
-    let node = open_rtps_participant(&DdsConfig {
-        domain_id: 111,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
     let qos = rustdds::QosPolicyBuilder::new()
         .reliable(Duration::from_millis(100).into())
         .build();
@@ -382,7 +381,7 @@ async fn topic_pub_uses_one_fenced_session_and_waits_for_dds() {
     let _denied = reader("not_listed", "std_msgs/msg/String");
     let _velocity = reader("robot/cmd_vel", "std_msgs/msg/String");
     let _steering = reader("steering", "geometry_msgs/msg/Twist");
-    let _robot = publishing_robot(&relay, "dds", 111).await;
+    let _robot = publishing_robot(&relay, "dds", domain.id()).await;
     timeout(DEADLINE, motion_refused(&relay)).await.unwrap();
     for args in [&[][..], &["--lease", "--command-path", ".ros/cmd/alice"]] {
         let log = topic_pub(&relay, "/command", args, 0).await;
@@ -405,6 +404,8 @@ async fn topic_pub_uses_one_fenced_session_and_waits_for_dds() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires exclusive use of the local rmw_zenoh router port (7447)"]
 async fn zenoh_topic_pub_needs_both_ros_liveliness_and_a_transport_match() {
+    let domain = dds::claim_dds_domain();
+    let domain_id = domain.id();
     let router = zenoh::open(
         zenoh::Config::from_json5(
             r#"{mode:"router",listen:{endpoints:["tcp/127.0.0.1:7447"]},
@@ -422,7 +423,7 @@ async fn zenoh_topic_pub_needs_both_ros_liveliness_and_a_transport_match() {
         .unwrap()
         .type_hash
         .as_str();
-    let key = |name: &str| format!("112/{name}/{wire}/{STRING_HASH}");
+    let key = |name: &str| format!("{domain_id}/{name}/{wire}/{STRING_HASH}");
     let mut tokens = Vec::new();
     for (id, name, kind, wire, hash) in [
         (1, "command", "MS", wire, STRING_HASH),
@@ -432,7 +433,7 @@ async fn zenoh_topic_pub_needs_both_ros_liveliness_and_a_transport_match() {
         (5, "steering", "MS", twist, hash),
     ] {
         let token = format!(
-            "@ros2_lv/112/{}/0/{id}/{kind}/%/%/native/%{name}/{wire}/{hash}/::,32:,:,:,,",
+            "@ros2_lv/{domain_id}/{}/0/{id}/{kind}/%/%/native/%{name}/{wire}/{hash}/::,32:,:,:,,",
             router.zid()
         );
         tokens.push(router.liveliness().declare_token(token).await.unwrap());
@@ -444,11 +445,11 @@ async fn zenoh_topic_pub_needs_both_ros_liveliness_and_a_transport_match() {
         .await
         .unwrap();
     let steering = router
-        .declare_subscriber(format!("112/steering/{twist}/{hash}"))
+        .declare_subscriber(format!("{domain_id}/steering/{twist}/{hash}"))
         .await
         .unwrap();
     let relay = Relay::new().await;
-    let _robot = publishing_robot(&relay, "zenoh", 112).await;
+    let _robot = publishing_robot(&relay, "zenoh", domain_id).await;
     timeout(DEADLINE, motion_refused(&relay)).await.unwrap();
     assert!(velocity.try_recv().unwrap().is_none());
     assert!(steering.try_recv().unwrap().is_none());
@@ -471,7 +472,7 @@ async fn zenoh_topic_pub_needs_both_ros_liveliness_and_a_transport_match() {
     // must not be able to apply an input from the previous epoch.
     let writers = router
         .liveliness()
-        .declare_subscriber("@ros2_lv/112/*/*/*/MP/**")
+        .declare_subscriber(format!("@ros2_lv/{domain_id}/*/*/*/MP/**"))
         .await
         .unwrap();
     let change = async {
@@ -566,14 +567,11 @@ fn twists(
 }
 
 /// Stop a driven robot with `stop`, and require that one zero Twist ends its motion.
-async fn stops(
-    domain: u32,
-    reliable: bool,
-    stop: impl FnOnce(&Process, &mut Relay),
-) -> (Option<i32>, String) {
+async fn stops(reliable: bool, stop: impl FnOnce(&Process, &mut Relay)) -> (Option<i32>, String) {
+    let domain = dds::claim_dds_domain();
     let mut relay = Relay::new().await;
-    let (reader, _node) = reader(domain, reliable);
-    let (mut up, writer) = start_up(&relay.url, domain, &[]).await;
+    let (reader, _node) = reader(domain.id(), reliable);
+    let (mut up, writer) = start_up(&relay.url, domain.id(), &[]).await;
     let mut twists = twists(reader, writer);
     let _operator = drive(&relay, 20);
     let (moving, sample) = timeout(DEADLINE, twists.next()).await.unwrap().unwrap();
@@ -601,21 +599,21 @@ async fn stops(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigint_stops_the_robot() {
-    let (code, log) = stops(102, true, |up, _| up.signal("INT")).await;
+    let (code, log) = stops(true, |up, _| up.signal("INT")).await;
     assert_eq!(code, Some(0), "{log}");
     assert_eq!(log, "");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_stops_the_robot_with_a_best_effort_reader() {
-    let (code, log) = stops(103, false, |up, _| up.signal("TERM")).await;
+    let (code, log) = stops(false, |up, _| up.signal("TERM")).await;
     assert_eq!(code, Some(0), "{log}");
     assert_eq!(log, "");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_relay_stops_the_robot() {
-    let (code, log) = stops(104, true, |_, relay| {
+    let (code, log) = stops(true, |_, relay| {
         relay.retire.take().unwrap().send(()).unwrap();
     })
     .await;
@@ -625,10 +623,11 @@ async fn a_lost_relay_stops_the_robot() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_idle_robot_gets_no_twist() {
+    let domain = dds::claim_dds_domain();
     let relay = Relay::new().await;
-    let (reader, _node) = reader(105, true);
+    let (reader, _node) = reader(domain.id(), true);
     let mut twists = reader.async_bare_sample_stream();
-    let mut up = up(&relay, 105).await;
+    let mut up = up(&relay, domain.id()).await;
     // Give discovery time to match the reader, so a stray Twist would arrive.
     let early = timeout(Duration::from_secs(1), twists.next()).await;
     assert!(early.is_err(), "{early:?}");
@@ -641,8 +640,9 @@ async fn an_idle_robot_gets_no_twist() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_reader_does_not_hold_the_exit() {
+    let domain = dds::claim_dds_domain();
     let relay = Relay::new().await;
-    let mut up = up(&relay, 106).await;
+    let mut up = up(&relay, domain.id()).await;
     let _operator = drive(&relay, 20);
     timeout(DEADLINE, relay.leased()).await.unwrap();
     up.signal("TERM");
@@ -683,7 +683,8 @@ async fn frozen(domain: u32, rate: u32) -> (Process, Process, Process, Relay) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frozen_reader_holds_the_exit_only_briefly() {
-    let (mut up, mut operator, _node, _relay) = frozen(107, 5).await;
+    let domain = dds::claim_dds_domain();
+    let (mut up, mut operator, _node, _relay) = frozen(domain.id(), 5).await;
     // Some commands are now unacknowledged, but the writer still has room for the last one.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let asked = Instant::now();
@@ -701,7 +702,8 @@ async fn a_frozen_reader_holds_the_exit_only_briefly() {
 async fn a_failed_stop_is_logged_and_still_exits_cleanly() {
     // Fill the 4096 samples that RustDDS keeps for the reader. From then on each write blocks for 100 ms and fails, so
     // commands arrive faster than the bridge can drop them.
-    let (mut up, _operator, _node, _relay) = frozen(108, 2000).await;
+    let domain = dds::claim_dds_domain();
+    let (mut up, _operator, _node, _relay) = frozen(domain.id(), 2000).await;
     up.until("dropping cmd_vel").await;
     let asked = Instant::now();
     up.signal("TERM");
@@ -715,16 +717,11 @@ async fn a_failed_stop_is_logged_and_still_exits_cleanly() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_returning_viewer_gets_the_latched_image() {
     use rustdds::dds::qos::policy::{Durability, History};
-    const DOMAIN: u32 = 109;
+    let domain = dds::claim_dds_domain();
     let relay = Relay::new().await;
-    let _up = up(&relay, DOMAIN).await;
+    let _up = up(&relay, domain.id()).await;
 
-    let node = open_rtps_participant(&DdsConfig {
-        domain_id: DOMAIN,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
     let qos = rustdds::QosPolicyBuilder::new()
         .reliable(Duration::from_millis(100).into())
         .durability(Durability::TransientLocal)

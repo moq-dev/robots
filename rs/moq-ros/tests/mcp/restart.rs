@@ -8,12 +8,13 @@ async fn relay_restart_rebinds_resources_and_fences_on_the_same_session() {
 }
 
 async fn restart() {
+    let domain = dds::claim_dds_domain();
     let (relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}/bot");
     let (_up, _) = start(
         Command::new(BIN)
             .args(["up", &url, "--rmw", "dds", "--msg-path", SCHEMAS])
-            .env("ROS_DOMAIN_ID", "221")
+            .env("ROS_DOMAIN_ID", domain.id().to_string())
             .env("ROS_LOCALHOST_ONLY", "1"),
         "up connected",
     )

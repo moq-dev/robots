@@ -1,5 +1,5 @@
 //! Topic, Service and Action clients require only the robot's catalog and lease.
-use super::{RpcTransport, codec::catalog_compiled_schema};
+use super::RpcTransport;
 use crate::*;
 
 pub(crate) async fn remote_catalog(
@@ -145,7 +145,11 @@ pub(crate) async fn run_service_call(
         .iter()
         .find(|entry| entry.name == service)
         .ok_or_else(|| CliError::Session(format!("unknown service {service}")))?;
-    let schema = catalog_compiled_schema(&catalog, &definition.request_type)?;
+    let schema = crate::cli::catalog_type_schema(
+        &catalog.types,
+        &definition.request_type,
+        &definition.request_hash,
+    )?;
     let request_json = json.unwrap_or_else(|| "{}".into());
     let payload = schema
         .encode(&request_json)
@@ -177,7 +181,11 @@ pub(crate) async fn run_service_call(
     if response.type_hash != definition.response_hash {
         return Err(session_error("service response RIHS01 mismatch"));
     }
-    let schema = catalog_compiled_schema(&catalog, &definition.response_type)?;
+    let schema = crate::cli::catalog_type_schema(
+        &catalog.types,
+        &definition.response_type,
+        &definition.response_hash,
+    )?;
     let value = schema.decode(&response.payload).map_err(|error| {
         CliError::Session(format!("could not decode service response: {error}"))
     })?;
@@ -199,7 +207,11 @@ pub(crate) async fn run_action_send_goal(
         .iter()
         .find(|entry| entry.name == action)
         .ok_or_else(|| CliError::Session(format!("unknown action {action}")))?;
-    let schema = catalog_compiled_schema(&catalog, &definition.goal_type)?;
+    let schema = crate::cli::catalog_type_schema(
+        &catalog.types,
+        &definition.goal_type,
+        &definition.goal_hash,
+    )?;
     let payload = schema
         .encode(&json)
         .map_err(|error| CliError::Session(format!("could not encode action goal: {error}")))?;
@@ -216,8 +228,16 @@ pub(crate) async fn run_action_send_goal(
     )
     .map_err(session_error)?;
     let path = rpc::action_track_path("", &action).map_err(session_error)?;
-    let feedback_schema = catalog_compiled_schema(&catalog, &definition.feedback_type)?;
-    let result_schema = catalog_compiled_schema(&catalog, &definition.result_type)?;
+    let feedback_schema = crate::cli::catalog_type_schema(
+        &catalog.types,
+        &definition.feedback_type,
+        &definition.feedback_hash,
+    )?;
+    let result_schema = crate::cli::catalog_type_schema(
+        &catalog.types,
+        &definition.result_type,
+        &definition.result_hash,
+    )?;
     let mut call = rpc_transport(origin, consumer)?
         .dial(&path, frame)
         .map_err(session_error)?;

@@ -4,7 +4,7 @@
 
 Find and fix the root causes of the missed zero `Twist` in `a_lost_relay_stops_the_robot` (`#90`) and the latched-camera timeout after `video.g2` in `a_returning_viewer_gets_the_latched_image` (`#97`), and print an actionable diagnostic when timed `join` replay meets a `moq-lite-05/06` track without timestamps (`#101`).
 
-Non-goals: isolating DDS test domains or changing the `tests/ros_interop.sh` images (handled in `/quest/m0/dds-test-isolation-and-ci-hygiene.md`), loosening test deadlines, adding retry loops, or redesigning `moq-lite-06` timestamps.
+Non-goals: isolating DDS test domains or changing the `tests/ros_interop.sh` images, loosening test deadlines, adding retry loops, or redesigning `moq-lite-06` timestamps.
 
 ## Plan
 
@@ -24,10 +24,6 @@ Implementation guidance:
    - Cover the diagnostic and live `moq-lite-06` forwarding with deterministic forced-version tests.
 3. **Verification:**
    - Report repeated runs of both `up` tests under parallel load before and after, the forced `moq-lite-06` tests, and `nix develop --command just ci`.
-
-## Required
-
-- [Isolate DDS test domains across Rust and JS and fix CI and policy gaps](/quest/m0/dds-test-isolation-and-ci-hygiene.md) - removes interference between tests, so what still fails is a real bug
 
 ## Closes
 

@@ -286,3 +286,40 @@ fn parallel_writer_matches_serial_writer_byte_for_byte() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mcap_export_writes_verified_idl_char_ros2msg_schema() -> Result<()> {
+    let idl = "module demo { struct CharSample { char code; sequence<char> data; }; };";
+    let canonical =
+        moq_ros_dds::ros_schema::idl_canonical_json_text("demo/msg/CharSample", idl, "").unwrap();
+    let hash = moq_ros_dds::ros_schema::hash_idl_text("demo/msg/CharSample", idl, "").unwrap();
+    let entry = moq_ros_dds::CatalogType {
+        type_name: "demo/msg/CharSample".into(),
+        type_hash: hash,
+        definition: serde_json::from_str(&canonical)?,
+    };
+    let schema_text = crate::cli::verified_ros2msg(&entry)?;
+    let codec = crate::cli::catalog_schema(&entry)?;
+    let payload = codec.encode(r#"{"code":65,"data":[66,67]}"#)?;
+
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("idl-char.mcap");
+    let mut export = Export::new(directory.path(), directory.path(), false)?;
+    let schema_id = export.ros_schema(&entry.type_name, &schema_text)?;
+    let channel_id = export.channel("/char_sample", schema_id)?;
+    export.message(channel_id, 1_000, &payload)?;
+    export.finish(&file)?;
+
+    let bytes = fs::read(&file)?;
+    let messages = mcap::MessageStream::new(&bytes)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), 1);
+    let schema = messages[0].channel.schema.as_ref().unwrap();
+    assert_eq!(schema.name, "demo/msg/CharSample");
+    assert_eq!(schema.encoding, "ros2msg");
+    assert_eq!(&*schema.data, b"char code\nchar[] data\n");
+    assert_eq!(
+        codec.decode(&messages[0].data).unwrap(),
+        r#"{"code":65,"data":[66,67]}"#
+    );
+    Ok(())
+}

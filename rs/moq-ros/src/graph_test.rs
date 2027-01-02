@@ -122,11 +122,8 @@ fn only_fastdds_shared_memory_without_udp_is_reported() {
 #[tokio::test]
 async fn demand_and_data_flow_without_discovery_ticks() {
     use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
-    let config = DdsConfig {
-        domain_id: 115,
-        localhost_only: true,
-        ..Default::default()
-    };
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
     let schemas = SchemaCatalog::new();
     let (graph, mut discovery) = open(Rmw::Dds, &config, &schemas, true).await.unwrap();
     let (peer, _markers) = open(Rmw::Dds, &config, &schemas, false).await.unwrap();

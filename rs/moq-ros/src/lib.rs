@@ -63,6 +63,9 @@ mod motion;
 mod relay;
 mod retained;
 pub mod rpc;
+#[cfg(test)]
+#[path = "../tests/common/dds.rs"]
+pub(crate) mod test_dds;
 mod topic_forward;
 use media_writer::MediaWriter;
 use rpc::{cli::*, dispatch::Dispatch, proxy::Proxies};
@@ -5783,6 +5786,156 @@ mod tests {
         assert_eq!(
             overridden.durability(),
             Some(rustdds::dds::qos::policy::Durability::TransientLocal)
+        );
+    }
+
+    #[test]
+    fn dds_domain_allocator_reserves_exclusive_ports_below_ephemeral_range() {
+        use std::io::ErrorKind;
+        use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+
+        assert_eq!(test_dds::reservation_port(test_dds::FIRST_DOMAIN), 10_148);
+        assert_eq!(
+            test_dds::reservation_port(test_dds::FIRST_DOMAIN + test_dds::DOMAIN_COUNT - 1),
+            32_398
+        );
+        // Even participant 119's reservation port for domain 99 stays below Linux's ephemeral range (32768..60999).
+        assert!(
+            test_dds::reservation_port(test_dds::FIRST_DOMAIN + test_dds::DOMAIN_COUNT - 1)
+                < 32_768
+        );
+
+        let first = test_dds::claim_dds_domain();
+        let second = test_dds::claim_dds_domain();
+        assert!((10..100).contains(&first.id()));
+        assert!((10..100).contains(&second.id()));
+        assert_ne!(first.id(), second.id());
+
+        // While reserved, the exact participant-119 loopback UDP socket cannot be bound again.
+        let direct = UdpSocket::bind(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            test_dds::reservation_port(first.id()),
+        ))
+        .unwrap_err();
+        assert_eq!(direct.kind(), ErrorKind::AddrInUse);
+
+        // Exhausting the candidate pool must fail clearly instead of sharing a domain.
+        let pool = [first.id(), second.id()];
+        for start in 0..pool.len() {
+            let err = test_dds::try_claim_dds_domain_from(&pool, start).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AddrInUse);
+        }
+        drop((first, second));
+
+        // Probe wrap-around, exhaustion, and drop-to-release on private OS-assigned
+        // loopback ports so concurrent tests scanning 10..100 cannot race this check.
+        let hold_a = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let hold_b = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port_a = hold_a.local_addr().unwrap().port();
+        let port_b = hold_b.local_addr().unwrap().port();
+        let private_pool = [(10, port_a), (11, port_b)];
+        for start in 0..private_pool.len() {
+            assert_eq!(
+                test_dds::try_claim_from_ports(&private_pool, start)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::AddrInUse
+            );
+        }
+        drop(hold_a);
+        // Start at busy slot 1 to verify wrap-around claims freed slot 0.
+        let claimed = test_dds::try_claim_from_ports(&private_pool, 1).unwrap();
+        assert_eq!(claimed.id(), 10);
+        assert_eq!(
+            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port_a))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        drop(claimed);
+        assert!(UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port_a)).is_ok());
+        drop(hold_b);
+
+        // Concurrent claims across threads must all receive distinct domains.
+        let claimed: Vec<u32> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(test_dds::claim_dds_domain))
+                .collect();
+            let guards: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let ids: Vec<u32> = guards.iter().map(test_dds::ClaimedDomain::id).collect();
+            drop(guards);
+            ids
+        });
+        let unique: BTreeSet<u32> = claimed.iter().copied().collect();
+        assert_eq!(unique.len(), claimed.len());
+    }
+
+    #[test]
+    fn claimed_dds_domains_do_not_discover_each_other() {
+        let domain_a = test_dds::claim_dds_domain();
+        let domain_b = test_dds::claim_dds_domain();
+        assert_ne!(domain_a.id(), domain_b.id());
+
+        let writer_node = moq_ros_dds::open_rtps_participant(&domain_a.dds_config()).unwrap();
+        let same_domain = moq_ros_dds::open_rtps_participant(&domain_a.dds_config()).unwrap();
+        let foreign_domain = moq_ros_dds::open_rtps_participant(&domain_b.dds_config()).unwrap();
+
+        let topic_name = format!("rt/isolation_probe_{}", std::process::id());
+        let ty = "std_msgs::msg::dds_::String_".to_owned();
+        let qos = remote_topic_qos(Some("volatile"), Some("reliable"), Some(8));
+
+        let writer_topic = writer_node
+            .create_topic(
+                topic_name.clone(),
+                ty.clone(),
+                &qos,
+                rustdds::TopicKind::NoKey,
+            )
+            .unwrap();
+        let _writer = writer_node
+            .create_publisher(&qos)
+            .unwrap()
+            .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&writer_topic, Some(qos.clone()))
+            .unwrap();
+
+        for node in [&same_domain, &foreign_domain] {
+            let topic = node
+                .create_topic(
+                    topic_name.clone(),
+                    ty.clone(),
+                    &qos,
+                    rustdds::TopicKind::NoKey,
+                )
+                .unwrap();
+            let _reader = node
+                .create_subscriber(&qos)
+                .unwrap()
+                .create_datareader_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos.clone()))
+                .unwrap();
+        }
+
+        // RustDDS repeats its announcement every 10 s, so allow for a lost one.
+        let start = Instant::now();
+        while !same_domain
+            .discovered_writers()
+            .iter()
+            .any(|w| w.publication_topic_data.topic_name == topic_name)
+        {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(20),
+                "same-domain participant did not discover writer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(
+            !foreign_domain
+                .discovered_writers()
+                .iter()
+                .any(|w| w.publication_topic_data.topic_name == topic_name),
+            "foreign-domain participant discovered writer from domain {} in domain {}",
+            domain_a.id(),
+            domain_b.id()
         );
     }
 }

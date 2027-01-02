@@ -2,12 +2,14 @@
 #![cfg(unix)]
 
 use moq_ros::rpc;
-use moq_ros_dds::{DdsConfig, RawCdrAdapter, open_rtps_participant};
+use moq_ros_dds::{RawCdrAdapter, open_rtps_participant};
 use serde_json::{Value, json};
 use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 use tokio::time::timeout;
 
+#[path = "common/dds.rs"]
+mod dds;
 #[path = "common/process.rs"]
 mod process;
 
@@ -106,21 +108,22 @@ impl Robot {
 }
 
 struct Rig {
-    domain: u16,
     prefix: String,
     observer: rustdds::DomainParticipant,
     server: moq_tokio::Listener,
     origin: moq_net::origin::Producer,
     schemas: tempfile::TempDir,
     catalog: Value,
+    domain: dds::ClaimedDomain,
 }
 
 impl Rig {
-    async fn new(domain: u16) -> Self {
-        Self::listen(domain, moq_tokio::listen::Config::default()).await
+    async fn new() -> Self {
+        Self::listen(moq_tokio::listen::Config::default()).await
     }
 
-    async fn listen(domain: u16, mut listen: moq_tokio::listen::Config) -> Self {
+    async fn listen(mut listen: moq_tokio::listen::Config) -> Self {
+        let domain = dds::claim_dds_domain();
         listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
         let server = listen
             .init(Default::default())
@@ -128,12 +131,7 @@ impl Rig {
             .listen()
             .await
             .unwrap();
-        let observer = open_rtps_participant(&DdsConfig {
-            domain_id: domain.into(),
-            localhost_only: true,
-            ..Default::default()
-        })
-        .unwrap();
+        let observer = open_rtps_participant(&domain.dds_config()).unwrap();
         let schemas = tempfile::tempdir().unwrap();
         let package = schemas.path().join("share/std_msgs/msg");
         std::fs::create_dir_all(&package).unwrap();
@@ -154,23 +152,31 @@ impl Rig {
             "../../../tests/fixtures/ros_catalog/valid.json"
         ))
         .unwrap();
-        // Give /move a concrete result so the action proxy can compile its codec.
-        let result = catalog["actions"][0]["result_type"].clone();
-        catalog["types"][0]["type_name"] = result.clone();
-        catalog["types"][0]["definition"]["type_description"]["type_name"] = result;
+        // Give /move a concrete result with a valid RIHS01 hash so the action
+        // proxy can verify and compile its codec.
+        let result = catalog["actions"][0]["result_type"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let result_hash =
+            moq_ros_dds::ros_schema::hash_msg_with_references_text(&result, "string data\n", "");
+        catalog["types"][0]["type_name"] = json!(result);
+        catalog["types"][0]["type_hash"] = json!(result_hash);
+        catalog["types"][0]["definition"]["type_description"]["type_name"] = json!(result);
+        catalog["actions"][0]["result_hash"] = json!(result_hash);
         catalog["cameras"] = json!([]);
         catalog["audio"] = json!([]);
         let qos = "best_effort|volatile|64";
         catalog["qos_profiles"] = json!([qos]);
         catalog["topics"] = json!([{"name":"/cloud", "type_name":"std_msgs/msg/String", "type_hash":hash, "qos_profile":qos}]);
         Self {
-            domain,
-            prefix: format!("/test_{}_{}", std::process::id(), domain),
+            prefix: format!("/test_{}_{}", std::process::id(), domain.id()),
             observer,
             server,
             origin: moq_tokio::origin::spawn(),
             schemas,
             catalog,
+            domain,
         }
     }
 
@@ -196,7 +202,7 @@ impl Rig {
                 "--msg-path",
             ])
             .arg(self.schemas.path())
-            .env("ROS_DOMAIN_ID", self.domain.to_string())
+            .env("ROS_DOMAIN_ID", self.domain.id().to_string())
             .env("ROS_LOCALHOST_ONLY", "1");
         command
     }
@@ -501,7 +507,7 @@ async fn deliver(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigterm_disposes_reply_writer_and_standby_promotes() {
-    let mut rig = Rig::new(95).await;
+    let mut rig = Rig::new().await;
     let mut robot = rig.robot();
     robot.start(1);
     let (mut owner, _first) = rig.join().await;
@@ -533,7 +539,7 @@ async fn sigterm_disposes_reply_writer_and_standby_promotes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_joined_topic_survives_an_expired_group_and_a_recreated_track() {
-    let mut rig = Rig::new(96).await;
+    let mut rig = Rig::new().await;
     let mut reader = rig.reader();
     let mut robot = rig.robot();
     robot.start(1);
@@ -561,7 +567,7 @@ async fn a_joined_topic_survives_an_expired_group_and_a_recreated_track() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_and_restarts_gate_topics_and_proxies_on_each_new_lease() {
-    let mut rig = Rig::new(97).await;
+    let mut rig = Rig::new().await;
     let mut reader = rig.reader();
     let (_join, _session) = rig.join().await;
     let marker = observe(|| rig.writers(MARKER).first().copied()).await;
@@ -597,7 +603,7 @@ async fn startup_and_restarts_gate_topics_and_proxies_on_each_new_lease() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_restarts_elect_one_service_and_action_writer() {
-    let mut rig = Rig::new(98).await;
+    let mut rig = Rig::new().await;
     let (_first, _a) = rig.join().await;
     let (_second, _b) = rig.join().await;
     for generation in 1..=3 {
@@ -628,7 +634,7 @@ async fn repeated_restarts_elect_one_service_and_action_writer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigterm_while_waiting_for_robot() {
-    let mut rig = Rig::new(99).await;
+    let mut rig = Rig::new().await;
     let (mut join, _session) = rig.join().await;
     observe(|| rig.writers(MARKER).first().copied()).await;
     join.terminate().await;
@@ -645,7 +651,7 @@ async fn sigterm_while_waiting_for_robot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finite_recording_replays_from_start_then_yields_to_live_robot() {
-    let mut rig = Rig::new(100).await;
+    let mut rig = Rig::new().await;
     let robot = rig.recorded_topic();
     let _track = robot.track.finish().unwrap();
     let _lease = robot.lease.finish().unwrap();
@@ -667,7 +673,7 @@ async fn finite_recording_replays_from_start_then_yields_to_live_robot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_disconnect_interrupts_initial_lease() {
-    let mut rig = Rig::new(101).await;
+    let mut rig = Rig::new().await;
     let mut robot = rig.robot();
     robot.route.announce().unwrap();
     let (mut join, session) = rig.join().await;
@@ -681,7 +687,7 @@ async fn relay_disconnect_interrupts_initial_lease() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_relay_error_fails_join() {
-    let mut rig = Rig::new(119).await;
+    let mut rig = Rig::new().await;
     let url = format!("tcp://{}", rig.server.tcp_local_addr().unwrap());
     let mut join = Join(
         rig.command(&url)
@@ -710,7 +716,7 @@ async fn terminal_relay_error_fails_join() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_restart_replaces_topic_and_rpc_writers() {
-    let rig = Rig::new(117).await;
+    let rig = Rig::new().await;
     let (relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}");
     let inbound = moq_tokio::origin::spawn();
@@ -755,7 +761,7 @@ async fn relay_restart_replaces_topic_and_rpc_writers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_control_frames_fail_closed() {
-    let mut rig = Rig::new(102).await;
+    let mut rig = Rig::new().await;
     for bad in ["lease", "catalog"] {
         let route = rig
             .origin
@@ -788,7 +794,7 @@ async fn malformed_control_frames_fail_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_lease_track_retires_proxies_before_the_route_changes() {
-    let mut rig = Rig::new(103).await;
+    let mut rig = Rig::new().await;
     let mut robot = rig.robot();
     robot.start(1);
     let (_join, _session) = rig.join().await;
@@ -803,7 +809,7 @@ async fn lost_lease_track_retires_proxies_before_the_route_changes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_handover_keeps_join_online() {
-    let mut rig = Rig::new(104).await;
+    let mut rig = Rig::new().await;
     let mut robot = rig.robot();
     robot.start(1);
     let mut reader = rig.reader();
@@ -817,7 +823,7 @@ async fn relay_handover_keeps_join_online() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_camera_cannot_supply_a_new_robot() {
-    let mut rig = Rig::new(105).await;
+    let mut rig = Rig::new().await;
     let path = "cam/front.hang";
     rig.catalog["cameras"] =
         json!([{"name":"front","track":path,"source_kind":"device","source":"/dev/video0"}]);
@@ -859,7 +865,7 @@ async fn old_camera_cannot_supply_a_new_robot() {
 async fn live_media_on_lite06_has_independent_route_identities() {
     let mut listen = moq_tokio::listen::Config::default();
     listen.version = vec!["moq-lite-06".parse().unwrap()];
-    let mut rig = Rig::listen(106, listen).await;
+    let mut rig = Rig::listen(listen).await;
     let path = "cam/mic.hang";
     rig.catalog["audio"] =
         json!([{"name":"mic","track":path,"source_kind":"device","source":"mic"}]);
@@ -922,7 +928,7 @@ async fn recorded_pair(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recorded_topic_waits_for_lease_eof() {
-    let mut rig = Rig::new(185).await;
+    let mut rig = Rig::new().await;
     let reader = rig.reader_for("/cloud", "std_msgs::msg::dds_::String_", reliable_pair());
     // A recorded catalog can name a mic whose path now belongs to a live robot.
     let path = "cam/mic.hang";
@@ -945,7 +951,7 @@ async fn recorded_topic_waits_for_lease_eof() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recorded_camera_waits_for_lease_eof() {
     use hang::catalog::{Container, VideoCodec, VideoConfig};
-    let mut rig = Rig::new(186).await;
+    let mut rig = Rig::new().await;
     let path = "cam/front.hang";
     rig.catalog["topics"] = json!([]);
     rig.catalog["cameras"] =

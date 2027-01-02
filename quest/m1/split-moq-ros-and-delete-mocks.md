@@ -30,7 +30,3 @@ Implementation guidance:
    - Accept `MOQ_URL`/`MOQ_TOKEN`/`--token` consistently on `join` as well as other subcommands, and remove `#[cfg(test)] config.tls.insecure = Some(true)` from production connect helpers.
 3. **Verification:**
    - Run `cargo check --workspace --all-targets` and `nix develop --command just ci`.
-
-## Related
-
-- [Compile REP-2011 TypeDescription and IDL directly in Rattle, retiring Rust/TS .msg reconstructors](/quest/m0/rattle-type-description-and-idl.md) - deletes `rpc/codec.rs`'s unverified schema parser and replaces `rattle/ros_catalog/src/schema.rt`'s `.msg` line scanner and `schema.rs`'s section helpers
