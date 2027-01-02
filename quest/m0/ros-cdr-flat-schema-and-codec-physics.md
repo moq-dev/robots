@@ -45,4 +45,3 @@ Implementation guidance:
 - [First release registry, environment, and post-tag verification](/quest/m2/first-release-setup.md) - clean pre-`v0.1.0` `RSC\x01` -> `RSC\x02` cutover
 - [Switch camera pixel conversion to kodecs and eliminate JPEG/RGB/JSON hot-path overhead](/quest/m1/camera-pipeline-kodecs-and-zero-copy.md) - shares ROS media CDR decoding and benefits from zero-alloc compiled handles
 - [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - builds on `ros_schema` and `ros_cdr`
-- [Eliminate browser cockpit layout thrash and SDK main-thread buffer/hashing overhead](/quest/m2/cockpit-and-sdk-render-hotpath.md) - companion browser frame-time optimization

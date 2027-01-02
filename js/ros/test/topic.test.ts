@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Time, type Track } from "@moq/net";
+import fc from "fast-check";
 import { Core } from "../src/core.js";
 import { Robot, type Sample } from "../src/index.js";
 import { MessageType, TWIST } from "../src/message.js";
@@ -407,4 +408,154 @@ test("retained samples are told apart by content and count", () => {
 	expect(() => {
 		for (let index = 0; index < 5000; index++) diff.push({ stamp: 0n, payload: Uint8Array.of(1) });
 	}).toThrow(RangeError);
+});
+
+test("multi-block, multi-stride, and 10 MiB single-bit mutations are told apart", () => {
+	// Spans three full 64-byte blocks plus a 3-byte tail.
+	const base = new Uint8Array(195).map((_, index) => (index * 37 + 11) & 0xff);
+	const flipped = (...bits: number[]) => {
+		const payload = base.slice();
+		for (const bit of bits) payload[bit >> 3] ^= 1 << (bit & 7);
+		return payload;
+	};
+	const payloads: Uint8Array[] = [base];
+	for (let bit = 0; bit < base.length * 8; bit++) payloads.push(flipped(bit));
+	// Top-bit pairs across 4-, 16-, 32-, and 64-byte strides across 4 full blocks.
+	const strideBase = new Uint8Array(256).map((_, index) => (index * 53 + 7) & 0xff);
+	payloads.push(strideBase);
+	for (let first = 31; first < strideBase.length * 8; first += 32) {
+		for (const stride of [32, 128, 256, 512]) {
+			const second = first + stride;
+			if (second >= strideBase.length * 8) continue;
+			const payload = strideBase.slice();
+			payload[first >> 3] ^= 1 << (first & 7);
+			payload[second >> 3] ^= 1 << (second & 7);
+			payloads.push(payload);
+		}
+	}
+	// Zero-filled payloads of distinct lengths must all differ.
+	for (let length = 0; length <= 130; length++) payloads.push(new Uint8Array(length));
+
+	const diff = new SnapshotDiff();
+	for (const payload of payloads) expect(diff.push({ stamp: 0n, payload })).toBe(true);
+	diff.finish();
+	for (const payload of payloads) expect(diff.push({ stamp: 0n, payload })).toBe(false);
+	for (const payload of payloads) expect(diff.push({ stamp: 0n, payload })).toBe(true);
+
+	// Single-bit flips anywhere in a 10 MiB latched payload must never collide.
+	const size = 10 * 1024 * 1024;
+	const map = new Uint8Array(size);
+	for (let i = 0; i < size; i += 4096) map[i] = (i * 29 + 3) & 0xff;
+	const large = new SnapshotDiff();
+	expect(large.push({ stamp: 1n, payload: map })).toBe(true);
+	large.finish();
+	expect(large.push({ stamp: 2n, payload: map })).toBe(false);
+	for (const byteOffset of [0, 63, 64, 4096, 5 * 1024 * 1024 + 17, size - 1]) {
+		const mutated = map.slice();
+		mutated[byteOffset] ^= 0x80;
+		expect(large.push({ stamp: 3n, payload: mutated })).toBe(true);
+	}
+	large.finish();
+});
+
+test("aligned and misaligned Uint8Array slices produce identical fingerprints", () => {
+	const lengths = [0, 1, 2, 3, 4, 15, 16, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097, 8259];
+	for (const length of lengths) {
+		const aligned = new Uint8Array(length);
+		for (let i = 0; i < length; i++) aligned[i] = (i * 41 + 19) & 0xff;
+		for (const byteOffset of [1, 2, 3]) {
+			const diff = new SnapshotDiff();
+			expect(diff.push({ stamp: 1n, payload: aligned })).toBe(true);
+			diff.finish();
+			const backing = new Uint8Array(length + 4);
+			backing.fill(0xa5);
+			backing.set(aligned, byteOffset);
+			const slice = backing.subarray(byteOffset, byteOffset + length);
+			expect(diff.push({ stamp: 2n, payload: slice })).toBe(false);
+			if (length > 0) {
+				const mutated = backing.slice();
+				mutated[byteOffset + (length >> 1)] ^= 1 << byteOffset;
+				expect(diff.push({ stamp: 3n, payload: mutated.subarray(byteOffset, byteOffset + length) })).toBe(true);
+			}
+			diff.finish();
+		}
+	}
+});
+
+test("SnapshotDiff matches an exact byte-multiset reference across multi-writer histories", () => {
+	const hexOf = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+	class ExactSnapshotDiff {
+		previous = new Map<string, number>();
+		current = new Map<string, number>();
+		fresh = false;
+		last?: Uint8Array;
+		push(payload: Uint8Array): boolean {
+			const key = hexOf(payload);
+			const count = (this.current.get(key) ?? 0) + 1;
+			this.current.set(key, count);
+			const isFresh = count > (this.previous.get(key) ?? 0);
+			this.fresh ||= isFresh;
+			this.last = payload;
+			return isFresh;
+		}
+		finish(): Uint8Array | undefined {
+			const repeated = this.fresh ? undefined : this.last;
+			this.previous = this.current;
+			this.current = new Map();
+			this.fresh = false;
+			this.last = undefined;
+			return repeated;
+		}
+		abandon(): void {
+			for (const [key, count] of this.current) {
+				this.previous.set(key, Math.max(count, this.previous.get(key) ?? 0));
+			}
+			this.current = new Map();
+			this.fresh = false;
+			this.last = undefined;
+		}
+	}
+
+	const payloadPool = Array.from({ length: 12 }, (_, id) => {
+		const len = id === 0 ? 0 : id * 19 + 3;
+		return new Uint8Array(len).map((_, i) => (id * 31 + i * 17) & 0xff);
+	});
+	const groupArb = fc.record({
+		frames: fc.array(
+			fc.record({
+				id: fc.integer({ min: 0, max: payloadPool.length - 1 }),
+				offset: fc.integer({ min: 0, max: 3 }),
+			}),
+			{ minLength: 0, maxLength: 10 },
+		),
+		abandoned: fc.boolean(),
+	});
+
+	fc.assert(
+		fc.property(fc.array(groupArb, { minLength: 1, maxLength: 20 }), (groups) => {
+			const actual = new SnapshotDiff();
+			const expected = new ExactSnapshotDiff();
+			for (const group of groups) {
+				for (let index = 0; index < group.frames.length; index++) {
+					const { id, offset } = group.frames[index];
+					const src = payloadPool[id];
+					const backing = new Uint8Array(src.length + 4);
+					backing.set(src, offset);
+					const payload = backing.subarray(offset, offset + src.length);
+					expect(actual.push({ stamp: BigInt(index), payload })).toBe(expected.push(payload));
+				}
+				if (group.abandoned) {
+					expect(actual.abandon()).toBeUndefined();
+					expected.abandon();
+				} else {
+					const actualRepeated = actual.finish()?.payload;
+					const expectedRepeated = expected.finish();
+					expect(actualRepeated ? hexOf(actualRepeated) : undefined).toBe(
+						expectedRepeated ? hexOf(expectedRepeated) : undefined,
+					);
+				}
+			}
+		}),
+		{ numRuns: 200 },
+	);
 });

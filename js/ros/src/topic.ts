@@ -309,26 +309,156 @@ async function* frames(
 	}
 }
 
-const rotate = (value: number, bits: number) => (value << bits) | (value >>> (32 - bits));
+const P1 = 0x9e3779b1 | 0;
+const P2 = 0x85ebca77 | 0;
+const P3 = 0xc2b2ae3d | 0;
+const P4 = 0x27d4eb2f | 0;
+const P5 = 0x165667b1 | 0;
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const SCRATCH_BYTES = 4096;
+const HASH_STATE = new Int32Array(4);
+let scratchBytes: Uint8Array | undefined;
+let scratchWords: Int32Array | undefined;
+
+function fmix32(h: number): number {
+	h ^= h >>> 15;
+	h = Math.imul(h, P2);
+	h ^= h >>> 13;
+	h = Math.imul(h, P3);
+	h ^= h >>> 16;
+	return h;
+}
+
+function mixBlocks(words: Int32Array, limit16: number, state: Int32Array): void {
+	let s0 = state[0];
+	let s1 = state[1];
+	let s2 = state[2];
+	let s3 = state[3];
+	for (let i = 0; i < limit16; i += 16) {
+		// Four 16-byte quarters of xxHash32 rounds with rotated lane assignments so stride-16 words
+		// enter distinct lanes, followed by a bijective 4-lane cross-mix across every 64-byte block.
+		let a = (s0 + Math.imul(words[i], P2)) | 0;
+		s0 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s1 + Math.imul(words[i + 1], P2)) | 0;
+		s1 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s2 + Math.imul(words[i + 2], P2)) | 0;
+		s2 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s3 + Math.imul(words[i + 3], P2)) | 0;
+		s3 = Math.imul((a << 13) | (a >>> 19), P1);
+
+		a = (s1 + Math.imul(words[i + 4], P2)) | 0;
+		s1 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s2 + Math.imul(words[i + 5], P2)) | 0;
+		s2 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s3 + Math.imul(words[i + 6], P2)) | 0;
+		s3 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s0 + Math.imul(words[i + 7], P2)) | 0;
+		s0 = Math.imul((a << 13) | (a >>> 19), P1);
+
+		a = (s2 + Math.imul(words[i + 8], P2)) | 0;
+		s2 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s3 + Math.imul(words[i + 9], P2)) | 0;
+		s3 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s0 + Math.imul(words[i + 10], P2)) | 0;
+		s0 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s1 + Math.imul(words[i + 11], P2)) | 0;
+		s1 = Math.imul((a << 13) | (a >>> 19), P1);
+
+		a = (s3 + Math.imul(words[i + 12], P2)) | 0;
+		s3 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s0 + Math.imul(words[i + 13], P2)) | 0;
+		s0 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s1 + Math.imul(words[i + 14], P2)) | 0;
+		s1 = Math.imul((a << 13) | (a >>> 19), P1);
+		a = (s2 + Math.imul(words[i + 15], P2)) | 0;
+		s2 = Math.imul((a << 13) | (a >>> 19), P1);
+
+		const t0 = (s0 + s1) | 0;
+		const t2 = (s2 + s3) | 0;
+		s1 ^= t2;
+		s3 ^= t0;
+		s0 = t0;
+		s2 = t2;
+	}
+	state[0] = s0;
+	state[1] = s1;
+	state[2] = s2;
+	state[3] = s3;
+}
 
 /**
- * The length and a 64-bit hash of a payload, so that what was seen takes the same room however large the samples are.
- * The rounds are those of xxHash32 in two lanes, the second of which also takes in the first. A robot that forges a
+ * The length and a 128-bit hash of every byte of a payload, so that what was seen takes constant room however large
+ * the samples are. Aligned payloads hash zero-copy over a 4-lane `Int32Array` (64 bytes per iteration with rotated
+ * lane assignments and a bijective cross-lane mix), and misaligned or big-endian views stream through an L1-sized
+ * scratch buffer into the exact same mixer so identical bytes always produce identical keys. A robot that forges a
  * collision only hides a sample of its own.
  */
 function fingerprint(payload: Uint8Array): string {
 	const { byteLength } = payload;
-	const view = new DataView(payload.buffer, payload.byteOffset, byteLength);
-	let first = 0x9e3779b1;
-	let second = 0x85ebca77;
-	const round = (word: number) => {
-		first = Math.imul(rotate((first + Math.imul(word, 0x85ebca77)) | 0, 13), 0x9e3779b1);
-		second = Math.imul(rotate((second + Math.imul(word, 0xc2b2ae3d)) | 0, 17) ^ first, 0x27d4eb2f);
-	};
+	let s0 = (byteLength + P1) | 0;
+	let s1 = (byteLength + P2) | 0;
+	let s2 = (byteLength + P3) | 0;
+	let s3 = (byteLength + P4) | 0;
 	let offset = 0;
-	for (; offset + 4 <= byteLength; offset += 4) round(view.getUint32(offset, true));
-	for (; offset < byteLength; offset++) round(view.getUint8(offset));
-	return `${byteLength}:${first}:${second}`;
+	const blockBytes = byteLength & ~63;
+	if (blockBytes > 0) {
+		HASH_STATE[0] = s0;
+		HASH_STATE[1] = s1;
+		HASH_STATE[2] = s2;
+		HASH_STATE[3] = s3;
+		if (LITTLE_ENDIAN && (payload.byteOffset & 3) === 0) {
+			mixBlocks(new Int32Array(payload.buffer, payload.byteOffset, blockBytes >>> 2), blockBytes >>> 2, HASH_STATE);
+			offset = blockBytes;
+		} else {
+			if (!scratchBytes || !scratchWords) {
+				scratchBytes = new Uint8Array(SCRATCH_BYTES);
+				scratchWords = new Int32Array(scratchBytes.buffer);
+			}
+			const view = LITTLE_ENDIAN ? undefined : new DataView(payload.buffer, payload.byteOffset, byteLength);
+			while (offset < blockBytes) {
+				const chunk = Math.min(SCRATCH_BYTES, blockBytes - offset);
+				if (view) {
+					for (let w = 0; w < chunk >>> 2; w++) scratchWords[w] = view.getInt32(offset + (w << 2), true);
+				} else {
+					scratchBytes.set(payload.subarray(offset, offset + chunk));
+				}
+				mixBlocks(scratchWords, chunk >>> 2, HASH_STATE);
+				offset += chunk;
+			}
+		}
+		s0 = HASH_STATE[0];
+		s1 = HASH_STATE[1];
+		s2 = HASH_STATE[2];
+		s3 = HASH_STATE[3];
+	}
+	for (; offset + 4 <= byteLength; offset += 4) {
+		const word =
+			payload[offset] | (payload[offset + 1] << 8) | (payload[offset + 2] << 16) | (payload[offset + 3] << 24);
+		const a = (s0 + Math.imul(word, P3)) | 0;
+		const next = Math.imul((a << 17) | (a >>> 15), P4);
+		s0 = s1 ^ next;
+		s1 = s2;
+		s2 = s3;
+		s3 = next;
+	}
+	for (; offset < byteLength; offset++) {
+		const a = (s0 + Math.imul(payload[offset], P5)) | 0;
+		const next = Math.imul((a << 11) | (a >>> 21), P1);
+		s0 = s1 ^ next;
+		s1 = s2;
+		s2 = s3;
+		s3 = next;
+	}
+	// Bijective two-round 128-bit avalanche across all four lanes.
+	s0 = fmix32((s0 + s1) | 0);
+	s1 = fmix32((s1 + s2) | 0);
+	s2 = fmix32((s2 + s3) | 0);
+	s3 = fmix32((s3 + s0) | 0);
+	s0 = fmix32(s0 ^ s2);
+	s1 = fmix32(s1 ^ s3);
+	s2 = fmix32(s2 ^ s0);
+	s3 = fmix32(s3 ^ s1);
+	return `${byteLength}:${s0}:${s1}:${s2}:${s3}`;
 }
 
 /**
