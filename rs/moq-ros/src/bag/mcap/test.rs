@@ -287,6 +287,40 @@ fn parallel_writer_matches_serial_writer_byte_for_byte() -> Result<()> {
     Ok(())
 }
 
+// Compressed output buffers are reused, and camera data does not compress. A
+// buffer from a small chunk must grow to hold a larger one.
+#[test]
+fn reused_zstd_buffers_grow_for_larger_incompressible_chunks() -> Result<()> {
+    for workers in [1usize, 4] {
+        let dir = tempfile::tempdir()?;
+        let file = NamedTempFile::new_in(dir.path())?;
+        let mut w = writer::Writer::new_with_workers(file.reopen()?, dir.path(), true, workers)?;
+        let schema = w.schema("std_msgs/msg/UInt8MultiArray", "uint8[] data\n")?;
+        let channel = w.channel("/camera", schema)?;
+        let mut payloads = Vec::new();
+        for size in [1100, 1500, 2000, 3000] {
+            // Enough of each size for every worker to have a buffer to reuse.
+            for _ in 0..8 {
+                let mut payload = vec![0; size * 1024];
+                getrandom::fill(&mut payload).unwrap();
+                payloads.push(payload);
+            }
+        }
+        for (i, payload) in payloads.iter().enumerate() {
+            w.message((1_000 + i as u64, channel, i as u32 + 1), payload)?;
+        }
+        w.finish(&BTreeMap::from([(channel, payloads.len() as u32)]))?;
+        let bytes = fs::read(file.path())?;
+        let read = mcap::MessageStream::new(&bytes)?.collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            read.iter()
+                .map(|m| &*m.data)
+                .eq(payloads.iter().map(|p| &p[..]))
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn mcap_export_writes_verified_idl_char_ros2msg_schema() -> Result<()> {
     let idl = "module demo { struct CharSample { char code; sequence<char> data; }; };";

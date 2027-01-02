@@ -329,11 +329,8 @@ impl Runs {
             self.files.push(tempfile_in(directory)?);
         }
         self.count += 1;
-        if self.write_buf.capacity() < SCRATCH_WRITE_BUF {
-            self.write_buf
-                .try_reserve_exact(SCRATCH_WRITE_BUF - self.write_buf.capacity())?;
-        }
         self.write_buf.clear();
+        self.write_buf.try_reserve_exact(SCRATCH_WRITE_BUF)?;
         let mut out = ScratchWriter {
             file: &mut self.files[slot],
             buf: &mut self.write_buf,

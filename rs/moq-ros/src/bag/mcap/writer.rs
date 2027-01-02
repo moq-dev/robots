@@ -359,10 +359,8 @@ fn process_chunk(
     let raw_crc = wire::crc32(0, &job.raw);
     let (stored, stored_crc) = if let Some(compressor) = compressor {
         encoded.clear();
-        let bound = zstd::compress_bound(job.raw.len());
-        if encoded.capacity() < bound {
-            encoded.try_reserve_exact(bound - encoded.capacity())?;
-        }
+        // Reserving counts from the length, now zero, not from the old capacity.
+        encoded.try_reserve_exact(zstd::compress_bound(job.raw.len()))?;
         compressor.compress_to_buffer(&job.raw, &mut encoded)?;
         if let Some(pool) = recycle_raw {
             let mut raw = job.raw;

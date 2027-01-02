@@ -2,7 +2,7 @@ use super::mcap::Export;
 use super::*;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, future::try_join_all, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use hang::catalog::VideoCodec;
 use moq_mux::{
     codec::{annexb, h264::Avcc, h265::Hvcc},
@@ -117,6 +117,29 @@ impl Drop for ReadGuard {
     fn drop(&mut self) {
         self.budget.in_flight.fetch_sub(1, Ordering::AcqRel);
         self.budget.note_progress();
+    }
+}
+
+/// One track's frame on its way in. Sets that track's flag for as long as it
+/// lives, so a frame that is lost clears it like one that is delivered.
+struct Arrival<'a> {
+    _read: ReadGuard,
+    own: &'a AtomicBool,
+}
+
+impl<'a> Arrival<'a> {
+    fn new(budget: &Arc<AssemblyBudget>, own: &'a AtomicBool) -> Self {
+        own.store(true, Ordering::Relaxed);
+        Self {
+            _read: budget.start_read(),
+            own,
+        }
+    }
+}
+
+impl Drop for Arrival<'_> {
+    fn drop(&mut self) {
+        self.own.store(false, Ordering::Relaxed);
     }
 }
 
@@ -477,15 +500,15 @@ impl<'a> Window<'a> {
         }
     }
 
-    // `started` is set once this track's own first frame begins to arrive. From
-    // then on yielding would throw away the partial transfer.
-    async fn quiet(&self, started: &AtomicBool) -> Read {
+    // `own` is set while this track's own frame arrives, when yielding would
+    // throw away the partial transfer.
+    async fn quiet(&self, own: &AtomicBool) -> Read {
         loop {
             let before = self.budget.progress();
             tokio::time::sleep(self.edge_wait).await;
             let after = self.budget.progress();
             let busy = self.budget.is_busy();
-            if started.load(Ordering::Relaxed) {
+            if own.load(Ordering::Relaxed) {
                 continue;
             }
             if before == after && !busy {
@@ -558,8 +581,8 @@ impl<'a> Window<'a> {
         limit: usize,
         mut receive: impl Receive,
     ) -> Result<Read> {
-        let started = AtomicBool::new(false);
-        let progress = self.frames(reader, limit, &started);
+        let own = AtomicBool::new(false);
+        let progress = self.frames(reader, limit, &own);
         tokio::pin!(progress, edge);
         let mut waiting = self.range.is_some();
         let mut end = None;
@@ -578,7 +601,7 @@ impl<'a> Window<'a> {
                     Some(delivered) => Some(delivered),
                     None => return Ok(Read::Complete),
                 },
-                state = self.quiet(&started), if waiting && last.is_none() => return Ok(state),
+                state = self.quiet(&own), if waiting && last.is_none() => return Ok(state),
             };
             if let Some((position, first, frame, permit)) = delivered {
                 last = Some(position);
@@ -596,7 +619,7 @@ impl<'a> Window<'a> {
         &self,
         mut reader: track::Ordered,
         limit: usize,
-        started: &AtomicBool,
+        own: &AtomicBool,
     ) -> impl futures_util::Stream<Item = Result<((u64, u64), bool, moq_net::frame::Frame, FramePermit)>>
     {
         let budget = Arc::clone(self.budget);
@@ -622,7 +645,18 @@ impl<'a> Window<'a> {
                     _ => Err(anyhow::anyhow!("unexpected history item"))?,
                 };
                 loop {
-                    let mut frame = match group.next_frame().await {
+                    // moq-net holds a compressed frame back until all of it has
+                    // arrived. Count it as active from its header on.
+                    let mut arriving = None;
+                    let next = kio::wait(|waiter| {
+                        let next = group.poll_next_frame(waiter);
+                        if next.is_pending() && group.frame_count() as u64 > group.index() {
+                            arriving.get_or_insert_with(|| Arrival::new(&budget, own));
+                        }
+                        next
+                    })
+                    .await;
+                    let mut frame = match next {
                         Ok(Some(frame)) => frame,
                         Ok(None) => break,
                         Err(error) if range.is_some() && lost_history(&error) => {
@@ -631,7 +665,6 @@ impl<'a> Window<'a> {
                         }
                         Err(error) => Err(error)?,
                     };
-                    started.store(true, Ordering::Relaxed);
                     if frame.size > limit as u64 {
                         Err(anyhow::anyhow!("{name} frame exceeds {limit} bytes"))?;
                     }
@@ -639,8 +672,8 @@ impl<'a> Window<'a> {
                         .index()
                         .checked_sub(1)
                         .context("invalid frame index")?;
+                    let arriving = arriving.unwrap_or_else(|| Arrival::new(&budget, own));
                     let permit = budget.acquire(frame.size).await?;
-                    let reading = budget.start_read();
                     let payload = match read_frame(&mut frame, limit, &budget).await {
                         Ok(payload) => payload,
                         Err(ReadFrameError::Net(error))
@@ -660,7 +693,7 @@ impl<'a> Window<'a> {
                             Err(anyhow::anyhow!("{name} frame allocation failed"))?
                         }
                     };
-                    drop(reading);
+                    drop(arriving);
                     yield (
                         (group.start, index),
                         index == 0,
@@ -921,6 +954,7 @@ async fn camera(
     descriptor: &moq_ros_dds::CatalogCamera,
     window: Window<'_>,
     export: &ExportSink,
+    parallel: usize,
     mut warn: impl FnMut(String),
 ) -> Result<()> {
     let discovered = discover_camera(origin, descriptor, window).await?;
@@ -936,57 +970,19 @@ async fn camera(
     }
     let broadcast = &discovered.broadcast;
     let ids = &discovered.ids;
-    try_join_all(tasks.into_iter().map(|(plan, channel)| {
-        read_camera_track(
-            broadcast.clone(),
-            Arc::clone(ids),
-            plan,
-            channel,
-            window,
-            export.clone(),
-        )
-    }))
-    .await?;
-    Ok(())
-}
-
-async fn read_offline_cameras(
-    origin: &moq_net::origin::Consumer,
-    cameras: &[moq_ros_dds::CatalogCamera],
-    window: Window<'_>,
-    export: &ExportSink,
-    parallel: usize,
-) -> Result<()> {
-    // Batch discovery by `parallel` to keep simultaneous camera metadata
-    // bounded to one bulk frame while registering every camera channel in
-    // deterministic catalog + rendition order before streaming tracks in parallel.
-    for batch in cameras.chunks(parallel.max(1)) {
-        let discovered = try_join_all(
-            batch
-                .iter()
-                .map(|desc| discover_camera(origin, desc, window)),
-        )
-        .await?;
-        let mut tracks = Vec::new();
-        for cam in discovered {
-            for warning in cam.warnings {
-                eprintln!("moq-ros: {warning}");
-            }
-            for plan in cam.tracks {
-                let channel = export
-                    .camera(format!("/{}/{}", cam.track, plan.name))
-                    .await?;
-                tracks.push((cam.broadcast.clone(), Arc::clone(&cam.ids), plan, channel));
-            }
-        }
-        stream::iter(tracks)
-            .map(Ok)
-            .try_for_each_concurrent(parallel, |(broadcast, ids, plan, channel)| {
-                read_camera_track(broadcast, ids, plan, channel, window, export.clone())
-            })
-            .await?;
-    }
-    Ok(())
+    stream::iter(tasks)
+        .map(Ok)
+        .try_for_each_concurrent(parallel, |(plan, channel)| {
+            read_camera_track(
+                broadcast.clone(),
+                Arc::clone(ids),
+                plan,
+                channel,
+                window,
+                export.clone(),
+            )
+        })
+        .await
 }
 
 struct Topic {
@@ -1178,24 +1174,24 @@ pub async fn write(
             channel: lease,
         },
     );
-    // Bound simultaneous metadata histories to the size of one bulk frame while
-    // permitting bounded concurrent reads for both live dump and offline export.
-    let parallel = media::MAX_MEDIA_BYTES / MAX_CATALOG_BYTES;
-    let cdr = read_topics(&ros, topics, window, &sink, parallel);
-    let cameras = async {
-        if offsets.is_some() {
-            stream::iter(&cameras_doc)
-                .map(Ok)
-                .try_for_each_concurrent(parallel, |descriptor| {
-                    camera(&origin, descriptor, window, &sink, |warning| {
-                        eprintln!("moq-ros: {warning}")
-                    })
-                })
-                .await
-        } else {
-            read_offline_cameras(&origin, &cameras_doc, window, &sink, parallel).await
-        }
+    // Give expiring topics the same bounded fan-out as camera discovery.
+    // Bound simultaneous metadata histories to the size of one bulk frame.
+    // Drain stored data one track at a time: each group read needs its whole
+    // archive object, and tracks read together would evict each other's.
+    let parallel = if offsets.is_some() {
+        media::MAX_MEDIA_BYTES / MAX_CATALOG_BYTES
+    } else {
+        1
     };
+    let cdr = read_topics(&ros, topics, window, &sink, parallel);
+    let cameras =
+        stream::iter(&cameras_doc)
+            .map(Ok)
+            .try_for_each_concurrent(parallel, |descriptor| {
+                camera(&origin, descriptor, window, &sink, parallel, |warning| {
+                    eprintln!("moq-ros: {warning}")
+                })
+            });
     let transfer = tokio::try_join!(leases, cdr, cameras);
     drop(sink);
     let (leased, (), ()) = match transfer {

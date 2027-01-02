@@ -1,5 +1,6 @@
 use super::mcap::Export;
 use super::*;
+use futures_util::future::try_join_all;
 use moq_net::{Timescale, frame::Frame};
 
 #[tokio::test]
@@ -257,14 +258,14 @@ async fn unsupported_cameras_warn_and_leave_the_rest_of_the_export_intact() -> R
         range: Some((0, 1_000_000_000)),
         ..window
     };
-    camera(&origin.consume(), &camera_info, live, &sink, |msg| {
+    camera(&origin.consume(), &camera_info, live, &sink, 4, |msg| {
         warnings.push(msg)
     })
     .await?;
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("left, unsupported camera codec vp8"));
     warnings.clear();
-    camera(&origin.consume(), &camera_info, window, &sink, |msg| {
+    camera(&origin.consume(), &camera_info, window, &sink, 1, |msg| {
         warnings.push(msg)
     })
     .await?;
@@ -536,6 +537,204 @@ async fn a_topic_keeps_its_slot_while_its_first_frame_arrives() -> Result<()> {
     )?;
     assert_eq!(read, Read::Complete);
     assert_eq!(received, [Bytes::from_static(&[0, 1, 2, 3, 4, 5, 6, 7])]);
+    Ok(())
+}
+
+// A frame that is lost on the way ends its arrival like a delivered one, so a
+// topic with nothing else to read cannot hold the whole dump open.
+#[tokio::test(start_paused = true)]
+async fn a_topic_can_go_quiet_again_once_its_frame_is_lost() {
+    let budget = AssemblyBudget::new(ASSEMBLY_BUDGET_BYTES);
+    let window = Window {
+        budget: &budget,
+        edge_wait: cli::BASELINE_WAIT,
+        backlog: Some(&AtomicBool::new(true)),
+        origin: 0,
+        range: Some((0, 30)),
+    };
+    let own = AtomicBool::new(false);
+    let arrival = Arrival::new(&budget, &own);
+    let quiet = window.quiet(&own);
+    tokio::pin!(quiet);
+    let waited = tokio::time::timeout(5 * cli::BASELINE_WAIT, &mut quiet).await;
+    assert!(waited.is_err(), "yielded while its own frame was arriving");
+    drop(arrival);
+    let state = tokio::time::timeout(5 * cli::BASELINE_WAIT, quiet).await;
+    assert_ne!(state.unwrap(), Read::Complete);
+}
+
+// Bridged topics are compressed, and moq-net only hands a compressed frame over
+// once all of it has arrived. A slow one must still keep other topics waiting.
+#[tokio::test]
+async fn a_slow_compressed_frame_keeps_quiet_topics_waiting() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MAP: usize = 256 * 1024;
+    // About 2.5 s for the map, well past `BASELINE_WAIT`.
+    const STEP: usize = 4 * 1024;
+    const PAUSE: Duration = Duration::from_millis(40);
+
+    let origin = moq_tokio::origin::spawn();
+    let route = origin.route("ros", Default::default())?;
+    let b = route.broadcast();
+    let info = track::Info::default()
+        .with_timescale(Timescale::NANO)
+        .with_max_age(None)
+        .with_compression(track::Compression::Deflate);
+    let mut map = b.create_track("t/map", info.clone()).unwrap();
+    let mut late = b.create_track("t/late", info).unwrap();
+    // Random bytes do not compress, so all of them cross the link.
+    let mut payload = vec![0; MAP];
+    getrandom::fill(&mut payload).unwrap();
+    map.write_frame(Frame::new(Timestamp::from_nanos(10)?, payload.clone()))?;
+    let _map = map.finish()?;
+    route.announce()?;
+
+    let mut config = moq_tokio::listen::Config::default();
+    config.tcp.bind = Some("127.0.0.1:0".parse()?);
+    let mut server = moq_tokio::server::Config::default();
+    server.listen = config;
+    let mut listener = server.init()?.listen().await?;
+    let upstream = listener.tcp_local_addr().unwrap();
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url: Url = format!("tcp://{}", slow.local_addr()?).parse()?;
+    let _serve = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let request = listener.accept().await.unwrap();
+        let session = request.with_publisher(origin.consume()).ok().await.unwrap();
+        let _ = session.closed().await;
+    }));
+    let _link = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let (client, _) = slow.accept().await.unwrap();
+        let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        let up = tokio::io::copy(&mut from_client, &mut to_server);
+        let down = async {
+            let mut buf = vec![0; STEP];
+            while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+                to_client.write_all(&buf[..n]).await?;
+                if n == STEP {
+                    tokio::time::sleep(PAUSE).await;
+                }
+            }
+            std::io::Result::Ok(())
+        };
+        let _ = tokio::join!(up, down);
+    }));
+
+    let subscriber = moq_tokio::origin::spawn();
+    let _connection = moq_tokio::connect::Config::default()
+        .init(Default::default())?
+        .with_subscriber(subscriber.clone())
+        .with_reconnect(false)
+        .connect(url)
+        .await?;
+    let ros = subscriber.consume().request("ros", None).await?;
+    let budget = AssemblyBudget::new(ASSEMBLY_BUDGET_BYTES);
+    let window = Window {
+        budget: &budget,
+        edge_wait: cli::BASELINE_WAIT,
+        backlog: None,
+        origin: 0,
+        range: Some((0, 100)),
+    };
+    let began = std::time::Instant::now();
+    let maps = window.read(
+        &ros,
+        "t/map",
+        MAP,
+        sync_receive(|_, frame| {
+            assert!(frame.payload == payload);
+            assert!(began.elapsed() > 2 * cli::BASELINE_WAIT, "link too fast");
+            // The quiet topic only speaks once the map is through.
+            late.write_frame(Frame::new(
+                Timestamp::from_nanos(20).unwrap(),
+                b"late".as_slice(),
+            ))?;
+            Ok(())
+        }),
+    );
+    let mut heard = Vec::new();
+    let lates = window.read(
+        &ros,
+        "t/late",
+        MAP,
+        sync_receive(|_, frame| {
+            heard.push(frame.payload);
+            Ok(())
+        }),
+    );
+    let (maps, lates) = tokio::try_join!(maps, lates)?;
+    assert_eq!((maps, lates), (Read::Complete, Read::Complete));
+    assert_eq!(heard, [Bytes::from_static(b"late")]);
+    Ok(())
+}
+
+// Each group read needs its whole archive object in the replay cache, so stored
+// topics read together would evict and download each other's again and again.
+#[tokio::test]
+async fn stored_topics_are_read_one_at_a_time() -> Result<()> {
+    let origin = moq_tokio::origin::spawn();
+    let mut schemas = moq_ros_dds::SchemaCatalog::new();
+    schemas.insert_msg("std_msgs/msg/UInt32", "uint32 data\n")?;
+    let types = schemas.catalog_types_for(["std_msgs/msg/UInt32"])?;
+    let mut doc = crate::initial_catalog(None, Vec::new());
+    doc.clock = Some(moq_ros_dds::CatalogClock { unix_origin_us: 0 });
+    for name in ["/first", "/second"] {
+        doc.topics.push(moq_ros_dds::CatalogTopic {
+            name: name.into(),
+            type_name: types[0].type_name.clone(),
+            type_hash: types[0].type_hash.clone(),
+            qos_profile: "volatile".into(),
+            publishable: false,
+        });
+    }
+    doc.types = types;
+    let route = origin.route("ros", Default::default())?;
+    let b = route.broadcast();
+    let info = track::Info::default()
+        .with_timescale(Timescale::NANO)
+        .with_max_age(None);
+    let at = |ns| Timestamp::from_nanos(ns).unwrap();
+    let mut catalog = b.create_track("catalog", info.clone()).unwrap();
+    catalog.write_frame(Frame::new(at(1), serde_json::to_vec(&doc)?))?;
+    let _catalog = catalog.finish()?;
+    let mut lease = b.create_track("lease", info.clone()).unwrap();
+    lease.write_frame(Frame::new(
+        at(1),
+        serde_json::to_vec(&serde_json::json!({
+            "broadcast_identity": "robot", "lease_epoch": 0, "owner": 0, "rank": 0,
+            "estop": false, "estop_rank": 0, "changed_at": 0, "ttl_ms": 1000
+        }))?,
+    ))?;
+    let _lease = lease.finish()?;
+    let sample = [0, 1, 0, 0, 7, 0, 0, 0].as_slice();
+    let mut tracks = Vec::new();
+    for name in ["/first", "/second"] {
+        let mut track = b
+            .create_track(topic_track_name(name), info.clone())
+            .unwrap();
+        track.write_frame(Frame::new(at(2), sample))?;
+        tracks.push(track);
+    }
+    route.announce()?;
+    let second = tracks.pop().unwrap();
+    let first = tracks.pop().unwrap();
+    let dir = tempfile::tempdir()?;
+    let out = dir.path().join("stored.mcap");
+    let feed = async {
+        let mut demand = first.demand();
+        while !demand.wanted_changed().await? {}
+        // The first topic is still open, so the second must not be asked for.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!second.demand().wanted(), "both topics were read together");
+        anyhow::Ok((first.finish()?, second.finish()?))
+    };
+    let (_, _tracks) = tokio::try_join!(
+        write(origin.consume(), None, out.clone(), None, false),
+        feed
+    )?;
+    let bytes = std::fs::read(&out)?;
+    assert_eq!(::mcap::MessageStream::new(&bytes)?.count(), 3);
     Ok(())
 }
 
