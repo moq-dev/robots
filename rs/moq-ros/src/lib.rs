@@ -57,6 +57,7 @@ pub use graph::Rmw;
 mod mcp;
 mod media_writer;
 mod motion;
+mod relay;
 mod retained;
 pub mod rpc;
 mod topic_forward;
@@ -3163,16 +3164,16 @@ async fn track_added(
     tracks: &mut moq_net::broadcast::Tracks,
     wanted: &str,
     kind: moq_net::broadcast::Kind,
-) -> bool {
-    while let Ok(Some(event)) = tracks.next().await {
+) -> Result<(), moq_net::Error> {
+    while let Some(event) = tracks.next().await? {
         if let moq_net::broadcast::TracksEvent::Added { name, info, .. } = event
             && name.as_ref() == wanted
             && info.kind() == kind
         {
-            return true;
+            return Ok(());
         }
     }
-    false
+    Err(moq_net::Error::Closed)
 }
 
 async fn subscribe_commands(
@@ -3185,9 +3186,9 @@ async fn subscribe_commands(
         {
             return Some(sub.ordered());
         }
-        if !track_added(&mut tracks, "lease", moq_net::broadcast::Kind::Track).await {
-            return None;
-        }
+        track_added(&mut tracks, "lease", moq_net::broadcast::Kind::Track)
+            .await
+            .ok()?;
     }
 }
 
@@ -3301,7 +3302,10 @@ async fn consume_cmd_vel_track(
                 }
             }
             _ => {
-                if !track_added(&mut tracks, "cmd_vel", moq_net::broadcast::Kind::Datagrams).await {
+                if track_added(&mut tracks, "cmd_vel", moq_net::broadcast::Kind::Datagrams)
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 continue;
@@ -3583,14 +3587,8 @@ async fn run_up(
         handler,
     )
     .map_err(session_error)?;
-    println!(
-        "moq-ros up connected {} domain={} schemas={}",
-        url.redacted(),
-        dds.domain_id,
-        schemas.len()
-    );
-
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
+    let mut relay = relay::Relay::new(connection.monitor());
     let mut routes = tokio::task::JoinSet::new();
     let mut announcements = remote_consumer
         .scope(".ros/cmd", &moq_net::Prefixes::all())
@@ -3606,6 +3604,20 @@ async fn run_up(
     } else {
         None
     };
+    let writer = cmd_writer
+        .as_ref()
+        .and_then(graph::Writer::guid)
+        .map(|id| {
+            let guid = u128::from_be_bytes(id.to_bytes());
+            format!(" cmd_vel_writer={guid:032x}")
+        })
+        .unwrap_or_default();
+    println!(
+        "moq-ros up connected {} domain={} schemas={}{writer}",
+        url.redacted(),
+        dds.domain_id,
+        schemas.len()
+    );
     let mut motion = motion::Motion {
         bridge: command_bridge,
         gate: rpc_gate,
@@ -3683,8 +3695,13 @@ async fn run_up(
                     motion.expire()?;
                     continue;
                 }
-                Some(command) = command_rx.recv() => {
-                    motion.command(command)?;
+                input = motion::input(&mut relay, &mut command_rx) => {
+                    match input? {
+                        motion::Input::Lost => {
+                            motion.relay_lost().await?;
+                        }
+                        motion::Input::Command(command) => motion.command(command)?,
+                    }
                     // Even a continuously ready channel must let shutdown run.
                     tokio::task::yield_now().await;
                     continue;
@@ -3933,38 +3950,6 @@ async fn run_up(
     // detached ROS cancellation exchanges, even with no /cmd_vel reader.
     tokio::join!(biased; motion.shutdown(), rpc_server.shutdown());
     result
-}
-
-// A GOAWAY can hand over to another session while the old one still
-// serves. Only a gap in service (even between observations) ends join.
-async fn join_relay_closed(connection: &moq_tokio::Connection) -> Result<(), CliError> {
-    use moq_tokio::connection::Phase;
-    let monitor = connection.monitor();
-    let mut state = monitor.state();
-    let result = loop {
-        if state.disconnects != 0 {
-            break match state.phase {
-                Phase::Disconnected { failure, .. } | Phase::Closed { failure, .. } => {
-                    failure.map_or(Ok(()), Err)
-                }
-                _ => return Err(session_error("join relay disconnected")),
-            };
-        }
-        tokio::select! {
-            biased;
-            closed = connection.closed() => break closed,
-            next = monitor.lifecycle_changed(state.lifecycle_revision) => {
-                state = next.map_err(session_error)?;
-            }
-        }
-    };
-    match result {
-        Ok(())
-        | Err(moq_tokio::Error::MoqNet(moq_net::Error::Session(moq_net::SessionError::Cancel))) => {
-            Ok(())
-        }
-        Err(error) => Err(session_error(format!("join connection closed: {error}"))),
-    }
 }
 
 // The convenience snapshot consumer skips malformed frames until another
@@ -4445,9 +4430,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 _ = &mut shutdown => return Ok(()),
                 connected = connect => connected.map_err(session_error)?,
             };
-            let mut following = consumer
-                .follow(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-                .map_err(session_error)?;
+            let mut following = relay::Robots::new(consumer.clone(), connection.monitor());
             let transport = rpc_transport(origin.clone(), consumer.clone())?;
             println!(
                 "moq-ros join connected {} prefix={} domain={} schemas={}",
@@ -4467,8 +4450,6 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 consumer,
                 transport,
             };
-            let disconnected = join_relay_closed(&connection);
-            tokio::pin!(disconnected);
             let mut robot = None;
             loop {
                 // The same wait interrupts initial lease acquisition, live forwarding
@@ -4477,12 +4458,12 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                     tokio::select! {
                         biased;
                         _ = &mut shutdown => JoinEvent::Stop(Ok(())),
-                        result = &mut disconnected => JoinEvent::Stop(result),
+                        // Only the end of the reconnect loop is terminal.
+                        result = connection.closed() => JoinEvent::Stop(result.map_err(session_error)),
                         next = following.available() => match next {
                             Ok(next) => JoinEvent::Robot(next),
-                            // Closed here means the origin itself has ended.
-                            Err(moq_net::Error::Closed) => JoinEvent::Stop(Err(session_error("join origin closed"))),
-                            Err(error) => JoinEvent::from(error),
+                            Err(moq_tokio::Error::MoqNet(error)) if !matches!(error, moq_net::Error::Closed) => JoinEvent::from(error),
+                            Err(error) => JoinEvent::Stop(Err(session_error(error))),
                         },
                     }
                 };

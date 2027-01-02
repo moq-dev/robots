@@ -15,6 +15,11 @@ use std::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
+#[path = "common/process.rs"]
+mod process;
+#[path = "up/restart.rs"]
+mod restart;
+
 const BIN: &str = env!("CARGO_BIN_EXE_moq-ros");
 const SCHEMAS: &str = "../../tests/fixtures/ros_schema/jazzy/official";
 const TWIST: &str = r#"{"linear":{"x":0.25,"y":0,"z":0},"angular":{"x":0,"y":0,"z":0}}"#;
@@ -57,18 +62,18 @@ impl Process {
     }
 
     /// Wait for a line that contains `text`.
-    async fn until(&mut self, text: &str) {
+    async fn until(&mut self, text: &str) -> String {
         let found = async {
             while let Some(line) = self.lines.recv().await {
                 if line.contains(text) {
-                    return;
+                    return line;
                 }
             }
             panic!("exited before {text:?}");
         };
         timeout(DEADLINE, found)
             .await
-            .unwrap_or_else(|_| panic!("never printed {text:?}"));
+            .unwrap_or_else(|_| panic!("never printed {text:?}"))
     }
 
     fn signal(&self, name: &str) {
@@ -176,14 +181,21 @@ impl Relay {
 }
 
 async fn up(relay: &Relay, domain: u32) -> Process {
+    start_up(&relay.url, domain, &[]).await.0
+}
+
+async fn start_up(url: &str, domain: u32, args: &[&str]) -> (Process, rustdds::GUID) {
     let mut up = Process::spawn(
         Command::new(BIN)
-            .args(["up", &relay.url, "--rmw", "dds", "--msg-path", SCHEMAS])
+            .args(["up", url, "--rmw", "dds", "--msg-path", SCHEMAS])
+            .args(args)
             .env("ROS_DOMAIN_ID", domain.to_string())
             .env("ROS_LOCALHOST_ONLY", "1"),
     );
-    up.until("up connected").await;
-    up
+    let ready = up.until("up connected").await;
+    let (_, guid) = ready.rsplit_once(" cmd_vel_writer=").unwrap();
+    let guid = u128::from_str_radix(guid, 16).unwrap().to_be_bytes();
+    (up, rustdds::GUID::from_bytes(guid))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -537,6 +549,22 @@ fn reader(domain: u32, reliable: bool) -> (Reader, rustdds::DomainParticipant) {
     (reader, node)
 }
 
+fn twists(
+    reader: Reader,
+    writer: rustdds::GUID,
+) -> impl futures_util::Stream<Item = (i64, Vec<u8>)> + Unpin {
+    reader.async_sample_stream().filter_map(move |sample| {
+        let sample = sample.unwrap();
+        let id = sample.sample_info().sample_identity();
+        let ours = id.writer_guid == writer;
+        eprintln!(
+            "cmd_vel {id:?} ours={ours} zero={}",
+            *sample.value() == zero_twist_payload()
+        );
+        std::future::ready(ours.then(|| (id.sequence_number.into(), sample.into_value())))
+    })
+}
+
 /// Stop a driven robot with `stop`, and require that one zero Twist ends its motion.
 async fn stops(
     domain: u32,
@@ -545,15 +573,23 @@ async fn stops(
 ) -> (Option<i32>, String) {
     let mut relay = Relay::new().await;
     let (reader, _node) = reader(domain, reliable);
-    let mut twists = reader.async_bare_sample_stream();
-    let mut up = up(&relay, domain).await;
+    let (mut up, writer) = start_up(&relay.url, domain, &[]).await;
+    let mut twists = twists(reader, writer);
     let _operator = drive(&relay, 20);
-    let moving = timeout(DEADLINE, twists.next()).await.unwrap();
-    assert_ne!(moving.unwrap().unwrap(), zero_twist_payload());
+    let (moving, sample) = timeout(DEADLINE, twists.next()).await.unwrap().unwrap();
+    assert_ne!(sample, zero_twist_payload());
 
     let asked = Instant::now();
     stop(&up, &mut relay);
-    let stopped = async { while twists.next().await.unwrap().unwrap() != zero_twist_payload() {} };
+    let stopped = async {
+        loop {
+            let (sequence, sample) = twists.next().await.unwrap();
+            assert!(sequence > moving);
+            if sample == zero_twist_payload() {
+                break;
+            }
+        }
+    };
     timeout(PROMPT, stopped).await.expect("kept moving");
     let exit = up.exit().await;
     assert!(asked.elapsed() < PROMPT, "{:?}", asked.elapsed());

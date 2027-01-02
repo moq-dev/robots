@@ -61,9 +61,13 @@ pub async fn start(cmd: &mut Command, ready: &'static str) -> (Process, String) 
 }
 
 pub async fn relay() -> (Process, String) {
+    relay_at("127.0.0.1:0").await
+}
+
+pub async fn relay_at(address: &str) -> (Process, String) {
     start(
         Command::new(std::env::var("MOQ_RELAY_BIN").unwrap_or_else(|_| "moq-relay".into()))
-            .args(["--listen-tcp-bind", "127.0.0.1:0", "--auth-public", ""])
+            .args(["--listen-tcp-bind", address, "--auth-public", ""])
             .env("RUST_LOG", "info"),
         "listening (tcp)",
     )

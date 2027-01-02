@@ -346,7 +346,14 @@ fn disconnect_latches_owner_rank() {
     let lost = disconnect(first.state, 4, 2);
     assert!(lost.accepted && lost.emit_zero_twist);
     assert_eq!(lost.state.estop_rank, 7);
-    assert!(!clear_estop(lost.state, 5, 6, Some(lost.state.lease_epoch), 3).accepted);
+    for epoch in [None, Some(first.state.lease_epoch)] {
+        let refused = clear_estop(lost.state, 5, 7, epoch, 3);
+        assert!(!refused.accepted && !refused.state_changed && !refused.emit_zero_twist);
+        assert!(refused.state == lost.state);
+    }
+    let current = Some(lost.state.lease_epoch);
+    assert!(!clear_estop(lost.state, 5, 6, current, 3).accepted);
+    assert!(clear_estop(lost.state, 5, 7, current, 3).accepted);
 }
 
 #[test]
@@ -781,8 +788,9 @@ fn regressed_clocks_never_rewind_or_suppress_a_stop() {
     }
     assert!(admit_cmd_at(state, 7, 5, epoch, 1050));
     let stopped = disconnect(state, 7, 1060).state;
-    assert!(!clear_estop(stopped, 9, 9, None, 1059).accepted);
-    assert!(clear_estop(stopped, 9, 9, None, 1060).accepted);
+    let epoch = Some(stopped.lease_epoch);
+    assert!(!clear_estop(stopped, 9, 9, epoch, 1059).accepted);
+    assert!(clear_estop(stopped, 9, 9, epoch, 1060).accepted);
 }
 
 #[test]

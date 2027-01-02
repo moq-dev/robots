@@ -39,7 +39,7 @@ The command path is relative to the connection's URL, like `prefix`. The token g
 - Opening a session takes nothing. `claim()` takes control, and it resolves once the robot echoes the grant.
 - Heartbeats run while in control. If they stop, because the page froze or the link died, the robot stops and latches its E-stop. Browsers slow the timers of background tabs, so close the session when the page is hidden.
 - Control that ends is never taken back by itself. `teleop.status` and `teleop.reason` say what happened.
-- `estop()` needs no lease and no rank, and it repeats until the robot echoes it. Aborting its signal ends only your wait. `clearEstop()` takes a rank at least as high as the one it was latched at.
+- `estop()` needs no lease and no rank, and it repeats until the robot echoes it. Aborting its signal ends only your wait. `clearEstop()` requires a rank at least as high as the one it was latched at. It sends the current lease epoch in `expected_lease_epoch`. The robot refuses a missing or stale epoch.
 
 ## Services and actions
 

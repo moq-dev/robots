@@ -42,5 +42,4 @@ Implementation guidance:
 ## Related
 
 - [Optimize MCAP export, dump pipeline parallelism, and proven CRC32 throughput](/quest/m4/mcap-export-and-dump-throughput.md) - moves `bag/export` CPU and disk work off Tokio
-- [Verify and harden moq-ros across live relay restarts](/quest/m3/relay-restart-resilience.md) - coordinates `join`/`foxglove`/`record` behavior across relay restarts
 - [Bridge local-to-remote topic publications and leased /cmd_vel in moq-ros join](/quest/m3/join-bidirectional-publish.md) - builds on `join`'s shared discovery watcher and typestate

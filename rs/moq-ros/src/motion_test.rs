@@ -126,6 +126,22 @@ async fn shutdown_stops_the_robot_and_cancels_its_actions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_unfenced_retained_clear_cannot_release_disconnect_estop() {
+    let (mut motion, _graph, _route) = motion(118).await;
+    let (_reader, _node) = reader(118, &motion).await;
+    claim(&mut motion);
+    motion.shutdown().await;
+    let mut clear =
+        CommandMessage::from_relay_path(".ros/cmd/rank-3/driver", CommandKind::ClearEstop, [])
+            .unwrap();
+    motion.command(Ok(clear.clone())).unwrap();
+    assert!(motion.bridge.lease().estop);
+    clear.expected_lease_epoch = Some(motion.bridge.lease().lease_epoch);
+    motion.command(Ok(clear)).unwrap();
+    assert!(!motion.bridge.lease().estop);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shutdown_without_a_lease_writes_only_a_stop_that_failed() {
     let (mut motion, _graph, _route) = motion(111).await;
     let (mut reader, _node) = reader(111, &motion).await;
@@ -157,11 +173,78 @@ async fn shutdown_does_not_wait_without_a_reader() {
 }
 
 fn claim_again(motion: &mut Motion) {
-    let clear =
+    let mut clear =
         CommandMessage::from_relay_path(".ros/cmd/rank-3/driver", CommandKind::ClearEstop, [])
             .unwrap();
+    clear.expected_lease_epoch = Some(motion.bridge.lease().lease_epoch);
     assert!(motion.apply(&clear).unwrap().accepted);
     claim(motion);
+}
+
+#[tokio::test]
+async fn coalesced_reconnect_stops_before_a_queued_release() {
+    use moq_tokio::connection::Phase;
+    let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+    let (mut motion, _graph, _route) = motion(116).await;
+    let (mut reader, _node) = reader(116, &motion).await;
+    let mut listen = moq_tokio::listen::Config::default();
+    listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+    let mut server = listen
+        .init(Default::default())
+        .unwrap()
+        .listen()
+        .await
+        .unwrap();
+    let url: url::Url = format!("tcp://{}", server.tcp_local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mut config = moq_tokio::connect::Config::default();
+    config.backoff.initial = Some(Duration::ZERO.into());
+    let connecting = config.init(Default::default()).unwrap().connect(url);
+    let (connection, first) = tokio::join!(connecting, async {
+        server.accept().await.unwrap().ok().await.unwrap()
+    });
+    let connection = connection.unwrap();
+    let mut relay = relay::Relay::new(connection.monitor());
+    claim(&mut motion);
+    let before = motion.gate.snapshot();
+    let fence = rpc::CausalFence::new(&before.broadcast_identity, before.lease_epoch).unwrap();
+    let (_, cancelled) = motion
+        .gate
+        .check_and_register_action("driver", Some(&fence))
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let release =
+        CommandMessage::from_relay_path(".ros/cmd/rank-3/driver", CommandKind::Release, [])
+            .unwrap();
+    tx.try_send(Ok(release)).unwrap();
+
+    // A second observer waits for the real redial. Motion's cursor still
+    // points at the first live session and no lease time has passed.
+    let observer = connection.monitor();
+    drop(first);
+    let _second = server.accept().await.unwrap().ok().await.unwrap();
+    let mut current = observer.state();
+    while current.connects < 2 {
+        current = observer.state_changed(current.revision).await.unwrap();
+    }
+    let Input::Lost = input(&mut relay, &mut rx).await.unwrap() else {
+        panic!("release won the race with disconnect");
+    };
+    assert!(matches!(current.phase, Phase::Connected { .. }));
+    assert_eq!(current.disconnects, 1);
+    motion.relay_lost().await.unwrap();
+    assert_eq!(clock.now(), kio::clock::Instant::ZERO);
+    assert!(cancelled.load(Ordering::Acquire));
+    let stopped = motion.gate.snapshot();
+    assert!(stopped.estop && stopped.owner == 0);
+    assert_eq!(stopped.estop_rank, 3);
+    assert_eq!(stopped.lease_epoch, before.lease_epoch + 1);
+    assert_eq!(stopped.broadcast_identity, before.broadcast_identity);
+    motion.command(rx.try_recv().unwrap()).unwrap();
+    assert_eq!(motion.gate.snapshot(), stopped);
+    motion.shutdown().await;
+    assert_eq!(received(&mut reader), [moq_ros_dds::zero_twist_payload()]);
 }
 
 #[tokio::test]

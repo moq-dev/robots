@@ -86,6 +86,15 @@ pub(in crate::mcp) async fn subscribe_camera(
 impl Robot {
     pub(super) async fn camera(&self, name: &str, live: bool) -> Result<Camera> {
         let catalog = cli::read_catalog(&self.ros).await?;
+        self.open_camera(&catalog, name, live).await
+    }
+
+    pub(super) async fn open_camera(
+        &self,
+        catalog: &CatalogDocument,
+        name: &str,
+        live: bool,
+    ) -> Result<Camera> {
         let camera = catalog
             .cameras
             .iter()
@@ -95,24 +104,32 @@ impl Robot {
             camera.track == crate::media_route_path(name)?,
             "camera path mismatch"
         );
-        let broadcast = self
+        let identity = if live {
+            self.ros.info().identity.clone()
+        } else {
+            None
+        };
+        let broadcast = match self
             .remote
-            .request(
-                camera.track.clone(),
-                if live {
-                    self.ros.info().identity.clone()
-                } else {
-                    None
-                },
-            )
-            .await?;
+            .request(camera.track.clone(), identity.clone())
+            .await
+        {
+            Ok(broadcast) => broadcast,
+            Err(error) if crate::clean_media_route_error(&error) => {
+                // Catalog and camera route announcements are independent.
+                // Following resolves the broadcast when the camera returns.
+                let mut following = self.remote.follow(camera.track.clone(), identity)?;
+                following.available().await?.context("camera route ended")?
+            }
+            Err(error) => return Err(error.into()),
+        };
         // A late camera viewer can trigger a fresh encode of a retained
         // DDS image. Its new presentation timestamp is not a capture time.
         let retained = camera.source_kind.as_deref() != Some("device")
             && camera
                 .source
                 .as_deref()
-                .and_then(|topic| tools::topic(&catalog, topic).ok())
+                .and_then(|topic| tools::topic(catalog, topic).ok())
                 .is_none_or(|topic| topic.qos_profile.contains("transient_local"));
         Ok(Camera {
             broadcast,

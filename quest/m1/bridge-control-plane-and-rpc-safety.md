@@ -4,7 +4,7 @@
 
 Fix the verified runtime crash, teleop E-stop safety, shutdown-flush, and RPC resource-exhaustion defects in `moq-ros up` and `rpc/`: eliminate the guaranteed `tokio::select!` panics in `zenoh_service`/`zenoh_action`, isolate reliable lease/E-stop commands from `/cmd_vel` datagrams via a prioritized control channel and per-command-path latest-wins slots, flush MoQ leases and Zenoh zero-`Twist`s cleanly on shutdown (with fail-closed `FenceGate` even when `owner == 0` and high Zenoh priority + reliable bounded stop delivery for `/cmd_vel`), make `FeedbackDemuxer` lazy and self-healing, cap `.ros/cmd/**` route tasks, and prune departed local topics.
 
-Non-goals: changing wire formats (handled in `/quest/m0/rattle-lease-grant-and-sha256-keys.md`), hardening the `TopicPublish` request arm that `/quest/m1/publish-track-clients.md` deletes before `v0.1.0`, refactoring `join` live/replay typestate (handled in `/quest/m1/join-typestate-and-media-bag-offload.md`) or `bag/export` (handled in `/quest/m4/mcap-export-and-dump-throughput.md`), or duplicating `moq-tokio`'s reconnect loop (handled in `/quest/m3/relay-restart-resilience.md`).
+Non-goals: changing wire formats (handled in `/quest/m0/rattle-lease-grant-and-sha256-keys.md`), hardening the `TopicPublish` request arm that `/quest/m1/publish-track-clients.md` deletes before `v0.1.0`, refactoring `join` live/replay typestate (handled in `/quest/m1/join-typestate-and-media-bag-offload.md`) or `bag/export` (handled in `/quest/m4/mcap-export-and-dump-throughput.md`), or duplicating `moq-tokio`'s reconnect loop.
 
 ## Plan
 
@@ -43,6 +43,5 @@ Implementation guidance:
 ## Related
 
 - [Eliminate bridge payload copies, blocking Zenoh calls, and startup double-hashing](/quest/m1/bridge-zero-copy-and-blocking-zenoh.md) - moves the remaining blocking Zenoh calls off Tokio
-- [Verify and harden moq-ros across live relay restarts](/quest/m3/relay-restart-resilience.md) - also updates `run_up` and `motion.rs` for relay drops
 - [Echo grant_id in LeaseSnapshot and CmdVelFrame and switch operator_key to SHA-256](/quest/m0/rattle-lease-grant-and-sha256-keys.md) - updates `Motion` / `admit_cmd_at` lease fencing
 - [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - deletes `RpcKind::TopicPublish` before `v0.1.0`

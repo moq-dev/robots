@@ -143,7 +143,21 @@ struct Writer {
     track: track::Producer,
     velocity: moq_net::datagram::Producer,
     clock: crate::MonotonicTimestamp,
+    last_control: Option<moq_net::Timestamp>,
 }
+
+impl Writer {
+    fn send(&mut self, command: Value) -> Result<moq_net::Timestamp> {
+        let time = self.clock.next()?;
+        self.track.write_frame(moq_net::frame::Frame::new(
+            time,
+            serde_json::to_vec(&command)?,
+        ))?;
+        self.last_control = Some(time);
+        Ok(time)
+    }
+}
+
 pub(super) struct Commands {
     _route: origin::Route,
     writer: Mutex<Writer>,
@@ -180,6 +194,7 @@ impl Commands {
                 track,
                 velocity,
                 clock: Default::default(),
+                last_control: None,
             }),
         })
     }
@@ -207,8 +222,7 @@ impl Commands {
         identity: &str,
         epoch: Option<u64>,
         grant_id: Option<u64>,
-    ) -> Result<()> {
-        let mut w = self.writer.lock();
+    ) -> Result<moq_net::Timestamp> {
         let mut command = json!({"kind":kind,"expected_broadcast_identity":identity});
         if let Some(epoch) = epoch {
             command["expected_lease_epoch"] = json!(epoch);
@@ -216,11 +230,16 @@ impl Commands {
         if let Some(grant_id) = grant_id {
             command["grant_id"] = json!(grant_id);
         }
-        let time = w.clock.next()?;
-        Ok(w.track.write_frame(moq_net::frame::Frame::new(
-            time,
-            serde_json::to_vec(&command)?,
-        ))?)
+        self.writer.lock().send(command)
+    }
+    // A returning robot reads the latest command. Once the stop is echoed,
+    // leave a heartbeat no grant can match, unless a newer command won.
+    fn answered_stop(&self, time: moq_net::Timestamp, identity: &str) -> Result<()> {
+        let mut w = self.writer.lock();
+        if w.last_control == Some(time) {
+            w.send(json!({"kind":"heartbeat","expected_broadcast_identity":identity,"expected_lease_epoch":0}))?;
+        }
+        Ok(())
     }
     fn twist(&self, epoch: u64, payload: &[u8]) -> Result<()> {
         let frame = CmdVelFrame::new(epoch, payload)?.encode()?;
@@ -429,7 +448,7 @@ pub(super) async fn control(
         }
         released
     } else {
-        commands.control(
+        let sent = commands.control(
             if clear { "clear_estop" } else { "estop" },
             identity,
             clear.then_some(before.lease_epoch),
@@ -445,6 +464,7 @@ pub(super) async fn control(
             while !echo.estop || echo.estop_rank < command.rank {
                 echo = changed(&mut reader, &echo).await?;
             }
+            commands.answered_stop(sent, identity)?;
         }
         echo
     };

@@ -17,7 +17,7 @@ Implementation guidance:
 1. **Trace and fix `#90` and `#97` (`rs/moq-ros/tests/up.rs`):**
    - On failure, record the matched writer GUID and sequence numbers for the moving and zero `Twist` samples (`#90`), and the observed catalog track names, demand transitions, encoder releases, and keyframe arrivals (`#97`).
    - Reproduce both under parallel contention without relaxing the original 4 s and returning-viewer deadlines.
-   - For `#90`, account for RustDDS 0.15.1 hiding an acknowledged sample once its writer unmatches, and check whether any runtime gap remains after the relay-loss stop in `/quest/m3/relay-restart-resilience.md`.
+   - For `#90`, account for RustDDS 0.15.1 hiding an acknowledged sample once its writer unmatches, and check whether any runtime gap remains after the relay-loss stop in [#89](https://github.com/moq-dev/robots/pull/89).
    - For `#97`, check whether relay demand retention, encoder teardown, or latched-image replay drops the returning viewer's keyframe.
 2. **Explain untimed replay (`#101`):**
    - When `moq-ros join` attempts timed replay on a track without trusted media timestamps (`moq-net` discards the advertised scale on `moq-lite-05/06`), say that timed replay needs a relay supporting `moq-lite-07`. Keep refusing to invent timestamps, and keep live media working on `moq-lite-06`.
@@ -37,5 +37,4 @@ Implementation guidance:
 
 ## Related
 
-- [Verify and harden moq-ros across live relay restarts](/quest/m3/relay-restart-resilience.md) - changes the stop on relay loss
 - [Re-run x86_64 transport benchmark post-#56 and add browser fan-out](/quest/m3/livekit-benchmark.md) - needs reliable `up` tests

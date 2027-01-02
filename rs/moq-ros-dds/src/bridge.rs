@@ -919,9 +919,10 @@ mod tests {
         let admin_estop =
             CommandMessage::new("fleet/.ros/cmd/rank-7/admin", CommandKind::Estop, []).unwrap();
         bridge.apply(admin_estop, 3).unwrap();
-        let low_clear =
+        let mut low_clear =
             CommandMessage::new("fleet/.ros/cmd/rank-3/alice", CommandKind::ClearEstop, [])
                 .unwrap();
+        low_clear.expected_lease_epoch = Some(bridge.lease().lease_epoch);
         assert!(!bridge.apply(low_clear, 4).unwrap().accepted);
     }
 }
