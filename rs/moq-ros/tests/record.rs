@@ -428,11 +428,13 @@ async fn round_trip() {
             "60s",
         ],
     );
-    // Wait for the archive's own flush of every ROS and camera track before
-    // requesting a clean shutdown. No assumptions about object upload latency.
-    // Three topics plus catalog and lease. The mux emits Hang and MSF
-    // catalogs alongside the single video track.
-    while flushed_tracks(&root.join("ros")) < samples.len() + 2
+    // Wait for the archive's own flush of every ROS topic, schema track, catalog,
+    // lease, and camera track before requesting a clean shutdown. No assumptions
+    // about object upload latency. Three topics plus three unique `schema/<RIHS01>`
+    // tracks plus catalog and lease. The mux emits Hang and MSF catalogs alongside
+    // the single video track.
+    while flushed_tracks(&root.join("ros")) < samples.len() + 2 + 3
+        || flushed_tracks(&root.join("ros/schema")) < 3
         || flushed_tracks(&root.join("cam")) < 3
     {
         assert!(record.0.try_wait().unwrap().is_none());

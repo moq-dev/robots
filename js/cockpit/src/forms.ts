@@ -137,55 +137,62 @@ export function drawer(scope: Effect, parent: HTMLElement, robot: Robot) {
 				const form = node("form");
 				const output = node("pre");
 				output.setAttribute("aria-live", "polite");
-				try {
-					const read = fields(form, robot.jsonSchema(call.type));
-					const submit = node("button", call.action ? "Send goal" : "Call service", "primary");
-					let pending: AbortController | undefined;
-					const cancel = button("Cancel", () => pending?.abort());
-					cancel.disabled = true;
-					life.cleanup(() => pending?.abort());
-					life.event(form, "submit", async (event) => {
-						event.preventDefault();
-						if (pending) return;
-						const lease = robot.lease.peek();
-						if (!lease || lease.estop) {
-							output.textContent = "Waiting for a live, cleared lease";
-							return;
-						}
-						pending = new AbortController();
-						const { signal } = pending;
-						submit.disabled = true;
-						cancel.disabled = false;
-						output.textContent = "Waiting for robot…";
-						try {
-							const options = {
-								signal,
-								expectedLeaseEpoch: lease.lease_epoch,
-								expectedBroadcastIdentity: lease.broadcast_identity,
-							};
-							const result = call.action
-								? await robot.sendAction(call.name, read(), {
-										...options,
-										onFeedback(value) {
-											output.textContent = `Feedback\n${preview(value).json}`;
-										},
-									})
-								: await robot.callService(call.name, read(), options);
-							output.textContent = preview(result).json;
-						} catch (error) {
-							output.textContent = call.action && error === signal.reason ? "Cancelled" : message(error);
-						} finally {
-							pending = undefined;
-							submit.disabled = false;
-							cancel.disabled = true;
-						}
-					});
-					form.append(submit);
-					if (call.action) form.append(cancel);
-					body.append(form, output);
-				} catch (error) {
-					body.textContent = message(error);
-				}
+				output.textContent = "Loading schema…";
+				body.append(form, output);
+				life.spawn(async () => {
+					try {
+						const schema = await robot.jsonSchema(call.type, { signal: life.abort });
+						if (life.abort.aborted) return;
+						output.textContent = "";
+						const read = fields(form, schema);
+						const submit = node("button", call.action ? "Send goal" : "Call service", "primary");
+						let pending: AbortController | undefined;
+						const cancel = button("Cancel", () => pending?.abort());
+						cancel.disabled = true;
+						life.cleanup(() => pending?.abort());
+						life.event(form, "submit", async (event) => {
+							event.preventDefault();
+							if (pending) return;
+							const lease = robot.lease.peek();
+							if (!lease || lease.estop) {
+								output.textContent = "Waiting for a live, cleared lease";
+								return;
+							}
+							pending = new AbortController();
+							const { signal } = pending;
+							submit.disabled = true;
+							cancel.disabled = false;
+							output.textContent = "Waiting for robot…";
+							try {
+								const options = {
+									signal,
+									expectedLeaseEpoch: lease.lease_epoch,
+									expectedBroadcastIdentity: lease.broadcast_identity,
+								};
+								const result = call.action
+									? await robot.sendAction(call.name, read(), {
+											...options,
+											onFeedback(value) {
+												output.textContent = `Feedback\n${preview(value).json}`;
+											},
+										})
+									: await robot.callService(call.name, read(), options);
+								output.textContent = preview(result).json;
+							} catch (error) {
+								output.textContent = call.action && error === signal.reason ? "Cancelled" : message(error);
+							} finally {
+								pending = undefined;
+								submit.disabled = false;
+								cancel.disabled = true;
+							}
+						});
+						form.append(submit);
+						if (call.action) form.append(cancel);
+					} catch (error) {
+						if (life.abort.aborted) return;
+						body.textContent = message(error);
+					}
+				});
 			});
 		});
 	});

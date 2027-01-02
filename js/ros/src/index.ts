@@ -16,7 +16,10 @@ export {
 	type CatalogType,
 	MAX_CATALOG_BYTES,
 	MAX_CATALOG_ENTRIES,
+	MAX_SCHEMA_BYTES,
 	parseCatalog,
+	parseTypeDocument,
+	type TypeDocument,
 } from "./catalog.js";
 export { CdrError, type CdrErrorCode } from "./core.js";
 export { discoverFleet, Fleet, type FleetRobot, MAX_FLEET } from "./fleet.js";

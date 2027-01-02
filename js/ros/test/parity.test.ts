@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { parseCatalog } from "../src/catalog.js";
+import { parseCatalog, parseTypeDocument } from "../src/catalog.js";
 import { type ByteMode, CdrError, Core } from "../src/core.js";
-import { MessageType, MessageTypeError, MessageTypes } from "../src/message.js";
+import { MessageType, MessageTypeError, verifyTypeDocumentBytes } from "../src/message.js";
 
 /**
  * Every codec call of `tests/ros_cdr.rs`, which runs the `mir2rs` build over the golden ROS 2 frames and seeded byte
@@ -292,7 +292,6 @@ test("IDL char (type_id = 13) preserves its IDL RIHS01 hash and encodes/decodes 
 	const catalogBytes = new TextEncoder().encode(
 		JSON.stringify({
 			version: 1,
-			types: [{ type_name: "example/msg/IdlChar", type_hash: idlHash, definition }],
 			topics: [
 				{
 					name: "/idl_char",
@@ -308,7 +307,17 @@ test("IDL char (type_id = 13) preserves its IDL RIHS01 hash and encodes/decodes 
 		}),
 	);
 	const remoteCatalog = parseCatalog(catalogBytes);
-	const type = new MessageTypes(core, remoteCatalog).get("example/msg/IdlChar", idlHash);
+	expect(remoteCatalog.topics[0].type_hash).toBe(idlHash);
+	const typeBytes = new TextEncoder().encode(
+		JSON.stringify({
+			version: 1,
+			type_name: "example/msg/IdlChar",
+			type_hash: idlHash,
+			definition,
+		}),
+	);
+	expect(parseTypeDocument(typeBytes).type_hash).toBe(idlHash);
+	const type = verifyTypeDocumentBytes(core, typeBytes, "example/msg/IdlChar", idlHash);
 	const encoded = type.encode({
 		single: 65,
 		fixed: Uint8Array.of(66, 67, 68),

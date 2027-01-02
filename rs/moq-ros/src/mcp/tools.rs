@@ -179,15 +179,18 @@ struct Schema {
     codec: CompiledSchema,
 }
 impl Schema {
-    fn new(doc: &CatalogDocument, name: &str, hash: &str) -> Result<Self> {
-        let entry = doc
-            .types
-            .iter()
-            .find(|t| t.type_name == name && t.type_hash == hash)
-            .context("missing catalog type or hash mismatch")?;
-        let json = cli::verified_json_schema(entry)?;
-        let codec = cli::catalog_schema(entry)?;
-        Ok(Self { json, codec })
+    async fn resolve(
+        store: &crate::schema_store::SchemaStore,
+        ros: &broadcast::Consumer,
+        name: &str,
+        hash: &str,
+    ) -> Result<Self> {
+        let resolved = store.resolve(ros, name, hash).await?;
+        let json = resolved.json_schema()?;
+        Ok(Self {
+            json,
+            codec: resolved.compiled.clone(),
+        })
     }
     fn encode(&self, value: &Value) -> Result<Vec<u8>> {
         ensure!(
@@ -213,9 +216,13 @@ pub(super) fn topic<'a>(
         .find(|t| t.name == name)
         .context("unknown topic")
 }
-fn info(doc: &CatalogDocument, args: &Value) -> Result<Value> {
+async fn info(
+    store: &crate::schema_store::SchemaStore,
+    ros: &broadcast::Consumer,
+    doc: &CatalogDocument,
+    args: &Value,
+) -> Result<Value> {
     let name = text(args, "name")?;
-    let schema = |name, hash| Schema::new(doc, name, hash).map(|s| s.json);
     Ok(match args["kind"].as_str().unwrap_or("topic") {
         "service" => {
             let s = doc
@@ -223,7 +230,11 @@ fn info(doc: &CatalogDocument, args: &Value) -> Result<Value> {
                 .iter()
                 .find(|s| s.name == name)
                 .context("unknown service")?;
-            json!({"service":s,"request_schema":schema(&s.request_type,&s.request_hash)?,"response_schema":schema(&s.response_type,&s.response_hash)?})
+            let (req, resp) = tokio::try_join!(
+                Schema::resolve(store, ros, &s.request_type, &s.request_hash),
+                Schema::resolve(store, ros, &s.response_type, &s.response_hash),
+            )?;
+            json!({"service":s,"request_schema":req.json,"response_schema":resp.json})
         }
         "action" => {
             let a = doc
@@ -231,11 +242,17 @@ fn info(doc: &CatalogDocument, args: &Value) -> Result<Value> {
                 .iter()
                 .find(|a| a.name == name)
                 .context("unknown action")?;
-            json!({"action":a,"goal_schema":schema(&a.goal_type,&a.goal_hash)?,"feedback_schema":schema(&a.feedback_type,&a.feedback_hash)?,"result_schema":schema(&a.result_type,&a.result_hash)?})
+            let (goal, feedback, result) = tokio::try_join!(
+                Schema::resolve(store, ros, &a.goal_type, &a.goal_hash),
+                Schema::resolve(store, ros, &a.feedback_type, &a.feedback_hash),
+                Schema::resolve(store, ros, &a.result_type, &a.result_hash),
+            )?;
+            json!({"action":a,"goal_schema":goal.json,"feedback_schema":feedback.json,"result_schema":result.json})
         }
         _ => {
             let t = topic(doc, name)?;
-            json!({"topic":t,"json_schema":schema(&t.type_name,&t.type_hash)?})
+            let schema = Schema::resolve(store, ros, &t.type_name, &t.type_hash).await?;
+            json!({"topic":t,"json_schema":schema.json})
         }
     })
 }
@@ -301,7 +318,14 @@ impl Session {
         let accept_by = tokio::time::Instant::now() + Duration::from_secs(20);
         let robot = self.bridge.robot(prefix).await?;
         let output = match name {
-            "topic_info" => info(&cli::read_catalog(&robot.ros).await?, args)?.into(),
+            "topic_info" => info(
+                &self.bridge.schemas,
+                &robot.ros,
+                &cli::read_catalog(&robot.ros).await?,
+                args,
+            )
+            .await?
+            .into(),
             "teleop_cmd" | "estop" => {
                 fence::control(&self.bridge, &robot, args, name == "teleop_cmd")
                     .await?
@@ -344,17 +368,27 @@ impl Session {
                 .iter()
                 .find(|s| s.name == name)
                 .context("unknown service")?;
-            let payload = Schema::new(&doc, &s.request_type, &s.request_hash)?
-                .encode(&args["request_json"])?;
+            let (req, resp) = tokio::try_join!(
+                Schema::resolve(
+                    &self.bridge.schemas,
+                    &robot.ros,
+                    &s.request_type,
+                    &s.request_hash
+                ),
+                Schema::resolve(
+                    &self.bridge.schemas,
+                    &robot.ros,
+                    &s.response_type,
+                    &s.response_hash
+                ),
+            )?;
+            let payload = req.encode(&args["request_json"])?;
             (
                 RpcKind::ServiceRequest,
                 rpc::service_track_path(&robot.prefix, name)?,
                 &s.request_hash,
                 payload,
-                Some((
-                    Schema::new(&doc, &s.response_type, &s.response_hash)?,
-                    &s.response_hash,
-                )),
+                Some((resp, &s.response_hash)),
             )
         } else {
             let name = text(args, "topic")?;
@@ -365,7 +399,9 @@ impl Session {
                 ));
             };
             let payload =
-                Schema::new(&doc, &t.type_name, &t.type_hash)?.encode(&args["message_json"])?;
+                Schema::resolve(&self.bridge.schemas, &robot.ros, &t.type_name, &t.type_hash)
+                    .await?
+                    .encode(&args["message_json"])?;
             (
                 RpcKind::TopicPublish,
                 rpc::publish_track_path(&robot.prefix, name)?,
@@ -411,9 +447,22 @@ impl Session {
             .find(|a| a.name == name)
             .context("unknown action")?
             .clone();
-        let payload = Schema::new(&doc, &a.goal_type, &a.goal_hash)?.encode(&args["goal_json"])?;
-        let feedback = Schema::new(&doc, &a.feedback_type, &a.feedback_hash)?;
-        let result = Schema::new(&doc, &a.result_type, &a.result_hash)?;
+        let (goal_schema, feedback, result) = tokio::try_join!(
+            Schema::resolve(&self.bridge.schemas, &robot.ros, &a.goal_type, &a.goal_hash),
+            Schema::resolve(
+                &self.bridge.schemas,
+                &robot.ros,
+                &a.feedback_type,
+                &a.feedback_hash
+            ),
+            Schema::resolve(
+                &self.bridge.schemas,
+                &robot.ros,
+                &a.result_type,
+                &a.result_hash
+            ),
+        )?;
+        let payload = goal_schema.encode(&args["goal_json"])?;
         let lease = robot.lease().await?;
         let fence = robot.check(&lease, args, false)?;
         let request = RpcFrame::new(RpcKind::ActionGoal, &a.goal_hash, fence, payload)?;

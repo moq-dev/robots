@@ -114,8 +114,10 @@ export class RpcClient {
 			const { types, catalog } = await this.#session(signal);
 			const service = catalog.services.find((service) => service.name === name);
 			if (!service) throw new RpcError("UNKNOWN_SERVICE", `the robot has no service ${name}`);
-			const requestType = types.get(service.request_type, service.request_hash);
-			const responseType = types.get(service.response_type, service.response_hash);
+			const [requestType, responseType] = await Promise.all([
+				types.get(service.request_type, service.request_hash, signal),
+				types.get(service.response_type, service.response_hash, signal),
+			]);
 			const frame: RpcFrame = {
 				kind: "ServiceRequest",
 				typeHash: requestType.hash,
@@ -139,9 +141,11 @@ export class RpcClient {
 			const { types, catalog } = await this.#session(before);
 			const action = catalog.actions.find((action) => action.name === name);
 			if (!action) throw new RpcError("UNKNOWN_ACTION", `the robot has no action ${name}`);
-			const goalType = types.get(action.goal_type, action.goal_hash);
-			const resultType = types.get(action.result_type, action.result_hash);
-			const feedbackType = types.get(action.feedback_type, action.feedback_hash);
+			const [goalType, resultType, feedbackType] = await Promise.all([
+				types.get(action.goal_type, action.goal_hash, before),
+				types.get(action.result_type, action.result_hash, before),
+				types.get(action.feedback_type, action.feedback_hash, before),
+			]);
 			const frame: RpcFrame = {
 				kind: "ActionGoal",
 				typeHash: goalType.hash,

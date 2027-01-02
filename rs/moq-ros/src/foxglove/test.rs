@@ -180,6 +180,20 @@ fn browser_origins_are_exact_and_unambiguous() {
     assert!(!allowed(&headers, true, &[]));
 }
 
+fn resolved_from(types: &[moq_ros_dds::CatalogType]) -> catalog::ResolvedMap {
+    types
+        .iter()
+        .map(|entry| {
+            let key = (entry.type_name.clone(), entry.type_hash.clone());
+            let value = crate::schema_store::verify_type_document(
+                moq_ros_dds::TypeDocument::from_catalog_type(entry.clone()),
+            )
+            .map(Arc::new);
+            (key, value)
+        })
+        .collect()
+}
+
 #[test]
 fn changing_catalog_retires_ids_and_preserves_unaffected_panels() {
     let mut doc = crate::initial_catalog(None, Vec::new());
@@ -187,40 +201,57 @@ fn changing_catalog_retires_ids_and_preserves_unaffected_panels() {
     schemas
         .insert_msg("std_msgs/msg/String", "string data")
         .unwrap();
-    doc.types = schemas.catalog_types_for(["std_msgs/msg/String"]).unwrap();
+    let types = schemas.catalog_types_for(["std_msgs/msg/String"]).unwrap();
     let mut graph = Graph::default();
     let topic = moq_ros_dds::CatalogTopic {
         name: "/one".into(),
-        type_name: doc.types[0].type_name.clone(),
-        type_hash: doc.types[0].type_hash.clone(),
+        type_name: types[0].type_name.clone(),
+        type_hash: types[0].type_hash.clone(),
         qos_profile: "volatile".into(),
         publishable: false,
     };
     doc.topics.push(topic.clone());
-    graph.update(doc.clone(), false).unwrap();
+    graph
+        .update(doc.clone(), resolved_from(&types), false)
+        .unwrap();
     let id = *graph.channels.keys().next().unwrap();
     doc.topics.push(moq_ros_dds::CatalogTopic {
         name: "/two".into(),
         ..topic.clone()
     });
-    assert_eq!(graph.update(doc.clone(), false).unwrap().len(), 1);
+    assert_eq!(
+        graph
+            .update(doc.clone(), resolved_from(&types), false)
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(graph.channels.get(&id), Some(&Source::Topic(topic)));
-    assert!(graph.update(doc.clone(), false).unwrap().is_empty());
+    assert!(
+        graph
+            .update(doc.clone(), resolved_from(&types), false)
+            .unwrap()
+            .is_empty()
+    );
     let old = doc.topics.remove(0);
-    let removed = graph.update(doc.clone(), false).unwrap();
+    let removed = graph
+        .update(doc.clone(), resolved_from(&types), false)
+        .unwrap();
     assert_eq!(
         removed,
         [text(json!({"op":"unadvertise","channelIds":[id]}))]
     );
     doc.topics.push(old);
-    graph.update(doc.clone(), false).unwrap();
+    graph
+        .update(doc.clone(), resolved_from(&types), false)
+        .unwrap();
     assert!(!graph.channels.contains_key(&id));
     // A topic this bridge can't describe is withdrawn and reported once, and
     // the other one stays.
     let kept = doc.topics[1].clone();
     doc.topics[0].type_hash = "RIHS01_invalid".into();
     let messages: Vec<Value> = graph
-        .update(doc.clone(), false)
+        .update(doc.clone(), resolved_from(&types), false)
         .unwrap()
         .iter()
         .map(|m| serde_json::from_str(m.to_text().unwrap()).unwrap())
@@ -232,7 +263,12 @@ fn changing_catalog_retires_ids_and_preserves_unaffected_panels() {
         graph.channels.values().collect::<Vec<_>>(),
         [&Source::Topic(kept)]
     );
-    assert!(graph.update(doc, false).unwrap().is_empty());
+    assert!(
+        graph
+            .update(doc, resolved_from(&types), false)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -309,11 +345,11 @@ fn native_names_take_priority_over_synthetic_video() {
     schemas
         .insert_msg("std_msgs/msg/String", "string data")
         .unwrap();
-    doc.types = schemas.catalog_types_for(["std_msgs/msg/String"]).unwrap();
+    let types = schemas.catalog_types_for(["std_msgs/msg/String"]).unwrap();
     doc.topics.push(moq_ros_dds::CatalogTopic {
         name: "/image/compressed_video".into(),
-        type_name: doc.types[0].type_name.clone(),
-        type_hash: doc.types[0].type_hash.clone(),
+        type_name: types[0].type_name.clone(),
+        type_hash: types[0].type_hash.clone(),
         qos_profile: "volatile".into(),
         publishable: false,
     });
@@ -324,10 +360,17 @@ fn native_names_take_priority_over_synthetic_video() {
         source: Some("/image".into()),
     });
     let mut graph = Graph::default();
-    graph.update(doc.clone(), false).unwrap();
+    graph
+        .update(doc.clone(), resolved_from(&types), false)
+        .unwrap();
     assert_eq!(graph.channels.len(), 2);
     assert!(graph.channels.values().any(|source| matches!(source,Source::Video(_,name) if name == "/image/compressed_video/moq_video_1")));
-    assert!(graph.update(doc, false).unwrap().is_empty());
+    assert!(
+        graph
+            .update(doc, resolved_from(&types), false)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -403,6 +446,7 @@ impl Robot {
         let bridge = Bridge {
             remote,
             ros: consumer,
+            schemas: crate::schema_store::SchemaStore::new(),
             access: Some(access),
             panels: Arc::new(Semaphore::new(1)),
         };
@@ -450,16 +494,16 @@ async fn stalled_topic(max_delay: Option<Duration>, expected: Duration) {
     let ty = "std_msgs/msg/UInt8";
     let mut schemas = moq_ros_dds::SchemaCatalog::new();
     schemas.insert_msg(ty, "uint8 data").unwrap();
-    doc.types = schemas.catalog_types_for([ty]).unwrap();
+    let types = schemas.catalog_types_for([ty]).unwrap();
     doc.topics.push(moq_ros_dds::CatalogTopic {
         name: "/lamp".into(),
         type_name: ty.into(),
-        type_hash: doc.types[0].type_hash.clone(),
+        type_hash: types[0].type_hash.clone(),
         qos_profile: "volatile".into(),
         publishable: true,
     });
     let mut graph = Graph::default();
-    graph.update(doc, true).unwrap();
+    graph.update(doc, resolved_from(&types), true).unwrap();
     for id in [1, 2] {
         let ads = json!([{"id":id, "topic":"/lamp", "encoding":"cdr", "schemaName":ty}]);
         writer
@@ -683,7 +727,6 @@ fn foxglove_advertises_idl_char_ros2msg_and_skips_tampered_hash() {
         type_hash: hash.clone(),
         definition: serde_json::from_str(&canonical).unwrap(),
     };
-    doc.types.push(entry);
     doc.topics.push(moq_ros_dds::CatalogTopic {
         name: "/tag".into(),
         type_name: "demo/msg/CharTag".into(),
@@ -693,7 +736,11 @@ fn foxglove_advertises_idl_char_ros2msg_and_skips_tampered_hash() {
     });
     let mut graph = Graph::default();
     let messages: Vec<Value> = graph
-        .update(doc.clone(), false)
+        .update(
+            doc.clone(),
+            resolved_from(std::slice::from_ref(&entry)),
+            false,
+        )
         .unwrap()
         .iter()
         .map(|m| serde_json::from_str(m.to_text().unwrap()).unwrap())
@@ -707,11 +754,12 @@ fn foxglove_advertises_idl_char_ros2msg_and_skips_tampered_hash() {
 
     // Tampering the type_hash (even to a structurally valid RIHS01 hash) skips the topic.
     let bad_hash = format!("RIHS01_{}", "f".repeat(64));
-    doc.types[0].type_hash = bad_hash.clone();
+    let mut bad_entry = entry;
+    bad_entry.type_hash = bad_hash.clone();
     doc.topics[0].type_hash = bad_hash;
     let mut graph2 = Graph::default();
     let messages2: Vec<Value> = graph2
-        .update(doc, false)
+        .update(doc, resolved_from(&[bad_entry]), false)
         .unwrap()
         .iter()
         .map(|m| serde_json::from_str(m.to_text().unwrap()).unwrap())

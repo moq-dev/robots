@@ -10,6 +10,7 @@ allowances = [
     ("paths::unescape_topic", fallible_allocations),
     ("paths::broadcast_path", fallible_allocations),
     ("paths::track_path", fallible_allocations),
+    ("paths::schema_track_name", fallible_allocations),
     ("paths::service_path", fallible_allocations),
     ("paths::action_path", fallible_allocations),
     ("paths::publish_path", fallible_allocations),

@@ -26,7 +26,6 @@ const typeOf = (type_name: string): CatalogType => ({
 });
 const [goal, result, feedback] = ["Goal", "Result", "Feedback"].map((name) => typeOf(`example/action/Move_${name}`));
 const catalog = catalogOf({
-	types: [goal, result, feedback],
 	actions: [
 		{
 			name: "/move",
@@ -118,7 +117,7 @@ function serve(table: Origin.Producer, answer: (write: Write, track: Track.Produ
 
 async function setup(answer?: Parameters<typeof serve>[1]) {
 	const { origin, table } = connection();
-	const fake = new FakeRobot(core, table, { catalog });
+	const fake = new FakeRobot(core, table, { catalog, schemas: [goal, result, feedback] });
 	const robot = await Robot.connect({
 		connection: { origin: answer ? new Signal<Origin.Table | undefined>(serve(table, answer)) : origin },
 	});

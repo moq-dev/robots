@@ -4,6 +4,8 @@ use ros_catalog::*;
 
 const CATALOG: &[u8] = include_bytes!("fixtures/ros_catalog/valid.json");
 const COMPACT: &[u8] = include_bytes!("fixtures/ros_catalog/encoded.bin");
+const TYPE_DOC: &[u8] = include_bytes!("fixtures/ros_type/valid.json");
+const TYPE_COMPACT: &[u8] = include_bytes!("fixtures/ros_type/encoded.bin");
 const COMMANDS: &str = include_str!("fixtures/ros_command/valid.jsonl");
 const LEASES: &str = include_str!("fixtures/ros_lease/valid.jsonl");
 const STOP: &[u8] = include_bytes!("fixtures/ros_command/stop.bin");
@@ -11,15 +13,26 @@ const STOP: &[u8] = include_bytes!("fixtures/ros_command/stop.bin");
 #[test]
 fn golden_bytes() {
     assert_eq!(catalog_bytes(), 1048576);
+    assert_eq!(schema_bytes(), 262144);
     assert_eq!(catalog_entries(), 4096);
     assert_eq!(lease_bytes(), 1048576);
     assert_eq!(encode_catalog(CATALOG).unwrap(), COMPACT);
+    assert_eq!(encode_type(TYPE_DOC).unwrap(), TYPE_COMPACT);
     for bad in [
         include_bytes!("fixtures/ros_catalog/malformed.json").as_slice(),
         include_bytes!("fixtures/ros_catalog/unknown-root-field.json"),
         include_bytes!("fixtures/ros_catalog/unknown-clock-field.json"),
+        br#"{"version":1,"types":[],"topics":[],"services":[],"actions":[],"cameras":[],"qos_profiles":[]}"#,
     ] {
         assert!(!decode_catalog(bad));
+    }
+    for bad in [
+        include_bytes!("fixtures/ros_type/malformed.json").as_slice(),
+        include_bytes!("fixtures/ros_type/uppercase-hash.json"),
+        include_bytes!("fixtures/ros_type/unknown-root-field.json"),
+        include_bytes!("fixtures/ros_type/missing-version.json"),
+    ] {
+        assert!(!decode_type(bad));
     }
     for line in include_str!("fixtures/ros_command/invalid.jsonl").lines() {
         assert_eq!(decode_command(line.as_bytes()), None, "{line}");
@@ -66,6 +79,7 @@ fn limits_and_mutations() {
     let mut parity = Vec::new();
     for (sample, limit, check) in [
         (COMPACT, 1048576, decode_catalog as fn(&[u8]) -> bool),
+        (TYPE_COMPACT, 262144, decode_type as fn(&[u8]) -> bool),
         (command.as_bytes(), 1048576, valid_command),
         (lease.as_bytes(), 1048576, |b| decode_lease(b).is_some()),
     ] {
@@ -96,10 +110,10 @@ fn limits_and_mutations() {
         "null",
         r#""0""#,
     ] {
-        let text = std::str::from_utf8(COMPACT)
+        let text = std::str::from_utf8(TYPE_COMPACT)
             .unwrap()
             .replace("\"capacity\":0", &format!("\"capacity\":{token}"));
-        assert!(!decode_catalog(text.as_bytes()), "{token}");
+        assert!(!decode_type(text.as_bytes()), "{token}");
     }
     for extension in [
         "[1,]",
@@ -123,6 +137,7 @@ fn limits_and_mutations() {
 #[test]
 fn no_memory_is_refusal() {
     assert!(!fail_alloc::without_heap(|| decode_catalog(COMPACT)));
+    assert!(!fail_alloc::without_heap(|| decode_type(TYPE_COMPACT)));
     assert_eq!(fail_alloc::without_heap(|| decode_motion(STOP)), None);
     let cmd = COMMANDS.lines().next().unwrap().as_bytes();
     assert_eq!(fail_alloc::without_heap(|| decode_command(cmd)), None);
@@ -333,6 +348,7 @@ fn jazzy_twist() {
 #[test]
 fn collection_and_depth_boundaries() {
     let doc = std::str::from_utf8(COMPACT).unwrap();
+    let type_doc = std::str::from_utf8(TYPE_COMPACT).unwrap();
     let lease = LEASES.lines().next().unwrap();
     for (extra, valid) in [(0, true), (1, false)] {
         let profiles = vec!["\"q\""; 4096 + extra].join(",");
@@ -340,7 +356,7 @@ fn collection_and_depth_boundaries() {
         assert_eq!(decode_catalog(text.as_bytes()), valid);
         let text = doc.replace("/chatter", &("é".repeat(2048) + &"a".repeat(extra)));
         assert_eq!(decode_catalog(text.as_bytes()), valid);
-        let field = doc
+        let field = type_doc
             .split_once("\"fields\":[")
             .unwrap()
             .1
@@ -349,11 +365,17 @@ fn collection_and_depth_boundaries() {
             .0;
         let fields = vec![field; 512 + extra].join(",");
         let reference = format!(r#"{{"type_name":"p/msg/B","fields":[{fields}]}}"#);
-        let nested = doc.replace(
+        let nested = type_doc.replace(
             "\"referenced_type_descriptions\":[]",
             &format!("\"referenced_type_descriptions\":[{reference}]"),
         );
-        assert_eq!(decode_catalog(nested.as_bytes()), valid);
+        assert_eq!(decode_type(nested.as_bytes()), valid);
+        let refs = vec![r#"{"type_name":"p/msg/B","fields":[]}"#; 512 + extra].join(",");
+        let many_refs = type_doc.replace(
+            "\"referenced_type_descriptions\":[]",
+            &format!("\"referenced_type_descriptions\":[{refs}]"),
+        );
+        assert_eq!(decode_type(many_refs.as_bytes()), valid);
         let text = format!(
             "{},\"future\":{}0{}}}",
             &lease[..lease.len() - 1],

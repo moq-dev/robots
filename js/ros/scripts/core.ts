@@ -24,6 +24,7 @@ try {
 	}
 
 	const schema = JSON.parse(readFileSync(`${repo}schemas/ros-catalog.v1.schema.json`, "utf8"));
+	const typeSchema = JSON.parse(readFileSync(`${repo}schemas/ros-type.v1.schema.json`, "utf8"));
 	// Each asset has its own literal `new URL`, the form bundlers find and emit.
 	const loaders = crates.map(
 		(crate) => `export const ${crate} = async () =>
@@ -47,6 +48,7 @@ try {
 
 ${loaders.join("\n")}
 export const catalogSchema = ${JSON.stringify(schema)};
+export const typeSchema = ${JSON.stringify(typeSchema)};
 `,
 	);
 	writeFileSync(
@@ -54,6 +56,8 @@ export const catalogSchema = ${JSON.stringify(schema)};
 		`${crates.map((crate) => `export declare const ${crate}: () => Promise<import("./${crate}/index.mjs").Api>;`).join("\n")}
 /** \`schemas/ros-catalog.v1.schema.json\`, the same file the Rust bridge mirrors. */
 export declare const catalogSchema: unknown;
+/** \`schemas/ros-type.v1.schema.json\`, the same file the Rust bridge mirrors. */
+export declare const typeSchema: unknown;
 `,
 	);
 

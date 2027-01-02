@@ -187,12 +187,14 @@ export class Robot {
 		return this.#rpc.send(this.#operator, name, goal, options as GoalOptions) as Promise<Result>;
 	}
 
-	/** The JSON Schema of a type in the {@link catalog}, for a form or an agent's tool definition. */
-	jsonSchema(typeName: string): unknown {
+	/** The JSON Schema of a type referenced in the {@link catalog}, fetched from `schema/<RIHS01>` or cache. */
+	async jsonSchema(typeName: string, options: { signal?: AbortSignal } = {}): Promise<unknown> {
 		const session = this.#live.session.peek();
-		const type = session?.catalog.types.find((type) => type.type_name === typeName);
-		if (!session || !type) throw new Error(`the catalog does not describe ${typeName}`);
-		return session.types.get(typeName, type.type_hash).jsonSchema();
+		if (!session) throw new Error(`the catalog does not describe ${typeName}`);
+		const hash = findTypeHash(session.catalog, typeName);
+		if (!hash) throw new Error(`the catalog does not describe ${typeName}`);
+		const type = await session.types.get(typeName, hash, options.signal);
+		return type.jsonSchema();
 	}
 
 	/**
@@ -216,4 +218,27 @@ export class Robot {
 	#open(): void {
 		if (this.#closing) throw new Error("the robot handle is closed");
 	}
+}
+
+/** Look up a type's RIHS01 hash across catalog topics, services, and actions, failing closed on disagreement. */
+function findTypeHash(catalog: Catalog, typeName: string): string | undefined {
+	let found: string | undefined;
+	const check = (name: string, hash: string) => {
+		if (name !== typeName) return;
+		if (found !== undefined && found !== hash) {
+			throw new Error(`the catalog disagrees on the RIHS01 hash for ${typeName}`);
+		}
+		found = hash;
+	};
+	for (const topic of catalog.topics) check(topic.type_name, topic.type_hash);
+	for (const service of catalog.services) {
+		check(service.request_type, service.request_hash);
+		check(service.response_type, service.response_hash);
+	}
+	for (const action of catalog.actions) {
+		check(action.goal_type, action.goal_hash);
+		check(action.result_type, action.result_hash);
+		check(action.feedback_type, action.feedback_hash);
+	}
+	return found;
 }

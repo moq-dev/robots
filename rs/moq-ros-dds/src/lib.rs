@@ -19,6 +19,7 @@ pub use catalog::{
     CatalogAction, CatalogAudio, CatalogCamera, CatalogClock, CatalogDefinition,
     CatalogDescription, CatalogDocument, CatalogError, CatalogField, CatalogFieldType,
     CatalogService, CatalogTopic, CatalogType, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES,
+    MAX_SCHEMA_BYTES, TypeDocument,
 };
 pub use dds::{
     DdsConfig, DdsError, DdsParticipant, DdsQos, DdsReader, DdsSample, DdsTopic, DdsWriter,

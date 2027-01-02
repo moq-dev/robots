@@ -173,6 +173,7 @@ async fn upgrade(stream: TcpStream, local: bool, origins: &[String]) -> Result<S
 struct Bridge {
     remote: origin::Consumer,
     ros: broadcast::Consumer,
+    schemas: crate::schema_store::SchemaStore,
     access: Option<Access>,
     panels: Arc<Semaphore>,
 }
@@ -231,8 +232,11 @@ pub(super) async fn run(options: Options) -> Result<()> {
                     ).transpose()?;
                     eprintln!("moq-ros foxglove: robot online");
                     bridge = Some(Arc::new(Bridge {
-                        ros, remote:remote.clone(), access,
-                        panels:Arc::new(Semaphore::new(rpc::MAX_RPC_CONCURRENCY)),
+                        ros,
+                        remote: remote.clone(),
+                        schemas: crate::schema_store::SchemaStore::shared(),
+                        access,
+                        panels: Arc::new(Semaphore::new(rpc::MAX_RPC_CONCURRENCY)),
                     }));
                 } else {
                     eprintln!("moq-ros foxglove: waiting for robot");
@@ -420,14 +424,35 @@ async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
     let mut catalogs = crate::catalog_snapshots(&bridge.ros)?;
     let mut graph = Graph::default();
     let mut panels = Panels::default();
+    let mut catalog_ended = false;
+    let mut pending_catalog: Option<catalog::PendingResolution> = None;
     loop {
         let result = tokio::select! {
-            catalog = catalogs.next(), if panels.playback.is_none() => {
+            catalog = catalogs.next(), if !catalog_ended => {
                 let Some(catalog) = catalog.map_err(session_error)? else {
-                    panels.play(&bridge, &graph);
+                    catalog_ended = true;
+                    if pending_catalog.is_none() && panels.playback.is_none() {
+                        panels.play(&bridge, &graph);
+                    }
                     continue;
                 };
-                let messages = graph.update(crate::decode_remote_catalog(catalog.value)?, writer.enabled())?;
+                let doc = crate::decode_remote_catalog(catalog.value)?;
+                pending_catalog = Some(Box::pin(catalog::resolve(
+                    bridge.schemas.clone(),
+                    bridge.ros.clone(),
+                    doc,
+                    writer.enabled(),
+                )));
+                continue;
+            }
+            Some((doc, resolved)) = async {
+                match pending_catalog.as_mut() {
+                    Some(fut) => Some(fut.await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                pending_catalog = None;
+                let messages = graph.update(doc, resolved, writer.enabled())?;
                 panels.channels.retain(|id, (channel, _)| {
                     if graph.channels.contains_key(channel) { return true; }
                     panels.streams.remove(id);
@@ -435,6 +460,9 @@ async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
                 });
                 writer.refresh(&graph)?;
                 for msg in messages { deliver(&mut socket,&mut writer,msg).await?; }
+                if catalog_ended && panels.playback.is_none() {
+                    panels.play(&bridge, &graph);
+                }
                 continue;
             }
             Some((id, sample)) = panels.streams.next(), if !panels.streams.is_empty() => {

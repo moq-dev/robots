@@ -2,10 +2,14 @@ deps = ["ros_schema", "ros_cdr", "ros_bridge"]
 [rs]
 exports = [
   "ros_catalog::catalog::catalog_bytes",
+  "ros_catalog::catalog::schema_bytes",
   "ros_catalog::catalog::catalog_entries",
   "ros_catalog::catalog::decode_catalog",
   "ros_catalog::catalog::catalog_status",
   "ros_catalog::catalog::encode_catalog",
+  "ros_catalog::catalog::decode_type",
+  "ros_catalog::catalog::type_status",
+  "ros_catalog::catalog::encode_type",
   "ros_catalog::envelope::lease_bytes",
   "ros_catalog::envelope::decode_command",
   "ros_catalog::envelope::targets",

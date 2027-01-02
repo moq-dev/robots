@@ -1,7 +1,48 @@
 //! Foxglove caches schemas by ID. Keep an ID across DDS discovery updates
 //! only while its route and wire contract stay the same.
 use super::*;
+use crate::schema_store::{ResolvedSchema, SchemaStore};
+use futures_util::{future::BoxFuture, stream};
 use moq_ros_dds::{CatalogCamera, CatalogClock, CatalogDocument, CatalogService, CatalogTopic};
+use std::collections::BTreeSet;
+
+pub(super) type ResolvedMap = HashMap<(String, String), Result<Arc<ResolvedSchema>>>;
+pub(super) type PendingResolution = BoxFuture<'static, (CatalogDocument, ResolvedMap)>;
+
+const MAX_SCHEMA_CONCURRENCY: usize = 8;
+
+/// Fetch and RIHS01-verify all unique `schema/<RIHS01>` tracks referenced by `doc`
+/// with bounded concurrency. Failures stay isolated per `(type_name, type_hash)`.
+pub(super) async fn resolve(
+    store: SchemaStore,
+    ros: broadcast::Consumer,
+    doc: CatalogDocument,
+    write: bool,
+) -> (CatalogDocument, ResolvedMap) {
+    let mut keys = BTreeSet::<(String, String)>::new();
+    for topic in &doc.topics {
+        keys.insert((topic.type_name.clone(), topic.type_hash.clone()));
+    }
+    if write {
+        for service in &doc.services {
+            keys.insert((service.request_type.clone(), service.request_hash.clone()));
+            keys.insert((service.response_type.clone(), service.response_hash.clone()));
+        }
+    }
+    let resolved = stream::iter(keys)
+        .map(|(name, hash)| {
+            let store = store.clone();
+            let ros = ros.clone();
+            async move {
+                let result = store.resolve(&ros, &name, &hash).await;
+                ((name, hash), result)
+            }
+        })
+        .buffer_unordered(MAX_SCHEMA_CONCURRENCY)
+        .collect::<ResolvedMap>()
+        .await;
+    (doc, resolved)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Source {
@@ -25,6 +66,7 @@ pub(super) struct Graph {
     pub channels: HashMap<u32, Source>,
     pub services: HashMap<u32, CatalogService>,
     pub document: Option<CatalogDocument>,
+    pub schemas: HashMap<(String, String), Arc<ResolvedSchema>>,
     /// Entries this bridge can't describe, each reported once.
     skipped: HashSet<String>,
 }
@@ -39,22 +81,24 @@ fn ros2msg(root: &str, refs: &str) -> String {
 }
 
 struct Schemas<'a> {
-    doc: &'a CatalogDocument,
-    verified: HashMap<(&'a str, &'a str), String>,
+    resolved: &'a ResolvedMap,
+    verified: HashMap<(String, String), String>,
     remaining: usize,
 }
 
 impl Schemas<'_> {
     fn describe(&mut self, name: &str, hash: &str) -> Result<Value> {
-        let entry = self
-            .doc
-            .types
-            .iter()
-            .find(|entry| entry.type_name == name && entry.type_hash == hash)
-            .ok_or_else(|| session_error("missing ROS catalog definition"))?;
-        let key = (entry.type_name.as_str(), entry.type_hash.as_str());
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.verified.entry(key) {
-            slot.insert(cli::verified_ros2msg(entry)?);
+        let key = (name.to_owned(), hash.to_owned());
+        if !self.verified.contains_key(&key) {
+            let entry = self
+                .resolved
+                .get(&key)
+                .ok_or_else(|| session_error("missing ROS schema definition"))?;
+            let schema = match entry {
+                Ok(schema) => schema,
+                Err(error) => return Err(CliError::Session(error.to_string())),
+            };
+            self.verified.insert(key.clone(), schema.ros2msg()?);
         }
         self.message(name, &self.verified[&key])
     }
@@ -112,11 +156,16 @@ impl Graph {
         Ok(self.next)
     }
 
-    pub fn update(&mut self, doc: CatalogDocument, write: bool) -> Result<Vec<Message>> {
+    pub fn update(
+        &mut self,
+        doc: CatalogDocument,
+        resolved: ResolvedMap,
+        write: bool,
+    ) -> Result<Vec<Message>> {
         let initial = self.document.is_none();
         let mut messages = Vec::new();
         let mut schemas = Schemas {
-            doc: &doc,
+            resolved: &resolved,
             verified: HashMap::new(),
             remaining: MAX_CDR,
         };
@@ -243,6 +292,10 @@ impl Graph {
         self.skipped = skipped.into_keys().collect();
         self.clock = doc.clock;
         self.document = Some(doc);
+        self.schemas = resolved
+            .into_iter()
+            .filter_map(|(k, v)| v.ok().map(|s| (k, s)))
+            .collect();
         Ok(messages)
     }
 }

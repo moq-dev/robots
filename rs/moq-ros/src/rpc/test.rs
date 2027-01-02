@@ -660,11 +660,10 @@ async fn relay_to_rustdds_publish_policy_and_service_errors() {
 
 #[test]
 fn oversized_rpc_catalog_preserves_ordinary_topics() {
-    use moq_ros_dds::{CatalogDocument, CatalogService, CatalogTopic, SchemaCatalog};
+    use moq_ros_dds::{CatalogDocument, CatalogService, CatalogTopic};
     let mut document = CatalogDocument {
         version: 1,
         clock: None,
-        types: vec![],
         topics: vec![CatalogTopic {
             name: "/lamp".into(),
             type_name: "std_msgs/msg/Bool".into(),
@@ -688,7 +687,7 @@ fn oversized_rpc_catalog_preserves_ordinary_topics() {
         qos_profiles: vec![],
     };
     assert!(document.to_json_bytes().is_err());
-    crate::fit_rpc_catalog(&mut document, &SchemaCatalog::new()).unwrap();
+    crate::fit_rpc_catalog(&mut document).unwrap();
     assert!(document.services.is_empty());
     assert_eq!(document.topics.len(), 1);
     document.to_json_bytes().unwrap();

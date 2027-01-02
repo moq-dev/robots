@@ -4,7 +4,7 @@ import { Derived, Effect, type Getter, Signal } from "@moq/signals";
 import { type Catalog, MAX_CATALOG_BYTES, parseCatalog } from "./catalog.js";
 import type { Core } from "./core.js";
 import { type Lease, MAX_LEASE_BYTES, parseLease } from "./lease.js";
-import { MessageTypes } from "./message.js";
+import { DEFAULT_SCHEMA_STORE, MessageTypes, type SchemaStore } from "./message.js";
 import { abortable, asError } from "./wait.js";
 
 /** How long to wait before reading a track again that ended while its broadcast lives on. */
@@ -38,7 +38,12 @@ export class Live {
 	);
 	readonly #effect = new Effect();
 
-	constructor(core: Core, origin: Getter<Origin.Table | undefined>, prefix: string) {
+	constructor(
+		core: Core,
+		origin: Getter<Origin.Table | undefined>,
+		prefix: string,
+		schemas: SchemaStore = DEFAULT_SCHEMA_STORE,
+	) {
 		const path = Path.from(core.broadcastPath(prefix));
 		this.#effect.run((effect) => {
 			const table = effect.get(origin);
@@ -49,9 +54,10 @@ export class Live {
 				const broadcast = effect.get(following.active);
 				if (!broadcast) return;
 				effect.set(this.#online, true, false);
+				const types = new MessageTypes(core, broadcast, schemas);
 				this.#follow(effect, broadcast, "catalog", MAX_CATALOG_BYTES, this.#session, (bytes) => {
 					const catalog = parseCatalog(bytes);
-					return { broadcast, catalog, types: new MessageTypes(core, catalog) };
+					return { broadcast, catalog, types };
 				});
 				this.#follow(effect, broadcast, "lease", MAX_LEASE_BYTES, this.#lease, parseLease);
 			});

@@ -89,6 +89,7 @@ struct Robot {
     lease: Snapshot,
     catalog: Snapshot,
     track: moq_net::track::Producer,
+    _schemas: Vec<moq_net::track::Finished>,
 }
 
 impl Robot {
@@ -114,6 +115,7 @@ struct Rig {
     origin: moq_net::origin::Producer,
     schemas: tempfile::TempDir,
     catalog: Value,
+    type_docs: Vec<(String, Vec<u8>)>,
     domain: dds::ClaimedDomain,
 }
 
@@ -153,16 +155,25 @@ impl Rig {
         ))
         .unwrap();
         // Give /move a concrete result with a valid RIHS01 hash so the action
-        // proxy can verify and compile its codec.
+        // proxy can verify and compile its codec via `schema/<RIHS01>`.
         let result = catalog["actions"][0]["result_type"]
             .as_str()
             .unwrap()
             .to_owned();
         let result_hash =
             moq_ros_dds::ros_schema::hash_msg_with_references_text(&result, "string data\n", "");
-        catalog["types"][0]["type_name"] = json!(result);
-        catalog["types"][0]["type_hash"] = json!(result_hash);
-        catalog["types"][0]["definition"]["type_description"]["type_name"] = json!(result);
+        let mut type_doc: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/ros_type/valid.json"))
+                .unwrap();
+        let string_doc_bytes = serde_json::to_vec(&type_doc).unwrap();
+        type_doc["type_name"] = json!(result);
+        type_doc["type_hash"] = json!(result_hash);
+        type_doc["definition"]["type_description"]["type_name"] = json!(result);
+        let result_doc_bytes = serde_json::to_vec(&type_doc).unwrap();
+        let type_docs = vec![
+            (format!("schema/{hash}"), string_doc_bytes),
+            (format!("schema/{result_hash}"), result_doc_bytes),
+        ];
         catalog["actions"][0]["result_hash"] = json!(result_hash);
         catalog["cameras"] = json!([]);
         catalog["audio"] = json!([]);
@@ -176,6 +187,7 @@ impl Rig {
             origin: moq_tokio::origin::spawn(),
             schemas,
             catalog,
+            type_docs,
             domain,
         }
     }
@@ -236,6 +248,19 @@ impl Rig {
                 moq_net::origin::RouteOptions::hidden(),
             )
             .unwrap();
+        let mut _schemas = Vec::new();
+        for (index, (name, bytes)) in self.type_docs.iter().enumerate() {
+            let schema = route
+                .broadcast()
+                .create_track(name.as_str(), track_info().with_max_age(None))
+                .unwrap();
+            let ts = moq_net::Timestamp::from_micros(index as u64 + 1).unwrap();
+            let group = schema
+                .append_group(moq_net::frame::Frame::new(ts, bytes.clone()))
+                .unwrap();
+            group.finish_at(ts.value()).unwrap();
+            _schemas.push(schema.finish().unwrap());
+        }
         let lease = snapshot(&route, "lease");
         let mut catalog = snapshot(&route, "catalog");
         catalog
@@ -250,6 +275,7 @@ impl Rig {
             lease,
             catalog,
             track,
+            _schemas,
         }
     }
 

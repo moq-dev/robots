@@ -125,6 +125,7 @@ struct Bridge {
     options: Options,
     remote: origin::Consumer,
     outbound: origin::Producer,
+    schemas: crate::schema_store::SchemaStore,
     rpc: Option<rpc::MoqSocketTransport>,
     tools: Vec<tools::Tool>,
     shutdown: CancellationToken,
@@ -138,6 +139,7 @@ struct Robot {
     prefix: String,
     ros: broadcast::Consumer,
     remote: origin::Consumer,
+    schemas: crate::schema_store::SchemaStore,
 }
 
 impl Bridge {
@@ -168,6 +170,7 @@ impl Bridge {
             prefix,
             ros,
             remote,
+            schemas: self.schemas.clone(),
         })
     }
     fn interlock(&self, prefix: &str) -> Arc<RwLock<()>> {
@@ -316,6 +319,7 @@ async fn serve(mut options: Options) -> Result<()> {
         options,
         remote,
         outbound,
+        schemas: crate::schema_store::SchemaStore::shared(),
         rpc,
         shutdown: CancellationToken::new(),
         operations: Semaphore::new(LIMIT),

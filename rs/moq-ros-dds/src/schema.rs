@@ -1,6 +1,6 @@
 //! Bounded schema discovery at the `$AMENT_PREFIX_PATH` boundary.
 
-use crate::catalog::{CatalogAction, CatalogDefinition, CatalogService, CatalogType};
+use crate::catalog::{CatalogAction, CatalogDefinition, CatalogService, CatalogType, TypeDocument};
 use crate::{ros_catalog as core, ros_schema};
 use std::collections::BTreeMap;
 use std::env;
@@ -449,6 +449,129 @@ impl SchemaCatalog {
                 })
             })
             .collect()
+    }
+
+    /// Materialize one standalone `TypeDocument` for a `/msg/`, `/srv/*_{Request,Response}`,
+    /// or `/action/*_{Goal,Result,Feedback}` type name.
+    pub fn type_document(&self, type_name: &str) -> Result<Option<TypeDocument>, SchemaError> {
+        if let Some(entry) = self.entries.get(type_name)
+            && entry.type_name.contains("/msg/")
+        {
+            let source = core::definition(&self.index, &entry.type_name).ok_or_else(|| {
+                SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                }
+            })?;
+            let references = self.references(&entry.type_name, &source)?;
+            let text = ros_schema::canonical_json_with_references_text(
+                &entry.type_name,
+                &source,
+                &references,
+            );
+            if text.is_empty() {
+                return Err(SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                });
+            }
+            let definition: CatalogDefinition =
+                serde_json::from_str(&text).map_err(|_| SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                })?;
+            return Ok(Some(TypeDocument {
+                version: 1,
+                type_name: entry.type_name.clone(),
+                type_hash: entry.type_hash.clone(),
+                definition,
+            }));
+        }
+        if let Some((base, part)) = type_name
+            .strip_suffix("_Request")
+            .map(|b| (b, ros_schema::SrvPart::Request))
+            .or_else(|| {
+                type_name
+                    .strip_suffix("_Response")
+                    .map(|b| (b, ros_schema::SrvPart::Response))
+            })
+            && base.contains("/srv/")
+            && let Some(entry) = self.entries.get(base)
+            && !is_idl(&entry.source)
+        {
+            let Ok(deps) =
+                ros_schema::srv_part_dependencies_text(&entry.type_name, &entry.definition, part)
+            else {
+                return Ok(None);
+            };
+            let refs = self.references_for_deps(type_name, &deps)?;
+            let text = ros_schema::srv_part_canonical_json_text(
+                &entry.type_name,
+                &entry.definition,
+                &refs,
+                part,
+            );
+            if text.is_empty() {
+                return Ok(None);
+            }
+            let definition =
+                serde_json::from_str(&text).map_err(|_| SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                })?;
+            let type_hash =
+                ros_schema::srv_part_hash_text(&entry.type_name, &entry.definition, &refs, part);
+            return Ok(Some(TypeDocument {
+                version: 1,
+                type_name: type_name.to_owned(),
+                type_hash,
+                definition,
+            }));
+        }
+        if let Some((base, part)) = type_name
+            .strip_suffix("_Goal")
+            .map(|b| (b, ros_schema::ActionPart::Goal))
+            .or_else(|| {
+                type_name
+                    .strip_suffix("_Result")
+                    .map(|b| (b, ros_schema::ActionPart::Result))
+            })
+            .or_else(|| {
+                type_name
+                    .strip_suffix("_Feedback")
+                    .map(|b| (b, ros_schema::ActionPart::Feedback))
+            })
+            && base.contains("/action/")
+            && let Some(entry) = self.entries.get(base)
+            && !is_idl(&entry.source)
+        {
+            let Ok(deps) = ros_schema::action_part_dependencies_text(
+                &entry.type_name,
+                &entry.definition,
+                part,
+            ) else {
+                return Ok(None);
+            };
+            let refs = self.references_for_deps(type_name, &deps)?;
+            let text = ros_schema::action_part_canonical_json_text(
+                &entry.type_name,
+                &entry.definition,
+                &refs,
+                part,
+            );
+            if text.is_empty() {
+                return Ok(None);
+            }
+            let definition =
+                serde_json::from_str(&text).map_err(|_| SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                })?;
+            let type_hash =
+                ros_schema::action_part_hash_text(&entry.type_name, &entry.definition, &refs, part);
+            return Ok(Some(TypeDocument {
+                version: 1,
+                type_name: type_name.to_owned(),
+                type_hash,
+                definition,
+            }));
+        }
+        Ok(None)
     }
 
     /// Materialize request/response and action wrapper message definitions for

@@ -30,6 +30,7 @@ async fn missing_lease_group_is_an_explicit_history_gap() {
         remote: origin.consume(),
         prefix: String::new(),
         ros: route.broadcast().consume(),
+        schemas: crate::schema_store::SchemaStore::new(),
     };
     let data = robot
         .read("lease_status", &json!({"from":1000}))
@@ -112,6 +113,7 @@ async fn observation_in_transition_millisecond_needs_proven_order() {
         remote: origin.consume(),
         prefix: String::new(),
         ros: origin.consume().request("ros", None).await.unwrap(),
+        schemas: crate::schema_store::SchemaStore::new(),
     };
     let mut old = json!({});
     robot.observe(&mut old, &lease, Some(3499)).await.unwrap();
@@ -183,6 +185,7 @@ pub(super) fn bridge() -> Arc<Bridge> {
         options,
         remote: outbound.consume(),
         outbound,
+        schemas: crate::schema_store::SchemaStore::new(),
         rpc: None,
         tools: vec![],
         shutdown: CancellationToken::new(),

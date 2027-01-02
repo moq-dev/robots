@@ -511,6 +511,25 @@ pub(super) async fn write(
     scratch_dir: Option<PathBuf>,
     zstd: bool,
 ) -> Result<()> {
+    write_with_schemas(
+        origin,
+        offsets,
+        out,
+        scratch_dir,
+        zstd,
+        &crate::schema_store::SchemaStore::shared(),
+    )
+    .await
+}
+
+pub(super) async fn write_with_schemas(
+    origin: moq_net::origin::Consumer,
+    offsets: Option<(Duration, Duration)>,
+    out: PathBuf,
+    scratch_dir: Option<PathBuf>,
+    zstd: bool,
+    schema_store: &crate::schema_store::SchemaStore,
+) -> Result<()> {
     // The ring keeps expiring, so refuse before transferring the window.
     // Publishing the file checks again.
     ensure!(!out.try_exists()?, "{} already exists", out.display());
@@ -532,17 +551,15 @@ pub(super) async fn write(
     let mut topics = Vec::new();
     let mut schemas = BTreeMap::new();
     for topic in &doc.topics {
-        let ty = doc
-            .types
-            .iter()
-            .find(|v| v.type_name == topic.type_name && v.type_hash == topic.type_hash)
-            .context("missing ROS type")?;
-        let identity = (&ty.type_name, &ty.type_hash);
+        let identity = (&topic.type_name, &topic.type_hash);
         let schema = match schemas.get(&identity) {
             Some(id) => *id,
             None => {
-                let definition = cli::verified_ros2msg(ty)?;
-                let id = export.ros_schema(&ty.type_name, &definition)?;
+                let resolved = schema_store
+                    .resolve(&ros, &topic.type_name, &topic.type_hash)
+                    .await?;
+                let definition = resolved.ros2msg()?;
+                let id = export.ros_schema(&topic.type_name, &definition)?;
                 schemas.insert(identity, id);
                 id
             }

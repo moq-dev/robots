@@ -399,50 +399,62 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
         type_hash: hash.clone(),
         definition: serde_json::from_str(&canonical)?,
     };
+    let type_doc = moq_ros_dds::TypeDocument::from_catalog_type(entry.clone());
     let codec = cli::catalog_schema(&entry)?;
     let payload = codec.encode(r#"{"code":65,"tag":[66,67],"body":[68,69]}"#)?;
 
-    let publish = |doc: &moq_ros_dds::CatalogDocument, cdr: &[u8]| {
-        let origin = moq_tokio::origin::spawn();
-        let route = origin.route("ros", Default::default())?;
-        let b = route.broadcast().clone();
-        let info = track::Info::default()
-            .with_timescale(Timescale::NANO)
-            .with_max_age(None);
-        let mut catalog = b.create_track("catalog", info.clone()).unwrap();
-        catalog.write_frame(Frame::new(
-            Timestamp::from_nanos(10)?,
-            serde_json::to_vec(doc)?,
-        ))?;
-        let _catalog = catalog.finish()?;
-        let mut lease = b.create_track("lease", info.clone()).unwrap();
-        let lease_doc = serde_json::json!({
-            "broadcast_identity": "test-robot",
-            "lease_epoch": 0,
-            "owner": 0,
-            "rank": 0,
-            "estop": false,
-            "estop_rank": 0,
-            "changed_at": 0,
-            "ttl_ms": 1000
-        });
-        lease.write_frame(Frame::new(
-            Timestamp::from_nanos(10)?,
-            serde_json::to_vec(&lease_doc)?,
-        ))?;
-        let _lease = lease.finish()?;
-        let mut topic = b
-            .create_track(topic_track_name("/char_packet"), info)
+    let publish =
+        |doc: &moq_ros_dds::CatalogDocument, schema_doc: &moq_ros_dds::TypeDocument, cdr: &[u8]| {
+            let origin = moq_tokio::origin::spawn();
+            let route = origin.route("ros", Default::default())?;
+            let b = route.broadcast().clone();
+            let info = track::Info::default()
+                .with_timescale(Timescale::NANO)
+                .with_max_age(None);
+            let schema_info = track::Info::default()
+                .with_timescale(Timescale::MICRO)
+                .with_max_age(None);
+            let mut clock = crate::MonotonicTimestamp::default();
+            let schema_track = crate::schema_store::publish_type_document_track(
+                &b,
+                &schema_info,
+                &mut clock,
+                schema_doc,
+            )?
             .unwrap();
-        topic.write_frame(Frame::new(Timestamp::from_nanos(20)?, cdr.to_vec()))?;
-        let _topic = topic.finish()?;
-        route.announce()?;
-        anyhow::Ok((origin, route))
-    };
+            let mut catalog = b.create_track("catalog", info.clone()).unwrap();
+            catalog.write_frame(Frame::new(
+                Timestamp::from_nanos(10)?,
+                serde_json::to_vec(doc)?,
+            ))?;
+            let _catalog = catalog.finish()?;
+            let mut lease = b.create_track("lease", info.clone()).unwrap();
+            let lease_doc = serde_json::json!({
+                "broadcast_identity": "test-robot",
+                "lease_epoch": 0,
+                "owner": 0,
+                "rank": 0,
+                "estop": false,
+                "estop_rank": 0,
+                "changed_at": 0,
+                "ttl_ms": 1000
+            });
+            lease.write_frame(Frame::new(
+                Timestamp::from_nanos(10)?,
+                serde_json::to_vec(&lease_doc)?,
+            ))?;
+            let _lease = lease.finish()?;
+            let mut topic = b
+                .create_track(topic_track_name("/char_packet"), info)
+                .unwrap();
+            topic.write_frame(Frame::new(Timestamp::from_nanos(20)?, cdr.to_vec()))?;
+            let _topic = topic.finish()?;
+            route.announce()?;
+            anyhow::Ok((origin, route, schema_track))
+        };
 
     let mut doc = crate::initial_catalog(None, Vec::new());
     doc.clock = Some(moq_ros_dds::CatalogClock { unix_origin_us: 0 });
-    doc.types.push(entry);
     doc.topics.push(moq_ros_dds::CatalogTopic {
         name: "/char_packet".into(),
         type_name: "demo/msg/CharPacket".into(),
@@ -453,8 +465,16 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
 
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("idl-char.mcap");
-    let (origin, _route) = publish(&doc, &payload)?;
-    write(origin.consume(), None, out.clone(), None, false).await?;
+    let (origin, _route, _schema) = publish(&doc, &type_doc, &payload)?;
+    write_with_schemas(
+        origin.consume(),
+        None,
+        out.clone(),
+        None,
+        false,
+        &crate::schema_store::SchemaStore::new(),
+    )
+    .await?;
     let bytes = std::fs::read(&out)?;
     let messages: Vec<_> = ::mcap::MessageStream::new(&bytes)?.collect::<Result<_, _>>()?;
     let topic_msg = messages
@@ -470,16 +490,24 @@ async fn export_writes_idl_char_ros2msg_and_rejects_tampered_hash() -> Result<()
         r#"{"code":65,"tag":[66,67],"body":[68,69]}"#
     );
 
-    // Tampering the type_hash in the catalog (e.g. substituting the `.msg` char hash) must fail export.
+    // Tampering the type_hash on `schema/<RIHS01>` (even to a structurally valid hash) must fail export.
     let mut tampered = doc;
     let fake_hash = format!("RIHS01_{}", "0".repeat(64));
-    tampered.types[0].type_hash = fake_hash.clone();
+    let mut tampered_type = type_doc;
+    tampered_type.type_hash = fake_hash.clone();
     tampered.topics[0].type_hash = fake_hash;
     let bad_out = dir.path().join("tampered.mcap");
-    let (origin, _route) = publish(&tampered, &payload)?;
-    let err = write(origin.consume(), None, bad_out.clone(), None, false)
-        .await
-        .unwrap_err();
+    let (origin, _route, _schema) = publish(&tampered, &tampered_type, &payload)?;
+    let err = write_with_schemas(
+        origin.consume(),
+        None,
+        bad_out.clone(),
+        None,
+        false,
+        &crate::schema_store::SchemaStore::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("RIHS01"), "{err}");
     assert!(!bad_out.exists());
     Ok(())

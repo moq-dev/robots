@@ -16,7 +16,7 @@
 
 - **Proven sans-IO core (`rattle/`):**
   - `ros_schema` provides the bounded `.msg`/`.srv`/`.action`/`.idl` parser, RIHS01 type hasher, and Draft 2020-12 JSON Schema generator.
-  - `ros_catalog` validates `ros/catalog`, `ros-command.v1` and `ros/lease` against `schemas/*.schema.json` with Rust/WASM golden parity fixtures.
+  - `ros_catalog` validates `ros/catalog`, `schema/<RIHS01>` (`ros-type.v1`), `ros-command.v1` and `ros/lease` against `schemas/*.schema.json` with Rust/WASM golden parity fixtures.
   - `ros_cdr`: schema-driven bidirectional XCDR1/XCDR2 ↔ JSON codec with strict bounds and OOM-safe allocation caps.
   - `rtps`: sans-IO ROS 2 NoKey DDS wire codec, discovery, bounded fragmentation and reliable delivery. Native socket integration is separate.
   - `ros_bridge`: MRPC framing, DDS QoS → MoQ track policy (`RELIABLE`/`BEST_EFFORT`, native `TRANSIENT_LOCAL` latched retention, priority classes, stream vs datagram tracks), and deterministic teleop lease / dead-man E-stop state machine.

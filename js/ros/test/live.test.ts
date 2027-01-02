@@ -44,7 +44,7 @@ test("discovers the robot and its catalog", async () => {
 	expect(catalog.services.map((service) => service.name)).toContain("/arm");
 	expect(catalog.actions.map((action) => action.name)).toContain("/count");
 	expect(robot.cameras.peek()).toEqual([] as Camera[]);
-	expect(robot.jsonSchema("std_msgs/msg/String")).toMatchObject({ properties: { data: { type: "string" } } });
+	expect(await robot.jsonSchema("std_msgs/msg/String")).toMatchObject({ properties: { data: { type: "string" } } });
 
 	const listed = await Robot.connect({ url: rig.url });
 	await seen(listed.online, (online) => online);

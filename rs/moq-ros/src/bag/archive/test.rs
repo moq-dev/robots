@@ -81,7 +81,7 @@ async fn groups_of_one_large_object_share_a_download() {
     const GROUPS: u64 = 8;
     const CLOUD: usize = 2 * 1024 * 1024;
     let catalog = serde_json::json!({
-        "version": 1, "types": [], "topics": [], "services": [], "actions": [],
+        "version": 1, "topics": [], "services": [], "actions": [],
         "cameras": [], "qos_profiles": [],
     });
     let broadcast = broadcast::Info::new().produce();

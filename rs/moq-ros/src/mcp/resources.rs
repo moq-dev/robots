@@ -89,10 +89,12 @@ impl Session {
             .remote
             .scope(prefix.as_str(), &moq_net::Prefixes::all())?;
         let mut robots = crate::relay::Robots::new(remote.clone(), self.bridge.monitor.clone());
+        let schemas = self.bridge.schemas.clone();
         let robot = move |ros| Robot {
             ros,
             remote: remote.clone(),
             prefix: prefix.clone(),
+            schemas: schemas.clone(),
         };
         let first = robots.current().await?.context("robot offline")?;
         let initial = robot(first).subscribe(tool, &args, false).await?;
@@ -322,10 +324,8 @@ impl Robot {
                     .next()
                     .await?
                     .context("catalog ended")?;
-                let mut doc = crate::decode_remote_catalog(sample.value)?;
-                doc.types.clear();
+                let doc = crate::decode_remote_catalog(sample.value)?;
                 let mut data = json!(doc);
-                data.as_object_mut().context("catalog")?.remove("types");
                 data["media_ts"] = json!(micros(sample.at)?);
                 (Output::from(data), Some(micros(sample.at)?))
             }

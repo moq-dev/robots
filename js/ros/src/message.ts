@@ -1,7 +1,10 @@
-import type { Catalog, CatalogDescription, CatalogType } from "./catalog.js";
+import { Duration, timeoutSignal } from "@moq/clock";
+import type { Broadcast } from "@moq/net";
+import { type CatalogDescription, type CatalogType, MAX_SCHEMA_BYTES, parseTypeDocument } from "./catalog.js";
 import { CdrError, type Core, toJson } from "./core.js";
+import { abortable } from "./wait.js";
 
-/** A catalog type cannot be used: it is missing, or doesn't hash to what the catalog claims. */
+/** A schema cannot be used: it is missing, invalid, or doesn't hash to what the catalog/track claims. */
 export class MessageTypeError extends Error {
 	override readonly name = "MessageTypeError";
 }
@@ -12,6 +15,12 @@ type Project = (value: unknown, bytes: Bytes) => unknown;
 // ros_cdr/src/wire.rt bounds the entire metadata-mode CDR frame, including its header.
 /** @internal */
 export const MAX_BULK_PAYLOAD_BYTES = 64 * 1024 * 1024;
+/** Maximum cached schemas per {@link SchemaStore}. @internal */
+export const MAX_CACHED_SCHEMAS = 512;
+/** Maximum raw schema bytes retained across one {@link SchemaStore} (16 MiB). @internal */
+export const MAX_CACHED_SCHEMA_BYTES = 16 * 1024 * 1024;
+/** Upper bound on fetching one `schema/<RIHS01>` track so a slow peer cannot stall a caller forever. @internal */
+export const DEFAULT_SCHEMA_FETCH_TIMEOUT = Duration.secs(5);
 
 /** `rcl_interfaces` type IDs are a shape times 48 plus a base: a scalar, a fixed, a bounded, or an unbounded sequence. */
 const SHAPE = 48;
@@ -182,32 +191,250 @@ export class MessageType {
 	}
 }
 
+interface BoundedFrame {
+	readonly size: number;
+	readChunk(): Promise<Uint8Array | undefined>;
+}
+
+const EMPTY = new Uint8Array(0);
+
+/** Read one bounded MoQ schema frame chunk-by-chunk up to `limit` bytes, failing closed on overflow or truncation. */
+async function readBoundedSchemaFrame(frame: BoundedFrame, limit: number, signal: AbortSignal): Promise<Uint8Array> {
+	const declared = frame.size;
+	if (!Number.isSafeInteger(declared) || declared < 0 || declared > limit) {
+		throw new MessageTypeError(`schema frame is ${declared} bytes, above ${limit}`);
+	}
+	signal.throwIfAborted();
+	const chunks: Uint8Array[] = [];
+	let used = 0;
+	for (;;) {
+		signal.throwIfAborted();
+		const chunk = await abortable(frame.readChunk(), signal);
+		if (!chunk) break;
+		if (chunk.byteLength === 0) continue;
+		const next = used + chunk.byteLength;
+		if (next > declared) {
+			throw new MessageTypeError(`schema frame overflowed declared size of ${declared} bytes`);
+		}
+		chunks.push(chunk);
+		used = next;
+	}
+	if (used !== declared) {
+		throw new MessageTypeError(`schema frame truncated after ${used} of ${declared} bytes`);
+	}
+	if (chunks.length === 0) return EMPTY;
+	if (chunks.length === 1) return chunks[0];
+	const out = new Uint8Array(used);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return out;
+}
+
+/** Validate raw `schema/<RIHS01>` bytes through Rattle (`ros_catalog` + `ros_schema`/`ros_cdr`) and compile once. @internal */
+export function verifyTypeDocumentBytes(
+	core: Core,
+	bytes: Uint8Array,
+	expectedName: string,
+	expectedHash: string,
+): MessageType {
+	let trackName: string;
+	try {
+		trackName = core.schemaTrack(expectedHash);
+	} catch (error) {
+		throw new MessageTypeError(`invalid canonical RIHS01 hash for ${expectedName}: ${expectedHash}`, { cause: error });
+	}
+	if (!trackName) throw new MessageTypeError(`invalid canonical RIHS01 hash for ${expectedName}: ${expectedHash}`);
+	let doc: ReturnType<typeof parseTypeDocument>;
+	try {
+		doc = parseTypeDocument(bytes);
+	} catch (error) {
+		throw new MessageTypeError(`invalid schema document for ${expectedName} (${expectedHash})`, { cause: error });
+	}
+	if (doc.type_hash !== expectedHash) {
+		throw new MessageTypeError(
+			`schema track RIHS01 mismatch for ${expectedName}: document ${doc.type_hash} != expected ${expectedHash}`,
+		);
+	}
+	if (doc.type_name !== expectedName) {
+		throw new MessageTypeError(
+			`schema type_name mismatch for ${expectedHash}: document ${doc.type_name} != catalog ${expectedName}`,
+		);
+	}
+	return new MessageType(core, doc);
+}
+
+interface CacheEntry {
+	type: MessageType;
+	weight: number;
+}
+
 /**
- * The types of one catalog, each verified and compiled when first used.
+ * Shared bounded LRU cache of RIHS01-verified schemas keyed by canonical RIHS01 hash,
+ * reusable across topics, services, actions, and robots in the same process/browser session.
+ *
+ * @internal
+ */
+export class SchemaStore {
+	readonly #maxEntries: number;
+	readonly #maxBytes: number;
+	readonly #timeout: Duration;
+	// Map preserves insertion order; delete+set on hit keeps LRU at the front.
+	readonly #cache = new Map<string, CacheEntry>();
+	readonly #inFlight = new WeakMap<Broadcast.Consumer, Map<string, Promise<MessageType>>>();
+	#bytes = 0;
+
+	constructor(options: { maxEntries?: number; maxBytes?: number; timeout?: Duration } = {}) {
+		this.#maxEntries = options.maxEntries ?? MAX_CACHED_SCHEMAS;
+		this.#maxBytes = options.maxBytes ?? MAX_CACHED_SCHEMA_BYTES;
+		this.#timeout = options.timeout ?? DEFAULT_SCHEMA_FETCH_TIMEOUT;
+	}
+
+	get size(): number {
+		return this.#cache.size;
+	}
+
+	get bytes(): number {
+		return this.#bytes;
+	}
+
+	/** Resolve a schema by `(name, hash)` from cache or by subscribing once to `schema/<RIHS01>` on `broadcast`. */
+	async resolve(
+		core: Core,
+		broadcast: Broadcast.Consumer,
+		name: string,
+		hash: string,
+		signal?: AbortSignal,
+	): Promise<MessageType> {
+		let trackName: string;
+		try {
+			trackName = core.schemaTrack(hash);
+		} catch (error) {
+			throw new MessageTypeError(`invalid canonical RIHS01 hash for ${name}: ${hash}`, { cause: error });
+		}
+		const cached = this.#get(hash);
+		if (cached) {
+			if (cached.name !== name) {
+				throw new MessageTypeError(`schema type_name mismatch for ${hash}: cached ${cached.name} != catalog ${name}`);
+			}
+			return cached;
+		}
+		signal?.throwIfAborted();
+		let pending = this.#inFlight.get(broadcast);
+		if (!pending) {
+			pending = new Map();
+			this.#inFlight.set(broadcast, pending);
+		}
+		let flight = pending.get(hash);
+		if (!flight) {
+			flight = this.#fetchAndVerify(core, broadcast, trackName, hash).finally(() => {
+				if (pending?.get(hash) === flight) pending.delete(hash);
+			});
+			pending.set(hash, flight);
+		}
+		const resolved = signal ? await abortable(flight, signal) : await flight;
+		if (resolved.name !== name) {
+			throw new MessageTypeError(`schema type_name mismatch for ${hash}: document ${resolved.name} != catalog ${name}`);
+		}
+		return resolved;
+	}
+
+	#get(hash: string): MessageType | undefined {
+		const entry = this.#cache.get(hash);
+		if (!entry) return undefined;
+		this.#cache.delete(hash);
+		this.#cache.set(hash, entry);
+		return entry.type;
+	}
+
+	#put(hash: string, type: MessageType, rawBytes: number): void {
+		const weight = Math.max(1, rawBytes);
+		if (this.#maxEntries <= 0 || weight > this.#maxBytes) return;
+		const existing = this.#cache.get(hash);
+		if (existing) {
+			this.#bytes -= existing.weight;
+			this.#cache.delete(hash);
+		}
+		while (this.#cache.size >= this.#maxEntries || this.#bytes + weight > this.#maxBytes) {
+			const oldest = this.#cache.keys().next();
+			if (oldest.done) break;
+			const removed = this.#cache.get(oldest.value);
+			this.#cache.delete(oldest.value);
+			if (removed) this.#bytes -= removed.weight;
+		}
+		this.#cache.set(hash, { type, weight });
+		this.#bytes += weight;
+	}
+
+	async #fetchAndVerify(
+		core: Core,
+		broadcast: Broadcast.Consumer,
+		trackName: string,
+		expectedHash: string,
+	): Promise<MessageType> {
+		const limit = timeoutSignal(this.#timeout);
+		const track = broadcast
+			.track(trackName)
+			.subscribe({ ranges: [{ order: "ascending" }] })
+			.ordered();
+		const close = () => track.close();
+		limit.addEventListener("abort", close, { once: true });
+		try {
+			const group = await abortable(track.nextGroup(), limit);
+			if (!group) throw new MessageTypeError(`schema track ${trackName} is empty`);
+			try {
+				const frame = await abortable(group.nextFrame(), limit);
+				if (!frame) throw new MessageTypeError(`schema track ${trackName} has no frame`);
+				const bytes = await readBoundedSchemaFrame(frame, MAX_SCHEMA_BYTES, limit);
+				const doc = parseTypeDocument(bytes);
+				if (doc.type_hash !== expectedHash) {
+					throw new MessageTypeError(
+						`schema track RIHS01 mismatch: document ${doc.type_hash} != expected ${expectedHash}`,
+					);
+				}
+				const type = new MessageType(core, doc);
+				this.#put(expectedHash, type, bytes.byteLength);
+				return type;
+			} finally {
+				group.close();
+			}
+		} catch (error) {
+			if (error instanceof MessageTypeError) throw error;
+			if (limit.aborted) {
+				throw new MessageTypeError(`timed out fetching schema track ${trackName}`, { cause: limit.reason });
+			}
+			throw new MessageTypeError(`failed to read schema track ${trackName}`, { cause: error });
+		} finally {
+			limit.removeEventListener("abort", close);
+			track.close();
+		}
+	}
+}
+
+/** Process/browser-session-wide shared bounded schema cache, reusable across robots. @internal */
+export const DEFAULT_SCHEMA_STORE = new SchemaStore();
+
+/**
+ * Resolves `schema/<RIHS01>` tracks on one broadcast through a shared {@link SchemaStore}.
  *
  * @internal
  */
 export class MessageTypes {
 	readonly #core: Core;
-	readonly #entries: Map<string, CatalogType>;
-	readonly #types = new Map<string, MessageType>();
+	readonly #broadcast: Broadcast.Consumer;
+	readonly #store: SchemaStore;
 
-	constructor(core: Core, catalog: Catalog) {
+	constructor(core: Core, broadcast: Broadcast.Consumer, store: SchemaStore = DEFAULT_SCHEMA_STORE) {
 		this.#core = core;
-		this.#entries = new Map(catalog.types.map((type) => [type.type_name, type]));
+		this.#broadcast = broadcast;
+		this.#store = store;
 	}
 
-	/** The type with this name, which has to match the hash that its topic, service, or action names. */
-	get(name: string, hash: string): MessageType {
-		let type = this.#types.get(name);
-		if (!type) {
-			const entry = this.#entries.get(name);
-			if (!entry) throw new MessageTypeError(`the catalog does not describe ${name}`);
-			type = new MessageType(this.#core, entry);
-			this.#types.set(name, type);
-		}
-		if (type.hash !== hash) throw new MessageTypeError(`${name} is ${type.hash} in the catalog, not ${hash}`);
-		return type;
+	/** Resolve and RIHS01-verify `name` at `hash` (from cache or `schema/<RIHS01>`). */
+	get(name: string, hash: string, signal?: AbortSignal): Promise<MessageType> {
+		return this.#store.resolve(this.#core, this.#broadcast, name, hash, signal);
 	}
 }
 
