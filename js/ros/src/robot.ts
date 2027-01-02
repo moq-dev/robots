@@ -30,12 +30,15 @@ export type ConnectOptions = {
 			connection: RobotConnection;
 			url?: never;
 			token?: never;
+			tokens?: never;
 	  }
 	| {
 			/** A relay, a robot's own listener, or an archive, as `https:`, `http:`, or `wss:`. */
 			url: string | URL;
 			/** A token to present on the connection. */
 			token?: string;
+			/** Credentials to present; pass a `Signal` to rotate tokens in band without reconnecting. */
+			tokens?: Connection.Props["tokens"];
 			connection?: never;
 	  }
 );
@@ -76,8 +79,9 @@ export class Robot {
 		if (options.connection) {
 			this.#origin = options.connection.origin;
 		} else {
-			const { url, token } = options;
-			this.#owned = new Connection({ url: new URL(url), ...(token === undefined ? {} : { tokens: [token] }) });
+			const { url, token, tokens } = options;
+			const credentials = tokens !== undefined ? { tokens } : token === undefined ? {} : { tokens: [token] };
+			this.#owned = new Connection({ url: new URL(url), ...credentials });
 			this.#origin = this.#owned.origin;
 		}
 		this.#live = new Live(core, this.#origin, this.prefix);
@@ -95,10 +99,18 @@ export class Robot {
 	 * {@link online} and {@link catalog} say when it is there.
 	 */
 	static async connect(options: ConnectOptions): Promise<Robot> {
-		const { connection, url, token } = options as { connection?: unknown; url?: unknown; token?: unknown };
+		const { connection, url, token, tokens } = options as {
+			connection?: unknown;
+			url?: unknown;
+			token?: unknown;
+			tokens?: unknown;
+		};
 		if ((connection === undefined) === (url === undefined)) throw new TypeError("pass either a url or a connection");
-		if (connection !== undefined && token !== undefined) {
+		if (connection !== undefined && (token !== undefined || tokens !== undefined)) {
 			throw new TypeError("a token can't be added to a borrowed connection: give it to the connection itself");
+		}
+		if (token !== undefined && tokens !== undefined) {
+			throw new TypeError("pass either token or tokens, not both");
 		}
 		return new Robot(await Core.load(), options);
 	}

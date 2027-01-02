@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Connection } from "@moq/net";
 import { Cockpit, type View } from "@moq/ros-cockpit/embed";
+import { Signal } from "@moq/signals";
 import fc from "fast-check";
 import { chromium } from "playwright-core";
 import { motion } from "../src/drive.js";
@@ -37,6 +38,10 @@ test("latest play wins, pause and close never configure or close the borrowed co
 		await cockpit.close();
 		connection.close();
 	}
+	const immediate = new Cockpit({ url: "https://example.invalid/bot" });
+	const pending = immediate.play();
+	await immediate.close();
+	expect(await pending).toBeUndefined();
 });
 
 test("an archive uses a separate connection and returns to the original on live", async () => {
@@ -51,6 +56,339 @@ test("an archive uses a separate connection and returns to the original on live"
 	} finally {
 		await cockpit.close();
 		connection.close();
+	}
+});
+
+test("live-archive toggle keeps borrowed and owned live connections, robot, teleop and E-stop open", async () => {
+	// Shared endpoint: archive matches live URL -> reuses the borrowed live connection without closing it.
+	const borrowed = new Connection({ url: new URL("https://example.invalid/bot"), enabled: false });
+	const shared = new Cockpit({
+		connection: borrowed,
+		archive: "https://example.invalid/bot",
+		commandPath: ".ros/cmd/alice",
+	});
+	try {
+		const live1 = await shared.play();
+		expect(live1?.connection).toBe(borrowed);
+		const teleop = live1?.control();
+		expect(teleop).toBeDefined();
+
+		const replay = await shared.play(5_000_000n);
+		expect(replay?.connection).toBe(borrowed);
+		expect(replay?.robot).toBe(live1?.robot);
+		expect(borrowed.closed.peek()).toBeUndefined();
+		expect(teleop?.status.peek()).not.toBe("closed");
+		expect(() => replay?.control()).toThrow(/read-only/);
+
+		const live2 = await shared.play();
+		expect(live2?.connection).toBe(borrowed);
+		expect(live2?.robot).toBe(live1?.robot);
+		expect(live2?.control()).toBe(teleop);
+	} finally {
+		await shared.close();
+		expect(borrowed.closed.peek()).toBeUndefined();
+		borrowed.close();
+	}
+
+	// Distinct archive endpoint: opens a separate archive connection beside the live one, closes it on return to live,
+	// and keeps E-stop routed to the live robot (including during the switch itself).
+	const liveConn = new Connection({ url: new URL("https://example.invalid/live"), enabled: false });
+	const split = new Cockpit({
+		connection: liveConn,
+		archive: "https://example.invalid/archive",
+		commandPath: ".ros/cmd/alice",
+	});
+	try {
+		const live1 = await split.play();
+		expect(live1).toBeDefined();
+		const teleop = live1?.control();
+		expect(teleop).toBeDefined();
+
+		// Trigger E-stop during the live -> archive switch itself: must route to the live teleop, not throw AbortError.
+		const switching = split.play(42n);
+		const estopDuringSwitch = live1?.estop();
+		const replay = await switching;
+		expect(replay).toBeDefined();
+		expect(replay?.connection).not.toBe(liveConn);
+		expect(replay?.connection.url.peek()?.href).toBe("https://example.invalid/archive");
+		expect(() => replay?.control()).toThrow(/read-only/);
+		expect(teleop?.status.peek()).toBe("stopping");
+		expect(liveConn.closed.peek()).toBeUndefined();
+
+		// E-stop called on the replay view also targets the live teleop, never the archive robot.
+		const estopFromReplay = replay?.estop();
+		expect(teleop?.status.peek()).toBe("stopping");
+
+		// Returning to live closes the separate archive connection while preserving the live connection and robot.
+		const archiveConn = replay?.connection;
+		const live2 = await split.play();
+		expect(live2?.connection).toBe(liveConn);
+		expect(live2?.robot).toBe(live1?.robot);
+		expect(archiveConn?.closed.peek()).not.toBeUndefined();
+		expect(liveConn.closed.peek()).toBeUndefined();
+
+		// Cleanly settle the un-echoed stop waits when pausing.
+		await split.pause();
+		await estopDuringSwitch?.catch(() => {});
+		await estopFromReplay?.catch(() => {});
+		await expect(live2?.estop()).rejects.toThrow();
+	} finally {
+		await split.close();
+		expect(liveConn.closed.peek()).toBeUndefined();
+		liveConn.close();
+	}
+});
+
+test("replay holds zero motion for keyboard and gamepad, requires fresh input on live, and keeps E-stop live in Chromium", async () => {
+	const bundle = await Bun.build({ entrypoints: [`${import.meta.dir}/widgets.ts`], target: "browser" });
+	const url = `data:text/javascript;base64,${Buffer.from(await bundle.outputs[0].arrayBuffer()).toString("base64")}`;
+	const browser = await chromium.launch({ executablePath: process.env.RIG_CHROME });
+	try {
+		const page = await browser.newPage();
+		const result = await page.evaluate(async (url) => {
+			const { drive, Effect, Signal } = (await import(url)) as typeof import("./widgets.js");
+			const host = document.createElement("div");
+			document.body.append(host);
+			const shadow = host.attachShadow({ mode: "open" });
+			const bar = document.createElement("footer");
+			shadow.append(bar);
+
+			const sent: number[] = [];
+			let estops = 0;
+			let closed = false;
+			const status = new Signal<"idle" | "active" | "stopping" | "closed">("idle");
+			const baseLease = {
+				owner: 0n,
+				rank: 0,
+				lease_epoch: 1n,
+				estop: false,
+				estop_rank: 0,
+				broadcast_identity: "bot",
+				ttl_ms: 2000n,
+				changed_at: 0n,
+			};
+			const lease = new Signal<typeof baseLease | undefined>(baseLease);
+
+			const handle = {
+				operator: "alice",
+				status,
+				async claim() {
+					status.set("active");
+					lease.set({ ...(lease.peek() ?? baseLease), owner: 1n, lease_epoch: 2n });
+					return 2n;
+				},
+				async clearEstop() {
+					lease.set({ ...(lease.peek() ?? baseLease), estop: false });
+				},
+				send(twist: { linear: { x: number } }) {
+					sent.push(twist.linear.x);
+				},
+				async estop() {
+					estops++;
+					status.set("idle");
+					lease.set({ ...(lease.peek() ?? baseLease), owner: 0n, estop: true });
+				},
+				async close() {
+					closed = true;
+					status.set("closed");
+				},
+			};
+
+			const replay = new Signal(false);
+			const scope = new Effect();
+			let tick = () => {};
+			scope.interval = (run) => {
+				tick = run;
+			};
+
+			let padPressed = false;
+			let padAxis = 0;
+			Object.defineProperty(navigator, "getGamepads", {
+				configurable: true,
+				value: () => [
+					{
+						index: 0,
+						connected: true,
+						mapping: "standard",
+						axes: [0, padAxis],
+						buttons: Array.from({ length: 8 }, (_, i) => ({
+							pressed: i === 7 && padPressed,
+							touched: false,
+							value: 0,
+						})),
+					},
+				],
+			});
+
+			const view = {
+				robot: { lease },
+				connection: { probe: new Signal(undefined), sample: new Signal(undefined) },
+				control: () => handle,
+				estop: () => handle.estop(),
+			};
+
+			drive(scope, bar, view as unknown as View, replay);
+
+			// Take control while live and hold KeyW -> sends 0.2 m/s.
+			const take = bar.querySelector<HTMLButtonElement>("button.primary");
+			if (!take) throw new Error("missing Take control button");
+			take.click();
+			await Promise.resolve();
+			bar.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", bubbles: true, composed: true }));
+			const liveSpeed = sent.at(-1);
+
+			// Switch to replay while KeyW is still held -> immediately sends 0 and stays open.
+			sent.length = 0;
+			replay.set(true);
+			await Promise.resolve();
+			const onEnterReplay = [...sent];
+			// Repeated keydowns and ticks during replay send only 0.
+			bar.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", repeat: true, bubbles: true, composed: true }));
+			bar.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyS", bubbles: true, composed: true }));
+			tick();
+			const duringReplay = [...sent];
+			const closedDuringReplay = closed;
+			const takeHiddenInReplay = take.hidden;
+
+			// Return to live with KeyW and KeyS still held (no keyup yet) -> still 0 until released + freshly pressed.
+			sent.length = 0;
+			replay.set(false);
+			await Promise.resolve();
+			bar.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", repeat: true, bubbles: true, composed: true }));
+			bar.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyS", bubbles: true, composed: true }));
+			tick();
+			const afterReturnStale = [...sent];
+
+			// Release KeyW and press it freshly -> resumes 0.2 m/s.
+			bar.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyW", bubbles: true, composed: true }));
+			bar.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW", bubbles: true, composed: true }));
+			const afterFreshKey = sent.at(-1);
+			bar.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyW", bubbles: true, composed: true }));
+			bar.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyS", bubbles: true, composed: true }));
+
+			// Gamepad: prime trigger released, then hold RT + forward stick -> 0.2 m/s.
+			padPressed = false;
+			padAxis = 0;
+			tick();
+			padPressed = true;
+			padAxis = -1;
+			sent.length = 0;
+			tick();
+			const padLiveSpeed = sent.at(-1);
+
+			// Enter replay while RT + stick are held -> sends 0; return to live with RT still held -> still 0 until released.
+			sent.length = 0;
+			replay.set(true);
+			await Promise.resolve();
+			tick();
+			const padReplaySpeeds = [...sent];
+			sent.length = 0;
+			replay.set(false);
+			await Promise.resolve();
+			tick();
+			const padStaleAfterReturn = [...sent];
+			padPressed = false;
+			tick();
+			padPressed = true;
+			tick();
+			const padFreshSpeed = sent.at(-1);
+
+			// E-stop button works during replay (active).
+			replay.set(true);
+			await Promise.resolve();
+			bar.querySelector<HTMLButtonElement>("button.stop")?.click();
+			await Promise.resolve();
+			const estopsAfterButton = estops;
+
+			// Space key triggers E-stop during replay even when unclaimed.
+			lease.set({ ...(lease.peek() ?? baseLease), estop: false, owner: 0n });
+			status.set("idle");
+			bar.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+			await Promise.resolve();
+			const estopsAfterSpace = estops;
+
+			scope.close();
+			return {
+				liveSpeed,
+				onEnterReplay,
+				duringReplay,
+				closedDuringReplay,
+				takeHiddenInReplay,
+				afterReturnStale,
+				afterFreshKey,
+				padLiveSpeed,
+				padReplaySpeeds,
+				padStaleAfterReturn,
+				padFreshSpeed,
+				estopsAfterButton,
+				estopsAfterSpace,
+			};
+		}, url);
+
+		expect(result.liveSpeed).toBe(0.2);
+		expect(result.onEnterReplay.length).toBeGreaterThan(0);
+		expect(result.onEnterReplay.every((v) => v === 0)).toBe(true);
+		expect(result.duringReplay.every((v) => v === 0)).toBe(true);
+		expect(result.closedDuringReplay).toBe(false);
+		expect(result.takeHiddenInReplay).toBe(true);
+		expect(result.afterReturnStale.every((v) => v === 0)).toBe(true);
+		expect(result.afterFreshKey).toBe(0.2);
+		expect(result.padLiveSpeed).toBe(0.2);
+		expect(result.padReplaySpeeds.every((v) => v === 0)).toBe(true);
+		expect(result.padStaleAfterReturn.every((v) => v === 0)).toBe(true);
+		expect(result.padFreshSpeed).toBe(0.2);
+		expect(result.estopsAfterButton).toBe(1);
+		expect(result.estopsAfterSpace).toBe(2);
+	} finally {
+		await browser.close();
+	}
+});
+
+test("owned cockpit forwards reactive tokens and <moq-ros> keeps tokens property-only", async () => {
+	const tokens = new Signal<readonly string[]>(["tok-alpha"]);
+	const cockpit = new Cockpit({ url: "http://127.0.0.1:1/bot", tokens });
+	try {
+		const view = await cockpit.play();
+		expect(view).toBeDefined();
+		expect(view?.connection.auth.peek()).toBeDefined();
+		expect(view?.connection.watch("tok-alpha").peek()).toBeDefined();
+		tokens.set(["tok-beta"]);
+		expect(view?.connection.closed.peek()).toBeUndefined();
+		expect(view?.connection.watch("tok-beta").peek()).toBeDefined();
+	} finally {
+		await cockpit.close();
+	}
+
+	const bundle = await Bun.build({ entrypoints: [`${import.meta.dir}/widgets.ts`], target: "browser" });
+	const url = `data:text/javascript;base64,${Buffer.from(await bundle.outputs[0].arrayBuffer()).toString("base64")}`;
+	const browser = await chromium.launch({ executablePath: process.env.RIG_CHROME });
+	try {
+		const page = await browser.newPage();
+		const result = await page.evaluate(async (url) => {
+			const { Signal } = (await import(url)) as typeof import("./widgets.js");
+			const el = document.createElement("moq-ros");
+			el.setAttribute("paused", "");
+			el.tokens = ["secret-one"];
+			const attrAfterArray = el.getAttribute("tokens");
+			const htmlAfterArray = el.outerHTML;
+			el.tokens = ["secret-two"];
+			const signal = new Signal<readonly string[]>(["secret-three"]);
+			el.tokens = signal;
+			const attrAfterSignal = el.getAttribute("tokens");
+			const htmlAfterSignal = el.outerHTML;
+			return {
+				attrAfterArray,
+				attrAfterSignal,
+				leaksSecret: htmlAfterArray.includes("secret-") || htmlAfterSignal.includes("secret-"),
+				isSignal: el.tokens === signal,
+			};
+		}, url);
+		expect(result.attrAfterArray).toBeNull();
+		expect(result.attrAfterSignal).toBeNull();
+		expect(result.leaksSecret).toBe(false);
+		expect(result.isSignal).toBe(true);
+	} finally {
+		await browser.close();
 	}
 });
 

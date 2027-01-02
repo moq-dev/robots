@@ -126,7 +126,7 @@ pub(super) async fn record(
     origin: origin::Consumer,
     url: Url,
     retention: Option<Duration>,
-    connection: moq_tokio::Connection,
+    relay_session: crate::token::RelaySession,
 ) -> Result<()> {
     // Batch writes by media time. The wall-clock flush also runs when the
     // producer clock is stationary. Report receive-cache pressure separately.
@@ -138,9 +138,23 @@ pub(super) async fn record(
         writers: JoinSet::new(),
         finishers: BTreeMap::new(),
     };
-    let mut relay = crate::relay::Relay::new(connection.monitor());
-    let ros = origin.request("ros", None).await?;
-    let mut catalogs = catalog_snapshots(&ros)?;
+    let mut relay = crate::relay::Relay::new(relay_session.connection.monitor());
+    let ros = match origin.request("ros", None).await {
+        Ok(ros) => ros,
+        Err(error) => {
+            relay_session.close().await;
+            return Err(error.into());
+        }
+    };
+    let mut catalogs = match catalog_snapshots(&ros) {
+        Ok(catalogs) => catalogs,
+        Err(error) => {
+            drop(ros);
+            drop(origin);
+            relay_session.close().await;
+            return Err(error.into());
+        }
+    };
     let pool = ros.info().pool.clone();
     let flush = session.config.flush;
     session.add("ros".into(), ros).await?;
@@ -182,11 +196,15 @@ pub(super) async fn record(
     };
     // A source error can beat the monitor. Finish every remaining writer
     // and give the same recovery instruction even if flushing failed.
-    session
+    let finished = session
         .finish()
         .await
         .and(result)
-        .context("recording interrupted, restart with a fresh prefix")
+        .context("recording interrupted, restart with a fresh prefix");
+    drop(catalogs);
+    drop(origin);
+    relay_session.close().await;
+    finished
 }
 
 // Charges include bytes already flushed and evicted. A burst above the

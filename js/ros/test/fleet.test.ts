@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Path } from "@moq/net";
+import { Signal } from "@moq/signals";
 import { Core } from "../src/core.js";
 import { discoverFleet, type Fleet, MAX_FLEET, Robot } from "../src/index.js";
 import { catalogOf, connection, FakeRobot } from "./fake.js";
@@ -119,6 +120,9 @@ test("connecting takes exactly one of a url and a connection", async () => {
 		{},
 		{ url: "https://x.test", connection: { origin } },
 		{ connection: { origin }, token: "t" },
+		{ connection: { origin }, tokens: ["t"] },
+		{ connection: { origin }, tokens: new Signal(["t"]) },
+		{ url: "https://x.test", token: "t", tokens: ["t"] },
 	];
 	for (const options of wrong) {
 		expect(
@@ -127,5 +131,16 @@ test("connecting takes exactly one of a url and a connection", async () => {
 				(error) => error,
 			),
 		).toBeInstanceOf(TypeError);
+	}
+});
+
+test("connecting accepts a reactive Signal of tokens without throwing", async () => {
+	const tokens = new Signal<readonly string[]>(["jwt-initial"]);
+	const robot = await Robot.connect({ url: "https://127.0.0.1:1/bot", tokens } as Parameters<typeof Robot.connect>[0]);
+	try {
+		tokens.set(["jwt-rotated"]);
+		expect(robot.prefix).toBe("");
+	} finally {
+		await robot.close();
 	}
 });

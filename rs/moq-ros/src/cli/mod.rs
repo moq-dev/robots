@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::{
     CliError, MAX_RETAINED_FRAMES, RelayUrl, decode_remote_catalog, load_schemas, rpc,
-    session_error, token_credentials, topic_track_name,
+    session_error, topic_track_name,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +24,7 @@ pub enum Command {
     TopicList {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         types: bool,
         qos: bool,
         json: bool,
@@ -31,12 +32,14 @@ pub enum Command {
     TopicInfo {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         topic: String,
         json: bool,
     },
     TopicEcho {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         topic: String,
         once: bool,
         raw_cdr: bool,
@@ -48,6 +51,7 @@ pub enum Command {
     TopicHz {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         topic: String,
         window: usize,
         json: bool,
@@ -55,6 +59,7 @@ pub enum Command {
     TopicPub {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         topic: String,
         type_name: String,
         value: String,
@@ -68,6 +73,7 @@ pub enum Command {
     Graph {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         json: bool,
     },
 }
@@ -92,17 +98,17 @@ fn parse_common<I: Iterator<Item = String>>(
     args: &mut I,
     json: &mut bool,
     token: &mut Option<String>,
+    token_file: &mut Option<PathBuf>,
 ) -> Result<(), CliError> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => *json = true,
             "--token" => *token = Some(take_value(args, "--token")?),
+            "--token-file" => *token_file = Some(PathBuf::from(take_value(args, "--token-file")?)),
             _ => return Err(CliError::UnknownArgument(arg)),
         }
     }
-    if token.is_none() {
-        *token = std::env::var("MOQ_TOKEN").ok();
-    }
+    *token = crate::token::default_env_token(token.take(), token_file.as_deref())?;
     Ok(())
 }
 pub(super) fn parse_duration(value: &str) -> Result<Duration, CliError> {
@@ -142,7 +148,8 @@ where
         let url = parse_url(&mut a)?;
         let mut options = crate::foxglove::Options {
             url,
-            token: std::env::var("MOQ_TOKEN").ok(),
+            token: None,
+            token_file: None,
             listen: ([127, 0, 0, 1], 8765).into(),
             origins: Vec::new(),
             write: false,
@@ -154,6 +161,9 @@ where
         while let Some(arg) = a.next() {
             match arg.as_str() {
                 "--token" => options.token = Some(take_value(&mut a, "--token")?),
+                "--token-file" => {
+                    options.token_file = Some(PathBuf::from(take_value(&mut a, "--token-file")?))
+                }
                 "--listen" => {
                     options.listen = take_value(&mut a, "--listen")?
                         .parse()
@@ -175,6 +185,8 @@ where
                 _ => return Err(CliError::UnknownArgument(arg)),
             }
         }
+        options.token =
+            crate::token::default_env_token(options.token, options.token_file.as_deref())?;
         options.validate()?;
         if options.teleop && options.command_path.is_none() {
             return Err(CliError::MissingValue("--command-path"));
@@ -193,9 +205,15 @@ where
     if group == "graph" {
         let url = parse_url(&mut a)?;
         let mut token = None;
+        let mut token_file = None;
         let mut json = false;
-        parse_common(&mut a, &mut json, &mut token)?;
-        return Ok(Command::Graph { url, token, json });
+        parse_common(&mut a, &mut json, &mut token, &mut token_file)?;
+        return Ok(Command::Graph {
+            url,
+            token,
+            token_file,
+            json,
+        });
     }
     if group != "topic" {
         return Err(CliError::UnknownArgument(group));
@@ -205,6 +223,7 @@ where
     match sub.as_str() {
         "list" => {
             let mut token = None;
+            let mut token_file = None;
             let mut types = false;
             let mut qos = false;
             let mut json = false;
@@ -214,15 +233,17 @@ where
                     "--qos" => qos = true,
                     "--json" => json = true,
                     "--token" => token = Some(take_value(&mut a, "--token")?),
+                    "--token-file" => {
+                        token_file = Some(PathBuf::from(take_value(&mut a, "--token-file")?))
+                    }
                     _ => return Err(CliError::UnknownArgument(x)),
                 }
             }
-            if token.is_none() {
-                token = std::env::var("MOQ_TOKEN").ok();
-            }
+            token = crate::token::default_env_token(token, token_file.as_deref())?;
             Ok(Command::TopicList {
                 url,
                 token,
+                token_file,
                 types,
                 qos,
                 json,
@@ -231,14 +252,16 @@ where
         "info" => {
             let topic = take_value(&mut a, "<topic>")?;
             let mut token = None;
+            let mut token_file = None;
             let mut json = false;
-            parse_common(&mut a, &mut json, &mut token)?;
+            parse_common(&mut a, &mut json, &mut token, &mut token_file)?;
             if !valid_topic(&topic) {
                 return Err(CliError::UnknownArgument("invalid topic".into()));
             }
             Ok(Command::TopicInfo {
                 url,
                 token,
+                token_file,
                 topic,
                 json,
             })
@@ -246,6 +269,7 @@ where
         "echo" => {
             let topic = take_value(&mut a, "<topic>")?;
             let mut token = None;
+            let mut token_file = None;
             let mut once = false;
             let mut raw = false;
             let mut pretty = false;
@@ -262,19 +286,21 @@ where
                         delay = Some(parse_duration(&take_value(&mut a, "--max-delay")?)?)
                     }
                     "--token" => token = Some(take_value(&mut a, "--token")?),
+                    "--token-file" => {
+                        token_file = Some(PathBuf::from(take_value(&mut a, "--token-file")?))
+                    }
                     "--msg-path" => paths.push(PathBuf::from(take_value(&mut a, "--msg-path")?)),
                     _ => return Err(CliError::UnknownArgument(x)),
                 }
             }
-            if token.is_none() {
-                token = std::env::var("MOQ_TOKEN").ok();
-            }
+            token = crate::token::default_env_token(token, token_file.as_deref())?;
             if !valid_topic(&topic) {
                 return Err(CliError::UnknownArgument("invalid topic".into()));
             }
             Ok(Command::TopicEcho {
                 url,
                 token,
+                token_file,
                 topic,
                 once,
                 raw_cdr: raw,
@@ -287,6 +313,7 @@ where
         "hz" => {
             let topic = take_value(&mut a, "<topic>")?;
             let mut token = None;
+            let mut token_file = None;
             let mut window = 10;
             let mut json = false;
             while let Some(x) = a.next() {
@@ -298,18 +325,20 @@ where
                     }
                     "--json" => json = true,
                     "--token" => token = Some(take_value(&mut a, "--token")?),
+                    "--token-file" => {
+                        token_file = Some(PathBuf::from(take_value(&mut a, "--token-file")?))
+                    }
                     _ => return Err(CliError::UnknownArgument(x)),
                 }
             }
-            if token.is_none() {
-                token = std::env::var("MOQ_TOKEN").ok();
-            }
+            token = crate::token::default_env_token(token, token_file.as_deref())?;
             if window == 0 || window > 4096 || !valid_topic(&topic) {
                 return Err(CliError::UnknownArgument("invalid topic or window".into()));
             }
             Ok(Command::TopicHz {
                 url,
                 token,
+                token_file,
                 topic,
                 window,
                 json,
@@ -320,6 +349,7 @@ where
             let type_name = take_value(&mut a, "<type>")?;
             let value = take_value(&mut a, "<json>")?;
             let mut token = None;
+            let mut token_file = None;
             let mut rate: Option<f64> = None;
             let mut once = false;
             let mut lease = false;
@@ -341,12 +371,13 @@ where
                     "--command-path" => command_path = Some(take_value(&mut a, "--command-path")?),
                     "--msg-path" => paths.push(PathBuf::from(take_value(&mut a, "--msg-path")?)),
                     "--token" => token = Some(take_value(&mut a, "--token")?),
+                    "--token-file" => {
+                        token_file = Some(PathBuf::from(take_value(&mut a, "--token-file")?))
+                    }
                     _ => return Err(CliError::UnknownArgument(x)),
                 }
             }
-            if token.is_none() {
-                token = std::env::var("MOQ_TOKEN").ok();
-            }
+            token = crate::token::default_env_token(token, token_file.as_deref())?;
             if !valid_topic(&topic) || type_name.len() > 4096 {
                 return Err(CliError::UnknownArgument("invalid topic or type".into()));
             }
@@ -363,6 +394,7 @@ where
             Ok(Command::TopicPub {
                 url,
                 token,
+                token_file,
                 topic,
                 type_name,
                 value,
@@ -391,39 +423,49 @@ pub(super) fn history_origin() -> moq_net::origin::Producer {
 }
 
 pub(super) fn client_config() -> moq_tokio::connect::Config {
-    let config = moq_tokio::connect::Config::default();
-    #[cfg(test)]
-    {
-        let mut config = config;
-        config.tls.insecure = Some(true);
-        config
-    }
-    #[cfg(not(test))]
-    config
+    crate::token::client_config()
 }
 
 pub(super) fn connect(
     url: &RelayUrl,
     token: Option<String>,
+    token_file: Option<PathBuf>,
 ) -> impl std::future::Future<
-    Output = Result<(moq_tokio::Connection, moq_net::origin::Consumer), CliError>,
+    Output = Result<(crate::token::RelaySession, moq_net::origin::Consumer), CliError>,
 > {
     let url = url.clone();
     async move {
+        let credentials = crate::token::resolve_credentials(token, token_file.as_deref())?;
         let origin = history_origin();
         let consumer = origin.clone().consume();
         let mut cfg = client_config()
             .init(Default::default())
             .map_err(session_error)?;
-        if let Some(c) = token_credentials(token)? {
+        let client_close = cfg.clone();
+        if let Some(c) = credentials.clone() {
             cfg = cfg.with_credentials(c);
         }
-        let conn = cfg
+        let conn = match cfg
             .with_subscriber(origin)
             .connect(Url::parse(url.as_str()).map_err(session_error)?)
             .await
-            .map_err(session_error)?;
-        Ok((conn, consumer))
+        {
+            Ok(conn) => conn,
+            Err(error) => {
+                client_close.close().await;
+                return Err(session_error(error));
+            }
+        };
+        let reloader = match (token_file, credentials) {
+            (Some(path), Some(initial)) => {
+                crate::token::TokenReloader::spawn(path, conn.tokens(), initial)
+            }
+            _ => crate::token::TokenReloader::none(),
+        };
+        Ok((
+            crate::token::RelaySession::new(client_close, conn, reloader),
+            consumer,
+        ))
     }
 }
 pub(super) async fn read_catalog(
@@ -440,21 +482,31 @@ pub(super) async fn read_catalog(
 async fn catalog(
     url: &RelayUrl,
     token: Option<String>,
+    token_file: Option<PathBuf>,
 ) -> Result<
     (
-        moq_tokio::Connection,
+        crate::token::RelaySession,
         moq_net::origin::Consumer,
         CatalogDocument,
     ),
     CliError,
 > {
-    let (conn, consumer) = connect(url, token).await?;
-    let b = consumer
-        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-        .await
-        .map_err(session_error)?;
-    let document = read_catalog(&b).await?;
-    Ok((conn, consumer, document))
+    let (session, consumer) = connect(url, token, token_file).await?;
+    let fetch = async {
+        let b = consumer
+            .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+            .await
+            .map_err(session_error)?;
+        read_catalog(&b).await
+    }
+    .await;
+    match fetch {
+        Ok(document) => Ok((session, consumer, document)),
+        Err(error) => {
+            session.close().await;
+            Err(error)
+        }
+    }
 }
 
 pub async fn run(command: Command) -> Result<(), CliError> {
@@ -464,83 +516,97 @@ pub async fn run(command: Command) -> Result<(), CliError> {
         Command::TopicList {
             url,
             token,
+            token_file,
             types,
             qos,
             json,
         } => {
-            let (_c, _consumer, doc) = catalog(&url, token).await?;
-            if json {
-                let mut v = serde_json::to_value(&doc).map_err(session_error)?;
-                if !types {
-                    v.as_object_mut().unwrap().remove("types");
-                }
-                if !qos {
-                    v.as_object_mut().unwrap().remove("qos_profiles");
-                }
-                println!("{v}");
-            } else {
-                for t in &doc.topics {
-                    print!("{}", t.name);
-                    if types {
-                        print!(" {}", t.type_name);
+            let (session, _consumer, doc) = catalog(&url, token, token_file).await?;
+            let result = (|| -> Result<(), CliError> {
+                if json {
+                    let mut v = serde_json::to_value(&doc).map_err(session_error)?;
+                    if !types {
+                        v.as_object_mut().unwrap().remove("types");
                     }
-                    if qos {
-                        print!(" {}", t.qos_profile);
+                    if !qos {
+                        v.as_object_mut().unwrap().remove("qos_profiles");
                     }
-                    println!();
+                    println!("{v}");
+                } else {
+                    for t in &doc.topics {
+                        print!("{}", t.name);
+                        if types {
+                            print!(" {}", t.type_name);
+                        }
+                        if qos {
+                            print!(" {}", t.qos_profile);
+                        }
+                        println!();
+                    }
                 }
-            }
+                Ok(())
+            })();
+            session.close().await;
+            result?;
         }
         Command::TopicInfo {
             url,
             token,
+            token_file,
             topic,
             json,
         } => {
-            let (_c, consumer, doc) = catalog(&url, token).await?;
-            let t = doc
-                .topics
-                .iter()
-                .find(|t| t.name == topic)
-                .ok_or_else(|| CliError::Session(format!("topic not found: {topic}")))?;
-            let track = topic_track_name(&topic);
-            let broadcast = consumer
-                .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-                .await
-                .map_err(session_error)?;
-            let track_info = broadcast
-                .track(&track)
-                .map_err(session_error)?
-                .info()
-                .await
-                .map_err(session_error)?;
-            let json_schema = doc
-                .types
-                .iter()
-                .find(|x| x.type_name == t.type_name && x.type_hash == t.type_hash)
-                .and_then(|x| verified_json_schema(x).ok())
-                .ok_or_else(|| {
-                    CliError::Session(format!("invalid catalog schema for {}", t.type_name))
-                })?;
-            let value = serde_json::json!({"name":t.name,"type_name":t.type_name,"type_hash":t.type_hash,"qos_profile":t.qos_profile,"track":track,"priority":track_info.priority,"mode":"reliable","json_schema":json_schema});
-            if json {
-                println!("{value}")
-            } else {
-                println!(
-                    "{} {} {} {} track={} priority={} mode=reliable json_schema={}",
-                    t.name,
-                    t.type_name,
-                    t.type_hash,
-                    t.qos_profile,
-                    track,
-                    track_info.priority,
-                    json_schema
-                );
+            let (session, consumer, doc) = catalog(&url, token, token_file).await?;
+            let result = async {
+                let t = doc
+                    .topics
+                    .iter()
+                    .find(|t| t.name == topic)
+                    .ok_or_else(|| CliError::Session(format!("topic not found: {topic}")))?;
+                let track = topic_track_name(&topic);
+                let broadcast = consumer
+                    .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+                    .await
+                    .map_err(session_error)?;
+                let track_info = broadcast
+                    .track(&track)
+                    .map_err(session_error)?
+                    .info()
+                    .await
+                    .map_err(session_error)?;
+                let json_schema = doc
+                    .types
+                    .iter()
+                    .find(|x| x.type_name == t.type_name && x.type_hash == t.type_hash)
+                    .and_then(|x| verified_json_schema(x).ok())
+                    .ok_or_else(|| {
+                        CliError::Session(format!("invalid catalog schema for {}", t.type_name))
+                    })?;
+                let value = serde_json::json!({"name":t.name,"type_name":t.type_name,"type_hash":t.type_hash,"qos_profile":t.qos_profile,"track":track,"priority":track_info.priority,"mode":"reliable","json_schema":json_schema});
+                if json {
+                    println!("{value}")
+                } else {
+                    println!(
+                        "{} {} {} {} track={} priority={} mode=reliable json_schema={}",
+                        t.name,
+                        t.type_name,
+                        t.type_hash,
+                        t.qos_profile,
+                        track,
+                        track_info.priority,
+                        json_schema
+                    );
+                }
+                Ok::<(), CliError>(())
             }
+            .await;
+            session.close().await;
+            result?;
         }
         Command::TopicEcho {
             url,
             token,
+            token_file,
             topic,
             once,
             raw_cdr,
@@ -550,20 +616,22 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             msg_paths,
         } => {
             run_echo(
-                url, token, topic, once, raw_cdr, pretty, max_delay, json, msg_paths,
+                url, token, token_file, topic, once, raw_cdr, pretty, max_delay, json, msg_paths,
             )
             .await?
         }
         Command::TopicHz {
             url,
             token,
+            token_file,
             topic,
             window,
             json,
-        } => run_hz(url, token, topic, window, json).await?,
+        } => run_hz(url, token, token_file, topic, window, json).await?,
         Command::TopicPub {
             url,
             token,
+            token_file,
             topic,
             type_name,
             value,
@@ -577,6 +645,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             run_pub(
                 url,
                 token,
+                token_file,
                 topic,
                 type_name,
                 value,
@@ -589,66 +658,77 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             )
             .await?
         }
-        Command::Graph { url, token, json } => {
-            let (_connection, consumer) = connect(&url, token).await?;
-            let mut announced = consumer.clone().announced();
-            let mut paths = std::collections::BTreeSet::new();
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                kio::wait(|waiter| {
-                    loop {
-                        match announced.poll_next(waiter) {
-                            std::task::Poll::Ready(Some(event)) => {
-                                if let moq_net::announce::Event::Present(announce) = event {
-                                    let path = announce.prefix.as_str();
-                                    if path == "ros" || path.ends_with("/ros") {
-                                        paths.insert(path.to_owned());
+        Command::Graph {
+            url,
+            token,
+            token_file,
+            json,
+        } => {
+            let (session, consumer) = connect(&url, token, token_file).await?;
+            let result = async {
+                let mut announced = consumer.clone().announced();
+                let mut paths = std::collections::BTreeSet::new();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    kio::wait(|waiter| {
+                        loop {
+                            match announced.poll_next(waiter) {
+                                std::task::Poll::Ready(Some(event)) => {
+                                    if let moq_net::announce::Event::Present(announce) = event {
+                                        let path = announce.prefix.as_str();
+                                        if path == "ros" || path.ends_with("/ros") {
+                                            paths.insert(path.to_owned());
+                                        }
                                     }
                                 }
+                                std::task::Poll::Ready(None) => return std::task::Poll::Ready(()),
+                                std::task::Poll::Pending => return announced.poll_synced(waiter),
                             }
-                            std::task::Poll::Ready(None) => return std::task::Poll::Ready(()),
-                            std::task::Poll::Pending => return announced.poll_synced(waiter),
+                        }
+                    }),
+                )
+                .await
+                .map_err(|_| CliError::Session("fleet announcement sync timed out".into()))?;
+                let mut robots = Vec::new();
+                for path in paths {
+                    let result = tokio::time::timeout(Duration::from_secs(5), async {
+                        let broadcast = consumer
+                            .request(path.as_str(), None)
+                            .await
+                            .map_err(session_error)?;
+                        read_catalog(&broadcast).await
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(document)) => robots.push(serde_json::json!({"prefix":path,"topics":document.topics.len(),"catalog":document})),
+                        Ok(Err(error)) => robots.push(serde_json::json!({"prefix":path,"error":error.to_string()})),
+                        Err(_) => robots.push(serde_json::json!({"prefix":path,"error":"catalog request timed out"})),
+                    }
+                }
+                let value = serde_json::json!({"url":url.redacted(),"robots":robots});
+                if json {
+                    println!("{value}")
+                } else {
+                    for robot in value["robots"].as_array().into_iter().flatten() {
+                        if let Some(error) = robot["error"].as_str() {
+                            println!(
+                                "{}: error: {error}",
+                                robot["prefix"].as_str().unwrap_or("?")
+                            );
+                        } else {
+                            println!(
+                                "{}: {} topics",
+                                robot["prefix"].as_str().unwrap_or("?"),
+                                robot["topics"]
+                            );
                         }
                     }
-                }),
-            )
-            .await
-            .map_err(|_| CliError::Session("fleet announcement sync timed out".into()))?;
-            let mut robots = Vec::new();
-            for path in paths {
-                let result = tokio::time::timeout(Duration::from_secs(5), async {
-                    let broadcast = consumer
-                        .request(path.as_str(), None)
-                        .await
-                        .map_err(session_error)?;
-                    read_catalog(&broadcast).await
-                })
-                .await;
-                match result {
-                    Ok(Ok(document)) => robots.push(serde_json::json!({"prefix":path,"topics":document.topics.len(),"catalog":document})),
-                    Ok(Err(error)) => robots.push(serde_json::json!({"prefix":path,"error":error.to_string()})),
-                    Err(_) => robots.push(serde_json::json!({"prefix":path,"error":"catalog request timed out"})),
                 }
+                Ok::<(), CliError>(())
             }
-            let value = serde_json::json!({"url":url.redacted(),"robots":robots});
-            if json {
-                println!("{value}")
-            } else {
-                for robot in value["robots"].as_array().into_iter().flatten() {
-                    if let Some(error) = robot["error"].as_str() {
-                        println!(
-                            "{}: error: {error}",
-                            robot["prefix"].as_str().unwrap_or("?")
-                        );
-                    } else {
-                        println!(
-                            "{}: {} topics",
-                            robot["prefix"].as_str().unwrap_or("?"),
-                            robot["topics"]
-                        );
-                    }
-                }
-            }
+            .await;
+            session.close().await;
+            result?;
         }
     }
     Ok(())
@@ -938,6 +1018,7 @@ fn format_sample(
 async fn run_echo(
     url: RelayUrl,
     token: Option<String>,
+    token_file: Option<PathBuf>,
     topic: String,
     once: bool,
     raw: bool,
@@ -946,53 +1027,67 @@ async fn run_echo(
     _json: bool,
     paths: Vec<PathBuf>,
 ) -> Result<(), CliError> {
-    let (_connection, consumer, doc) = catalog(&url, token).await?;
-    let entry = doc
-        .topics
-        .iter()
-        .find(|x| x.name == topic)
-        .ok_or_else(|| CliError::Session("topic not found".into()))?;
-    let schema = if raw {
-        None
-    } else {
-        Some(schema_for_topic(&doc, entry, &paths)?)
-    };
-    let broadcast = consumer
-        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-        .await
-        .map_err(session_error)?;
-    let track = broadcast
-        .track(&topic_track_name(&topic))
-        .map_err(session_error)?;
-    let mut subscriber = track
-        .subscribe(
-            moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-                moq_net::track::Start::Live {
-                    min: Some(Duration::ZERO),
-                    max: max_delay,
-                },
+    let (session, consumer, doc) = catalog(&url, token, token_file).await?;
+    let result = async {
+        let entry = doc
+            .topics
+            .iter()
+            .find(|x| x.name == topic)
+            .ok_or_else(|| CliError::Session("topic not found".into()))?;
+        let schema = if raw {
+            None
+        } else {
+            Some(schema_for_topic(&doc, entry, &paths)?)
+        };
+        let broadcast = consumer
+            .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+            .await
+            .map_err(session_error)?;
+        let track = broadcast
+            .track(&topic_track_name(&topic))
+            .map_err(session_error)?;
+        let mut subscriber = track
+            .subscribe(
+                moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+                    moq_net::track::Start::Live {
+                        min: Some(Duration::ZERO),
+                        max: max_delay,
+                    },
+                )
+                .with_order(moq_net::track::Order::Ascending)]),
             )
-            .with_order(moq_net::track::Order::Ascending)]),
-        )
-        .await
-        .map_err(session_error)?;
-    let transient_local = entry.qos_profile.contains("transient_local");
-    // A late joiner wants the retained state of a transient_local topic, but a
-    // volatile one must not report a sample from before the subscription.
-    let retained = if once && !transient_local {
-        retained_group(&mut subscriber).await
-    } else {
-        None
-    };
-    let mut samples = topic_samples(subscriber, transient_local, retained);
-    while let Some(sample) = futures_util::StreamExt::next(&mut samples).await {
-        let (_, payload) = sample?;
-        let line = format_sample(&payload, schema.as_ref(), &topic, pretty)?;
-        if !print_line(&line)? || once {
-            return Ok(());
+            .await
+            .map_err(session_error)?;
+        let transient_local = entry.qos_profile.contains("transient_local");
+        // A late joiner wants the retained state of a transient_local topic, but a
+        // volatile one must not report a sample from before the subscription.
+        let retained = if once && !transient_local {
+            retained_group(&mut subscriber).await
+        } else {
+            None
+        };
+        let mut samples = topic_samples(subscriber, transient_local, retained);
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                sample = futures_util::StreamExt::next(&mut samples) => {
+                    let Some(sample) = sample else { break };
+                    let (_, payload) = sample?;
+                    let line = format_sample(&payload, schema.as_ref(), &topic, pretty)?;
+                    if !print_line(&line)? || once {
+                        break;
+                    }
+                }
+            }
         }
+        Ok::<(), CliError>(())
     }
-    Ok(())
+    .await;
+    session.close().await;
+    result
 }
 
 /// Both echo and Foxglove consume samples, not whole retained snapshots.
@@ -1054,126 +1149,133 @@ pub(super) fn topic_samples(
 async fn run_hz(
     url: RelayUrl,
     token: Option<String>,
+    token_file: Option<PathBuf>,
     topic: String,
     window: usize,
     json: bool,
 ) -> Result<(), CliError> {
-    let (_c, consumer, doc) = catalog(&url, token).await?;
-    let entry = doc
-        .topics
-        .iter()
-        .find(|x| x.name == topic)
-        .ok_or_else(|| CliError::Session("topic not found".into()))?;
-    // A transient_local group resends every retained sample, so only the group
-    // itself is an arrival.
-    let transient_local = entry.qos_profile.contains("transient_local");
-    let broadcast = consumer
-        .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-        .await
-        .map_err(session_error)?;
-    let subscription =
-        moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-            moq_net::track::Start::Live {
-                min: Some(Duration::ZERO),
-                max: None,
-            },
-        )
-        .with_order(moq_net::track::Order::Ascending)]);
-    let mut arrivals = Vec::new();
-    let mut sizes = Vec::new();
-    // Frame headers are enough to measure cadence. moq-net reads the payload
-    // copy instead on a wire that cannot carry a metadata subscription.
-    let mut reader = broadcast
-        .meta(&topic_track_name(&topic))
-        .map_err(session_error)?
-        .subscribe(subscription)
-        .await
-        .map_err(session_error)?
-        .ordered();
-    // The first group may be retained from long before this subscription, so its
-    // arrival says nothing about cadence. Dropping a live one costs one period.
-    let mut warm = false;
-    while arrivals.len() < window {
-        let mut group = match reader.next_group().await {
-            Ok(Some(group)) => group,
-            Ok(None) => break,
-            Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
-            Err(error) => return Err(session_error(error)),
-        };
-        if !std::mem::replace(&mut warm, true) {
-            continue;
-        }
-        let mut frames = 0usize;
-        while arrivals.len() < window || (transient_local && frames > 0) {
-            match group.next_header().await {
-                Ok(Some(header)) => {
-                    frames += 1;
-                    if frames > MAX_RETAINED_FRAMES {
-                        return Err(CliError::Session(
-                            "topic group exceeds the retained sample limit".into(),
-                        ));
-                    }
-                    if !transient_local || frames == 1 {
-                        arrivals.push(Instant::now());
-                    }
-                    sizes.push(header.size as f64);
-                }
-                Ok(None) | Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => break,
+    let (session, consumer, doc) = catalog(&url, token, token_file).await?;
+    let result = async {
+        let entry = doc
+            .topics
+            .iter()
+            .find(|x| x.name == topic)
+            .ok_or_else(|| CliError::Session("topic not found".into()))?;
+        // A transient_local group resends every retained sample, so only the group
+        // itself is an arrival.
+        let transient_local = entry.qos_profile.contains("transient_local");
+        let broadcast = consumer
+            .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
+            .await
+            .map_err(session_error)?;
+        let subscription =
+            moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+                moq_net::track::Start::Live {
+                    min: Some(Duration::ZERO),
+                    max: None,
+                },
+            )
+            .with_order(moq_net::track::Order::Ascending)]);
+        let mut arrivals = Vec::new();
+        let mut sizes = Vec::new();
+        // Frame headers are enough to measure cadence. moq-net reads the payload
+        // copy instead on a wire that cannot carry a metadata subscription.
+        let mut reader = broadcast
+            .meta(&topic_track_name(&topic))
+            .map_err(session_error)?
+            .subscribe(subscription)
+            .await
+            .map_err(session_error)?
+            .ordered();
+        // The first group may be retained from long before this subscription, so its
+        // arrival says nothing about cadence. Dropping a live one costs one period.
+        let mut warm = false;
+        while arrivals.len() < window {
+            let mut group = match reader.next_group().await {
+                Ok(Some(group)) => group,
+                Ok(None) => break,
+                Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
                 Err(error) => return Err(session_error(error)),
+            };
+            if !std::mem::replace(&mut warm, true) {
+                continue;
+            }
+            let mut frames = 0usize;
+            while arrivals.len() < window || (transient_local && frames > 0) {
+                match group.next_header().await {
+                    Ok(Some(header)) => {
+                        frames += 1;
+                        if frames > MAX_RETAINED_FRAMES {
+                            return Err(CliError::Session(
+                                "topic group exceeds the retained sample limit".into(),
+                            ));
+                        }
+                        if !transient_local || frames == 1 {
+                            arrivals.push(Instant::now());
+                        }
+                        sizes.push(header.size as f64);
+                    }
+                    Ok(None) | Err(moq_net::Error::Stream(moq_net::StreamError::Old)) => break,
+                    Err(error) => return Err(session_error(error)),
+                }
             }
         }
+        let elapsed = arrivals
+            .first()
+            .zip(arrivals.last())
+            .map(|(first, last)| last.duration_since(*first).as_secs_f64())
+            .unwrap_or(0.0);
+        let rate = if arrivals.len() > 1 && elapsed > 0.0 {
+            (arrivals.len() - 1) as f64 / elapsed
+        } else {
+            0.0
+        };
+        let avg_size = if sizes.is_empty() {
+            0.0
+        } else {
+            sizes.iter().sum::<f64>() / sizes.len() as f64
+        };
+        let jitter = if arrivals.len() < 3 {
+            0.0
+        } else {
+            let intervals = arrivals
+                .windows(2)
+                .map(|pair| pair[1].duration_since(pair[0]).as_secs_f64())
+                .collect::<Vec<_>>();
+            let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
+            (intervals
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / intervals.len() as f64)
+                .sqrt()
+        };
+        let v = serde_json::json!({"topic":topic,"samples":arrivals.len(),"rate_hz":rate,"window":window,"frame_bytes":{"min":sizes.iter().copied().reduce(f64::min).unwrap_or(0.0),"avg":avg_size,"max":sizes.iter().copied().reduce(f64::max).unwrap_or(0.0)},"jitter_s":jitter});
+        if json {
+            println!("{v}")
+        } else {
+            println!(
+                "{}: {:.3} Hz ({} samples), frame bytes min/avg/max {:.0}/{:.1}/{:.0}, jitter {:.6}s",
+                topic,
+                rate,
+                arrivals.len(),
+                v["frame_bytes"]["min"].as_f64().unwrap_or(0.0),
+                avg_size,
+                v["frame_bytes"]["max"].as_f64().unwrap_or(0.0),
+                jitter
+            );
+        }
+        Ok::<(), CliError>(())
     }
-    let elapsed = arrivals
-        .first()
-        .zip(arrivals.last())
-        .map(|(first, last)| last.duration_since(*first).as_secs_f64())
-        .unwrap_or(0.0);
-    let rate = if arrivals.len() > 1 && elapsed > 0.0 {
-        (arrivals.len() - 1) as f64 / elapsed
-    } else {
-        0.0
-    };
-    let avg_size = if sizes.is_empty() {
-        0.0
-    } else {
-        sizes.iter().sum::<f64>() / sizes.len() as f64
-    };
-    let jitter = if arrivals.len() < 3 {
-        0.0
-    } else {
-        let intervals = arrivals
-            .windows(2)
-            .map(|pair| pair[1].duration_since(pair[0]).as_secs_f64())
-            .collect::<Vec<_>>();
-        let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
-        (intervals
-            .iter()
-            .map(|value| (value - mean).powi(2))
-            .sum::<f64>()
-            / intervals.len() as f64)
-            .sqrt()
-    };
-    let v = serde_json::json!({"topic":topic,"samples":arrivals.len(),"rate_hz":rate,"window":window,"frame_bytes":{"min":sizes.iter().copied().reduce(f64::min).unwrap_or(0.0),"avg":avg_size,"max":sizes.iter().copied().reduce(f64::max).unwrap_or(0.0)},"jitter_s":jitter});
-    if json {
-        println!("{v}")
-    } else {
-        println!(
-            "{}: {:.3} Hz ({} samples), frame bytes min/avg/max {:.0}/{:.1}/{:.0}, jitter {:.6}s",
-            topic,
-            rate,
-            arrivals.len(),
-            v["frame_bytes"]["min"].as_f64().unwrap_or(0.0),
-            avg_size,
-            v["frame_bytes"]["max"].as_f64().unwrap_or(0.0),
-            jitter
-        );
-    }
-    Ok(())
+    .await;
+    session.close().await;
+    result
 }
 #[allow(clippy::too_many_arguments)]
 async fn run_pub(
     url: RelayUrl,
     token: Option<String>,
+    token_file: Option<PathBuf>,
     topic: String,
     type_name: String,
     value: String,
@@ -1207,106 +1309,116 @@ async fn run_pub(
         return Err(session_error("--lease requires --command-path"));
     }
     let command = operator(command_path)?;
-    let (connection, origin, remote, ros, doc, initial) =
-        rpc::cli::remote_catalog(&url, token, |doc| {
+    let (session, origin, remote, ros, doc, initial) =
+        rpc::cli::remote_catalog(&url, token, token_file, |doc| {
             (motion && !paths.is_empty()) || doc.topics.iter().any(|t| t.name == topic)
         })
         .await?;
-    if !live_robot(&ros, &initial) {
-        return Err(session_error(
-            "cannot publish to a recording or a different robot",
-        ));
-    }
-    let target = doc.topics.iter().find(|t| t.name == topic);
-    let schema = if let Some(target) = target {
-        if !motion && !target.publishable {
+    let mut session = Some(session);
+    let result = async {
+        if !live_robot(&ros, &initial) {
+            return Err(session_error(
+                "cannot publish to a recording or a different robot",
+            ));
+        }
+        let target = doc.topics.iter().find(|t| t.name == topic);
+        let schema = if let Some(target) = target {
+            if !motion && !target.publishable {
+                return Err(denied());
+            }
+            if target.type_name != type_name {
+                return Err(session_error("topic type mismatch"));
+            }
+            schema_for_topic(&doc, target, &paths)?
+        } else if motion {
+            let local = load_schemas(&paths)?;
+            let entry = local
+                .get(&type_name)
+                .ok_or_else(|| session_error("topic not found and no matching --msg-path schema"))?;
+            compiled(&local, &type_name, &entry.type_hash)?
+        } else {
             return Err(denied());
+        };
+        // Echo emits byte sequences as base64 strings. Accept both that form and numeric arrays.
+        let cdr = match schema.encode(&value) {
+            Err(CdrError::InvalidJson) => schema.encode_base64(&value),
+            result => result,
         }
-        if target.type_name != type_name {
-            return Err(session_error("topic type mismatch"));
-        }
-        schema_for_topic(&doc, target, &paths)?
-    } else if motion {
-        let local = load_schemas(&paths)?;
-        let entry = local
-            .get(&type_name)
-            .ok_or_else(|| session_error("topic not found and no matching --msg-path schema"))?;
-        compiled(&local, &type_name, &entry.type_hash)?
-    } else {
-        return Err(denied());
-    };
-    // Echo emits byte sequences as base64 strings. Accept both that form and numeric arrays.
-    let cdr = match schema.encode(&value) {
-        Err(CdrError::InvalidJson) => schema.encode_base64(&value),
-        result => result,
-    }
-    .map_err(|error| CliError::Session(format!("JSON could not be encoded as CDR: {error}")))?;
-    let publication = if motion {
-        None
-    } else {
-        let transport = rpc::MoqSocketTransport::new(origin.clone(), remote, &command.operator)
-            .map_err(session_error)?;
-        Some((transport, target.ok_or_else(denied)?))
-    };
-    let rate = rate.filter(|_| !once);
-    let mut notice = String::new();
-    let mut published = false;
-    let (message_out, success) = (&mut notice, &mut published);
-    let publish = |lease: rpc::LeaseSnapshot, velocity: Option<moq_net::datagram::Producer>| async move {
-        let mut velocity = velocity;
-        let mut clock = crate::MonotonicTimestamp::default();
-        let mut interval = rate.map(|hz| {
-            let mut interval = tokio::time::interval(Duration::from_secs_f64(1.0 / hz));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval
-        });
-        loop {
-            if let Some(ticks) = &mut interval {
-                ticks.tick().await;
-            }
-            if let Some(datagrams) = &mut velocity {
-                let frame = CmdVelFrame::new(lease.lease_epoch, cdr.clone())
-                    .and_then(|f| f.encode())
-                    .map_err(session_error)?;
-                datagrams
-                    .write(moq_net::datagram::Datagram::new(clock.next()?, frame))
-                    .map_err(session_error)?;
-            } else if let Some((transport, topic)) = &publication {
-                let message = rpc::cli::publish(transport, topic, &lease, cdr.clone())?.await?;
-                if !message.is_empty() && message != *message_out {
-                    eprintln!("moq-ros: {message}");
-                    *message_out = message;
+        .map_err(|error| CliError::Session(format!("JSON could not be encoded as CDR: {error}")))?;
+        let publication = if motion {
+            None
+        } else {
+            let transport = rpc::MoqSocketTransport::new(origin.clone(), remote, &command.operator)
+                .map_err(session_error)?;
+            Some((transport, target.ok_or_else(denied)?))
+        };
+        let rate = rate.filter(|_| !once);
+        let mut notice = String::new();
+        let mut published = false;
+        let (message_out, success) = (&mut notice, &mut published);
+        let publish = |lease: rpc::LeaseSnapshot, velocity: Option<moq_net::datagram::Producer>| async move {
+            let mut velocity = velocity;
+            let mut clock = crate::MonotonicTimestamp::default();
+            let mut interval = rate.map(|hz| {
+                let mut interval = tokio::time::interval(Duration::from_secs_f64(1.0 / hz));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval
+            });
+            loop {
+                if let Some(ticks) = &mut interval {
+                    ticks.tick().await;
                 }
-            } else {
-                return Err(session_error("missing motion datagram track"));
-            }
-            *success = true;
-            if interval.is_none() {
-                if velocity.is_some() {
-                    // Keep a one-shot motion grant open while the datagram crosses the relay.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Some(datagrams) = &mut velocity {
+                    let frame = CmdVelFrame::new(lease.lease_epoch, cdr.clone())
+                        .and_then(|f| f.encode())
+                        .map_err(session_error)?;
+                    datagrams
+                        .write(moq_net::datagram::Datagram::new(clock.next()?, frame))
+                        .map_err(session_error)?;
+                } else if let Some((transport, topic)) = &publication {
+                    let message = rpc::cli::publish(transport, topic, &lease, cdr.clone())?.await?;
+                    if !message.is_empty() && message != *message_out {
+                        eprintln!("moq-ros: {message}");
+                        *message_out = message;
+                    }
+                } else {
+                    return Err(session_error("missing motion datagram track"));
                 }
-                return Ok(());
+                *success = true;
+                if interval.is_none() {
+                    if velocity.is_some() {
+                        // Keep a one-shot motion grant open while the datagram crosses the relay.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    return Ok(());
+                }
             }
+        };
+        let interrupted = if lease {
+            let owned = session.take().expect("session still owned");
+            leased_publish(owned, &origin, &ros, command, initial, motion, publish).await?
+        } else {
+            let conn = &session.as_ref().expect("session still owned").connection;
+            tokio::select! {
+                result = publish(initial, None) => {result?; false}
+                _ = shutdown_signal() => true,
+                _ = conn.closed() => return Err(session_error("publication session closed")),
+            }
+        };
+        if json {
+            let mut result = serde_json::json!({"published":published,"topic":topic,"type":type_name,"lease":lease,"interrupted":interrupted});
+            if !notice.is_empty() {
+                result["message"] = notice.into();
+            }
+            println!("{result}");
         }
-    };
-    let interrupted = if lease {
-        leased_publish(connection, &origin, &ros, command, initial, motion, publish).await?
-    } else {
-        tokio::select! {
-            result = publish(initial, None) => {result?; false}
-            _ = shutdown_signal() => true,
-            _ = connection.closed() => return Err(session_error("publication session closed")),
-        }
-    };
-    if json {
-        let mut result = serde_json::json!({"published":published,"topic":topic,"type":type_name,"lease":lease,"interrupted":interrupted});
-        if !notice.is_empty() {
-            result["message"] = notice.into();
-        }
-        println!("{result}");
+        Ok::<(), CliError>(())
     }
-    Ok(())
+    .await;
+    if let Some(session) = session {
+        session.close().await;
+    }
+    result
 }
 
 pub(super) fn operator(path: Option<String>) -> Result<CommandMessage, CliError> {
@@ -1330,7 +1442,7 @@ pub(super) fn live_robot(ros: &moq_net::broadcast::Consumer, lease: &rpc::LeaseS
 
 /// Keep renewing and observing an optional grant even while a topic RPC awaits a reader.
 async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
-    connection: moq_tokio::Connection,
+    session: crate::token::RelaySession,
     origin: &moq_net::origin::Producer,
     ros: &moq_net::broadcast::Consumer,
     command: CommandMessage,
@@ -1340,47 +1452,66 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
 ) -> Result<bool, CliError> {
     let owner = moq_ros_dds::operator_key(&command.operator);
     if initial.estop || initial.ttl_ms < 3 {
+        session.close().await;
         return Err(session_error(
             "robot is e-stopped or has an invalid lease TTL",
         ));
     }
     if initial.owner != 0 && initial.owner != owner && initial.rank >= command.rank {
+        session.close().await;
         return Err(session_error("another operator already holds the lease"));
     }
-    let epoch = initial
-        .lease_epoch
-        .checked_add(1)
-        .ok_or_else(|| session_error("lease epoch exhausted"))?;
-    let route = origin
-        .route(command.path, moq_net::origin::RouteOptions::hidden())
-        .map_err(session_error)?;
-    let mut track = route
-        .broadcast()
-        .create_track(
-            "lease",
-            moq_net::track::Info::default()
-                .with_priority(127)
-                .with_timescale(moq_net::Timescale::MICRO)
-                .with_max_age(None),
-        )
-        .ok_or_else(|| session_error("lease track already exists"))?;
+    let Some(epoch) = initial.lease_epoch.checked_add(1) else {
+        session.close().await;
+        return Err(session_error("lease epoch exhausted"));
+    };
+    let route = match origin.route(command.path, moq_net::origin::RouteOptions::hidden()) {
+        Ok(route) => route,
+        Err(error) => {
+            session.close().await;
+            return Err(session_error(error));
+        }
+    };
+    let mut track = match route.broadcast().create_track(
+        "lease",
+        moq_net::track::Info::default()
+            .with_priority(127)
+            .with_timescale(moq_net::Timescale::MICRO)
+            .with_max_age(None),
+    ) {
+        Some(track) => track,
+        None => {
+            session.close().await;
+            return Err(session_error("lease track already exists"));
+        }
+    };
     let mut velocity = if motion {
-        Some(
-            route
-                .broadcast()
-                .create_datagrams(
-                    "cmd_vel",
-                    moq_net::datagram::Info::default()
-                        .with_timescale(moq_net::Timescale::MICRO)
-                        .with_priority(120),
-                )
-                .ok_or_else(|| session_error("cmd_vel datagram track already exists"))?,
-        )
+        match route.broadcast().create_datagrams(
+            "cmd_vel",
+            moq_net::datagram::Info::default()
+                .with_timescale(moq_net::Timescale::MICRO)
+                .with_priority(120),
+        ) {
+            Some(datagrams) => Some(datagrams),
+            None => {
+                session.close().await;
+                return Err(session_error("cmd_vel datagram track already exists"));
+            }
+        }
     } else {
         None
     };
-    route.announce().map_err(session_error)?;
-    let mut reader = crate::LeaseReader::new(ros)?;
+    if let Err(error) = route.announce() {
+        session.close().await;
+        return Err(session_error(error));
+    }
+    let mut reader = match crate::LeaseReader::new(ros) {
+        Ok(reader) => reader,
+        Err(error) => {
+            session.close().await;
+            return Err(session_error(error));
+        }
+    };
     let signal = shutdown_signal();
     tokio::pin!(signal);
     let mut demand = track.demand();
@@ -1400,9 +1531,21 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
         Ok::<(), CliError>(())
     };
     tokio::select! {
-        _ = &mut signal => return Ok(true),
-        ready = tokio::time::timeout(crate::MAX_DDS_RPC_WAIT, subscribed) =>
-            ready.map_err(|_| session_error("robot did not subscribe to the command path"))??,
+        _ = &mut signal => {
+            session.close().await;
+            return Ok(true);
+        }
+        ready = tokio::time::timeout(crate::MAX_DDS_RPC_WAIT, subscribed) => match ready {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                session.close().await;
+                return Err(error);
+            }
+            Err(_) => {
+                session.close().await;
+                return Err(session_error("robot did not subscribe to the command path"));
+            }
+        },
     }
     let grant_id = crate::grant_id()?;
     let mut clock = crate::MonotonicTimestamp::default();
@@ -1454,7 +1597,7 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
     };
     let result = tokio::select! {
         _ = &mut signal => Ok(true),
-        _ = connection.closed() => Err(session_error("command session closed")),
+        _ = session.connection.closed() => Err(session_error("command session closed")),
         result = run => result.map(|()| false),
     };
     // The lease subscription shares this session. Stop reading before waiting for idle.
@@ -1464,10 +1607,7 @@ async fn leased_publish<F: Future<Output = Result<(), CliError>>>(
     if let Some(datagrams) = velocity {
         datagrams.finish();
     }
-    let drained = connection
-        .drain(Duration::from_secs(2))
-        .await
-        .map_err(session_error);
+    let drained = session.drain(Duration::from_secs(2)).await;
     let interrupted = result?;
     released?;
     let _finished = finished?;
@@ -1793,6 +1933,7 @@ mod tests {
         run(Command::TopicList {
             url: url.clone(),
             token: None,
+            token_file: None,
             types: true,
             qos: true,
             json: true,
@@ -1802,6 +1943,7 @@ mod tests {
         run(Command::Graph {
             url: url.clone(),
             token: None,
+            token_file: None,
             json: true,
         })
         .await
@@ -1809,6 +1951,7 @@ mod tests {
         run(Command::TopicInfo {
             url: url.clone(),
             token: None,
+            token_file: None,
             topic: "/chatter".into(),
             json: true,
         })
@@ -1830,6 +1973,7 @@ mod tests {
                 run(Command::TopicEcho {
                     url: echo_url,
                     token: None,
+                    token_file: None,
                     topic: "/chatter".into(),
                     once: true,
                     raw_cdr: false,
@@ -1855,6 +1999,7 @@ mod tests {
         let denied = run(Command::TopicPub {
             url: url.clone(),
             token: None,
+            token_file: None,
             topic: "/chatter".into(),
             type_name: "geometry_msgs/msg/Twist".into(),
             value: r#"{"linear":{"x":0.25,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.1}}"#
@@ -1886,6 +2031,7 @@ mod tests {
         run(Command::TopicHz {
             url: url.clone(),
             token: None,
+            token_file: None,
             topic: "/chatter".into(),
             window: 2,
             json: true,
@@ -1896,6 +2042,7 @@ mod tests {
         run(Command::TopicPub {
             url: url.clone(),
             token: None,
+            token_file: None,
             topic: "/cmd_vel".into(),
             type_name: "geometry_msgs/msg/Twist".into(),
             value: r#"{"linear":{"x":0.25,"y":0.0,"z":0.0},"angular":{"x":0.0,"y":0.0,"z":0.1}}"#

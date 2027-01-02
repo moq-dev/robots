@@ -14,7 +14,7 @@ for await (const { stamp, value } of robot.subscribe("/scan")) {
 }
 ```
 
-`robot.catalog`, `robot.lease`, `robot.online`, `robot.cameras`, and `robot.error` are [`@moq/signals`](https://www.npmjs.com/package/@moq/signals) getters. They follow the robot through reconnects and restarts, and read `undefined` while the robot is offline. Every handle has a `close()` that is safe to call twice, and `robot.close()` closes them all. A URL whose first dial fails isn't dialed again: `robot.error` says why, and a new `Robot.connect` tries again. A connection passed as `connection` stays the caller's: nothing here closes or reconfigures it.
+`robot.catalog`, `robot.lease`, `robot.online`, `robot.cameras`, and `robot.error` are [`@moq/signals`](https://www.npmjs.com/package/@moq/signals) getters. They follow the robot through reconnects and restarts, and read `undefined` while the robot is offline. Every handle has a `close()` that is safe to call twice, and `robot.close()` closes them all. A URL whose first dial fails isn't dialed again: `robot.error` says why, and a new `Robot.connect` tries again. Pass `tokens` as a `readonly string[]` or a `Signal<readonly string[]>` (instead of a single `token`) to rotate bearer tokens in band on an owned connection without reconnecting. A connection passed as `connection` stays the caller's: nothing here closes or reconfigures it.
 
 ## Topics
 

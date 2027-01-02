@@ -719,3 +719,101 @@ fn foxglove_advertises_idl_char_ros2msg_and_skips_tampered_hash() {
     assert_eq!(messages2[0]["channels"], json!([]));
     assert_eq!(messages2[1]["op"], "status");
 }
+
+#[tokio::test]
+async fn live_camera_panel_pins_follow_to_robot_identity() {
+    let origin = moq_tokio::origin::spawn();
+    let remote = origin.consume();
+    let robot_id: moq_net::Identity = "robot-alpha".parse().unwrap();
+    let impostor_id: moq_net::Identity = "impostor-beta".parse().unwrap();
+
+    let ros_route = origin
+        .route(
+            "ros",
+            moq_net::origin::RouteOptions::hidden().with_identity(robot_id.clone(), 0),
+        )
+        .unwrap();
+    ros_route.announce().unwrap();
+    let ros = remote.request("ros", Some(robot_id.clone())).await.unwrap();
+
+    let publish_camera = |identity: moq_net::Identity, frame_id: &str| {
+        let route = origin
+            .route(
+                "cam/front.hang",
+                moq_net::origin::RouteOptions::default().with_identity(identity, 0),
+            )
+            .unwrap();
+        let mut broadcast = route.broadcast().clone();
+        let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+            profile: 0x42,
+            constraints: 0,
+            level: 0x1e,
+            in_band: true,
+        });
+        video.container = hang::catalog::Container::Raw;
+        let mut producer = moq_mux::catalog::Producer::<crate::RosCatalogExt>::new(
+            &mut broadcast,
+            moq_mux::catalog::Config::default()
+                .with_catalog(hang::catalog::Catalog::<crate::RosCatalogExt>::default()),
+        )
+        .unwrap();
+        let mut track = broadcast
+            .create_track("video", producer.track_info(60))
+            .unwrap();
+        {
+            let mut guard = producer.modify(None).unwrap();
+            guard.video.renditions.insert("video".into(), video);
+            guard.ext.ros = Some(crate::RosMediaMetadata {
+                frame_id: frame_id.into(),
+            });
+        }
+        route.announce().unwrap();
+        track
+            .write_frame(moq_net::frame::Frame::new(
+                producer.clock().now(),
+                Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88]),
+            ))
+            .unwrap();
+        (route, producer, track)
+    };
+
+    // Publish an impostor camera route first; a pinned panel must never consume it.
+    let _impostor = publish_camera(impostor_id, "impostor-frame");
+    let bridge = Arc::new(Bridge {
+        remote,
+        ros,
+        access: None,
+        panels: Arc::new(Semaphore::new(4)),
+    });
+    let camera = moq_ros_dds::CatalogCamera {
+        name: "front".into(),
+        track: "cam/front.hang".into(),
+        source_kind: Some("device".into()),
+        source: Some("/dev/video0".into()),
+    };
+    let mut stream = panel(
+        bridge,
+        Source::Video(camera, "/cam/front/compressed_video".into()),
+        None,
+        1,
+        None,
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), stream.next())
+            .await
+            .is_err(),
+        "panel must ignore a camera broadcast with a different identity"
+    );
+
+    // Once the robot's own identity publishes the camera route, frames flow from it.
+    let _real = publish_camera(robot_id, "robot-frame");
+    let message = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("pinned camera frame should arrive")
+        .unwrap()
+        .unwrap();
+    let payload = message.into_data();
+    let schema = CompiledSchema::new(VIDEO_TYPE, VIDEO_MSG, VIDEO_REFS).unwrap();
+    let decoded: Value = serde_json::from_str(&schema.decode(&payload[13..]).unwrap()).unwrap();
+    assert_eq!(decoded["frame_id"], "robot-frame");
+}
