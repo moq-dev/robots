@@ -423,7 +423,15 @@ pub(super) fn history_origin() -> moq_net::origin::Producer {
 }
 
 pub(super) fn client_config() -> moq_tokio::connect::Config {
-    crate::token::client_config()
+    let config = crate::token::client_config();
+    #[cfg(test)]
+    {
+        let mut config = config;
+        config.tls.insecure = Some(true);
+        config
+    }
+    #[cfg(not(test))]
+    config
 }
 
 pub(super) fn connect(
