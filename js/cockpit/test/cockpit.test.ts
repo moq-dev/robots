@@ -853,10 +853,21 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 			topicBtn.textContent = "/chatter";
 			const input = document.createElement("input");
 			const bar = document.createElement("footer");
-			document.body.append(topicBtn, input, bar);
+			// Another cockpit on the page, for another robot.
+			let otherStops = 0;
+			const otherBar = document.createElement("footer");
+			const other = {
+				...view,
+				control: makeHandle,
+				async estop() {
+					otherStops++;
+				},
+			};
+			document.body.append(topicBtn, input, bar, otherBar);
 
 			const scope = new Effect();
 			drive(scope, bar, view as never);
+			drive(scope, otherBar, other as never);
 			await flush();
 
 			const buttons = Array.from(bar.querySelectorAll("button"));
@@ -867,9 +878,11 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 
 			// 1. Idle with focus on body: label promises Space, and Space triggers E-stop.
 			const idleLabel = stopBtn.textContent;
-			window.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+			const space = { code: "Space", bubbles: true, composed: true, cancelable: true };
+			document.body.dispatchEvent(new KeyboardEvent("keydown", space));
 			await flush();
 			const estopsAfterIdleSpace = estops;
+			const otherStopsAfterIdleSpace = otherStops;
 			resolveEstop?.();
 			await flush();
 
@@ -963,6 +976,7 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 			return {
 				idleLabel,
 				estopsAfterIdleSpace,
+				otherStopsAfterIdleSpace,
 				buttonFocusLabel,
 				estopsAfterButtonSpace,
 				inputFocusLabel,
@@ -983,6 +997,7 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 
 		expect(result.idleLabel).toBe("■  E-stop  ·  Space");
 		expect(result.estopsAfterIdleSpace).toBe(1);
+		expect(result.otherStopsAfterIdleSpace).toBe(1);
 		expect(result.buttonFocusLabel).toBe("■  E-stop");
 		expect(result.estopsAfterButtonSpace).toBe(1);
 		expect(result.inputFocusLabel).toBe("■  E-stop");

@@ -332,7 +332,7 @@ export class Teleop {
 	#stamp = 0;
 	#closing?: Promise<void>;
 	/** Ends the wait for the echo of a release, for an E-stop sent meanwhile. */
-	readonly #preempt = new AbortController();
+	#preempt?: AbortController;
 	#sentStopTrack?: Track.Producer;
 
 	/** @internal */
@@ -446,7 +446,11 @@ export class Teleop {
 		if (this.#effect.abort.aborted) throw new TeleopError("CLOSED");
 		this.#sync();
 		this.#dispatch({ kind: "estop" });
-		if (this.#closing) this.#preempt.abort();
+		if (this.#closing && this.#preempt) {
+			// The stop takes the session back, and it closes again once the robot echoes it.
+			this.#closing = undefined;
+			this.#preempt.abort();
+		}
 		await until(
 			this.#state,
 			(state) => {
@@ -479,8 +483,8 @@ export class Teleop {
 	/**
 	 * Release control, if held, and retract the command broadcast. The release is sent at once, so it also works from a
 	 * page's `pagehide`. Resolves once the robot echoes it, or after the lease's TTL, when the robot has stopped by itself.
-	 * An E-stop that isn't echoed yet gets as long to go through, and {@link estop} still works until this resolves. Safe
-	 * to call more than once.
+	 * An E-stop that isn't echoed yet gets as long to go through. One sent before this resolves keeps the session open
+	 * until the robot echoes it, or until the next call. Safe to call more than once.
 	 */
 	close(): Promise<void> {
 		this.#closing ??= this.#shutdown();
@@ -488,22 +492,24 @@ export class Teleop {
 	}
 
 	async #shutdown(): Promise<void> {
-		const limit = (signal = this.#effect.abort) =>
-			timeoutSignal(Duration.millis(ttlOf(this.#lease.peek())), { signal });
+		const limit = timeoutSignal(Duration.millis(ttlOf(this.#lease.peek())), { signal: this.#effect.abort });
 		const give = () => {};
-		const stopped = () => until(this.#state, (state) => state.status !== "stopping" || undefined, limit()).catch(give);
-		if (this.#state.peek().status === "stopping") await stopped();
+		const stopped = (signal: AbortSignal) =>
+			until(this.#state, (state) => state.status !== "stopping" || undefined, signal).catch(give);
+		if (this.#state.peek().status === "stopping") await stopped(limit);
 		const { owner, rank, status, base } = this.#state.peek();
 		this.#dispatch({ kind: "close" });
 		if (status === "active" || status === "claiming") {
 			// A claim in flight is granted first and released after, so wait until both are through.
 			const released = (lease: Lease | undefined) =>
 				!lease || (moved(base, lease) && (lease.owner !== owner || lease.rank !== rank));
-			const wait = limit(AbortSignal.any([this.#effect.abort, this.#preempt.signal]));
-			await until(this.#lease, (lease) => released(lease) || undefined, wait).catch(give);
-			if (this.#state.peek().status === "stopping") {
-				await stopped();
-				this.#dispatch({ kind: "close" });
+			this.#preempt = new AbortController();
+			const { signal } = this.#preempt;
+			await until(this.#lease, (lease) => released(lease) || undefined, AbortSignal.any([limit, signal])).catch(give);
+			this.#preempt = undefined;
+			if (signal.aborted) {
+				await stopped(this.#effect.abort);
+				return this.close();
 			}
 		}
 		const tracks = this.#tracks.peek();

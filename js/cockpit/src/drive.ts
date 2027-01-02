@@ -4,6 +4,9 @@ import { type Effect, Signal } from "@moq/signals";
 import { button, message, node } from "./dom.js";
 import type { View } from "./embed.js";
 
+// Every cockpit on a page hears the same Space, and each stops its own robot.
+const stops = new WeakSet<Event>();
+
 const keys = ["KeyW", "ArrowUp", "KeyS", "ArrowDown", "KeyA", "ArrowLeft", "KeyD", "ArrowRight"];
 
 // The CLI's documented 0.2 m/s at 10 Hz. One radian/s at full steering lock.
@@ -198,9 +201,11 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		if (event.metaKey || event.key === "Meta") clearKeys();
 		if (event.code === "Space") {
 			const controlling = active() || claim || releasing || stopping;
-			const plain = !event.ctrlKey && !event.metaKey && !event.altKey && !event.defaultPrevented;
+			const handled = event.defaultPrevented && !stops.has(event);
+			const plain = !event.ctrlKey && !event.metaKey && !event.altKey && !handled;
 			if (controlling || (plain && spaceActive())) {
 				event.preventDefault();
+				stops.add(event);
 				stop();
 				return;
 			}

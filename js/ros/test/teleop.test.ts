@@ -216,6 +216,38 @@ test("an E-stop goes out at once while a release waits for its echo, and the han
 	expect(fake.kernel.state).toMatchObject({ owner: 0n, estop: false });
 });
 
+test("an E-stop sent during a release outlasts the connection, until the session is closed again", async () => {
+	const { origin, table, fake, robot } = await setup();
+	const teleop = robot.teleop({ commandPath: ALICE });
+	await clock.drive(teleop.claim());
+	const closing = teleop.close();
+	// The link drops before the stop gets out, and stays down for longer than the lease.
+	origin.set(undefined);
+	const stop = teleop.estop();
+	stop.catch(() => {});
+	await clock.advance(Duration.secs(10));
+	expect(teleop.status.peek()).toBe("stopping");
+	expect(kinds(fake)).not.toContain("estop");
+	origin.set(table);
+	await clock.drive(Promise.all([stop, closing]));
+	expect(kinds(fake)).toContain("estop");
+	expect(teleop.status.peek()).toBe("closed");
+
+	const next = robot.teleop({ commandPath: ALICE });
+	await clock.drive(next.clearEstop());
+	await clock.drive(next.claim());
+	const release = next.close();
+	origin.set(undefined);
+	const stopped = next.estop().catch((error) => error.code);
+	await clock.advance(Duration.secs(10));
+	expect(next.status.peek()).toBe("stopping");
+	// An offline robot's TTL counts as 2 seconds.
+	const started = clock.now();
+	await clock.drive(Promise.all([next.close(), release]));
+	expect(clock.now().since(started).asMillis()).toBeLessThanOrEqual(2000);
+	expect(await stopped).toBe("CLOSED");
+});
+
 test("closing a lower-rank claim does not stall for ttl_ms when the same operator wins at a higher rank", async () => {
 	const LOW = ".ros/cmd/rank-3/bob";
 	const { fake, robot, settle } = await setup({ commands: [BOB, LOW], ttl: 10_000n });
