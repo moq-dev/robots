@@ -411,12 +411,48 @@ impl Graph {
         })
     }
 
+    /// Close the underlying Zenoh session with a bounded timeout so any queued
+    /// final frames (such as a shutdown zero Twist) flush before process exit.
+    pub async fn close(&self) {
+        if let Err(error) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.0.session.close(),
+        )
+        .await
+        .unwrap_or_else(|_| Err("Zenoh session close timed out".into()))
+        {
+            eprintln!("moq-ros: Zenoh session close failed: {error}");
+        }
+    }
+
     pub fn publisher(&self, name: &str, ty: &str, profile: DdsQos) -> Result<Publisher> {
         let congestion = match profile.reliability {
             Reliability::Reliable => CongestionControl::Block,
             Reliability::BestEffort => CongestionControl::Drop,
         };
         self.declare_publisher(name, ty, profile, congestion, Priority::DEFAULT)
+    }
+
+    /// Dedicated `/cmd_vel` motion publisher on a blocking OS thread with
+    /// `Priority::RealTime` and `CongestionControl::Block`.
+    ///
+    /// Moving Twists coalesce latest-wins off the async bridge loop; a zero
+    /// Twist stop preempts any pending moving Twist and reports non-delivery
+    /// so `unsent_stop` stays armed until Zenoh accepts the stop.
+    pub fn motion_publisher(
+        &self,
+        name: &str,
+        ty: &str,
+        profile: DdsQos,
+    ) -> Result<MotionPublisher> {
+        let publisher = self.declare_publisher(
+            name,
+            ty,
+            profile,
+            CongestionControl::Block,
+            Priority::RealTime,
+        )?;
+        MotionPublisher::spawn(publisher)
     }
 
     /// Unacknowledged topic RPCs retain the reliable ROS declaration. On
@@ -636,5 +672,278 @@ impl Publisher {
             .put(bytes)
             .attachment(self.declaration.next()?.1)
             .wait()
+    }
+
+    fn write_direct(&self, data: Vec<u8>) -> Result<()> {
+        if !(4..=MAX_RAW_CDR_BYTES).contains(&data.len()) {
+            return Err("invalid CDR frame length".into());
+        }
+        self.publisher
+            .put(bytes::Bytes::from(data))
+            .attachment(self.declaration.next()?.1)
+            .wait()
+    }
+}
+
+/// Delivery state of the most recent motion stop submitted to [`MotionPublisher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopState {
+    Idle,
+    InFlight,
+    Failed,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StopProgress {
+    completed_gen: u64,
+    error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct MotionQueue {
+    pending_stop: Option<(u64, Vec<u8>)>,
+    pending_twist: Option<Vec<u8>>,
+    requested_stop_gen: u64,
+    completed_stop_gen: u64,
+    stop_error: Option<String>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct MotionShared {
+    queue: Mutex<MotionQueue>,
+    wake: std::sync::Condvar,
+    progress: tokio::sync::watch::Sender<StopProgress>,
+}
+
+/// Dedicated blocking OS-thread publisher for `/cmd_vel` motion frames.
+///
+/// Uses `Priority::RealTime` and `CongestionControl::Block` so bulk sensor
+/// traffic cannot sit ahead of a stop and Zenoh never silently drops a zero
+/// Twist. Moving Twists coalesce latest-wins; stops preempt queued moving
+/// Twists and surface delivery errors asynchronously.
+#[derive(Debug)]
+pub struct MotionPublisher {
+    publisher: Arc<Publisher>,
+    shared: Arc<MotionShared>,
+    progress: tokio::sync::watch::Receiver<StopProgress>,
+}
+
+impl MotionPublisher {
+    fn spawn(publisher: Publisher) -> Result<Self> {
+        let publisher = Arc::new(publisher);
+        let (progress_tx, progress_rx) = tokio::sync::watch::channel(StopProgress::default());
+        let shared = Arc::new(MotionShared {
+            queue: Mutex::new(MotionQueue::default()),
+            wake: std::sync::Condvar::new(),
+            progress: progress_tx,
+        });
+        let worker_pub = publisher.clone();
+        let worker_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("moq-ros-motion".into())
+            .spawn(move || Self::run(worker_pub, worker_shared))
+            .map_err(|error| format!("spawn Zenoh motion writer thread: {error}"))?;
+        Ok(Self {
+            publisher,
+            shared,
+            progress: progress_rx,
+        })
+    }
+
+    fn run(publisher: Arc<Publisher>, shared: Arc<MotionShared>) {
+        loop {
+            let work = {
+                let mut q = shared
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if let Some((generation, stop)) = q.pending_stop.take() {
+                        // A zero-Twist stop always preempts queued moving Twists.
+                        q.pending_twist = None;
+                        break Some((Some(generation), stop));
+                    }
+                    if let Some(twist) = q.pending_twist.take() {
+                        break Some((None, twist));
+                    }
+                    if q.closed {
+                        break None;
+                    }
+                    q = shared
+                        .wake
+                        .wait(q)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            let Some((stop_gen, data)) = work else {
+                break;
+            };
+            let result = publisher.write_direct(data);
+            let mut q = shared
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match (stop_gen, result) {
+                (Some(generation), Ok(())) => {
+                    q.completed_stop_gen = q.completed_stop_gen.max(generation);
+                    if q.completed_stop_gen >= q.requested_stop_gen {
+                        q.stop_error = None;
+                    }
+                    let _ = shared.progress.send(StopProgress {
+                        completed_gen: q.completed_stop_gen,
+                        error: q.stop_error.clone(),
+                    });
+                }
+                (Some(_), Err(error)) => {
+                    let message = error.to_string();
+                    q.stop_error = Some(message.clone());
+                    let _ = shared.progress.send(StopProgress {
+                        completed_gen: q.completed_stop_gen,
+                        error: Some(message),
+                    });
+                }
+                (None, Ok(())) => {}
+                (None, Err(error)) => {
+                    eprintln!("moq-ros: dropping cmd_vel: {error}");
+                }
+            }
+        }
+    }
+
+    pub fn priority(&self) -> Priority {
+        self.publisher.publisher.priority()
+    }
+
+    pub fn congestion_control(&self) -> CongestionControl {
+        self.publisher.publisher.congestion_control()
+    }
+
+    pub async fn wait_matched(&self) -> Result<()> {
+        self.publisher.wait_matched().await
+    }
+
+    pub fn matched(&self) -> Result<bool> {
+        self.publisher.matched()
+    }
+
+    /// Submit a moving Twist without blocking the async event loop. Overwrites
+    /// any previously queued moving Twist, and never preempts a pending stop.
+    pub fn write_twist(&self, data: Vec<u8>) -> Result<()> {
+        if !(4..=MAX_RAW_CDR_BYTES).contains(&data.len()) {
+            return Err("invalid CDR frame length".into());
+        }
+        if self.publisher.session.is_closed() {
+            return Err("Zenoh session closed".into());
+        }
+        let mut q = self
+            .shared
+            .queue
+            .lock()
+            .map_err(|_| "motion queue poisoned")?;
+        if q.closed {
+            return Err("motion writer closed".into());
+        }
+        if q.pending_stop.is_some() {
+            return Ok(());
+        }
+        q.pending_twist = Some(data);
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// Submit a zero-Twist stop without blocking the async event loop.
+    /// Preempts any queued moving Twist and arms delivery tracking until the
+    /// blocking writer thread completes `put().wait()`.
+    pub fn write_stop(&self, data: Vec<u8>) -> Result<()> {
+        if !(4..=MAX_RAW_CDR_BYTES).contains(&data.len()) {
+            return Err("invalid CDR frame length".into());
+        }
+        if self.publisher.session.is_closed() {
+            return Err("Zenoh session closed".into());
+        }
+        let mut q = self
+            .shared
+            .queue
+            .lock()
+            .map_err(|_| "motion queue poisoned")?;
+        if q.closed {
+            return Err("motion writer closed".into());
+        }
+        q.requested_stop_gen = q.requested_stop_gen.saturating_add(1);
+        q.pending_twist = None;
+        q.pending_stop = Some((q.requested_stop_gen, data));
+        q.stop_error = None;
+        let _ = self.shared.progress.send(StopProgress {
+            completed_gen: q.completed_stop_gen,
+            error: None,
+        });
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    pub fn stop_state(&self) -> StopState {
+        let Ok(q) = self.shared.queue.lock() else {
+            return StopState::Failed;
+        };
+        if q.stop_error.is_some() {
+            StopState::Failed
+        } else if q.completed_stop_gen < q.requested_stop_gen {
+            StopState::InFlight
+        } else {
+            StopState::Idle
+        }
+    }
+
+    /// Resolves with the delivery error if a submitted stop fails on the
+    /// blocking writer thread.
+    pub async fn stop_failed(&self) -> String {
+        let mut rx = self.progress.clone();
+        loop {
+            if let Some(error) = rx.borrow_and_update().error.clone() {
+                return error;
+            }
+            if rx.changed().await.is_err() {
+                return "Zenoh motion writer stopped".into();
+            }
+        }
+    }
+
+    /// Wait until the most recently submitted stop has been accepted by Zenoh
+    /// (`put().wait()` returned `Ok`), or until `timeout` / a write error occurs.
+    pub async fn wait_for_stop(&self, timeout: std::time::Duration) -> bool {
+        let target = {
+            let Ok(q) = self.shared.queue.lock() else {
+                return false;
+            };
+            if q.stop_error.is_some() {
+                return false;
+            }
+            if q.completed_stop_gen >= q.requested_stop_gen {
+                return true;
+            }
+            q.requested_stop_gen
+        };
+        let mut rx = self.progress.clone();
+        matches!(
+            tokio::time::timeout(
+                timeout,
+                rx.wait_for(|p| p.completed_gen >= target || p.error.is_some()),
+            )
+            .await,
+            Ok(Ok(progress)) if progress.completed_gen >= target && progress.error.is_none()
+        )
+    }
+}
+
+impl Drop for MotionPublisher {
+    fn drop(&mut self) {
+        let mut q = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.closed = true;
+        self.shared.wake.notify_one();
     }
 }

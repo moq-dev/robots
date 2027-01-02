@@ -151,7 +151,7 @@ fn sample(id: u8, value: u8) -> Vec<u8> {
 
 fn route(demux: &FeedbackDemuxer, data: &[u8]) -> usize {
     let mut slot = demux.state.lock().unwrap();
-    let live = slot.as_mut().unwrap();
+    let live = slot.live.as_mut().unwrap();
     live.route(data);
     // Independently account for every retained allocation after each input.
     let mut total = 0;
@@ -204,6 +204,7 @@ async fn feedback_only_for_registered_goals_in_arrival_order() {
             .state
             .lock()
             .unwrap()
+            .live
             .as_ref()
             .unwrap()
             .goals
@@ -261,7 +262,7 @@ async fn catalog_diff_preserves_registrations_and_closes_retired_readers() {
     let current = || dispatch.endpoints.lock().unwrap()[&path].clone();
     fn feedback(endpoint: &Endpoint) -> &FeedbackDemuxer {
         match endpoint {
-            Endpoint::Action(a) => a.feedback.as_ref().unwrap(),
+            Endpoint::Action(a) => &a.feedback,
             _ => unreachable!(),
         }
     }
@@ -269,7 +270,10 @@ async fn catalog_diff_preserves_registrations_and_closes_retired_readers() {
         .replace(&[], std::slice::from_ref(&action), &[], &types)
         .unwrap();
     let old = current();
+    // Lazy open: no local feedback reader or pump exists before the first ActionGoal.
+    assert!(!feedback(&old).is_live());
     let active = feedback(&old).register([1; 16]).unwrap();
+    assert!(feedback(&old).is_live());
     let topic = CatalogTopic {
         name: "/lamp".into(),
         type_name: "demo/msg/Lamp".into(),
@@ -289,30 +293,28 @@ async fn catalog_diff_preserves_registrations_and_closes_retired_readers() {
         .replace(&[], std::slice::from_ref(&action), &[], &types)
         .unwrap();
     assert_eq!(active.take(), None);
-    assert!(feedback(&old).state.lock().unwrap().is_none());
+    assert!(feedback(&old).is_closed());
+    assert!(!feedback(&old).is_live());
     let failed = current();
     feedback(&failed).close();
     dispatch
         .replace(&[], std::slice::from_ref(&action), &[], &types)
         .unwrap();
     let changed = current();
-    assert!(feedback(&changed).is_live());
+    assert!(!feedback(&changed).is_closed());
+    assert!(!feedback(&changed).is_live());
     dispatch.replace(&[], &[action], &[], &[]).unwrap();
-    assert!(feedback(&changed).state.lock().unwrap().is_none());
+    assert!(feedback(&changed).is_closed());
     let missing_codec = current();
     dispatch.replace(&[], &[], &[], &[]).unwrap();
-    assert!(feedback(&missing_codec).state.lock().unwrap().is_none());
+    assert!(feedback(&missing_codec).is_closed());
     drop(active);
     for endpoint in [old, failed, changed, missing_codec] {
-        let Some(Endpoint::Action(mut retired)) = Arc::into_inner(endpoint) else {
+        let Some(Endpoint::Action(retired)) = Arc::into_inner(endpoint) else {
             panic!("retired endpoint still shared")
         };
-        assert!(
-            (&mut retired.feedback.as_mut().unwrap().pump)
-                .await
-                .unwrap_err()
-                .is_cancelled()
-        );
+        assert!(retired.feedback.is_closed());
+        assert!(retired.feedback.state.lock().unwrap().pump.is_none());
     }
 }
 
@@ -322,7 +324,8 @@ fn feedback_cache_matches_the_raw_sample_budget() {
     let qos = feedback_qos();
     let limits = qos.resource_limits().unwrap();
     let depth = limits.max_samples;
-    assert_eq!(depth as usize * MAX_RPC_FRAME_BYTES, FEEDBACK_BUDGET);
+    assert_eq!(depth, FEEDBACK_DEPTH as i32);
+    assert!(depth as usize >= MAX_RPC_CONCURRENCY);
     assert_eq!(limits.max_samples_per_instance, depth);
     assert_eq!(qos.history(), Some(History::KeepLast { depth }));
     assert_eq!(qos.durability(), Some(Durability::Volatile));

@@ -143,6 +143,7 @@ async fn demand_and_data_flow_without_discovery_ticks() {
         raw_wanted: false,
         media_wanted: false,
         refresh: Default::default(),
+        retired: Default::default(),
         ringed: false,
         topic: Topic {
             name: name.into(),
@@ -154,7 +155,6 @@ async fn demand_and_data_flow_without_discovery_ticks() {
         track,
         reader: None,
         timestamp: Default::default(),
-        catalog_index: 0,
         retained: retained::Retained::new(),
         last_emit_micros: None,
         max_rate_hz: 0,
@@ -178,7 +178,7 @@ async fn demand_and_data_flow_without_discovery_ticks() {
             sample,
             None,
             &mut retained_bytes,
-            &mut catalog,
+            Some(&mut catalog[0]),
         )
         .unwrap();
     };
@@ -259,7 +259,7 @@ async fn demand_and_data_flow_without_discovery_ticks() {
         sample,
         None,
         &mut retained_bytes,
-        &mut catalog,
+        Some(&mut catalog[0]),
     )
     .unwrap();
     assert_eq!(retained_bytes, latched.len() as u64);

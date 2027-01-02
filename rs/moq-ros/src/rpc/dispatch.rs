@@ -35,7 +35,7 @@ struct Action {
     result_type: Option<CatalogType>,
     // One unsupported result type must not stop the other endpoints.
     codec: Result<ActionResultCodec, CliError>,
-    feedback: Result<FeedbackDemuxer, CliError>,
+    feedback: FeedbackDemuxer,
 }
 
 #[derive(Clone)]
@@ -125,7 +125,7 @@ impl Dispatch {
                 && let Endpoint::Action(a) = old.as_ref()
                 && a.definition == *action
                 && a.result_type.as_ref() == result_type
-                && a.feedback.as_ref().is_ok_and(FeedbackDemuxer::is_live)
+                && !a.feedback.is_closed()
             {
                 old.clone()
             } else {
@@ -133,7 +133,7 @@ impl Dispatch {
                     definition: action.clone(),
                     result_type: result_type.cloned(),
                     codec: action_result_codec(types, action),
-                    feedback: FeedbackDemuxer::open(&self.graph, action),
+                    feedback: FeedbackDemuxer::lazy(self.graph.clone(), action.clone()),
                 })))
             };
             next.insert(path, endpoint);
@@ -143,9 +143,8 @@ impl Dispatch {
         for (path, old) in current.iter() {
             if let Endpoint::Action(a) = old.as_ref()
                 && !next.get(path).is_some_and(|new| Arc::ptr_eq(old, new))
-                && let Ok(feedback) = &a.feedback
             {
-                feedback.close();
+                a.feedback.close();
             }
         }
         let paths = next.keys().cloned().collect();
@@ -355,13 +354,16 @@ impl Call<'_> {
                 .map_err(dds_error);
         }
         // Install the reply reader first to catch even an immediate response.
+        let local_prefix = self.participant()?.guid().prefix;
         let reader = self.reader(format!("rr{name}Reply"), reply)?;
         let writer = self.writer(format!("rq{name}Request"), request)?;
         let in_band = timeout_at(deadline, async {
             let mut publications = writer.as_async_status_stream();
             loop {
-                if let DataWriterStatus::PublicationMatched { current, .. } =
-                    publications.next().await.ok_or(Code::Timeout)?
+                if let DataWriterStatus::PublicationMatched {
+                    reader, current, ..
+                } = publications.next().await.ok_or(Code::Timeout)?
+                    && reader.prefix != local_prefix
                     && current.count() > 0
                 {
                     break;
@@ -372,6 +374,7 @@ impl Call<'_> {
                 if let DataReaderStatus::SubscriptionMatched {
                     current, writer, ..
                 } = subscriptions.next().await.ok_or(Code::Timeout)?
+                    && writer.prefix != local_prefix
                     && current.count() > 0
                 {
                     return Ok(in_band_header(writer));
@@ -393,6 +396,7 @@ impl Call<'_> {
             .dispatch(&self.request.operator_id, &self.request.frame.fence, || {
                 if self.control.disconnected.load(Ordering::Acquire)
                     || self.control.cancel.load(Ordering::Acquire)
+                    || self.control.shutdown.is_cancelled()
                 {
                     return Err(Code::Cancelled);
                 }
@@ -409,22 +413,25 @@ impl Call<'_> {
                 if frame.type_hash != s.request_hash {
                     return Err(Code::TypeMismatch);
                 }
-                let mut service = self
-                    .service(
+                let mut service = tokio::select! {
+                    biased;
+                    _ = self.control.shutdown.cancelled() => return Err(Code::Cancelled),
+                    service = self.service(
                         deadline,
                         &s.name,
                         dds_service_type_name(&s.request_type, "_Request")
                             .ok_or(Code::TypeMismatch)?,
                         dds_service_type_name(&s.response_type, "_Response")
                             .ok_or(Code::TypeMismatch)?,
-                    )
-                    .await?;
+                    ) => service?,
+                };
                 self.fenced(|| service.send(frame.payload.clone(), MAX_DDS_RPC_WAIT))?;
-                self.frame(
-                    RpcKind::ServiceResponse,
-                    &s.response_hash,
-                    service.response(deadline).await?,
-                )
+                let response = tokio::select! {
+                    biased;
+                    _ = self.control.shutdown.cancelled() => return Err(Code::Cancelled),
+                    response = service.response(deadline) => response?,
+                };
+                self.frame(RpcKind::ServiceResponse, &s.response_hash, response)
             }
             (RpcKind::TopicPublish, Some(Endpoint::Topic(t, slot)))
                 if t.publishable && !crate::motion_topic(&t.name, &t.type_name) =>
@@ -566,32 +573,6 @@ impl Call<'_> {
         deadline: Instant,
     ) -> Result<RpcFrame, Code> {
         let action = &endpoint.definition;
-        let demux = endpoint.feedback.as_ref().map_err(dds_error)?;
-        let base = format!("{}/_action", action.name);
-        let ty = |suffix| dds_action_type_name(&action.goal_type, suffix).ok_or(Code::TypeMismatch);
-        let send_name = format!("{base}/send_goal");
-        let result_name = format!("{base}/get_result");
-        let cancel_name = format!("{base}/cancel_goal");
-        let (mut send, mut result, mut cancel) = tokio::try_join!(
-            self.service(
-                deadline,
-                &send_name,
-                ty("_SendGoal_Request")?,
-                ty("_SendGoal_Response")?
-            ),
-            self.service(
-                deadline,
-                &result_name,
-                ty("_GetResult_Request")?,
-                ty("_GetResult_Response")?
-            ),
-            self.service(
-                deadline,
-                &cancel_name,
-                "action_msgs::srv::dds_::CancelGoal_Request_".into(),
-                "action_msgs::srv::dds_::CancelGoal_Response_".into()
-            )
-        )?;
         let stopped = || {
             cancelled.load(Ordering::Acquire)
                 || self.control.disconnected.load(Ordering::Acquire)
@@ -604,7 +585,43 @@ impl Call<'_> {
         getrandom::fill(&mut uuid).map_err(dds_error)?;
         let goal =
             action_payload_with_uuid(&self.request.frame.payload, &uuid).map_err(dds_error)?;
-        let feedback = demux.register(uuid)?;
+        // Open and register feedback lazily on the first ActionGoal, before
+        // service endpoint matching so DDS SEDP can match feedback concurrently.
+        let feedback = endpoint.feedback.register(uuid)?;
+        let base = format!("{}/_action", action.name);
+        let ty = |suffix| dds_action_type_name(&action.goal_type, suffix).ok_or(Code::TypeMismatch);
+        let send_name = format!("{base}/send_goal");
+        let result_name = format!("{base}/get_result");
+        let cancel_name = format!("{base}/cancel_goal");
+        let (mut send, mut result, mut cancel) = tokio::select! {
+            biased;
+            _ = self.control.shutdown.cancelled() => return Err(Code::Cancelled),
+            services = async {
+                tokio::try_join!(
+                    self.service(
+                        deadline,
+                        &send_name,
+                        ty("_SendGoal_Request")?,
+                        ty("_SendGoal_Response")?
+                    ),
+                    self.service(
+                        deadline,
+                        &result_name,
+                        ty("_GetResult_Request")?,
+                        ty("_GetResult_Response")?
+                    ),
+                    self.service(
+                        deadline,
+                        &cancel_name,
+                        "action_msgs::srv::dds_::CancelGoal_Request_".into(),
+                        "action_msgs::srv::dds_::CancelGoal_Response_".into()
+                    )
+                )
+            } => services?,
+        };
+        if stopped() {
+            return Err(Code::Cancelled);
+        }
         self.fenced(|| send.send(goal, MAX_DDS_RPC_WAIT))?;
         // An early reset must not race ahead of SendGoal on the other DDS
         // writer. Await acceptance first, then cancel even if the socket is gone.
@@ -687,8 +704,10 @@ impl Call<'_> {
             Ok(data) => data,
             Err(Code::Rejected) => return Err(Code::Rejected),
             Err(reason) => {
-                if !cancellation_accepted {
-                    cancel.cancel_goal(&uuid).await?;
+                if !cancellation_accepted
+                    && let Err(error) = cancel.cancel_goal(&uuid).await
+                {
+                    eprintln!("moq-ros: cleanup cancel_goal failed: {error:?}");
                 }
                 return Err(reason);
             }
@@ -718,10 +737,18 @@ impl Call<'_> {
 const FEEDBACK_DEPTH: usize = 64;
 const FEEDBACK_BUDGET: usize = 4 * MAX_RPC_FRAME_BYTES;
 
+type FeedbackOpener = Arc<dyn Fn() -> Result<FeedbackReader, CliError> + Send + Sync>;
+
+struct DemuxerState {
+    closed: bool,
+    live: Option<FeedbackState>,
+    pump: Option<tokio::task::JoinHandle<()>>,
+}
+
 struct FeedbackDemuxer {
-    state: Arc<Mutex<Option<FeedbackState>>>,
+    opener: FeedbackOpener,
+    state: Arc<Mutex<DemuxerState>>,
     wake: Arc<tokio::sync::Notify>,
-    pump: tokio::task::JoinHandle<()>,
 }
 
 // RustDDS consumes a Waker on notification. Use a stored permit so that
@@ -798,12 +825,12 @@ impl FeedbackState {
     // Both backends expose a non-blocking take. Serialize take + route so a
     // terminal flush cannot overtake a sample in the pump. Release the lock
     // between samples and never hold it across a send to the remote caller.
-    fn drain(state: &Mutex<Option<Self>>, limit: usize) -> bool {
+    fn drain(state: &Mutex<DemuxerState>, limit: usize) -> bool {
         for _ in 0..limit {
             let Ok(mut slot) = state.lock() else {
                 return false;
             };
-            let Some(live) = slot.as_mut() else {
+            let Some(live) = slot.live.as_mut() else {
                 return false;
             };
             match (live.read)(&live.waker) {
@@ -811,7 +838,7 @@ impl FeedbackState {
                 Ok(None) => return false,
                 Err(error) => {
                     eprintln!("moq-ros: action feedback stopped: {error}");
-                    *slot = None;
+                    slot.live = None;
                     return false;
                 }
             }
@@ -822,10 +849,11 @@ impl FeedbackState {
 
 fn feedback_qos() -> rustdds::QosPolicies {
     use rustdds::dds::qos::policy::{Durability, History, ResourceLimits};
-    // RustDDS keeps serialized samples even after take, and can only raise
-    // the topic limit. Budget a separate history of four max-size samples
-    // at every layer, including when no UUID is registered.
-    let depth = (FEEDBACK_BUDGET / MAX_RPC_FRAME_BYTES) as i32;
+    // Accommodate a burst of one feedback sample per concurrent goal
+    // (`MAX_RPC_CONCURRENCY == FEEDBACK_DEPTH == 64`) without silent 4-sample
+    // evictions in RustDDS's topic cache. `FeedbackState` enforces the
+    // `FEEDBACK_BUDGET` byte cap across per-goal queues as samples drain.
+    let depth = FEEDBACK_DEPTH as i32;
     rustdds::QosPolicyBuilder::new()
         .reliable(Duration::from_millis(100).into())
         .durability(Durability::Volatile)
@@ -838,99 +866,160 @@ fn feedback_qos() -> rustdds::QosPolicies {
         .build()
 }
 
+fn open_feedback_reader(
+    graph: &RpcGraph,
+    action: &CatalogAction,
+) -> Result<FeedbackReader, CliError> {
+    let name = format!("{}/_action/feedback", action.name);
+    match graph {
+        RpcGraph::Zenoh(graph) => {
+            let ty = format!("{}Message", action.feedback_type);
+            let mut reader = graph
+                .subscribe(
+                    &name,
+                    &ty,
+                    moq_ros_dds::DdsQos {
+                        reliability: moq_ros_dds::Reliability::Reliable,
+                        history_depth: FEEDBACK_DEPTH as u64,
+                        ..Default::default()
+                    },
+                )
+                .map_err(session_error)?;
+            Ok(Box::new(move |waker| {
+                let mut cx = std::task::Context::from_waker(waker);
+                match reader.poll_take(&mut cx) {
+                    std::task::Poll::Ready(Some((_, _, data))) => Ok(Some(data)),
+                    std::task::Poll::Ready(None) => {
+                        Err(session_error("Zenoh feedback inbox closed"))
+                    }
+                    std::task::Poll::Pending => Ok(None),
+                }
+            }))
+        }
+        RpcGraph::Dds(participant, _) => {
+            let ty = dds_action_type_name(&action.feedback_type, "_FeedbackMessage")
+                .ok_or_else(|| session_error("invalid action feedback type"))?;
+            let qos = feedback_qos();
+            let topic = participant
+                .create_topic(format!("rt{name}"), ty, &qos, rustdds::TopicKind::NoKey)
+                .map_err(session_error)?;
+            // A regular DataReader fills a second, KeepLast-limited
+            // cache before returning even the first sample. Take directly
+            // from the topic cache so a burst of small updates reaches
+            // the UUID queues without another history eviction.
+            let reader = participant
+                .create_subscriber(&qos)
+                .map_err(session_error)?
+                .create_simple_datareader_no_key::<Vec<u8>, RpcCdr>(&topic, Some(qos))
+                .map_err(session_error)?;
+            Ok(Box::new(move |waker| {
+                reader.set_waker(Some(waker.clone()));
+                reader.drain_read_notifications();
+                match reader.try_take_one() {
+                    Ok(sample) => Ok(sample.map(|s| s.sample)),
+                    // Count skipped samples against the drain limit.
+                    Err(rustdds::dds::result::ReadError::Deserialization { .. }) => {
+                        Ok(Some(Vec::new()))
+                    }
+                    Err(error) => Err(session_error(error)),
+                }
+            }))
+        }
+    }
+}
+
 impl FeedbackDemuxer {
-    fn open(graph: &RpcGraph, action: &CatalogAction) -> Result<Self, CliError> {
-        let name = format!("{}/_action/feedback", action.name);
-        let read: FeedbackReader = match graph {
-            RpcGraph::Zenoh(graph) => {
-                let ty = format!("{}Message", action.feedback_type);
-                let mut reader = graph
-                    .subscribe(
-                        &name,
-                        &ty,
-                        moq_ros_dds::DdsQos {
-                            reliability: moq_ros_dds::Reliability::Reliable,
-                            history_depth: FEEDBACK_DEPTH as u64,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(session_error)?;
-                Box::new(move |waker| {
-                    let mut cx = std::task::Context::from_waker(waker);
-                    match reader.poll_take(&mut cx) {
-                        std::task::Poll::Ready(Some((_, _, data))) => Ok(Some(data)),
-                        std::task::Poll::Ready(None) => {
-                            Err(session_error("Zenoh feedback inbox closed"))
-                        }
-                        std::task::Poll::Pending => Ok(None),
-                    }
-                })
-            }
-            RpcGraph::Dds(participant, _) => {
-                let ty = dds_action_type_name(&action.feedback_type, "_FeedbackMessage")
-                    .ok_or_else(|| session_error("invalid action feedback type"))?;
-                let qos = feedback_qos();
-                let topic = participant
-                    .create_topic(format!("rt{name}"), ty, &qos, rustdds::TopicKind::NoKey)
-                    .map_err(session_error)?;
-                // A regular DataReader fills a second, KeepLast-limited
-                // cache before returning even the first sample. Take directly
-                // from the topic cache so a burst of small updates reaches
-                // the UUID queues without another history eviction.
-                let reader = participant
-                    .create_subscriber(&qos)
-                    .map_err(session_error)?
-                    .create_simple_datareader_no_key::<Vec<u8>, RpcCdr>(&topic, Some(qos))
-                    .map_err(session_error)?;
-                Box::new(move |waker| {
-                    reader.set_waker(Some(waker.clone()));
-                    reader.drain_read_notifications();
-                    match reader.try_take_one() {
-                        Ok(sample) => Ok(sample.map(|s| s.sample)),
-                        // Count skipped samples against the drain limit.
-                        Err(rustdds::dds::result::ReadError::Deserialization { .. }) => {
-                            Ok(Some(Vec::new()))
-                        }
-                        Err(error) => Err(session_error(error)),
-                    }
-                })
-            }
-        };
-        Ok(Self::new(read))
+    /// Create a lazy demuxer that opens no local reader and spawns no pump
+    /// task until the first `ActionGoal` registers for feedback.
+    fn lazy(graph: RpcGraph, action: CatalogAction) -> Self {
+        Self::from_opener(Arc::new(move || open_feedback_reader(&graph, &action)))
     }
 
+    fn from_opener(opener: FeedbackOpener) -> Self {
+        Self {
+            opener,
+            state: Arc::new(Mutex::new(DemuxerState {
+                closed: false,
+                live: None,
+                pump: None,
+            })),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    #[cfg(test)]
     fn new(read: FeedbackReader) -> Self {
-        let wake = Arc::new(tokio::sync::Notify::new());
-        let state = Arc::new(Mutex::new(Some(FeedbackState {
-            read,
-            waker: Waker::from(Arc::new(FeedbackWake(wake.clone()))),
-            sequence: 0,
-            goals: BTreeMap::new(),
-            bytes: 0,
-        })));
-        let shared = state.clone();
-        let ready = wake.clone();
-        let pump = tokio::spawn(async move {
+        let initial = Mutex::new(Some(read));
+        let demux = Self::from_opener(Arc::new(move || {
+            initial
+                .lock()
+                .map_err(session_error)?
+                .take()
+                .ok_or_else(|| session_error("single-use test reader exhausted"))
+        }));
+        demux.ensure_live().unwrap();
+        demux
+    }
+
+    fn spawn_pump(
+        state: Arc<Mutex<DemuxerState>>,
+        ready: Arc<tokio::sync::Notify>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
             loop {
-                if FeedbackState::drain(&shared, FEEDBACK_DEPTH) {
+                if FeedbackState::drain(&state, FEEDBACK_DEPTH) {
                     tokio::task::yield_now().await;
-                } else if shared.lock().is_ok_and(|s| s.is_some()) {
+                } else if state.lock().is_ok_and(|s| !s.closed && s.live.is_some()) {
                     ready.notified().await;
                 } else {
                     break;
                 }
             }
-        });
-        Self { state, wake, pump }
+        })
     }
 
+    fn ensure_live(&self) -> Result<(), Code> {
+        let mut slot = self.state.lock().map_err(|_| Code::Busy)?;
+        if slot.closed {
+            return Err(Code::UnknownAction);
+        }
+        if slot.live.is_none() {
+            let read = (self.opener)().map_err(dds_error)?;
+            if let Some(old_pump) = slot.pump.take() {
+                old_pump.abort();
+            }
+            slot.live = Some(FeedbackState {
+                read,
+                waker: Waker::from(Arc::new(FeedbackWake(self.wake.clone()))),
+                sequence: 0,
+                goals: BTreeMap::new(),
+                bytes: 0,
+            });
+            slot.pump = Some(Self::spawn_pump(self.state.clone(), self.wake.clone()));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn is_live(&self) -> bool {
-        self.state.lock().is_ok_and(|s| s.is_some())
+        self.state
+            .lock()
+            .is_ok_and(|s| !s.closed && s.live.is_some())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.closed)
     }
 
     fn register(&self, uuid: [u8; 16]) -> Result<Registration<'_>, Code> {
+        // Lazily open on first ActionGoal, and automatically self-heal if a
+        // previous reader failed (`!is_live()`).
+        self.ensure_live()?;
         let mut slot = self.state.lock().map_err(|_| Code::Busy)?;
-        let live = slot.as_mut().ok_or(Code::UnknownAction)?;
+        if slot.closed {
+            return Err(Code::UnknownAction);
+        }
+        let live = slot.live.as_mut().ok_or(Code::UnknownAction)?;
         if live.goals.len() >= MAX_RPC_CONCURRENCY || live.goals.contains_key(&uuid) {
             return Err(Code::Busy);
         }
@@ -954,9 +1043,12 @@ impl FeedbackDemuxer {
     }
 
     fn close(&self) {
-        self.pump.abort();
         if let Ok(mut slot) = self.state.lock() {
-            *slot = None;
+            slot.closed = true;
+            slot.live = None;
+            if let Some(pump) = slot.pump.take() {
+                pump.abort();
+            }
         }
     }
 }
@@ -994,7 +1086,7 @@ impl Registration<'_> {
 
     fn take(&self) -> Option<Vec<u8>> {
         let mut slot = self.demux.state.lock().ok()?;
-        let live = slot.as_mut()?;
+        let live = slot.live.as_mut()?;
         live.goals.get_mut(&self.uuid)?.pop(&mut live.bytes)
     }
 }
@@ -1002,7 +1094,7 @@ impl Registration<'_> {
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         if let Ok(mut slot) = self.demux.state.lock()
-            && let Some(live) = slot.as_mut()
+            && let Some(live) = slot.live.as_mut()
             && let Some(queue) = live.goals.remove(&self.uuid)
         {
             live.bytes -= queue.bytes;

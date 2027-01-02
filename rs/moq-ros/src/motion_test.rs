@@ -31,7 +31,8 @@ async fn motion(domain_id: u32) -> (Motion, graph::Graph, moq_net::origin::Route
         bridge,
         clock: moq_mux::Clock::new(),
         robot,
-        leases: snapshot_producer(track),
+        leases: Some(snapshot_producer(track)),
+        finished_leases: None,
         lease_clock: Default::default(),
         writer: Some(writer),
         unsent_stop: false,
@@ -219,6 +220,7 @@ async fn coalesced_reconnect_stops_before_a_queued_release() {
         .check_and_register_action("driver", Some(&fence))
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (_slots, mut vel_rx) = velocity_slots();
     let release =
         CommandMessage::from_relay_path(".ros/cmd/rank-3/driver", CommandKind::Release, [])
             .unwrap();
@@ -233,7 +235,10 @@ async fn coalesced_reconnect_stops_before_a_queued_release() {
     while current.connects < 2 {
         current = observer.state_changed(current.revision).await.unwrap();
     }
-    let Input::Lost = input(&mut relay, &mut rx).await.unwrap() else {
+    let Input::Lost = input(&mut relay, &motion, &mut rx, &mut vel_rx)
+        .await
+        .unwrap()
+    else {
         panic!("release won the race with disconnect");
     };
     assert!(matches!(current.phase, Phase::Connected { .. }));
@@ -262,6 +267,8 @@ async fn late_datagrams_and_estop_write_without_a_timer_tick() {
     let path = ".ros/cmd/rank-3/driver";
     let broadcast = moq_net::broadcast::Info::new().produce();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (slots, vel_rx) = velocity_slots();
+    let slot = slots.slot(path.into());
     let consumer = moq_tokio::origin::spawn().consume();
     let robot = motion.robot.clone();
     let lease = async {
@@ -270,7 +277,7 @@ async fn late_datagrams_and_estop_write_without_a_timer_tick() {
     };
     tokio::pin!(lease);
     assert!(lease.as_mut().now_or_never().is_none());
-    let consume = consume_cmd_vel_track(&consumer, broadcast.consume(), &tx, path);
+    let consume = consume_cmd_vel_track(&consumer, broadcast.consume(), &slot, path);
     tokio::pin!(consume);
 
     let zero = moq_ros_dds::zero_twist_payload();
@@ -302,9 +309,9 @@ async fn late_datagrams_and_estop_write_without_a_timer_tick() {
             .unwrap();
         assert!(consume.as_mut().now_or_never().is_none());
         if timestamp == 2 {
-            motion.command(rx.try_recv().unwrap()).unwrap();
+            motion.apply_twist(vel_rx.try_recv().unwrap()).unwrap();
         } else {
-            assert!(rx.is_empty());
+            assert!(vel_rx.is_empty());
         }
         velocity.finish();
         assert!(consume.as_mut().now_or_never().is_none());
@@ -400,12 +407,14 @@ async fn velocity_rejoins_unchanged_listings_across_source_handovers() {
         (route, velocity)
     };
     let (mut route, mut velocity) = source(0);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (slots, mut vel_rx) = velocity_slots();
     let (_hold, withdrawn) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(consume_command_path(
         origin.consume(),
         path.into(),
         tx,
+        slots.slot(path.into()),
         moq_net::Identity::random(),
         withdrawn,
     ));
@@ -429,7 +438,7 @@ async fn velocity_rejoins_unchanged_listings_across_source_handovers() {
                 payload,
             ))
             .unwrap();
-        assert_eq!(rx.recv().await.unwrap().unwrap().kind, CommandKind::Twist);
+        assert_eq!(vel_rx.recv().await.unwrap().unwrap().kind, CommandKind::Twist);
     }
     task.abort();
 }
@@ -454,11 +463,13 @@ async fn final_estop_drains_after_withdrawal() {
         )
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (slots, _vel_rx) = velocity_slots();
     let (hold, withdrawn) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(consume_command_path(
         origin.consume(),
         path.into(),
         tx,
+        slots.slot(path.into()),
         moq_net::Identity::random(),
         withdrawn,
     ));
@@ -498,8 +509,9 @@ async fn relay_route_update_wakes_unlisted_velocity_after_unroutable() {
     let mut requests = route.broadcast().requests().datagrams();
     let consumer = origin.consume();
     let broadcast = consumer.request(path, None).await.unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let read = consume_cmd_vel_track(&consumer, broadcast, &tx, path);
+    let (slots, vel_rx) = velocity_slots();
+    let slot = slots.slot(path.into());
+    let read = consume_cmd_vel_track(&consumer, broadcast, &slot, path);
     tokio::pin!(read);
     // Reject both the original request and the current route's answer.
     // No listing change follows. The next lookup needs a new route event.
@@ -530,5 +542,5 @@ async fn relay_route_update_wakes_unlisted_velocity_after_unroutable() {
         ))
         .unwrap();
     assert!(read.as_mut().now_or_never().is_none());
-    assert_eq!(rx.try_recv().unwrap().unwrap().kind, CommandKind::Twist);
+    assert_eq!(vel_rx.try_recv().unwrap().unwrap().kind, CommandKind::Twist);
 }
