@@ -247,6 +247,7 @@ function echoed(state: TeleopState, lease: Lease | undefined): TeleopState {
 		lease.lease_epoch === base.epoch + 1n &&
 		lease.owner === owner &&
 		lease.rank === rank &&
+		lease.grant_id !== 0n &&
 		lease.grant_id === state.grant
 	) {
 		return next("active", { base: baseOf(lease), grant: state.grant });
@@ -256,6 +257,7 @@ function echoed(state: TeleopState, lease: Lease | undefined): TeleopState {
 		lease.owner === owner &&
 		lease.rank === rank &&
 		lease.lease_epoch === base.epoch &&
+		lease.grant_id !== 0n &&
 		lease.grant_id === state.grant
 	)
 		return keep;

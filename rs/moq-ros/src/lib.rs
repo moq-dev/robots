@@ -6,12 +6,11 @@ use bytes::Bytes;
 pub mod media;
 use moq_mux::catalog::Stream as _;
 #[cfg(test)]
-use moq_ros_dds::LocatorKind;
+use moq_ros_dds::{CmdVelFrame, LocatorKind};
 use moq_ros_dds::{
-    BridgeConfig, CatalogClock, CatalogDocument, CatalogTopic, CmdVelFrame, CommandKind,
-    CommandMessage, DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, RawCdrAdapter, SchemaCatalog,
-    dds_topic_name, dds_type_name, ros_action_type_name, ros_service_type_name, ros_topic_name,
-    ros_type_name,
+    BridgeConfig, CatalogClock, CatalogDocument, CatalogTopic, CommandKind, CommandMessage,
+    DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, RawCdrAdapter, SchemaCatalog, dds_topic_name,
+    dds_type_name, ros_action_type_name, ros_service_type_name, ros_topic_name, ros_type_name,
 };
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator};
 use moq_ros_dds::{action_endpoint, service_endpoint};
