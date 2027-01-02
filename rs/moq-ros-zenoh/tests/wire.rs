@@ -1,12 +1,13 @@
-//! Independent oracles already used by the live bridge. No sessions or sockets.
-use hiroz_protocol::{Entity, KeyExprFormatter, RmwZenohFormatter as Rmw};
+//! Native Zenoh and captured hiroz-protocol 0.2.1 oracles. No sessions or sockets.
 use moq_ros_rattle::{ros_zenoh_core as ros, zenoh_wire as wire};
-use zenoh::{key_expr::KeyExpr, session::ZenohId};
+use std::collections::BTreeSet;
+use zenoh::session::ZenohId;
 use zenoh_codec::{RCodec, WCodec, Zenoh080};
 use zenoh_protocol::transport::{TransportBody, TransportMessage};
 
 #[test]
 fn native_wire_parity() {
+    let mut captured = BTreeSet::new();
     for mut bytes in [
         &include_bytes!("../../../tests/fixtures/zenoh/rust-tx.bin")[..],
         &include_bytes!("../../../tests/fixtures/zenoh/rust-rx.bin")[..],
@@ -41,7 +42,7 @@ fn native_wire_parity() {
                         at = m.end;
                         let key = &batch[m.key.start..m.key.end];
                         if !m.skipped && key.starts_with(b"@ros2_lv/78/") {
-                            token_parity(std::str::from_utf8(key).unwrap());
+                            captured.insert(std::str::from_utf8(key).unwrap());
                         }
                         let attachment = &batch[m.attachment.start..m.attachment.end];
                         if !attachment.is_empty() {
@@ -69,34 +70,40 @@ fn native_wire_parity() {
             }
         }
     }
-}
-
-fn token_parity(s: &str) {
-    let native = Rmw::parse_liveliness(&KeyExpr::try_from(s).unwrap()).unwrap();
-    let t = ros::parse_token(s).unwrap();
-    let expected = match native {
-        Entity::Endpoint(e) => {
-            assert_eq!(t.name, e.topic);
+    // Domain 78 comes from the TCP captures. Domain 7 adds a namespaced
+    // node and publisher generated with the old formatter.
+    for row in include_str!("../../../tests/fixtures/zenoh/hiroz.tsv").lines() {
+        let mut fields = row.split('\t');
+        let s = fields.next().unwrap();
+        let t = ros::parse_token(s).unwrap();
+        if t.domain == 78 {
+            assert!(captured.remove(s), "missing captured token {s}");
+        } else {
+            assert_eq!((t.domain, t.namespace.as_str()), (7, "/robot/front"));
+        }
+        assert_eq!(ros::format_token(&t).unwrap(), s);
+        if t.kind == ros::Kind::Node {
+            assert!(ros::parse_endpoint(s).is_err());
+        } else {
+            assert_eq!(ros::parse_endpoint(s).unwrap(), t);
+            assert_eq!(t.name, fields.next().unwrap());
+            assert_eq!(t.ty, fields.next().unwrap());
             assert_eq!(
-                t.ty,
-                hiroz_protocol::format::rmw_zenoh::ros_type_name(
-                    &e.type_info.as_ref().unwrap().name
-                )
+                ros::format_qos(t.qos.unwrap()).unwrap(),
+                fields.next().unwrap()
             );
-            assert_eq!(ros::format_qos(t.qos.unwrap()).unwrap(), e.qos.encode());
             assert_eq!(
                 ros::topic_key(t.domain, &t.name, &t.ty, &t.hash).unwrap(),
-                Rmw::topic_key_expr(&e).unwrap().as_str()
+                fields.next().unwrap()
             );
-            Rmw::liveliness_key_expr(&e, &e.node.as_ref().unwrap().z_id).unwrap()
         }
-        Entity::Node(n) => Rmw::node_liveliness_key_expr(&n).unwrap(),
-    };
-    assert_eq!(ros::format_token(&t).unwrap(), expected.as_str());
-    assert_eq!(
-        ros::gid(s.as_bytes()).unwrap(),
-        xxhash_rust::xxh3::xxh3_128(s.as_bytes()).to_le_bytes()
-    );
+        assert_eq!(fields.next(), None);
+        assert_eq!(
+            ros::gid(s.as_bytes()).unwrap(),
+            xxhash_rust::xxh3::xxh3_128(s.as_bytes()).to_le_bytes()
+        );
+    }
+    assert!(captured.is_empty(), "missing golden rows for {captured:?}");
 }
 
 #[test]

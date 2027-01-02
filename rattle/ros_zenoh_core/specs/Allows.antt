@@ -17,7 +17,10 @@ allowances = [
     ("keys::type_name", fallible_allocations),
     ("keys::ros_type", fallible_allocations),
     ("keys::dds_type", fallible_allocations),
+    ("keys::read_hash", fallible_allocations),
+    ("keys::parse", fallible_allocations),
     ("keys::parse_token", fallible_allocations),
+    ("keys::parse_endpoint", fallible_allocations),
     ("keys::topic_key", fallible_allocations),
     ("keys::format_token", fallible_allocations),
     -- Release the endpoint table, or parse and insert a live token.

@@ -55,7 +55,7 @@ enum Route {
 
 impl Graph {
     pub fn client(&self, name: &str, ty: &str) -> Result<Client> {
-        let declaration = self.declare(Kind::Client, name, ty, Default::default())?;
+        let declaration = self.declare(Kind::Client, name, ty, rpc_qos())?;
         Ok(Client {
             declaration,
             session: self.0.session.clone(),
@@ -63,7 +63,7 @@ impl Graph {
         })
     }
     pub fn server(&self, name: &str, ty: &str, capacity: usize) -> Result<Server> {
-        let declaration = self.declare(Kind::Service, name, ty, Default::default())?;
+        let declaration = self.declare(Kind::Service, name, ty, rpc_qos())?;
         if !(1..=MAX_CATALOG_ENTRIES).contains(&capacity) {
             return Err("invalid RPC capacity".into());
         }
@@ -71,7 +71,7 @@ impl Graph {
         let (tx, rx) = mpsc::channel(capacity);
         let key = declaration.key.clone();
         let discovery = self.0.discovery.clone();
-        let zid = self.0.node.z_id;
+        let zid = self.0.session.zid();
         let (name, ty) = (name.to_owned(), ty.to_owned());
         let server = self
             .0

@@ -217,6 +217,17 @@ paths = [
   "rattle/*/mir/**",
 ]
 run = '''
+# Check the unified graph, including dev dependencies. zenoh-ext's unstable
+# API requires zenoh/internal, but the transport only needs TCP.
+check_features() {
+  actual=$(cargo tree --locked --workspace --all-features -e features --depth 0 -i "$1" -f '{f}')
+  if [ "$actual" != "$2" ]; then
+    echo "$1 features: expected $2, got $actual" >&2
+    exit 1
+  fi
+}
+check_features zenoh internal,transport_tcp,unstable
+check_features zenoh-transport transport_tcp,unstable
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 '''

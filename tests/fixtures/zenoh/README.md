@@ -52,4 +52,35 @@ sessions use ephemeral identities and no credentials. The chat publisher
 token is at byte range `1508..1702` of `rust-rx.bin` and its 33-byte
 attachment at `4708..4741`. The Rust oracle in
 [wire.rs](../../../rs/moq-ros-zenoh/tests/wire.rs) checks the boundaries
-against Zenoh's codec and checks the ROS values against the native libraries.
+against Zenoh's codec, attachments against zenoh-ext and GIDs against
+xxhash-rust. It compares ROS tokens, type names, QoS and topic keys with
+[hiroz.tsv](hiroz.tsv). Regenerate those rows when replacing captures,
+since new ZIDs change the tokens.
+
+## Liveliness and QoS reference values
+
+[hiroz.tsv](hiroz.tsv) records the output of hiroz-protocol 0.2.1 before
+its removal. To reproduce it, use the locked dependencies at `2ff6f7b`.
+In `token_parity` in [wire.rs](../../../rs/moq-ros-zenoh/tests/wire.rs),
+print the following tab-separated fields from `Rmw::parse_liveliness` for
+each captured domain 78 token.
+
+1. `Rmw::node_liveliness_key_expr` for a node (the only field), or
+   `Rmw::liveliness_key_expr` for an endpoint. Each matched the input bytes.
+2. The endpoint's `topic`.
+3. `rmw_zenoh::ros_type_name` of the endpoint's type name.
+4. `qos.encode()`.
+5. `Rmw::topic_key_expr`.
+
+Also pass a node in domain 7 with ZID `a123`, ID 1, namespace
+`/robot/front`, name `camera` and empty enclave through the same formatter,
+then its publisher with ID 2, topic `/robot/front/chat`, the captured
+`std_msgs/msg/String` hash and default QoS. Sort the rows with
+`LC_ALL=C sort -u`.
+
+For the four QoS digests in [test.rs](../../../rs/moq-ros-zenoh/src/test.rs),
+call the old bridge's `qos(q).encode()` for each reliability and durability
+pair at every KeepLast depth from 1 through 4096 in order. Append a newline
+after each string, then compute `xxhash_rust::xxh3::xxh3_128` over each
+pair's concatenated bytes. The separate service and client value came from
+`QosProfile::default().encode()`.

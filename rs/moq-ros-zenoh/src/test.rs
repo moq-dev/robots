@@ -14,31 +14,29 @@ fn types() -> Hashes {
 
 #[test]
 fn native_keys_distinguish_liveliness_and_data_names() {
-    let node = KeyExpr::try_from(NODE_KEY).unwrap();
-    let Entity::Node(n) = Rmw::parse_liveliness(&node).unwrap() else {
-        panic!()
-    };
+    let n = ros::parse_token(NODE_KEY).unwrap();
+    assert_eq!(n.kind, Kind::Node);
+    assert_eq!(ros::format_token(&n).unwrap(), NODE_KEY);
     assert_eq!(
-        Rmw::node_liveliness_key_expr(&n).unwrap().as_str(),
-        NODE_KEY
+        ros::format_token(&node(
+            78,
+            "e3dc3e144080e00476f1089e3f074d2".parse().unwrap()
+        ))
+        .unwrap(),
+        "@ros2_lv/78/e3dc3e144080e00476f1089e3f074d2/0/0/NN/%/%/moq_ros_bridge"
     );
-    for (wire, kind) in [("MP", Kind::Publisher), ("MS", Kind::Subscription)] {
+    for (wire, kind) in [("MP", Kind::Publisher), ("MS", Kind::Subscriber)] {
         let key = KeyExpr::try_from(token(wire, "::,7:,:,:,,")).unwrap();
         let parsed = parse(&key, &types()).unwrap();
         assert_eq!(parsed.name, "/ns/chatter");
         assert_eq!(parsed.kind, kind);
         assert_eq!(parsed.qos.history_depth, 7);
-        let Entity::Endpoint(e) = Rmw::parse_liveliness(&key).unwrap() else {
-            panic!()
-        };
+        let e = ros::parse_token(key.as_str()).unwrap();
         assert_eq!(
-            Rmw::topic_key_expr(&e).unwrap().as_str(),
+            ros::topic_key(e.domain, &e.name, &e.ty, &e.hash).unwrap(),
             format!("0/ns/chatter/std_msgs::msg::dds_::String_/{HASH}")
         );
-        assert_eq!(
-            Rmw::liveliness_key_expr(&e, &n.z_id).unwrap().as_str(),
-            key.as_str()
-        );
+        assert_eq!(ros::format_token(&e).unwrap(), key.as_str());
     }
 }
 
@@ -52,34 +50,89 @@ fn malformed_or_incompatible_tokens_cannot_create_routes() {
         key.replace("/MP/", "/xx/"),
         format!("{key}/extra"),
         token("MP", "9:8:,10:,:,:,,"),
+        token("MP", "::"),
+        token("MP", "::,7:,:,:2,"),
+        token("MP", "::,18446744073709551616:,:,:,,"),
+        key.replace("talker", "nø"),
+        key.replace("::dds_::", "::"),
+        key.replace("/0/10/", "/0/18446744073709551616/"),
+        key.replace("8b209", "0b209"),
     ] {
-        assert!(parse(&KeyExpr::try_from(bad).unwrap(), &types()).is_none());
+        assert!(parse(&KeyExpr::try_from(bad).unwrap(), &types()).is_err());
     }
 }
 #[test]
 fn compact_qos_preserves_history_reliability_and_durability() {
-    for reliability in [Reliability::Reliable, Reliability::BestEffort] {
-        for durability in [Durability::Volatile, Durability::TransientLocal] {
-            for history_depth in [1, 7, 42, 256] {
-                let q = DdsQos {
-                    reliability,
-                    durability,
-                    history_depth,
-                };
-                let key = KeyExpr::try_from(token("MP", &qos(q).encode())).unwrap();
-                assert_eq!(parse(&key, &types()).unwrap().qos, q);
-            }
+    // XXH3-128 of newline-terminated hiroz 0.2.1 encodings in depth order.
+    use Durability::*;
+    use Reliability::*;
+    for (reliability, durability, golden) in [
+        (Reliable, Volatile, 0x53666bc581e17ce70eebfd1253654630),
+        (Reliable, TransientLocal, 0x66c329afc501635715d41ab9e8bcc4e4),
+        (BestEffort, Volatile, 0x702ad30225ac528a28fa92bba2bec198),
+        (
+            BestEffort,
+            TransientLocal,
+            0x4756879e49a1b12ebbfdb6871dfcd884,
+        ),
+    ] {
+        let mut all = String::new();
+        for history_depth in 1..=MAX_CATALOG_ENTRIES as u64 {
+            let q = DdsQos {
+                reliability,
+                durability,
+                history_depth,
+            };
+            let wire = ros::format_qos(qos(q)).unwrap();
+            all.push_str(&wire);
+            all.push('\n');
+            assert_eq!(local(ros::parse_qos(&wire).unwrap()), q);
         }
+        assert_eq!(xxhash_rust::xxh3::xxh3_128(all.as_bytes()), golden);
     }
-    assert_eq!(
-        local(QosProfile::decode("2:1:,1:,:,:,,").unwrap()),
-        DdsQos {
-            reliability: Reliability::BestEffort,
-            durability: Durability::TransientLocal,
-            history_depth: 1
-        }
-    );
+    assert_eq!(ros::format_qos(rpc_qos()).unwrap(), "::,10:,:,:,,");
+    for (history_depth, expected) in [(0, 1), (u64::MAX, MAX_CATALOG_ENTRIES as u64)] {
+        let q = qos(DdsQos {
+            history_depth,
+            ..Default::default()
+        });
+        assert_eq!(q.depth, expected);
+    }
 }
+
+#[test]
+fn legacy_profiles_keep_the_original_gid_and_catalog_limits() {
+    use zenoh::sample::SampleBuilder;
+    let mut d = Discovery::default();
+    for (wire, depth) in [
+        ("::,7", 7),
+        ("::,07:::", 7),
+        ("::,0:,:,:,,", 42),
+        (":::::", 42),
+        ("::,7:1,2:3,4:2,5,6", 7),
+        ("::2,0:,:,:,,", 4096),
+        ("::,18446744073709551615:,:,:,,", 4096),
+    ] {
+        let s = token("MP", wire).replace("df668c", "DF668C");
+        let id = xxhash_rust::xxh3::xxh3_128(s.as_bytes()).to_le_bytes();
+        let key = KeyExpr::try_from(s).unwrap();
+        d.observe(
+            SampleBuilder::put(key.clone(), ZBytes::new()).into(),
+            &types(),
+        );
+        assert_eq!(d.endpoints[&id].qos.history_depth, depth);
+        d.observe(SampleBuilder::delete(key).into(), &types());
+        assert_eq!(d.bytes, 0);
+    }
+    let key = token("MP", "::,7:,:,:,,");
+    for len in [65535, 65536] {
+        let s = key.replace("talker", &"a".repeat(len - key.len() + "talker".len()));
+        let key = KeyExpr::try_from(s).unwrap();
+        d.observe(SampleBuilder::put(key, ZBytes::new()).into(), &types());
+        assert_eq!((d.bytes, d.endpoints.len(), d.overflow), (65535, 1, false));
+    }
+}
+
 #[test]
 fn attachment_has_exact_zenoh_serialization() {
     let gid = [0xab; 16];
@@ -110,14 +163,18 @@ fn native_service_and_action_keys_require_the_whole_wrapper_hash() {
             "RIHS01_d1a57fb2a4afe8c21e34fb10db206f16ce6729b28531141472df92277c55b557".into(),
         ),
     ]);
-    for (name, ty) in [
-        ("%sum", "example_interfaces/srv/AddTwoInts"),
+    for (name, ty, wire) in [
+        (
+            "%sum",
+            "example_interfaces/srv/AddTwoInts",
+            "example_interfaces::srv::dds_::AddTwoInts_",
+        ),
         (
             "%fib%_action%send_goal",
             "example_interfaces/action/Fibonacci_SendGoal",
+            "example_interfaces::action::dds_::Fibonacci_SendGoal_",
         ),
     ] {
-        let wire = wire_name(ty).unwrap();
         for kind in ["SS", "SC"] {
             let token = format!(
                 "@ros2_lv/0/f9980ee0495eaafb3e38f0d19e2eae12/0/10/{kind}/%/%/server/{name}/{wire}/{}/::,10:,:,:,,",
@@ -127,7 +184,7 @@ fn native_service_and_action_keys_require_the_whole_wrapper_hash() {
             let endpoint = parse(&key, &hashes).unwrap();
             assert_eq!(endpoint.ty, ty);
             assert_eq!(endpoint.name, name.replace('%', "/"));
-            assert!(parse(&key, &types()).is_none());
+            assert!(parse(&key, &types()).is_err());
         }
     }
 }
