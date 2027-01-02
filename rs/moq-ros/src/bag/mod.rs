@@ -441,8 +441,14 @@ impl Headers {
     }
 }
 
+fn untimed_track() -> CliError {
+    session_error(
+        "track lacks trusted media timestamps. Timed replay requires a relay supporting moq-lite-07",
+    )
+}
+
 pub(super) fn nanos(timestamp: moq_net::Timestamp) -> Result<u64, CliError> {
-    u64::try_from(timestamp.as_nanos().map_err(session_error)?).map_err(session_error)
+    u64::try_from(timestamp.as_nanos().map_err(|_| untimed_track())?).map_err(session_error)
 }
 
 /// A join session has one playhead, shared by every topic and camera. It
@@ -518,7 +524,7 @@ impl Playback {
             .await
             .map_err(session_error)?
             .timescale
-            .ok_or_else(|| session_error("untimed playback track"))?;
+            .ok_or_else(untimed_track)?;
         let (position, reader) = match camera_position {
             Some(position) => (position, core_bag::Reader::Camera),
             None => {
