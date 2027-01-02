@@ -54,23 +54,15 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		claim?.abort();
 		update();
 		try {
-			const previous = session.peek();
 			const echo = view.estop();
-			// Prevent unhandled rejection if a synchronous sync step throws before awaiting echo.
 			echo.catch(() => {});
-			if (previous?.status.peek() === "closed") {
-				// Wait for the preempted close microtask so session tracks the new active handle immediately.
-				await previous.close().catch(() => {});
-			}
+			// The stop can open a new handle, or take over one that is releasing.
 			if (!view.signal.aborted) session.set(view.control());
 			await echo;
 		} catch (error) {
 			fail(error);
 		} finally {
 			stopping = false;
-			if (!view.signal.aborted && session.peek()?.status.peek() === "closed") {
-				session.set(undefined);
-			}
 			update();
 		}
 	}
@@ -119,9 +111,6 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 			fail(error);
 		} finally {
 			releasing = false;
-			if (session.peek() === handle && handle.status.peek() === "closed") {
-				session.set(undefined);
-			}
 			update();
 		}
 	}
@@ -143,22 +132,14 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 			(target instanceof HTMLElement && target.isContentEditable)
 		);
 	}
-	function interactive(target: EventTarget | undefined): boolean {
-		if (!(target instanceof Element)) return false;
-		if (target === emergency) return false;
-		return (
-			editing(target) ||
-			target instanceof HTMLButtonElement ||
-			target instanceof HTMLInputElement ||
-			target instanceof HTMLAnchorElement ||
-			target instanceof HTMLDetailsElement ||
-			target.tagName === "SUMMARY" ||
-			target.closest("button, a[href], summary, input, textarea, select, [contenteditable]") !== null
-		);
-	}
-	function spaceActive(target?: EventTarget): boolean {
+	// Whether Space stops the robot. It always does while driving. Otherwise it needs a robot to
+	// stop, and Space belongs to whatever else holds the focus. A frame hides its keys from us.
+	function spaceActive(): boolean {
+		const focused = deepActiveElement();
+		if (!document.hasFocus() || focused instanceof HTMLIFrameElement) return false;
 		if (active() || claim || releasing || stopping) return true;
-		return !interactive(target ?? deepActiveElement() ?? undefined);
+		const free = !focused || focused === document.body || focused === emergency;
+		return free && !editing(document.body) && robot.lease.peek() !== undefined;
 	}
 	function update() {
 		const lease = robot.lease.peek();
@@ -192,11 +173,17 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		const rtt = effect.get(connection.probe)?.rtt ?? effect.get(connection.sample)?.rtt;
 		latency.textContent = rtt ? `${Math.round(rtt.asMillis())} ms RTT` : "— ms RTT";
 	});
+	// The focus settles after these events.
+	const scheduleUpdate = () => scope.timer(update, Duration.ZERO);
 	function lost() {
 		if (active() || claim) stop();
 	}
 	scope.cleanup(() => claim?.abort());
-	scope.event(window, "blur", lost);
+	scope.event(window, "blur", () => {
+		lost();
+		scheduleUpdate();
+	});
+	scope.event(window, "focus", scheduleUpdate);
 	scope.event(window, "gamepaddisconnected", (event) => {
 		if (event.gamepad.index === padIndex) lost();
 	});
@@ -211,7 +198,8 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		if (event.metaKey || event.key === "Meta") clearKeys();
 		if (event.code === "Space") {
 			const controlling = active() || claim || releasing || stopping;
-			if (controlling || (!event.ctrlKey && !event.metaKey && !event.altKey && !interactive(target))) {
+			const plain = !event.ctrlKey && !event.metaKey && !event.altKey && !event.defaultPrevented;
+			if (controlling || (plain && spaceActive())) {
 				event.preventDefault();
 				stop();
 				return;
@@ -244,10 +232,6 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		if (editing(event.composedPath()[0]) && (active() || claim)) void giveBack();
 		update();
 	});
-	const scheduleUpdate = () =>
-		queueMicrotask(() => {
-			if (!scope.abort.aborted) update();
-		});
 	scope.event(root, "focusout", (event) => {
 		if (!(event as FocusEvent).relatedTarget) scheduleUpdate();
 	});

@@ -154,7 +154,7 @@ async fn a_camera_viewer_moves_past_a_retired_track() {
     assert_eq!(selection.as_ref().unwrap().0.name, "video");
     let _track = broadcast.create_track("video.g2", None).unwrap();
     list("video.g2");
-    let subscribed = resources::subscribe_camera(&consumer, &source, selection);
+    let subscribed = resources::subscribe_camera(&consumer, &source, selection, None);
     let limit = std::time::Duration::from_secs(10);
     let (selected, ..) = tokio::time::timeout(limit, subscribed)
         .await
@@ -430,4 +430,75 @@ async fn an_idle_fleet_command_path_is_dropped_unless_its_stop_is_unanswered() {
     assert_eq!(listed(), ["last", "next", "recent"]);
     // The robot can return to a path that was dropped.
     drop(open("idle"));
+}
+
+/// A robot that returns reads only the latest command, so a movement that ends
+/// after a stop must leave the stop there.
+#[tokio::test(start_paused = true)]
+async fn a_movement_never_replaces_a_stop_the_robot_has_not_echoed() {
+    let bridge = bridge();
+    let identity = moq_net::Identity::random();
+    let ros = bridge
+        .outbound
+        .route(
+            "ros",
+            origin::RouteOptions::default().with_identity(identity.clone(), 0),
+        )
+        .unwrap();
+    let info = track::Info::default().with_timescale(moq_net::Timescale::MICRO);
+    let track = ros.broadcast().create_track("lease", info).unwrap();
+    let mut producer = crate::snapshot_producer(track);
+    let state = moq_ros_dds::LiveCommandBridge::new(Default::default()).lease();
+    let mut lease = crate::rpc_lease_snapshot(state, identity.as_str());
+    let at = |n| moq_net::Timestamp::from_micros(n).unwrap();
+    producer.update(&json!(lease), at(1)).unwrap();
+    let robot = bridge.robot(String::new()).await.unwrap();
+    let args = json!({"linear":0.1,"angular":0.0,"duration_ms":2000,"fence":fence::token(&lease)});
+
+    let path = ".ros/cmd/rank-1/agent";
+    let commands = fence::commands(&bridge, "", path).unwrap();
+    let watched = bridge.remote.request(path, None).await.unwrap();
+    let mut reader = watched
+        .track("lease")
+        .unwrap()
+        .subscribe(crate::command_subscription())
+        .await
+        .unwrap()
+        .ordered();
+    let mut velocity = watched.datagrams("cmd_vel").unwrap();
+    let movement = fence::control(&bridge, &robot, &args, true);
+    let mut kinds = vec![];
+    let operator = async {
+        loop {
+            let mut group = tokio::select! {
+                group = reader.next_group() => group.unwrap().unwrap(),
+                _ = velocity.recv() => continue,
+            };
+            let frame = group.read_frame().await.unwrap().unwrap();
+            let command = crate::decode_command(&frame.payload, path, identity.as_str()).unwrap();
+            match command.kind {
+                CommandKind::Claim => {
+                    lease.lease_epoch += 1;
+                    lease.owner = moq_ros_dds::operator_key(&command.operator);
+                    lease.rank = command.rank;
+                    producer.update(&json!(lease), at(2)).unwrap();
+                }
+                // The robot never echoes this stop.
+                CommandKind::Heartbeat if !kinds.contains(&CommandKind::Estop) => {
+                    let sent = commands.control("estop", identity.as_str(), None, None);
+                    sent.unwrap();
+                }
+                _ => {}
+            }
+            kinds.push(command.kind);
+        }
+    };
+    tokio::select! {
+        result = movement => panic!("the movement saw an echo: {result:?}"),
+        () = operator => {}
+        // Past the movement's duration, when it releases its claim.
+        () = tokio::time::sleep(Duration::from_secs(4)) => {}
+    }
+    use CommandKind::*;
+    assert_eq!(kinds, [Claim, Heartbeat, Estop]);
 }

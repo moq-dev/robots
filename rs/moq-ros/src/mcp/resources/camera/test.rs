@@ -202,3 +202,52 @@ async fn live_camera_snapshot_opens_exactly_one_video_subscription() {
         "live camera_snapshot must open exactly one video track subscription"
     );
 }
+
+#[tokio::test]
+async fn a_live_picture_survives_a_newer_one_while_it_arrives() {
+    let mut broadcast = moq_net::broadcast::Info::new().produce();
+    let consumer = broadcast.consume();
+    let mut catalog = moq_mux::catalog::Producer::<crate::RosCatalogExt>::new(
+        &mut broadcast,
+        moq_mux::catalog::Config::default()
+            .with_catalog(hang::catalog::Catalog::<crate::RosCatalogExt>::default()),
+    )
+    .unwrap();
+    let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+    let mut guard = catalog.modify(None).unwrap();
+    guard.video.renditions = [("video".to_owned(), config)].into();
+    guard.commit().unwrap();
+    let info = track::Info::default()
+        .with_timescale(moq_net::Timescale::MICRO)
+        .with_max_age(hang::container::MAX_AGE);
+    let mut track = broadcast.create_track("video", info).unwrap();
+    let source = moq_ros_dds::CatalogCamera {
+        name: "/front".into(),
+        track: "cam".into(),
+        source_kind: Some("device".into()),
+        source: None,
+    };
+    let (_, subscriber) = live_track(&consumer, &source).await.unwrap();
+    let mut reader = subscriber.ordered();
+
+    let at = |n| moq_net::Timestamp::from_micros(n).unwrap();
+    let first = moq_net::frame::Info {
+        timestamp: at(1),
+        size: 8,
+    };
+    let mut first = track.append_frame(first).unwrap();
+    first.write(vec![1; 4]).unwrap();
+    let mut group = reader.next_group().await.unwrap().unwrap();
+    let mut picture = group.next_frame().await.unwrap().unwrap();
+    // At 30 fps, several pictures can start while a slow link brings this one.
+    for n in 1..=8 {
+        let newer = moq_net::frame::Frame::new(at(n * 33_000), vec![2; 8]);
+        track.write_frame(newer).unwrap();
+    }
+    let read = picture.read_all();
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    first.write(vec![1; 4]).unwrap();
+    first.finish().unwrap().finish().unwrap();
+    assert_eq!(read.await.unwrap(), vec![1; 8]);
+}

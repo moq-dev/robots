@@ -79,12 +79,8 @@ export class Cockpit {
 				}
 				return teleop;
 			}
-			// A closing handle reserves its command path until the release echo.
-			// Drain a queued dispatch before shutdown, leaving the bounded echo wait to Robot.close.
-			let dispatch: Promise<{ echo: Promise<void> }> | undefined;
 			const release = async () => {
 				try {
-					if (dispatch) await dispatch.catch(() => {});
 					const status = teleop?.status.peek();
 					if (status === "active" || status === "claiming" || status === "clearing") {
 						void teleop?.estop().catch(() => {});
@@ -126,19 +122,15 @@ export class Cockpit {
 				},
 				async estop() {
 					signal.throwIfAborted();
-					if (teleop?.status.peek() !== "closed") return control().estop();
-					if (!dispatch) {
-						const closing = teleop;
-						const current = closing.close({ signal: AbortSignal.abort() }).then(() => {
-							signal.throwIfAborted();
-							return { echo: control().estop() };
-						});
-						dispatch = current;
-						void current.finally(() => {
-							if (dispatch === current) dispatch = undefined;
-						});
+					let handle: Teleop;
+					try {
+						handle = control();
+					} catch (error) {
+						// A handle that is still releasing holds the command path, and can stop the robot itself.
+						if (!teleop) throw error;
+						handle = teleop;
 					}
-					return (await dispatch).echo;
+					return handle.estop();
 				},
 			};
 		};

@@ -57,7 +57,8 @@ test("an archive uses a separate connection and returns to the original on live"
 	}
 });
 
-test("cockpit E-stop preempts a stalled Release immediately instead of waiting for ttl_ms", async () => {
+/** A robot that grants claims and echoes stops, but never echoes a release. */
+async function stalledRelease(run: (cockpit: Cockpit, view: View, seen: string[]) => Promise<void>) {
 	await ready();
 	const table = new Origin.Producer();
 	const origin = new Signal<Origin.Table | undefined>(table);
@@ -136,24 +137,44 @@ test("cockpit E-stop preempts a stalled Release immediately instead of waiting f
 	try {
 		const view = await cockpit.play();
 		if (!view) throw new Error("missing view");
-		const teleop = view.control();
-		await teleop.claim();
-		// Start Release (stalled because the robot drops the release echo for 60 s).
-		const closing = teleop.close();
-		const started = performance.now();
-		await view.estop();
-		const elapsed = performance.now() - started;
-		await closing;
-		expect(elapsed).toBeLessThan(500);
-		expect(seen).toContain("release");
-		expect(seen).toContain("estop");
-		expect(view.robot.lease.peek()?.estop).toBe(true);
+		await view.control().claim();
+		await run(cockpit, view, seen);
 	} finally {
 		await cockpit.close();
 		effect.close();
 		route.close();
 	}
-}, 5000);
+}
+
+test(
+	"cockpit E-stop preempts a stalled Release immediately instead of waiting for ttl_ms",
+	() =>
+		stalledRelease(async (_cockpit, view, seen) => {
+			const closing = view.control().close();
+			const started = performance.now();
+			await view.estop();
+			const elapsed = performance.now() - started;
+			await closing;
+			expect(elapsed).toBeLessThan(500);
+			expect(seen).toContain("release");
+			expect(seen).toContain("estop");
+			expect(view.robot.lease.peek()?.estop).toBe(true);
+		}),
+	5000,
+);
+
+test(
+	"an E-stop is sent even if the view pauses in the same turn",
+	() =>
+		stalledRelease(async (cockpit, view, seen) => {
+			const closing = view.control().close();
+			const stop = view.estop();
+			const paused = cockpit.pause();
+			await Promise.allSettled([stop, closing, paused]);
+			expect(seen).toContain("estop");
+		}),
+	5000,
+);
 
 test("opposing keys cancel and gamepad needs a dead-man trigger", () => {
 	expect(motion(new Set(["KeyW", "ArrowDown", "KeyA", "KeyD"]))).toEqual(motion(new Set()));
@@ -739,16 +760,7 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 			const { drive, Effect, Signal } = (await import(url)) as typeof import("./widgets.js");
 			const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-			const lease = new Signal<{
-				broadcast_identity: string;
-				lease_epoch: bigint;
-				owner: bigint;
-				rank: number;
-				estop: boolean;
-				estop_rank: number;
-				changed_at: bigint;
-				ttl_ms: bigint;
-			}>({
+			const known = {
 				broadcast_identity: "robot-1",
 				lease_epoch: 0n,
 				owner: 0n,
@@ -757,7 +769,12 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 				estop_rank: 0,
 				changed_at: 0n,
 				ttl_ms: 60_000n,
-			});
+			};
+			const lease = new Signal<typeof known | undefined>(known);
+			const change = (next: Partial<typeof known>) => {
+				const last = lease.peek() ?? known;
+				lease.set({ ...last, lease_epoch: last.lease_epoch + 1n, ...next });
+			};
 
 			let handles = 0;
 			let estops = 0;
@@ -769,7 +786,7 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 						claim: () => Promise<bigint>;
 						clearEstop: () => Promise<void>;
 						estop: () => Promise<void>;
-						close: (opts?: { signal?: AbortSignal }) => Promise<void>;
+						close: () => Promise<void>;
 						send: () => void;
 				  }
 				| undefined;
@@ -787,29 +804,29 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 					status,
 					async claim() {
 						status.set("active");
-						lease.set({ ...lease.peek(), lease_epoch: lease.peek().lease_epoch + 1n, owner: 1n, estop: false });
-						return lease.peek().lease_epoch;
+						change({ owner: 1n, estop: false });
+						return (lease.peek() ?? known).lease_epoch;
 					},
 					async clearEstop() {
-						lease.set({ ...lease.peek(), lease_epoch: lease.peek().lease_epoch + 1n, owner: 0n, estop: false });
+						change({ owner: 0n, estop: false });
 					},
 					async estop() {
 						estops++;
 						status.set("stopping");
 						await new Promise<void>((resolve) => {
 							resolveEstop = () => {
-								lease.set({ ...lease.peek(), lease_epoch: lease.peek().lease_epoch + 1n, owner: 0n, estop: true });
-								status.set("idle");
+								change({ owner: 0n, estop: true });
+								status.set(closing ? "closed" : "idle");
+								resolveClose?.();
 								resolve();
 							};
 						});
 					},
-					close(opts?: { signal?: AbortSignal }) {
+					close() {
 						status.set("closed");
 						closing ??= new Promise<void>((resolve) => {
 							resolveClose = resolve;
 						});
-						if (opts?.signal?.aborted) resolveClose?.();
 						return closing;
 					},
 					send() {},
@@ -828,9 +845,7 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 				connection: { probe: new Signal(undefined), sample: new Signal(undefined) },
 				control,
 				async estop() {
-					if (activeHandle?.status.peek() !== "closed") return control().estop();
-					await activeHandle.close({ signal: AbortSignal.abort() });
-					return control().estop();
+					return (activeHandle ?? control()).estop();
 				},
 			};
 
@@ -859,7 +874,7 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 			await flush();
 
 			// Clear estop so we can test interactive focus while idle.
-			lease.set({ ...lease.peek(), lease_epoch: lease.peek().lease_epoch + 1n, estop: false });
+			change({ estop: false });
 			await flush();
 
 			// 2. Focus on interactive button while idle: label drops "· Space" and Space does NOT fire E-stop.
@@ -882,6 +897,50 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 			input.blur();
 			await flush();
 			const blurLabel = stopBtn.textContent;
+
+			// Space belongs to whatever else holds the focus, and can't be heard from a frame.
+			const press = async (target: EventTarget) => {
+				target.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true }));
+				await flush();
+			};
+			const shadow = document.createElement("div");
+			shadow.attachShadow({ mode: "closed", delegatesFocus: true }).append(document.createElement("button"));
+			const aria = document.createElement("div");
+			aria.setAttribute("role", "button");
+			aria.tabIndex = 0;
+			const video = document.createElement("video");
+			video.controls = true;
+			const frame = document.createElement("iframe");
+			document.body.append(shadow, aria, video, frame);
+			const focused: Record<string, string | null> = {};
+			for (const [name, element] of Object.entries({ shadow, aria, video, frame })) {
+				element.focus();
+				await flush();
+				if (document.activeElement !== element) throw new Error(`${name} did not take focus`);
+				focused[name] = stopBtn.textContent;
+				if (element !== frame) await press(element);
+				element.blur();
+				await flush();
+			}
+			window.focus();
+			await flush();
+			const unfocusedLabel = stopBtn.textContent;
+			const held = lease.peek();
+			lease.set(undefined);
+			await flush();
+			const unknownLabel = stopBtn.textContent;
+			await press(window);
+			lease.set(held);
+			await flush();
+			// A page that already handled the key keeps it.
+			const handle = (event: Event) => event.preventDefault();
+			document.body.addEventListener("keydown", handle);
+			document.body.dispatchEvent(
+				new KeyboardEvent("keydown", { code: "Space", bubbles: true, composed: true, cancelable: true }),
+			);
+			document.body.removeEventListener("keydown", handle);
+			await flush();
+			const estopsElsewhere = estops;
 
 			// 4. Take control -> click Release (stalled) -> click E-stop -> preempts immediately and syncs session.
 			takeBtn.click();
@@ -909,6 +968,10 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 				inputFocusLabel,
 				estopsAfterInputSpace,
 				blurLabel,
+				focused,
+				unfocusedLabel,
+				unknownLabel,
+				estopsElsewhere,
 				handleBeforeRelease,
 				handleAfterPreempt,
 				statusWhileStopping,
@@ -925,7 +988,16 @@ test("drive Space shortcut works while monitoring, hides Space cue on interactiv
 		expect(result.inputFocusLabel).toBe("■  E-stop");
 		expect(result.estopsAfterInputSpace).toBe(1);
 		expect(result.blurLabel).toBe("■  E-stop  ·  Space");
-		expect(result.handleAfterPreempt).toBe((result.handleBeforeRelease ?? 0) + 1);
+		expect(result.focused).toEqual({
+			shadow: "■  E-stop",
+			aria: "■  E-stop",
+			video: "■  E-stop",
+			frame: "■  E-stop",
+		});
+		expect(result.unfocusedLabel).toBe("■  E-stop  ·  Space");
+		expect(result.unknownLabel).toBe("■  E-stop");
+		expect(result.estopsElsewhere).toBe(1);
+		expect(result.handleAfterPreempt).toBe(result.handleBeforeRelease);
 		expect(result.statusWhileStopping).toBe("Stopping · awaiting echo");
 		expect(result.statusAfterEcho).toBe("E-stop acknowledged · rank 0");
 		expect(result.takeDisabledAfterEcho).toBe(false);

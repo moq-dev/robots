@@ -162,6 +162,36 @@ async fn per_session_subscription_cap_isolates_sessions() {
 
 #[tokio::test]
 async fn a_sample_counts_an_undecodable_frame_without_reading_it() {
+    let info = track::Info::default().with_timescale(Timescale::MICRO);
+    sample_oversized(info, |topic, at, size| {
+        // Declare a frame without ever writing its body, so reading it would hang.
+        let frame = moq_net::frame::Info {
+            timestamp: at,
+            size: size as u64,
+        };
+        Some(topic.append_frame(frame).unwrap())
+    })
+    .await;
+}
+
+/// moq-net inflates a whole frame of at most 32 MiB before it reports the size.
+#[tokio::test]
+async fn a_sample_counts_an_undecodable_compressed_frame() {
+    let info = track::Info::default()
+        .with_timescale(Timescale::MICRO)
+        .with_compression(track::Compression::Deflate);
+    sample_oversized(info, |topic, at, size| {
+        let frame = moq_net::frame::Frame::new(at, vec![0; size]);
+        topic.write_frame(frame).unwrap();
+        None
+    })
+    .await;
+}
+
+async fn sample_oversized(
+    topic_info: track::Info,
+    write: impl FnOnce(&mut track::Producer, Timestamp, usize) -> Option<moq_net::frame::Producer>,
+) {
     let origin = moq_tokio::origin::spawn();
     let identity = moq_net::Identity::random();
     let route = origin
@@ -200,17 +230,15 @@ async fn a_sample_counts_an_undecodable_frame_without_reading_it() {
     leases
         .update(&json!(lease), Timestamp::from_micros(1).unwrap())
         .unwrap();
-    let topic = route
+    let mut topic = route
         .broadcast()
-        .create_track("t/%2Fchatter", info)
+        .create_track("t/%2Fchatter", topic_info)
         .unwrap();
-    // Declare a frame without ever writing its body, so reading it would hang.
-    let _pending = topic
-        .append_frame(moq_net::frame::Info {
-            timestamp: Timestamp::from_micros(2).unwrap(),
-            size: moq_ros_rattle::MAX_DECODE_BYTES as u64 + 1,
-        })
-        .unwrap();
+    let _pending = write(
+        &mut topic,
+        Timestamp::from_micros(2).unwrap(),
+        moq_ros_rattle::MAX_DECODE_BYTES + 1,
+    );
     let robot = Robot {
         remote: origin.consume(),
         prefix: String::new(),
@@ -224,4 +252,46 @@ async fn a_sample_counts_an_undecodable_frame_without_reading_it() {
     assert_eq!(output["samples"], json!([]));
     assert_eq!(output["omitted_frames"], 1);
     assert_eq!(output["truncated"], true);
+}
+
+#[tokio::test]
+async fn subscribing_again_restarts_a_watch_whose_track_ended() {
+    let (bridge, _dial) = crate::mcp::test::dialing_bridge();
+    let route = bridge.outbound.route("ros", Default::default()).unwrap();
+    let info = track::Info::default().with_timescale(Timescale::MICRO);
+    let mut catalogs = crate::snapshot_producer(
+        route
+            .broadcast()
+            .create_track("catalog", info.clone())
+            .unwrap(),
+    );
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/ros_catalog/valid.json"
+    ))
+    .unwrap();
+    catalogs
+        .update(&doc, Timestamp::from_micros(1).unwrap())
+        .unwrap();
+    let track = || {
+        let name = crate::topic_track_name("/chatter");
+        route.broadcast().create_track(name, info.clone()).unwrap()
+    };
+    // One slot is enough, since the second subscribe takes over the first's.
+    let (session, mut events) = Session::new(bridge.clone(), 1);
+    let params = json!({"uri": "ros://robot/topic/%2Fchatter"});
+    let subscribe = || session.resource("resources/subscribe", &params);
+
+    let first = track();
+    subscribe().await.unwrap();
+    drop(first);
+    let mut second = track();
+    subscribe().await.unwrap();
+    let frame = moq_net::frame::Frame::new(Timestamp::from_micros(3).unwrap(), vec![0; 8]);
+    second.write_frame(frame).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("the watch is still dead")
+        .unwrap();
+    assert_eq!(event["params"], params);
+    session.close();
 }

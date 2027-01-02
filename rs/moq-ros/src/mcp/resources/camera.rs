@@ -97,10 +97,12 @@ pub(in crate::mcp) async fn subscribe_camera(
     broadcast: &broadcast::Consumer,
     source: &moq_ros_dds::CatalogCamera,
     mut selection: Option<(crate::CameraTrack, crate::MediaCatalogs)>,
+    range: impl Into<Option<track::Subscription>> + Clone,
 ) -> Result<(crate::CameraTrack, crate::MediaCatalogs, track::Subscriber)> {
     loop {
         let (selected, catalogs) = selection.context("camera ended")?;
-        let subscribed = async { broadcast.track(&selected.name)?.subscribe(None).await };
+        let range = range.clone();
+        let subscribed = async { broadcast.track(&selected.name)?.subscribe(range).await };
         match subscribed.await {
             Err(error) if crate::clean_media_route_error(&error) => {
                 let last = Some(selected.name.as_str());
@@ -109,6 +111,17 @@ pub(in crate::mcp) async fn subscribe_camera(
             subscriber => return Ok((selected, catalogs, subscriber?)),
         }
     }
+}
+
+/// Subscribe to the next picture of a camera, and keep it if a newer one comes.
+async fn live_track(
+    broadcast: &broadcast::Consumer,
+    source: &moq_ros_dds::CatalogCamera,
+) -> Result<(crate::CameraTrack, track::Subscriber)> {
+    let selection = crate::open_camera_catalog(broadcast, source, None).await?;
+    let range = crate::command_subscription();
+    let (selected, _, subscriber) = subscribe_camera(broadcast, source, selection, range).await?;
+    Ok((selected, subscriber))
 }
 
 impl Robot {
@@ -199,9 +212,7 @@ impl Robot {
                 None,
             )
         } else {
-            let selection = crate::open_camera_catalog(&broadcast, &source, None).await?;
-            let (selected, _, subscriber) =
-                subscribe_camera(&broadcast, &source, selection).await?;
+            let (selected, subscriber) = live_track(&broadcast, &source).await?;
             (vec![(0, selected)], Some(subscriber))
         };
         let max = if window.from.is_none() {

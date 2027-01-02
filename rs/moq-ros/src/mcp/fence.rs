@@ -142,6 +142,17 @@ impl Writer {
     }
 }
 
+fn command(kind: &str, identity: &str, epoch: Option<u64>, grant_id: Option<u64>) -> Value {
+    let mut command = json!({"kind":kind,"expected_broadcast_identity":identity});
+    if let Some(epoch) = epoch {
+        command["expected_lease_epoch"] = json!(epoch);
+    }
+    if let Some(grant_id) = grant_id {
+        command["grant_id"] = json!(grant_id);
+    }
+    command
+}
+
 pub(super) struct Commands {
     _route: origin::Route,
     writer: Mutex<Writer>,
@@ -216,14 +227,17 @@ impl Commands {
         epoch: Option<u64>,
         grant_id: Option<u64>,
     ) -> Result<moq_net::Timestamp> {
-        let mut command = json!({"kind":kind,"expected_broadcast_identity":identity});
-        if let Some(epoch) = epoch {
-            command["expected_lease_epoch"] = json!(epoch);
-        }
-        if let Some(grant_id) = grant_id {
-            command["grant_id"] = json!(grant_id);
-        }
+        let command = command(kind, identity, epoch, grant_id);
         self.writer.lock().send(command)
+    }
+    // Renew or release a claim. A stop already ends the claim, and must stay
+    // the latest command until the robot echoes it.
+    fn claimed(&self, kind: &str, identity: &str, epoch: Option<u64>, grant_id: u64) -> Result<()> {
+        let mut w = self.writer.lock();
+        if !w.stopping {
+            w.send(command(kind, identity, epoch, Some(grant_id)))?;
+        }
+        Ok(())
     }
     // A returning robot reads the latest command. Once the stop is echoed,
     // leave a heartbeat no grant can match, unless a newer command won.
@@ -260,7 +274,7 @@ impl Motion<'_> {
                 .twist(epoch, &moq_ros_dds::zero_twist_payload())
         });
         self.commands
-            .control("release", self.identity, self.epoch, Some(self.grant_id))?;
+            .claimed("release", self.identity, self.epoch, self.grant_id)?;
         self.armed = false;
         zero
     }
@@ -438,7 +452,7 @@ pub(super) async fn control(
                 current=changed(&mut reader,&granted)=>return Err(lost(&current?)),
                 _=tokio::time::sleep_until(deadline)=>break,
                 _=heartbeat.tick()=>{
-                    commands.control("heartbeat", identity, Some(epoch), Some(grant_id))?;
+                    commands.claimed("heartbeat", identity, Some(epoch), grant_id)?;
                 }
                 _=tick.tick()=>commands.twist(epoch,&payload)?
             }

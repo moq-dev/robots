@@ -191,28 +191,29 @@ test("one operator's sessions at two ranks never take or end each other's grant"
 	expect(high.status.peek()).toBe("active");
 });
 
-test("close({ signal }) abandons a stalled release-echo wait so the command path can be reopened immediately", async () => {
-	const { origin, table, robot, settle } = await setup({ ttl: 60_000n });
+test("an E-stop goes out at once while a release waits for its echo, and the handle closes once it is echoed", async () => {
+	const { fake, robot, settle } = await setup({ ttl: 60_000n });
 	const teleop = robot.teleop({ commandPath: ALICE });
 	await clock.drive(teleop.claim());
-	// Simulate a network stall where release echo never arrives for the full 60 s TTL.
-	// Keep the origin table connected, only drop the fake robot's ability to echo by cutting its commands?
-	// Even simpler: close while lease never changes by pausing updates on the track.
 	const started = clock.now();
 	const closing = teleop.close();
-	// Abort the in-flight release wait immediately via a second close({ signal }) call.
-	const preempt = new AbortController();
-	preempt.abort();
-	expect(teleop.close({ signal: preempt.signal })).toBe(closing);
-	await clock.drive(closing);
-	expect(clock.now().since(started).asMillis()).toBeLessThan(50);
 	expect(teleop.status.peek()).toBe("closed");
-	// Command path is released immediately and can be reopened on the same connection.
+	const stop = teleop.estop();
+	expect(teleop.status.peek()).toBe("stopping");
+	await clock.drive(Promise.all([stop, closing]));
+	expect(clock.now().since(started).asMillis()).toBeLessThan(50);
+	expect(fake.kernel.state).toMatchObject({ owner: 0n, estop: true });
+	expect(kinds(fake).slice(0, 4)).toEqual(["claim", "heartbeat", "release", "estop"]);
+	expect(teleop.status.peek()).toBe("closed");
+	expect(await refusal(teleop.estop())).toBe("CLOSED");
+	// Its command path is free again. A stop before the close doesn't cut the wait for a release short.
 	const reopened = robot.teleop({ commandPath: ALICE });
 	await settle();
-	expect(reopened.commandPath).toBe(ALICE);
-	expect(origin.peek()).toBe(table);
+	await clock.drive(reopened.estop());
+	await clock.drive(reopened.clearEstop());
+	await clock.drive(reopened.claim());
 	await clock.drive(reopened.close());
+	expect(fake.kernel.state).toMatchObject({ owner: 0n, estop: false });
 });
 
 test("closing a lower-rank claim does not stall for ttl_ms when the same operator wins at a higher rank", async () => {
