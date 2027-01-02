@@ -869,7 +869,11 @@ async fn live_media_on_lite06_has_independent_route_identities() {
     let path = "cam/mic.hang";
     rig.catalog["audio"] =
         json!([{"name":"mic","track":path,"source_kind":"device","source":"mic"}]);
-    let _reader = rig.subscribe("/audio/mic", "foxglove_msgs::msg::dds_::CompressedAudio_");
+    let mut reader = rig.reader_for(
+        "/audio/mic",
+        "foxglove_msgs::msg::dds_::CompressedAudio_",
+        reliable_pair(),
+    );
     let mut robot = rig.robot();
     let audio = rig
         .origin
@@ -878,13 +882,76 @@ async fn live_media_on_lite06_has_independent_route_identities() {
             moq_net::origin::RouteOptions::default().with_identity(robot.route.identity(), 0),
         )
         .unwrap();
-    let catalog = audio
-        .broadcast()
-        .create_track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME, track_info())
+    let mut media = audio.broadcast().clone();
+    let catalog = moq_mux::catalog::Producer::<()>::new(&mut media, Default::default()).unwrap();
+    // Legacy frames carry their own time even when the transport cannot.
+    let mut config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 1);
+    config.container = hang::catalog::Container::Legacy;
+    let wire = moq_mux::catalog::hang::Wire::try_from(&config).unwrap();
+    let track = media
+        .create_track("audio", catalog.track_info(100))
         .unwrap();
+    let mut track = catalog.audio(track, wire, config).unwrap();
     robot.start(1);
     let (_join, _session) = rig.join().await;
-    observe(|| catalog.demand().wanted().then_some(())).await;
+    observe(|| track.demand().wanted().then_some(())).await;
+    matched(&reader).await;
+    let opus = [0xf8, 0xff, 0xfe];
+    track
+        .write(
+            moq_mux::container::Frame::new(
+                moq_net::Timestamp::from_millis(1000).unwrap(),
+                opus.to_vec(),
+            )
+            .with_keyframe(true),
+        )
+        .unwrap();
+    let received = observe(|| reader.take_next_sample().unwrap()).await;
+    let schema = moq_ros_rattle::CompiledSchema::new(
+        "foxglove_msgs/msg/CompressedAudio",
+        "builtin_interfaces/Time timestamp\nuint8[] data\nstring format",
+        "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec",
+    )
+    .unwrap();
+    let decoded: Value = serde_json::from_str(&schema.decode(received.value()).unwrap()).unwrap();
+    assert_eq!(decoded["format"], "opus");
+    assert_eq!(decoded["data"], json!(opus));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn untimed_replay_on_lite06_explains_how_to_get_timestamps() {
+    use std::io::{BufRead, BufReader};
+    let mut listen = moq_tokio::listen::Config::default();
+    listen.version = vec!["moq-lite-06".parse().unwrap()];
+    let mut rig = Rig::listen(listen).await;
+    let robot = rig.recorded_topic();
+    let _track = robot.track.finish().unwrap();
+    let _catalog = robot.catalog.finish().unwrap();
+    let _lease = robot.lease.finish().unwrap();
+    let url = format!("tcp://{}", rig.server.tcp_local_addr().unwrap());
+    let mut join = Join(
+        rig.command(&url)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let _session = rig.accept().await;
+    // Attach after EOF so legacy live forwarding never gets a head start.
+    rig.elected().await;
+    let mut reader = rig.reader();
+    let stderr = join.0.stderr.take().unwrap();
+    let message = tokio::task::spawn_blocking(move || {
+        BufReader::new(stderr)
+            .lines()
+            .map(Result::unwrap)
+            .find(|line| line.contains("joined topic /cloud stopped"))
+    });
+    let message = timeout(DEADLINE, message).await.unwrap().unwrap().unwrap();
+    assert!(
+        message.contains("Timed replay requires a relay supporting moq-lite-07"),
+        "{message}"
+    );
+    assert!(reader.take_next_sample().unwrap().is_none());
 }
 
 fn reliable_pair() -> rustdds::QosPolicies {
@@ -892,6 +959,17 @@ fn reliable_pair() -> rustdds::QosPolicies {
         .reliable(DEADLINE.into())
         .history(rustdds::dds::qos::policy::History::KeepLast { depth: 2 })
         .build()
+}
+
+async fn matched(reader: &Reader) -> rustdds::GUID {
+    use rustdds::dds::statusevents::{DataReaderStatus, StatusEvented};
+    observe(|| match reader.try_recv_status()? {
+        DataReaderStatus::SubscriptionMatched {
+            current, writer, ..
+        } if current.count() > 0 => Some(writer),
+        _ => None,
+    })
+    .await
 }
 
 // Keep the lease open until the reader has matched the writer and the
@@ -903,14 +981,7 @@ async fn recorded_pair(
     lease: Snapshot,
     payload: impl Fn(&[u8]) -> u8,
 ) {
-    use rustdds::dds::statusevents::{DataReaderStatus, StatusEvented};
-    let writer = observe(|| match reader.try_recv_status()? {
-        DataReaderStatus::SubscriptionMatched {
-            current, writer, ..
-        } if current.count() > 0 => Some(writer),
-        _ => None,
-    })
-    .await;
+    let writer = matched(&reader).await;
     rig.elected().await;
     assert!(
         reader.take_next_sample().unwrap().is_none(),

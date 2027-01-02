@@ -105,6 +105,25 @@ async fn shared_cache_reclaims_idle_history_and_rejects_oversize_edges() {
     );
 }
 
+// Camera history scans headers before opening a timed payload subscription.
+#[tokio::test]
+async fn untimed_headers_explain_the_relay_requirement() {
+    let media = moq_net::broadcast::Info::new().produce();
+    let mut video = media.create_track("video", Info::default()).unwrap();
+    video
+        .write_frame(Frame::new(Timestamp::unscaled(1), b"frame".as_slice()))
+        .unwrap();
+    let _video = video.finish().unwrap();
+    let error = Headers::open(&media.consume(), "video")
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("relay supporting moq-lite-07"),
+        "{error}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_first_reader_gets_even_a_single_tick_opening_group() {
     let ros = moq_net::broadcast::Info::new().produce();
