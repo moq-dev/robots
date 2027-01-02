@@ -1360,7 +1360,6 @@ struct LiveTopic {
     // Lifecycle follows the last delivered edges. A fresh snapshot can disagree
     // with a watch that coalesced a departure and return between polls.
     raw_wanted: bool,
-    media_wanted: bool,
     refresh: Arc<tokio::sync::Notify>,
     ringed: bool,
     topic: graph::Topic,
@@ -1372,8 +1371,6 @@ struct LiveTopic {
     last_emit_micros: Option<u64>,
     max_rate_hz: u64,
     media: Option<MediaIngress>,
-    /// Whether media was wanted on the previous event.
-    media_active: bool,
 }
 
 impl LiveTopic {
@@ -1387,18 +1384,6 @@ impl LiveTopic {
                 None
             }
             _ = self.refresh.notified() => None,
-            change = async {
-                let Some(media) = &mut self.media else { return std::future::pending().await };
-                media.demand.wanted_changed().await
-            } => {
-                self.media_wanted = change.unwrap_or_else(|_| {
-                    if let Some(media) = &self.media {
-                        media.unsupported.store(true, Ordering::Release);
-                    }
-                    false
-                });
-                None
-            }
             sample = async {
                 let Some(reader) = &mut self.reader else { return std::future::pending().await };
                 reader.next_sample().await
@@ -1421,14 +1406,14 @@ impl LiveTopic {
         let transient_local = self.topic.qos.durability()
             == Some(rustdds::dds::qos::policy::Durability::TransientLocal);
         let raw_wanted = (self.ringed && budget.is_some()) || self.raw_wanted;
-        let media_wanted = self.media_wanted;
-        let media_started = self
+        let demand = self
             .media
             .as_ref()
-            .is_some_and(|media| media_wanted && media.started(self.media_active));
-        self.media_active = media_wanted;
-        if media_started && let Some(media) = self.media.as_ref() {
-            media.mark_discontinuity();
+            .map_or(MediaDemand::Idle, |media| media.queue.take_demand());
+        let media_wanted = demand != MediaDemand::Idle;
+        if demand == MediaDemand::Starting
+            && let Some(media) = self.media.as_ref()
+        {
             // A latched sample is already consumed from DDS, so replay it
             // for a viewer that arrived after it was published.
             for payload in self.retained.samples() {
@@ -1613,7 +1598,6 @@ impl LiveMedia {
     }
 
     fn spawn(self) -> MediaIngress {
-        let demand = self.broadcast.demand();
         let clock = self.clock.clone();
         // Only the newest image matters, while every encoded or audio sample does.
         let queue = Arc::new(MediaFifo::new(match self.kind {
@@ -1624,18 +1608,13 @@ impl LiveMedia {
             | MediaKind::CompressedAudio => MediaFifo::CAPACITY,
         }));
         let receiver = queue.clone();
-        let discontinuity = Arc::new(AtomicBool::new(false));
-        let worker_discontinuity = discontinuity.clone();
         let unsupported = Arc::new(AtomicBool::new(false));
         let worker_unsupported = unsupported.clone();
-        let released = Arc::new(AtomicBool::new(false));
-        let worker_released = released.clone();
         let refresh = Arc::new(tokio::sync::Notify::new());
         let worker_refresh = refresh.clone();
         tokio::spawn(async move {
             let mut media = self;
             let mut viewers = media.broadcast.demand();
-            let mut wanted = false;
             let mut last_error = None;
             // The newest image no viewer has been sent. A latched source may
             // never send another, and its rendition is only discoverable once
@@ -1646,28 +1625,31 @@ impl LiveMedia {
                     (Some(_), Some(video)) => Some(video.demand()),
                     _ => None,
                 };
-                // Demand comes first. A sample is then only taken once every
-                // earlier change was seen, so a viewer who leaves during its
-                // conversion always shows up as a change afterwards.
+                // Only the worker observes demand. With two watches, ingress
+                // could enqueue the only latched image between this select's
+                // demand and queue polls, while the worker was still idle.
                 let sample = tokio::select! {
                     biased;
                     changed = viewers.wanted_changed() => match changed {
                         Ok(true) => {
-                            wanted = true;
+                            receiver.set_wanted(true);
                             worker_refresh.notify_one();
                             continue;
                         }
                         Ok(false) => {
-                            wanted = false;
                             unshown = None;
                             if let Err(error) = media.idle().await {
                                 eprintln!("moq-ros: releasing idle media failed: {error}");
                             }
-                            worker_released.store(true, Ordering::Release);
+                            receiver.set_wanted(false);
                             worker_refresh.notify_one();
                             continue;
                         }
-                        Err(_) => return,
+                        Err(_) => {
+                            worker_unsupported.store(true, Ordering::Release);
+                            worker_refresh.notify_one();
+                            return;
+                        }
                     },
                     sample = receiver.recv() => match sample {
                         Some(sample) => sample,
@@ -1691,13 +1673,7 @@ impl LiveMedia {
                         sample
                     }
                 };
-                // Media has demand independent of the raw ROS track. This gate
-                // prevents conversion, resampling, and codec setup while unwatched.
-                if !wanted {
-                    continue;
-                }
-                media.awaiting_keyframe |=
-                    sample.overflowed | worker_discontinuity.swap(false, Ordering::AcqRel);
+                media.awaiting_keyframe |= sample.overflowed;
                 let result = media.ingest(&sample.payload, sample.timestamp_micros).await;
                 match result {
                     Ok(shown) => {
@@ -1724,12 +1700,9 @@ impl LiveMedia {
         });
         MediaIngress {
             refresh,
-            demand,
             queue,
             clock,
-            discontinuity,
             unsupported,
-            released,
         }
     }
 
@@ -2000,13 +1973,9 @@ impl LiveMedia {
 
 struct MediaIngress {
     refresh: Arc<tokio::sync::Notify>,
-    demand: moq_net::broadcast::Demand,
     queue: Arc<MediaFifo>,
     clock: moq_mux::Clock,
-    discontinuity: Arc<AtomicBool>,
     unsupported: Arc<AtomicBool>,
-    /// Set once the worker dropped its encoders and unseen samples.
-    released: Arc<AtomicBool>,
 }
 
 struct MediaFifo {
@@ -2015,7 +1984,17 @@ struct MediaFifo {
     wake: tokio::sync::Notify,
 }
 
+/// The worker opens a fresh queue on each arrival. Ingress consumes
+/// Starting once, even if it never observed the intervening idle period.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MediaDemand {
+    Idle,
+    Starting,
+    Active,
+}
+
 struct MediaFifoState {
+    demand: MediaDemand,
     queue: VecDeque<MediaSample>,
     bytes: usize,
     closed: bool,
@@ -2030,6 +2009,7 @@ impl MediaFifo {
         Self {
             capacity,
             queue: std::sync::Mutex::new(MediaFifoState {
+                demand: MediaDemand::Idle,
                 queue: VecDeque::with_capacity(capacity),
                 bytes: 0,
                 closed: false,
@@ -2043,6 +2023,10 @@ impl MediaFifo {
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The worker may have released this generation during a DDS drain.
+        if queue.demand != MediaDemand::Active {
+            return;
+        }
         if queue.queue.len() == self.capacity
             || queue.bytes.saturating_add(sample.payload.len()) > Self::MAX_BYTES
         {
@@ -2055,13 +2039,30 @@ impl MediaFifo {
         self.wake.notify_one();
     }
 
-    fn clear(&self) {
+    fn take_demand(&self) -> MediaDemand {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let demand = queue.demand;
+        if demand == MediaDemand::Starting {
+            queue.demand = MediaDemand::Active;
+        }
+        demand
+    }
+
+    fn set_wanted(&self, wanted: bool) {
         let mut queue = self
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.queue.clear();
         queue.bytes = 0;
+        queue.demand = if wanted {
+            MediaDemand::Starting
+        } else {
+            MediaDemand::Idle
+        };
     }
 
     fn close(&self) {
@@ -2116,30 +2117,12 @@ struct MediaSample {
 }
 
 impl MediaIngress {
-    fn wanted(&self) -> bool {
-        self.demand.wanted()
-    }
-
     fn send(&self, payload: &[u8]) {
         self.queue.push(MediaSample {
             payload: Bytes::copy_from_slice(payload),
             timestamp_micros: self.clock.now().value(),
             overflowed: false,
         });
-    }
-
-    fn mark_discontinuity(&self) {
-        self.discontinuity.store(true, Ordering::Release);
-        self.queue.clear();
-    }
-
-    /// The worker can observe a viewer leave and return between ingress events.
-    fn started(&self, active: bool) -> bool {
-        // Preserve the replay request until a returning viewer can receive it.
-        if !self.wanted() {
-            return false;
-        }
-        self.released.swap(false, Ordering::AcqRel) || !active
     }
 }
 
@@ -3766,7 +3749,6 @@ async fn run_up(
                     let (mut live, sample): (LiveTopic, _) = ready?;
                     if live.media.as_ref().is_some_and(|m| m.unsupported.load(Ordering::Acquire)) {
                         live.media = None;
-                        live.media_wanted = false;
                         catalog_cameras.retain(|camera| camera.name != live.topic.name);
                         catalog_audio.retain(|audio| audio.name != live.topic.name);
                         catalog_dirty = true;
@@ -3943,7 +3925,6 @@ async fn run_up(
                     LiveTopic {
                         demand: track.demand(),
                         raw_wanted: false,
-                        media_wanted: false,
                         refresh,
                         ringed,
                         topic: graph::Topic {
@@ -3961,7 +3942,6 @@ async fn run_up(
                         last_emit_micros: None,
                         max_rate_hz: policy.max_rate_hz,
                         media,
-                        media_active: false,
                     }
                     .ready(),
                 );
@@ -4585,6 +4565,7 @@ mod tests {
 
     struct MediaRig {
         ingress: MediaIngress,
+        local: moq_net::broadcast::Consumer,
         consumer: moq_net::origin::Consumer,
         path: String,
         _origin: moq_net::origin::Producer,
@@ -4626,6 +4607,7 @@ mod tests {
                     .create_track("audio", catalog.track_info(100))
                     .unwrap()
             });
+            let local = broadcast.consume();
             let ingress = LiveMedia {
                 _route: route,
                 broadcast,
@@ -4648,9 +4630,16 @@ mod tests {
             .spawn();
             Self {
                 ingress,
+                local,
                 consumer: origin.consume(),
                 path,
                 _origin: origin,
+            }
+        }
+
+        async fn wait_for_demand(&self, wanted: bool) {
+            while (self.ingress.queue.take_demand() != MediaDemand::Idle) != wanted {
+                self.ingress.refresh.notified().await;
             }
         }
 
@@ -4806,7 +4795,7 @@ mod tests {
                 &join_schema("sensor_msgs/msg/Image"),
                 allocator.clone(),
             );
-            assert!(!media.ingress.wanted());
+            assert_eq!(media.ingress.queue.take_demand(), MediaDemand::Idle);
             assert!(raw.iter().all(|(_, track)| !track.demand().wanted()));
             assert!(!estimate.demand().wanted(), "idle topics request nothing");
 
@@ -4884,14 +4873,14 @@ mod tests {
         tokio::time::timeout(MEDIA_TEST_LIMIT, async {
             let schema = join_schema("sensor_msgs/msg/Image");
             let rig = MediaRig::new(MediaKind::RawImage, &schema);
-            assert!(!rig.ingress.wanted());
+            assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Idle);
 
             let broadcast = rig.broadcast().await;
             let waiting = tokio::spawn({
                 let broadcast = broadcast.clone();
                 async move { open_rendition(&broadcast, Some((320, 240))).await }
             });
-            until(|| rig.ingress.wanted()).await;
+            rig.wait_for_demand(true).await;
             rig.ingress.send(&image_cdr(&schema, 320, 240));
             let mut reader = waiting.await.unwrap();
             let encoded = next_container_frame(&mut reader)
@@ -4901,7 +4890,7 @@ mod tests {
             let mut resized = open_rendition(&broadcast, Some((640, 480))).await;
             assert!(next_container_frame(&mut resized).await.is_some());
             drop((reader, resized, broadcast));
-            until(|| !rig.ingress.wanted()).await;
+            rig.wait_for_demand(false).await;
 
             let schema = join_schema("foxglove_msgs/msg/CompressedVideo");
             let rig = MediaRig::new(MediaKind::CompressedVideo, &schema);
@@ -4916,7 +4905,7 @@ mod tests {
             };
             let broadcast = rig.broadcast().await;
             let waiting = tokio::spawn(async move { open_rendition(&broadcast, None).await });
-            until(|| rig.ingress.wanted()).await;
+            rig.wait_for_demand(true).await;
             rig.ingress.send(&sample(&encoded));
             let mut reader = waiting.await.unwrap();
             let first = next_container_frame(&mut reader)
@@ -4946,7 +4935,7 @@ mod tests {
             let broadcast = broadcast.clone();
             async move { open_rendition(&broadcast, Some((320, 240))).await }
         });
-        until(|| rig.ingress.wanted()).await;
+        rig.wait_for_demand(true).await;
         rig.ingress.send(&image_cdr(&schema, 320, 240));
         let snapshot = tokio::time::timeout(MEDIA_TEST_LIMIT, catalog_wait)
             .await
@@ -4967,7 +4956,7 @@ mod tests {
             .track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME)
             .unwrap();
         let mut catalogs = moq_mux::catalog::Consumer::<RosCatalogExt>::hang(catalog_track);
-        until(|| rig.ingress.wanted()).await;
+        rig.wait_for_demand(true).await;
         rig.ingress.send(&depth_image_cdr(&schema, "16UC1"));
         until(|| rig.ingress.unsupported.load(Ordering::Acquire)).await;
         while catalogs.next().await.unwrap().is_some() {}
@@ -4987,7 +4976,7 @@ mod tests {
             .track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME)
             .unwrap();
         let mut catalogs = moq_mux::catalog::Consumer::<RosCatalogExt>::hang(catalog_track);
-        until(|| rig.ingress.wanted()).await;
+        rig.wait_for_demand(true).await;
         let payload = schema
             .encode_base64(
                 &serde_json::json!({
@@ -5033,8 +5022,7 @@ mod tests {
             let broadcast = rig.broadcast().await;
             for expected in ["video", "video.g2"] {
                 let mut viewer = catalogs(&broadcast);
-                until(|| rig.ingress.wanted()).await;
-                rig.ingress.released.store(false, Ordering::Release);
+                rig.wait_for_demand(true).await;
 
                 let alive = Arc::new(());
                 let image = Tracked(image_cdr(&schema, 320, 240), alive.clone());
@@ -5046,11 +5034,11 @@ mod tests {
                 // Nobody subscribes to the track, yet it stays discoverable.
                 while renditions(&mut viewer).await != BTreeSet::from([expected.to_owned()]) {}
                 assert_eq!(Arc::strong_count(&alive), 2, "the image waits for a viewer");
-                assert!(!rig.ingress.started(true));
+                assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Active);
 
                 drop(viewer);
                 until(|| Arc::strong_count(&alive) == 1).await;
-                until(|| rig.ingress.released.load(Ordering::Acquire)).await;
+                rig.wait_for_demand(false).await;
                 let gone = broadcast.track(expected).unwrap().subscribe(None).await;
                 if let Ok(mut track) = gone {
                     assert!(
@@ -5064,26 +5052,92 @@ mod tests {
         .expect("media was released in time");
     }
 
-    /// A viewer who left and returned between two ticks of `up` still counts as
-    /// new, since the worker already dropped what a latched source had sent.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_quick_return_still_replays_latched_media() {
-        tokio::time::timeout(MEDIA_TEST_LIMIT, async {
-            let schema = join_schema("sensor_msgs/msg/Image");
-            let rig = MediaRig::new(MediaKind::RawImage, &schema);
-            let broadcast = rig.broadcast().await;
-            let viewer = catalogs(&broadcast);
-            until(|| rig.ingress.started(false)).await;
-            assert!(!rig.ingress.started(true));
-            drop(viewer);
-            until(|| rig.ingress.released.load(Ordering::Acquire)).await;
-            let _viewer = catalogs(&broadcast);
-            until(|| rig.ingress.wanted()).await;
-            assert!(rig.ingress.started(true));
-            assert!(!rig.ingress.started(true));
-        })
-        .await
-        .unwrap();
+    // Poll ingress in the gap between the worker polling demand and polling
+    // its queue. The worker must be the one to request the only latched image.
+    #[tokio::test]
+    async fn ingress_waits_for_the_worker_before_replaying() {
+        let schema = join_schema("sensor_msgs/msg/Image");
+        let rig = MediaRig::new(MediaKind::RawImage, &schema);
+        use futures_util::FutureExt;
+        let catalog = rig
+            .local
+            .track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME)
+            .unwrap();
+        let visit = || catalog.subscribe(None).now_or_never().unwrap().unwrap();
+        let first = visit();
+        rig.ingress.refresh.notified().await;
+        assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Starting);
+        assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Active);
+        drop(first);
+        rig.ingress.refresh.notified().await;
+
+        // On this single thread the worker can't run during visit(). Ingress
+        // has not observed the idle period before the viewer returns.
+        let viewer = visit();
+        assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Idle);
+        rig.ingress.refresh.notified().await;
+        assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Starting);
+        assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Active);
+
+        // This time, ingress misses the entire departure.
+        drop(viewer);
+        rig.ingress.refresh.notified().await;
+        let _viewer = visit();
+        rig.ingress.refresh.notified().await;
+        assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Starting);
+        assert_eq!(rig.ingress.queue.take_demand(), MediaDemand::Active);
+    }
+
+    /// Explore every interleaving through a departure, return, late push
+    /// and read. Compare the single-image queue with numbered visits.
+    #[test]
+    fn a_quick_return_still_replays_latched_media() {
+        use futures_util::FutureExt;
+        // Two arrivals, one departure, two demand checks, a push and a read.
+        for mut events in 0..4u32.pow(7) {
+            let queue = MediaFifo::new(1);
+            let mut visit = 0;
+            let mut started = 0;
+            let mut image = None;
+            for _ in 0..7 {
+                match events % 4 {
+                    0 => {
+                        visit += 1;
+                        queue.set_wanted(visit % 2 == 1);
+                        image = None;
+                    }
+                    1 => {
+                        let expected = if visit % 2 == 0 {
+                            MediaDemand::Idle
+                        } else if started == visit {
+                            MediaDemand::Active
+                        } else {
+                            started = visit;
+                            MediaDemand::Starting
+                        };
+                        assert_eq!(queue.take_demand(), expected);
+                    }
+                    2 => {
+                        queue.push(MediaSample {
+                            payload: Bytes::new(),
+                            timestamp_micros: visit,
+                            overflowed: false,
+                        });
+                        if visit != 0 && started == visit {
+                            image = Some(visit);
+                        }
+                    }
+                    _ => {
+                        let received = queue
+                            .recv()
+                            .now_or_never()
+                            .map(|sample| sample.unwrap().timestamp_micros);
+                        assert_eq!(received, image.take());
+                    }
+                }
+                events /= 4;
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5093,7 +5147,7 @@ mod tests {
             let source = MediaRig::new(MediaKind::RawImage, &image);
             let broadcast = source.broadcast().await;
             let viewer = tokio::spawn(async move { open_rendition(&broadcast, None).await });
-            until(|| source.ingress.wanted()).await;
+            source.wait_for_demand(true).await;
             source.ingress.send(&image_cdr(&image, 320, 240));
             let h264 = next_container_frame(&mut viewer.await.unwrap())
                 .await
@@ -5112,7 +5166,7 @@ mod tests {
             };
             let broadcast = rig.broadcast().await;
             let viewer = tokio::spawn(async move { open_rendition(&broadcast, None).await });
-            until(|| rig.ingress.wanted()).await;
+            rig.wait_for_demand(true).await;
             // A source is joined mid-stream, so its first picture is no keyframe.
             rig.ingress.send(&sample("h264", b"\0\0\0\x01\x41\x9a"));
             rig.ingress.send(&sample("h264", &h264));
@@ -5138,7 +5192,7 @@ mod tests {
             let rig = MediaRig::new(MediaKind::RawAudio, &schema);
             let broadcast = rig.broadcast().await;
             let mut viewer = catalogs(&broadcast);
-            until(|| rig.ingress.wanted()).await;
+            rig.wait_for_demand(true).await;
             // Four-byte samples are aligned for the `f32` this used to assume.
             let data = [1u8; 320 * 4];
             let value = serde_json::json!({
@@ -5210,6 +5264,7 @@ mod tests {
             packets
         };
         let feed = async {
+            rig.wait_for_demand(true).await;
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
             let mut index = 0;
             loop {
@@ -5251,7 +5306,7 @@ mod tests {
             assert!(packets.windows(2).all(|pair| pair[0].0 < pair[1].0));
             assert!(near_now(packets[4].0));
 
-            until(|| !rig.ingress.wanted()).await;
+            rig.wait_for_demand(false).await;
             tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
             let resumed = listen(&rig, 2, 5, |_| pcm.clone()).await;
             let last = resumed.last().unwrap().0;
@@ -5646,7 +5701,7 @@ mod tests {
                 tokio::spawn(
                     async move { open_rendition(&broadcast, Some((width, height))).await },
                 );
-            until(|| rig.ingress.wanted()).await;
+            rig.wait_for_demand(true).await;
             rig.ingress.send(&sample);
             let mut reader = waiting.await.unwrap();
             assert!(next_container_frame(&mut reader).await.is_some());
