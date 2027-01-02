@@ -354,3 +354,165 @@ async fn terminal_flush_reaches_the_tail_of_a_full_inbox_and_stops() {
     }
     assert!(goal.take().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_request_aborts_immediately_on_shutdown() {
+    use moq_ros_dds::LiveCommandBridge;
+
+    let domain = crate::test_dds::claim_dds_domain();
+    let dds = moq_ros_dds::open_rtps_participant(&domain.dds_config()).unwrap();
+    let dispatch = Dispatch::new(dds);
+    let schemas = move_schemas();
+    let service = CatalogService {
+        name: "/ping".into(),
+        ..schemas.services()[0].clone()
+    };
+    let path = service_track_path("", &service.name).unwrap();
+    dispatch
+        .replace(std::slice::from_ref(&service), &[], &[], &[])
+        .unwrap();
+    let bridge = LiveCommandBridge::new(Default::default());
+    let gate = FenceGate::new(crate::rpc_lease_snapshot(bridge.lease(), "r"));
+    let fence = CausalFence::new("r", gate.snapshot().lease_epoch).unwrap();
+    let frame = RpcFrame::new(
+        RpcKind::ServiceRequest,
+        service.request_hash.clone(),
+        fence,
+        vec![0, 1, 0, 0, 1],
+    )
+    .unwrap();
+    let request = RpcRequest {
+        path,
+        operator_id: "pilot".into(),
+        frame,
+    };
+    let control = Arc::new(RpcControl::default());
+    let shutdown = control.shutdown.clone();
+    let (tx, mut rx) = mpsc::channel(1);
+    let started = std::time::Instant::now();
+    let task = tokio::spawn(dispatch.handler(gate)(request, tx, control));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    let response = rx.recv().await.unwrap();
+    assert_eq!(response.status.unwrap().code, Code::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "ServiceRequest blocked shutdown for {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn feedback_demuxer_is_lazy_and_self_heals_after_reader_error() {
+    use std::sync::atomic::AtomicUsize;
+
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opens_clone = opens.clone();
+    let demux = FeedbackDemuxer::from_opener(Arc::new(move || {
+        let generation = opens_clone.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut yielded = false;
+        Ok(Box::new(move |_| {
+            if generation == 1 {
+                Err(session_error("simulated reader drop"))
+            } else if !yielded {
+                yielded = true;
+                Ok(Some(sample(2, 99)))
+            } else {
+                Ok(None)
+            }
+        }))
+    }));
+    // Lazy: zero opens and not live before the first ActionGoal registers.
+    assert_eq!(opens.load(Ordering::Acquire), 0);
+    assert!(!demux.is_live());
+
+    // First registration opens generation 1, which fails and drops live state.
+    let first = demux.register([1; 16]).unwrap();
+    assert_eq!(opens.load(Ordering::Acquire), 1);
+    first.flush();
+    assert!(!demux.is_live());
+    assert!(!demux.is_closed());
+    drop(first);
+
+    // Next registration self-heals automatically without Dispatch::replace.
+    let second = demux.register([2; 16]).unwrap();
+    assert_eq!(opens.load(Ordering::Acquire), 2);
+    assert!(demux.is_live());
+    second.flush();
+    assert_eq!(second.take().unwrap(), [0, 1, 0, 0, 99]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dds_feedback_burst_exceeding_four_samples_delivers_all_concurrent_goals() {
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
+    let bridge = moq_ros_dds::open_rtps_participant(&config).unwrap();
+    let server = moq_ros_dds::open_rtps_participant(&config).unwrap();
+    let act = action();
+    let demux = FeedbackDemuxer::lazy(RpcGraph::Dds(bridge, None), act.clone());
+    let qos = feedback_qos();
+    assert!(
+        matches!(
+            qos.history(),
+            Some(rustdds::dds::qos::policy::History::KeepLast { depth })
+                if depth >= FEEDBACK_DEPTH as i32
+        ),
+        "feedback_qos history depth must fit concurrent goals: {:?}",
+        qos.history()
+    );
+    assert!(
+        qos.resource_limits()
+            .is_some_and(|limits| limits.max_samples >= FEEDBACK_DEPTH as i32),
+        "feedback_qos max_samples must fit concurrent goals: {:?}",
+        qos.resource_limits()
+    );
+    let topic = server
+        .create_topic(
+            format!("rt{}/_action/feedback", act.name),
+            dds_action_type_name(&act.feedback_type, "_FeedbackMessage").unwrap(),
+            &qos,
+            rustdds::TopicKind::NoKey,
+        )
+        .unwrap();
+    let writer = server
+        .create_publisher(&qos)
+        .unwrap()
+        .create_datawriter_no_key::<Vec<u8>, RpcCdr>(&topic, Some(qos))
+        .unwrap();
+
+    // Register 8 concurrent goals; first registration lazily opens the DDS feedback reader.
+    let goals: Vec<_> = (1u8..=8)
+        .map(|id| demux.register([id; 16]).unwrap())
+        .collect();
+    let mut status = writer.as_async_status_stream();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = status.next().await {
+            if let DataWriterStatus::PublicationMatched { current, .. } = event
+                && current.count() > 0
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("DDS feedback writer never matched lazy demuxer reader");
+
+    // Publish a burst of 16 samples (2 per goal, well above the old 4-sample topic limit).
+    for seq in 1u8..=2 {
+        for id in 1u8..=8 {
+            writer.write(sample(id, id * 10 + seq), None).unwrap();
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (idx, goal) in goals.iter().enumerate() {
+            let id = (idx + 1) as u8;
+            for seq in 1u8..=2 {
+                let frame = goal.next().await;
+                assert_eq!(&frame[..5], &[0, 1, 0, 0, id * 10 + seq]);
+            }
+        }
+    })
+    .await
+    .expect("burst of 16 feedback samples across 8 goals dropped samples");
+}

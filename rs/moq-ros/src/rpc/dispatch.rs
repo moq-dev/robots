@@ -704,9 +704,7 @@ impl Call<'_> {
             Ok(data) => data,
             Err(Code::Rejected) => return Err(Code::Rejected),
             Err(reason) => {
-                if !cancellation_accepted
-                    && let Err(error) = cancel.cancel_goal(&uuid).await
-                {
+                if !cancellation_accepted && let Err(error) = cancel.cancel_goal(&uuid).await {
                     eprintln!("moq-ros: cleanup cancel_goal failed: {error:?}");
                 }
                 return Err(reason);
@@ -978,8 +976,7 @@ impl FeedbackDemuxer {
         })
     }
 
-    fn ensure_live(&self) -> Result<(), Code> {
-        let mut slot = self.state.lock().map_err(|_| Code::Busy)?;
+    fn ensure_live_locked(&self, slot: &mut DemuxerState) -> Result<(), Code> {
         if slot.closed {
             return Err(Code::UnknownAction);
         }
@@ -1001,6 +998,12 @@ impl FeedbackDemuxer {
     }
 
     #[cfg(test)]
+    fn ensure_live(&self) -> Result<(), Code> {
+        let mut slot = self.state.lock().map_err(|_| Code::Busy)?;
+        self.ensure_live_locked(&mut slot)
+    }
+
+    #[cfg(test)]
     fn is_live(&self) -> bool {
         self.state
             .lock()
@@ -1013,12 +1016,9 @@ impl FeedbackDemuxer {
 
     fn register(&self, uuid: [u8; 16]) -> Result<Registration<'_>, Code> {
         // Lazily open on first ActionGoal, and automatically self-heal if a
-        // previous reader failed (`!is_live()`).
-        self.ensure_live()?;
+        // previous reader failed (`!is_live()`), under one lock acquisition.
         let mut slot = self.state.lock().map_err(|_| Code::Busy)?;
-        if slot.closed {
-            return Err(Code::UnknownAction);
-        }
+        self.ensure_live_locked(&mut slot)?;
         let live = slot.live.as_mut().ok_or(Code::UnknownAction)?;
         if live.goals.len() >= MAX_RPC_CONCURRENCY || live.goals.contains_key(&uuid) {
             return Err(Code::Busy);

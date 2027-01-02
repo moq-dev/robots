@@ -4,7 +4,7 @@
 
 Remove avoidable work from the live bridge in `rs/moq-ros`, `rs/moq-ros-dds`, and `rs/moq-ros-zenoh`: keep blocking Zenoh calls off Tokio workers, forward DDS topics zero-copy on `Bytes`, remove `load_schemas()` double-hashing, wake latched topics only when something changed, eliminate the JSON parse-then-reserialize on `topic echo`, and stop MCP `resources/subscribe` from draining full-bandwidth payloads.
 
-Non-goals: the Zenoh `/cmd_vel` stop path, unchanged-lease publishes, and `Proxies::shutdown` spin (handled in `/quest/m1/bridge-control-plane-and-rpc-safety.md`), the `has_reader` polling loops and `StreamError::Skip` recovery (handled in `/quest/m1/join-typestate-and-media-bag-offload.md`), replacing RustDDS or `zenoh` with native Rattle sockets (handled in `/quest/m4/native-dds-and-zenoh-drivers.md`), or changing wire schemas.
+Non-goals: the `has_reader` polling loops and `StreamError::Skip` recovery (handled in `/quest/m1/join-typestate-and-media-bag-offload.md`), replacing RustDDS or `zenoh` with native Rattle sockets (handled in `/quest/m4/native-dds-and-zenoh-drivers.md`), or changing wire schemas.
 
 ## Plan
 
@@ -30,7 +30,6 @@ Implementation guidance:
 
 ## Required
 
-- [Fix Zenoh proxy panics, separate E-stop control plane, drain shutdowns, and harden RPC dispatch](/quest/m1/bridge-control-plane-and-rpc-safety.md) - rewrites `motion.rs` and the Zenoh `/cmd_vel` writer this builds on
 - [Unify join live/replay typestate and shared discovery, offload media work, and bound archive RAM](/quest/m1/join-typestate-and-media-bag-offload.md) - rewrites the same `lib.rs` forwarding loops around its discovery watcher
 
 ## Related

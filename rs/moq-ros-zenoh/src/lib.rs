@@ -414,12 +414,10 @@ impl Graph {
     /// Close the underlying Zenoh session with a bounded timeout so any queued
     /// final frames (such as a shutdown zero Twist) flush before process exit.
     pub async fn close(&self) {
-        if let Err(error) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.0.session.close(),
-        )
-        .await
-        .unwrap_or_else(|_| Err("Zenoh session close timed out".into()))
+        if let Err(error) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.0.session.close())
+                .await
+                .unwrap_or_else(|_| Err("Zenoh session close timed out".into()))
         {
             eprintln!("moq-ros: Zenoh session close failed: {error}");
         }
@@ -795,13 +793,15 @@ impl MotionPublisher {
                         error: q.stop_error.clone(),
                     });
                 }
-                (Some(_), Err(error)) => {
-                    let message = error.to_string();
-                    q.stop_error = Some(message.clone());
-                    let _ = shared.progress.send(StopProgress {
-                        completed_gen: q.completed_stop_gen,
-                        error: Some(message),
-                    });
+                (Some(generation), Err(error)) => {
+                    if generation >= q.requested_stop_gen {
+                        let message = error.to_string();
+                        q.stop_error = Some(message.clone());
+                        let _ = shared.progress.send(StopProgress {
+                            completed_gen: q.completed_stop_gen,
+                            error: Some(message),
+                        });
+                    }
                 }
                 (None, Ok(())) => {}
                 (None, Err(error)) => {
@@ -844,7 +844,7 @@ impl MotionPublisher {
         if q.closed {
             return Err("motion writer closed".into());
         }
-        if q.pending_stop.is_some() {
+        if q.pending_stop.is_some() || q.completed_stop_gen < q.requested_stop_gen {
             return Ok(());
         }
         q.pending_twist = Some(data);

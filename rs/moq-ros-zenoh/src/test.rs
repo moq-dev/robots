@@ -207,3 +207,78 @@ fn discovery_counts_live_tokens_once_and_fails_closed_at_the_byte_limit() {
     d.observe(put(), &hashes);
     assert!(d.overflow && d.endpoints.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_publisher_uses_realtime_priority_and_block_congestion_and_preempts_twists() {
+    let config = zenoh::Config::from_json5(
+        r#"{mode:"router",listen:{endpoints:["tcp/127.0.0.1:0"]},
+            scouting:{multicast:{enabled:false},gossip:{enabled:false}}}"#,
+    )
+    .unwrap();
+    let router = zenoh::open(config).await.unwrap();
+    let locator = router.info().locators().await[0].to_string();
+    let port = locator.rsplit(':').next().unwrap().parse().unwrap();
+    let mut schemas = SchemaCatalog::new();
+    let ty = "geometry_msgs/msg/Twist";
+    let hash = schemas
+        .insert_msg(
+            ty,
+            "float64 lx\nfloat64 ly\nfloat64 lz\nfloat64 ax\nfloat64 ay\nfloat64 az\n",
+        )
+        .unwrap()
+        .type_hash
+        .clone();
+    let graph = Graph::open(0, &schemas, port, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let writer = graph
+        .motion_publisher(
+            "/cmd_vel",
+            ty,
+            DdsQos {
+                reliability: Reliability::Reliable,
+                durability: Durability::Volatile,
+                history_depth: 32,
+            },
+        )
+        .unwrap();
+    assert_eq!(writer.priority(), Priority::RealTime);
+    assert_eq!(writer.congestion_control(), CongestionControl::Block);
+
+    let sub = router
+        .declare_subscriber(format!("0/cmd_vel/geometry_msgs::msg::dds_::Twist_/{hash}"))
+        .await
+        .unwrap();
+    writer.wait_matched().await.unwrap();
+
+    let zero = moq_ros_dds::zero_twist_payload();
+    let mut moving = zero.clone();
+    moving[4..12].copy_from_slice(&2.5f64.to_le_bytes());
+    writer.write_twist(moving).unwrap();
+    writer.write_stop(zero.clone()).unwrap();
+    assert!(
+        writer
+            .wait_for_stop(std::time::Duration::from_secs(2))
+            .await
+    );
+    assert_eq!(writer.stop_state(), StopState::Idle);
+
+    // Local subscriber must observe the zero Twist (either after or preempting the moving Twist).
+    let mut saw_zero = false;
+    for _ in 0..2 {
+        let sample = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        if sample.payload().to_bytes().as_ref() == zero.as_slice() {
+            saw_zero = true;
+            break;
+        }
+    }
+    assert!(saw_zero, "subscriber never received zero Twist");
+
+    // Once the Zenoh session is closed, write_stop must fail closed (never silently return Ok).
+    graph.close().await;
+    assert!(writer.write_stop(zero).is_err());
+}

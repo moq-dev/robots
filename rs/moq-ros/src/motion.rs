@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Default)]
 struct VelocityQueueState {
-    pending: BTreeMap<String, Result<CommandMessage, CliError>>,
-    order: VecDeque<String>,
+    next_id: u64,
+    pending: BTreeMap<u64, Result<CommandMessage, CliError>>,
+    order: VecDeque<u64>,
     closed: bool,
 }
 
@@ -29,7 +30,7 @@ pub(super) struct VelocitySlots {
 /// Latest-wins velocity sender bound to one command path.
 pub(super) struct VelocitySlot {
     shared: Arc<VelocityShared>,
-    path: String,
+    id: u64,
 }
 
 /// Round-robin receiver across all command paths with pending velocity frames.
@@ -51,10 +52,17 @@ pub(super) fn velocity_slots() -> (VelocitySlots, VelocityReceiver) {
 }
 
 impl VelocitySlots {
-    pub fn slot(&self, path: String) -> VelocitySlot {
+    pub fn slot(&self) -> VelocitySlot {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
         VelocitySlot {
             shared: self.shared.clone(),
-            path,
+            id,
         }
     }
 }
@@ -71,9 +79,9 @@ impl VelocitySlot {
         if state.closed {
             return false;
         }
-        let was_empty = state.pending.insert(self.path.clone(), command).is_none();
+        let was_empty = state.pending.insert(self.id, command).is_none();
         if was_empty {
-            state.order.push_back(self.path.clone());
+            state.order.push_back(self.id);
             self.shared.wake.notify_one();
         }
         true
@@ -87,7 +95,9 @@ impl Drop for VelocitySlot {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending.remove(&self.path);
+        if state.pending.remove(&self.id).is_some() {
+            state.order.retain(|&id| id != self.id);
+        }
     }
 }
 
@@ -98,8 +108,8 @@ impl VelocityReceiver {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while let Some(path) = state.order.pop_front() {
-            if let Some(command) = state.pending.remove(&path) {
+        while let Some(id) = state.order.pop_front() {
+            if let Some(command) = state.pending.remove(&id) {
                 return Some(command);
             }
         }
@@ -213,7 +223,10 @@ impl Motion {
                 return Ok(());
             }
         };
-        let accepted = match self.bridge.admit_twist(&command, bridge_millis(&self.clock)) {
+        let accepted = match self
+            .bridge
+            .admit_twist(&command, bridge_millis(&self.clock))
+        {
             Ok(accepted) => accepted,
             Err(error) => {
                 eprintln!("moq-ros: dropping unauthorized command: {error}");
@@ -359,10 +372,7 @@ impl Motion {
         if let Some(writer) = &self.writer
             && !writer.wait_for_ack(ACK_TIMEOUT).await
         {
-            if matches!(
-                writer.stop_state(),
-                StopState::InFlight | StopState::Failed
-            ) {
+            if matches!(writer.stop_state(), StopState::InFlight | StopState::Failed) {
                 self.unsent_stop = true;
             }
             eprintln!("moq-ros: a /cmd_vel reader did not acknowledge the last command");

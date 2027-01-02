@@ -216,7 +216,12 @@ impl LocalGraph for Dds {
             .participant
             .discovered_topics()
             .into_iter()
-            .map(|t| (t.topic_name().to_owned(), retained_limit(&t.topic_data.qos())))
+            .map(|t| {
+                (
+                    t.topic_name().to_owned(),
+                    retained_limit(&t.topic_data.qos()),
+                )
+            })
             .collect();
         let mut live = BTreeMap::<String, Topic>::new();
         for w in self.participant.discovered_writers() {
@@ -256,8 +261,8 @@ impl LocalGraph for Dds {
                     );
                     let mut merged = rustdds::QosPolicyBuilder::new();
                     if transient {
-                        merged =
-                            merged.durability(rustdds::dds::qos::policy::Durability::TransientLocal);
+                        merged = merged
+                            .durability(rustdds::dds::qos::policy::Durability::TransientLocal);
                     }
                     if reliable {
                         merged = merged.reliable(std::time::Duration::from_millis(100).into());

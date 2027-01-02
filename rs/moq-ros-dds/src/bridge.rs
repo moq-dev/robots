@@ -590,6 +590,7 @@ impl CommandBridge {
     pub fn zero_twist_count(&self) -> usize {
         self.zero_twists
     }
+
     pub fn apply(
         &mut self,
         command: CommandMessage,

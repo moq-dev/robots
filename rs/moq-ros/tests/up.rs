@@ -816,3 +816,94 @@ fn image(width: u32, height: u32) -> Vec<u8> {
     cdr.resize(cdr.len() + (width * 3 * height) as usize, 90);
     cdr
 }
+
+/// Departed local writers must be pruned from `up`'s `live_topics` and `ros/catalog`
+/// so long-running robots with ephemeral topics do not hit `MAX_LOCAL_TOPICS`.
+#[tokio::test(flavor = "multi_thread")]
+async fn departed_local_topic_is_pruned_from_catalog() {
+    let domain = dds::claim_dds_domain();
+    let relay = Relay::new().await;
+    let mut robot = up(&relay, domain.id()).await;
+
+    let path = moq_ros_dds::ros_bridge::broadcast_path(b"");
+    let ros = relay
+        .origin
+        .consume()
+        .follow(path, None)
+        .unwrap()
+        .available()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut catalogs = moq_json::snapshot::Consumer::<serde_json::Value>::new(
+        ros.track("catalog").unwrap(),
+        Default::default(),
+    );
+
+    let has_topic = |doc: &serde_json::Value, name: &str| {
+        doc["topics"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|t| t["name"].as_str() == Some(name)))
+    };
+
+    let qos = rustdds::QosPolicyBuilder::new()
+        .reliable(Duration::from_millis(100).into())
+        .build();
+    let ty = moq_ros_dds::dds_type_name("std_msgs/msg/String").unwrap();
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
+    let topic = node
+        .create_topic(
+            "rt/ephemeral_chatter".into(),
+            ty.clone(),
+            &qos,
+            rustdds::TopicKind::NoKey,
+        )
+        .unwrap();
+    let publisher = node.create_publisher(&qos).unwrap();
+    let writer = publisher
+        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos.clone()))
+        .unwrap();
+
+    timeout(DEADLINE, async {
+        loop {
+            let doc = catalogs.next().await.unwrap().unwrap().value;
+            if has_topic(&doc, "/ephemeral_chatter") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ephemeral topic never appeared in ros/catalog");
+
+    // Drop the local writer: `up` must prune it from `live_topics` and `ros/catalog`.
+    drop(writer);
+    timeout(DEADLINE, async {
+        loop {
+            let doc = catalogs.next().await.unwrap().unwrap().value;
+            if !has_topic(&doc, "/ephemeral_chatter") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("departed ephemeral topic was not pruned from ros/catalog");
+
+    // Re-creating the topic must succeed cleanly (old track was dropped).
+    let _writer2 = publisher
+        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
+        .unwrap();
+    timeout(DEADLINE, async {
+        loop {
+            let doc = catalogs.next().await.unwrap().unwrap().value;
+            if has_topic(&doc, "/ephemeral_chatter") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("recreated ephemeral topic never reappeared in ros/catalog");
+
+    robot.signal("TERM");
+    let (code, log) = robot.exit().await;
+    assert_eq!((code, log.as_str()), (Some(0), ""));
+}

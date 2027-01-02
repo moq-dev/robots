@@ -3429,6 +3429,7 @@ async fn consume_command_path(
     // dead clients without FIN cannot leak route tasks.
     drop(lookup);
     drop(velocity);
+    drop(velocity_slot);
     if !drain.is_terminated() {
         let _ = tokio::time::timeout(COMMAND_DRAIN_TIMEOUT, drain).await;
     }
@@ -3786,7 +3787,9 @@ async fn run_up(
                         Event::Present(announce) => {
                             let path = format!(".ros/cmd/{}", announce.prefix);
                             command_paths.retain(|_, hold| !hold.is_closed());
-                            while routes.try_join_next().is_some() {}
+                            while let Some(done) = routes.try_join_next() {
+                                done.map_err(session_error)?;
+                            }
                             if !command_paths.contains_key(&path) {
                                 if command_paths.len() >= MAX_COMMAND_PATHS
                                     || routes.len() >= MAX_COMMAND_PATHS
@@ -3794,7 +3797,7 @@ async fn run_up(
                                     eprintln!("moq-ros: ignoring command path {path}: active command path limit reached");
                                 } else {
                                     let (hold, withdrawn) = tokio::sync::oneshot::channel();
-                                    let slot = velocity_slots.slot(path.clone());
+                                    let slot = velocity_slots.slot();
                                     routes.spawn(consume_command_path(
                                         remote_consumer.clone(),
                                         path.clone(),
@@ -3891,10 +3894,25 @@ async fn run_up(
                         live_topics.remove(&name);
                         latched.remove(&name);
                         catalog_topics.remove(&name);
-                        catalog_cameras.retain(|c| !(c.source_kind.as_deref() == Some("topic") && c.name == name));
-                        catalog_audio.retain(|a| !(a.source_kind.as_deref() == Some("topic") && a.name == name));
+                        catalog_cameras.retain(|c| {
+                            !(c.source_kind.as_deref() == Some("topic") && c.name == name)
+                        });
+                        catalog_audio.retain(|a| {
+                            !(a.source_kind.as_deref() == Some("topic") && a.name == name)
+                        });
                         catalog_dirty = true;
                     } else {
+                        if live
+                            .media
+                            .as_ref()
+                            .is_some_and(|m| m.unsupported.load(Ordering::Acquire))
+                        {
+                            live.media = None;
+                            live.media_wanted = false;
+                            catalog_cameras.retain(|camera| camera.name != live.topic.name);
+                            catalog_audio.retain(|audio| audio.name != live.topic.name);
+                            catalog_dirty = true;
+                        }
                         catalog_dirty |= live.forward(
                             &graph,
                             &mut discovery,
