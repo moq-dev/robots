@@ -1,8 +1,7 @@
 //! A bounded binary representation of the parsed ROS schema.
 //!
 //! The descriptor is the boundary between schema setup and frame processing.
-//! It contains the already parsed field model, so consumers can compile a
-//! schema once and pass the resulting bytes to a codec for every frame.
+//! Open it once to build the immutable table borrowed by frame codecs.
 
 use crate::ast::{FieldType, Message, ParseError, Shape, valid_identifier};
 
@@ -114,7 +113,7 @@ fn field_names_are_unique(message: &Message) -> bool {
 }
 
 /// Validate a schema once at setup time: local invariants, unique field names,
-/// and a resolved, unique, acyclic reference graph. References may come in any
+/// and a resolved, unique, acyclic reference graph. References arrive in sorted
 /// order and may include entries the root does not reach.
 pub fn validate(root: &Message, references: &[Message]) -> bool {
     if references.len() >= MAX_DESCRIPTOR_MESSAGES || !local_message_valid(root) || !field_names_are_unique(root) { return false; }
@@ -149,10 +148,16 @@ fn push_message(out: &mut Vec<u8>, lookup: &mut Vec<u8>, keys: &mut Vec<u8>, mes
         append_bytes(keys, b"\"")?;
         append_bytes(keys, field.name.as_bytes())?;
         append_bytes(keys, b"\":")?;
-        names.try_push((field.name.as_bytes(), i)).map_err(|_| DescriptorError::OutOfMemory)?;
+        if message.fields.len() > 1 {
+            names.try_push((field.name.as_bytes(), i)).map_err(|_| DescriptorError::OutOfMemory)?;
+        }
     }
+    if message.fields.len() == 1 { return push_u16(lookup, 0); }
     names.sort_unstable();
+    let mut previous: &[u8] = b"";
     for pair in names.iter() {
+        if previous == pair.0 { return Err(DescriptorError::Invalid); }
+        previous = pair.0;
         push_u16(lookup, u16::try_from(pair.1).map_err(|_| DescriptorError::TooLarge)?)?;
     }
     Ok(())
@@ -162,22 +167,30 @@ fn push_message(out: &mut Vec<u8>, lookup: &mut Vec<u8>, keys: &mut Vec<u8>, mes
 /// A long relative type name can expand once for every field.
 pub fn encode(root: &Message, references: &[Message]) -> Result<Vec<u8>, DescriptorError> {
     if references.len() >= MAX_DESCRIPTOR_MESSAGES { return Err(DescriptorError::TooLarge); }
-    if !validate(root, references) { return Err(DescriptorError::Invalid); }
-    let ranks = crate::rihs01::compute_topo_ranks(root, references).ok_or(DescriptorError::Invalid)?;
     let mut out = Vec::new();
     let mut keys = Vec::new();
     let mut lookup = Vec::new();
     let count = references.len() + 1;
     let mut fields = 0usize;
     let mut expanded = 0usize;
+    let mut pool = 0usize;
     for i in 0..count {
         let message = if i == 0 { root } else { references.get(i.saturating_sub(1)).ok_or(DescriptorError::Invalid)? };
+        if !local_message_valid(message) { return Err(DescriptorError::Invalid); }
         if !crate::ast::is_empty(message) { fields = fields.saturating_add(message.fields.len()); }
         for field in message.fields.iter() {
+            if !crate::ast::is_empty(message) { pool = pool.saturating_add(field.name.len()).saturating_add(3); }
             expanded = expanded.saturating_add(field.ty.nested_type_name.len()).saturating_add(field.name.len()).saturating_add(field.default_value.len());
             if expanded > MAX_DESCRIPTOR_BYTES { return Err(DescriptorError::TooLarge); }
         }
     }
+    let ranks = crate::rihs01::verified_ranks(root, references).ok_or(DescriptorError::Invalid)?;
+    let size = 12usize.saturating_add(count.saturating_mul(8))
+        .saturating_add(fields.saturating_mul(FIELD_BYTES + 2)).saturating_add(pool);
+    if size > MAX_DESCRIPTOR_BYTES { return Err(DescriptorError::TooLarge); }
+    out.try_reserve(size).map_err(|_| DescriptorError::OutOfMemory)?;
+    keys.try_reserve(pool).map_err(|_| DescriptorError::OutOfMemory)?;
+    lookup.try_reserve(fields.saturating_mul(2)).map_err(|_| DescriptorError::OutOfMemory)?;
     append_bytes(&mut out, &MAGIC)?;
     push_u32(&mut out, count as u32)?;
     push_u32(&mut out, u32::try_from(fields).map_err(|_| DescriptorError::TooLarge)?)?;

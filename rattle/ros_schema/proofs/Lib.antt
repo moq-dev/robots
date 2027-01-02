@@ -1,11 +1,14 @@
 from RattleGenerated.Prelude use ThisTarget, inl, inr, ◌≡◌
 mod proofs ⦃this_target : ThisTarget⦄ where
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
-from Rattle.ros_schema.crate.needs use rihs01-has_nested-returns-then-eq-goal,
-  rihs01-has_nested-loop-rest-preserved-goal, rihs01-has_nested-returns-clause-unnamed-2-goal
-  , rihs01-check_topo_ranks-loop-v-preserved-goal, rihs01-node_name-returns-goal,
-  rihs01-no_cycle_relation-returns-goal,
-  rihs01-node_has_edge-returns-goal, rihs01-node_has_edge-returns-clause-unnamed-2-goal
+from Rattle.ros_schema.crate.needs use rihs01-verified_ranks-returns-goal,
+  rihs01-node_at-returns-goal,
+  rihs01-probe-returns-goal,
+  rihs01-rank_for-returns-goal,
+  rihs01-check_children-loop-rest-preserved-goal,
+  rihs01-check_node-returns-goal
+from Rattle.ros_schema.specs use by_name, Certified, probe, advance, locate
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
 from Rattle.ros_schema.specs use HasNested, Edge, Path, NoCycle, here, there, node, step, trans
 from Rattle.core.contracts use str-traits-impl-PartialEq-for-str-members
 from Rattle.core.specs.Traits.Cmp use text_eq
@@ -15,9 +18,9 @@ from Rattle.ros_schema.types use ast-Message, ast-Field
 from std.Logic use ◌⊎◌
 from std.Path use subst, sym
 from std.List use List, [], ◌∷◌
-from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
-from native.List use get_elem?, get_or
-from std.Option use some
+from Prim.Native.Nat use ◌+◌, ℕ, suc, zero, ◌<◌
+from native.List use get_elem?, get_elem?-eq-none, get_or
+from std.Option use some, none
 
 head_or_tail : (field : ast-Field) (rest : List ast-Field) (target : String)
   → HasNested (field ∷ rest) target → (text_eq field.ty.nested_type_name target ≡ true) ⊎ HasNested rest target
@@ -30,82 +33,6 @@ get_is default [] i is = absurd (grind only is)
 get_is default (x ∷ xs) zero is = grind only is
 get_is default (x ∷ xs) (suc i) is = get_is default xs i is
 
-pub rihs01-has_nested-returns-then-eq {𝓁} : rihs01-has_nested-returns-then-eq-goal {𝓁}
-rihs01-has_nested-returns-then-eq known =
-  λ _. let starts : known.loop-rest.rest.now ≡ known.in-Some.field-0.0.now ∷ known.in-Some.field-0.1.now =
-    grind only (known.split_first.ensures.value, known.in-Some.is) in
-  let (forward, _) = known.loop-rest.invariant in
-  let nested : HasNested (known.in-Some.field-0.0.now ∷ known.in-Some.field-0.1.now) known.args.target.now =
-    here (grind (known.eq.ensures.value, known.if-eq.is)) in
-  forward (subst (λ rest. HasNested rest known.args.target.now) (sym starts) nested)
-
-pub rihs01-has_nested-loop-rest-preserved {𝓁} : rihs01-has_nested-loop-rest-preserved-goal {𝓁}
-rihs01-has_nested-loop-rest-preserved known =
-  let starts : known.loop-rest.rest.now ≡ known.in-Some.field-0.0.now ∷ known.in-Some.field-0.1.now =
-    grind only (known.split_first.ensures.value, known.in-Some.is) in
-  let (forward, backward) = known.loop-rest.invariant in
-  let forward_new : (nested : HasNested known.in-Some.field-0.1.now known.args.target.now) → HasNested known.args.fields.now known.args.target.now =
-    λ nested. forward (subst (λ rest. HasNested rest known.args.target.now) (sym starts) (there nested)) in
-  let backward_new : (nested : HasNested known.args.fields.now known.args.target.now) → HasNested known.in-Some.field-0.1.now known.args.target.now =
-    λ nested.
-      let choice = head_or_tail known.in-Some.field-0.0.now known.in-Some.field-0.1.now known.args.target.now
-        (subst (λ rest. HasNested rest known.args.target.now) starts (backward nested)) in
-      elim choice [
-        | inl eq ↦ absurd (grind (known.eq.ensures.value, known.if-eq.is, eq))
-        | inr tail ↦ tail
-      ] in
-  (forward_new, backward_new)
-
-pub rihs01-has_nested-returns-clause-unnamed-2 {𝓁} : rihs01-has_nested-returns-clause-unnamed-2-goal {𝓁}
-rihs01-has_nested-returns-clause-unnamed-2 known =
-  let empty : known.loop-rest.rest.now ≡ [] = grind (known.split_first.ensures.value, known.in-None.is) in
-  let (_, backward) = known.loop-rest.invariant in
-  λ _ nested. elim (subst (λ rest. HasNested rest known.args.target.now) empty (backward nested)) [ ]
-
-pub rihs01-check_topo_ranks-loop-v-preserved {𝓁} : rihs01-check_topo_ranks-loop-v-preserved-goal {𝓁}
-unfolding Edge
-rihs01-check_topo_ranks-loop-v-preserved known =
-  let source_elem : get_elem? known.args.ranks.now known.loop-u.u ≡ some known.in-Some-get.field-0.now =
-    grind (known.get.ensures.value, known.in-Some-get.is) in
-  let target_elem : get_elem? known.args.ranks.now known.loop-v.v ≡ some known.in-Some-get-2.field-0.now =
-    grind (known.get-2.ensures.value, known.in-Some-get-2.is) in
-  let source_rank : known.in-Some-get.field-0.now ≡ get_or known.args.ranks.now known.loop-u.u 0 =
-    get_is 0 known.args.ranks.now known.loop-u.u source_elem in
-  let target_rank : known.in-Some-get-2.field-0.now ≡ get_or known.args.ranks.now known.loop-v.v 0 =
-    get_is 0 known.args.ranks.now known.loop-v.v target_elem in
-  grind (known.node_has_edge.ensures.value, source_rank, target_rank)
-
-pub rihs01-node_name-returns {𝓁} : rihs01-node_name-returns-goal {𝓁}
-unfolding node
-rihs01-node_name-returns known =
-  elim known.match-get.branch [
-    | inl way ↦
-      let elem : get_elem? known.args.references.now known.in-Some.field-0 ≡ some way.in-Some-get.field-0.now =
-        grind (known.get.ensures.value, way.in-Some-get.is, known.in-Some.is) in
-      let ref : way.in-Some-get.field-0.now ≡ get_or known.args.references.now known.in-Some.field-0 known.args.root.now =
-        get_is known.args.root.now known.args.references.now known.in-Some.field-0 elem in
-      grind (way.value-is, ref, known.in-Some.is, known.if-index-eq0)
-    | inr way ↦ grind (way.in-None-get.is, way.value-is)
-  ]
-
-pub rihs01-node_has_edge-returns {𝓁} : rihs01-node_has_edge-returns-goal {𝓁}
-unfolding Edge node
-rihs01-node_has_edge-returns known =
-  let source_elem : get_elem? known.args.references.now known.in-Some.field-0 ≡ some known.in-Some-get.field-0.now =
-    grind (known.get.ensures.value, known.in-Some-get.is, known.in-Some.is) in
-  let source_ref : known.in-Some-get.field-0.now ≡ get_or known.args.references.now known.in-Some.field-0 known.args.root.now =
-    get_is known.args.root.now known.args.references.now known.in-Some.field-0 source_elem in
-  grind (known.node_name-target_name.ensures.value, known.has_nested-2.ensures.value, source_ref)
-
-pub rihs01-node_has_edge-returns-clause-unnamed-2 {𝓁} : rihs01-node_has_edge-returns-clause-unnamed-2-goal {𝓁}
-unfolding Edge node
-rihs01-node_has_edge-returns-clause-unnamed-2 known =
-  let source_elem : get_elem? known.args.references.now known.in-Some.field-0 ≡ some known.in-Some-get.field-0.now =
-    grind (known.get.ensures.value, known.in-Some-get.is, known.in-Some.is) in
-  let source_ref : known.in-Some-get.field-0.now ≡ get_or known.args.references.now known.in-Some.field-0 known.args.root.now =
-    get_is known.args.root.now known.args.references.now known.in-Some.field-0 source_elem in
-  grind (known.node_name-target_name.ensures.value, known.has_nested-2.ensures.value, source_ref)
-
 pub path_rank : (root : ast-Message) (references : List ast-Message)
   (ranks : List ℕ) (u v : ℕ)
   → ((source target : ℕ) → Edge root references source target → get_or ranks source 0 < get_or ranks target 0)
@@ -114,9 +41,73 @@ pub path_rank : (root : ast-Message) (references : List ast-Message)
 path_rank root references ranks u v edge_rank (step edge) = edge_rank u v edge
 path_rank root references ranks u v edge_rank (trans edge rest) = omega (edge_rank u _ edge, path_rank root references ranks _ v edge_rank rest)
 
-pub rihs01-no_cycle_relation-returns {𝓁} : rihs01-no_cycle_relation-returns-goal {𝓁}
-rihs01-no_cycle_relation-returns known = λ result_true.
+pub rihs01-verified_ranks-returns {𝓁} : rihs01-verified_ranks-returns-goal {𝓁}
+rihs01-verified_ranks-returns known = λ ranks ok.
   let edge_rank : (source target : ℕ) → Edge known.args.message.now known.args.references.now source target →
-      get_or known.in-Some.field-0 source 0 < get_or known.in-Some.field-0 target 0 =
-    λ source target edge. known.check_topo_ranks.ensures.value result_true source target edge in
-  λ source path. absurd (omega (path_rank known.args.message.now known.args.references.now known.in-Some.field-0 source source edge_rank path))
+      get_or known.in_ok-ranks.field-0 source 0 < get_or known.in_ok-ranks.field-0 target 0 =
+    λ source target edge. known.check_topo_ranks.ensures.value known.if-not-check_topo_ranks.is source target edge in
+  λ source path. absurd (omega (path_rank known.args.message.now known.args.references.now known.in_ok-ranks.field-0 source source edge_rank path))
+
+pub rihs01-node_at-returns {𝓁} : rihs01-node_at-returns-goal {𝓁}
+unfolding node
+rihs01-node_at-returns known = λ m ok.
+  let elem : get_elem? known.args.references.now known.in_ok-checked_sub.field-0 ≡ some m.now =
+    grind (known.get.ensures.value, ok) in
+  let ref = get_is known.args.root.now known.args.references.now known.in_ok-checked_sub.field-0 elem in
+  let next : known.args.index ≡ suc known.in_ok-checked_sub.field-0 =
+    grind (known.checked_sub.ensures.value, known.in_ok-checked_sub.is, known.if-index-eq0) in
+  grind only (next, ref)
+
+pub rihs01-probe-returns {𝓁} : rihs01-probe-returns-goal {𝓁}
+unfolding probe advance
+rihs01-probe-returns known =
+  let at : known.in_ok-at.field-0 ≡ known.args.first + known.args.stride =
+    grind (known.checked_add-at.ensures.value, known.in_ok-at.is) in
+  elim known.match-candidate.branch [
+    | inl way ↦
+      let missing : get_elem? known.args.references.now (known.args.first + known.args.stride) ≡ none =
+        grind (get_elem?-eq-none, way.in-None.is, known.get-candidate.ensures.value, at) in
+      grind (missing, way.value-is)
+    | inr way ↦
+      let found : get_elem? known.args.references.now (known.args.first + known.args.stride) ≡ some way.in-Some.field-0.now =
+        grind (way.in-Some.is, known.get-candidate.ensures.value, at) in
+      grind (found, way.value-is, at)
+  ]
+
+pub rihs01-rank_for-returns {𝓁} : rihs01-rank_for-returns-goal {𝓁}
+unfolding by_name
+rihs01-rank_for-returns known =
+  elim known.match-get.branch [
+    | inl way ↦
+      let elem : get_elem? known.args.ranks.now known.if-eq.index ≡ some way.in-Some.field-0.now =
+        grind (known.get.ensures.value, way.in-Some.is) in
+      let ref = get_is 0 known.args.ranks.now known.if-eq.index elem in
+      grind (way.value-is, ref, known.eq.ensures.value, known.if-eq.branch)
+    | inr way ↦ grind (way.value-is)
+  ]
+
+pub rihs01-check_children-loop-rest-preserved {𝓁} : rihs01-check_children-loop-rest-preserved-goal {𝓁}
+rihs01-check_children-loop-rest-preserved known =
+  let starts : known.loop-rest.rest.now ≡ known.in-Some.field-0.0.now ∷ known.in-Some.field-0.1.now =
+    grind only (known.split_first.ensures.value, known.in-Some.is) in
+  λ target nonempty nested tail.
+    known.loop-rest.invariant target nonempty nested (λ current.
+      let choice = head_or_tail known.in-Some.field-0.0.now known.in-Some.field-0.1.now target
+        (subst (λ rest. HasNested rest target) starts current) in
+      elim choice [
+        | inl eq ↦
+          let same = (text_eq-eq known.in-Some.field-0.0.now.ty.nested_type_name target).0 eq in
+          elim known.if-not-is_empty.branch [
+            | inl way ↦ grind (way.rank_for.ensures.value, way.in-Some-rank_for.is, way.if-source-dest.is, same)
+            | inr way ↦ absurd (grind (known.is_empty.ensures.value, way.if-not-is_empty.is, nonempty, same))
+          ]
+        | inr later ↦ tail later
+      ])
+
+pub rihs01-check_node-returns {𝓁} : rihs01-check_node-returns-goal {𝓁}
+unfolding Certified
+rihs01-check_node-returns known =
+  let elem : get_elem? known.args.ranks.now known.args.index ≡ some known.in-Some-get.field-0.now =
+    grind (known.get.ensures.value, known.in-Some-get.is) in
+  let ref = get_is 0 known.args.ranks.now known.args.index elem in
+  grind (ref, known.rank_for.ensures.value, known.in-Some.is, known.check_children.ensures.value)

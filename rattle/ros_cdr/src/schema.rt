@@ -38,14 +38,21 @@ impl CompiledSchema {
     pub(crate) fn key_bytes(&self) -> usize { self.keys.len() }
 }
 
-pub(crate) fn fields(schema: &CompiledSchema, index: u16) -> Result<&[Field], CdrError> {
+pub(crate) fn fields(schema: &CompiledSchema, index: u16) -> Result<&[Field], CdrError>
+    ensures { (slice : _) → result ≡ Ok slice → (index < length schema.now.messages) × (length slice.now ≤ length schema.now.fields) }
+{
+    if index as usize >= schema.messages.len() { return Err(CdrError::InvalidSchema); }
     let record = schema.messages.get(index as usize).ok_or(CdrError::InvalidSchema)?;
     let end = record.start.checked_add(record.count).ok_or(CdrError::InvalidSchema)?;
-    schema.fields.get(record.start..end).ok_or(CdrError::InvalidSchema)
+    if end > schema.fields.len() { return Err(CdrError::InvalidSchema); }
+    Ok(&schema.fields[record.start..end])
 }
 
-pub(crate) fn key<'a>(schema: &'a CompiledSchema, field: &Field) -> Result<&'a [u8], CdrError> {
-    schema.keys.get(field.key_start..field.key_end).ok_or(CdrError::InvalidSchema)
+pub(crate) fn key<'a>(schema: &'a CompiledSchema, field: &Field) -> Result<&'a [u8], CdrError>
+    ensures { (slice : _) → result ≡ Ok slice → (field.now.key_start + length slice.now ≡ field.now.key_end) × (field.now.key_end ≤ length schema.now.keys) }
+{
+    if field.key_start > field.key_end || field.key_end > schema.keys.len() { return Err(CdrError::InvalidSchema); }
+    Ok(&schema.keys[field.key_start..field.key_end])
 }
 
 pub(crate) fn name<'a>(schema: &'a CompiledSchema, field: &Field) -> Result<&'a [u8], CdrError> {
@@ -79,7 +86,7 @@ fn compile_messages(root: &Message, references: &[Message]) -> Result<Vec<u8>, C
     descriptor::encode(root, references).map_err(|error| schema_error(error))
 }
 
-/// Parse a root `.msg` definition and its references once, and return a descriptor for each frame's conversion.
+/// Parse a root `.msg` definition and its references once, and return a descriptor to open once per schema.
 ///
 /// The references may come in any order, such as `Header` before `Time`. Every type has to resolve to one
 /// message or a supported primitive, with no cycle.

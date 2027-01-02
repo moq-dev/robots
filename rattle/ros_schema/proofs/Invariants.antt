@@ -1,28 +1,23 @@
 from RattleGenerated.Prelude use ThisTarget, ℕ, ◌<◌
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.ros_schema.crate.given use rihs01-has_nested-given, rihs01-check_topo_ranks-given
-from Rattle.ros_schema.specs use HasNested, Edge
-from native.List use length, get_or
+use Rattle.ros_schema.crate.given as given
+from Rattle.ros_schema.specs use HasNested, Certified, by_name, node
+from Rattle.std.contracts use string-String-Value as String
+from native.List use length
 
-abbrev pub rihs01-has_nested {𝓁} : rihs01-has_nested-given {𝓁, _}
-rihs01-has_nested = record {
-  loop-rest = λ now.
-    (HasNested now.rest.now now.target.now → HasNested now.fields.now now.target.now) ×
-    (HasNested now.fields.now now.target.now → HasNested now.rest.now now.target.now);
+abbrev pub rihs01-locate-size {𝓁} : given.rihs01-locate-size-type {𝓁}
+rihs01-locate-size references name first strides = length strides.now
+
+abbrev pub rihs01-check_children {𝓁} : given.rihs01-check_children-given {𝓁, _}
+rihs01-check_children = record {
+  loop-rest = λ now. (target : String) → 0 < length target → HasNested now.fields.now target →
+    (HasNested now.rest.now target → now.source < by_name now.root.now now.references.now now.ranks.now target) →
+    now.source < by_name now.root.now now.references.now now.ranks.now target;
   loop-rest-measure = λ now. length now.rest;
 }
 
-abbrev pub rihs01-check_topo_ranks {𝓁} : rihs01-check_topo_ranks-given {𝓁, _}
+abbrev pub rihs01-check_topo_ranks {𝓁} : given.rihs01-check_topo_ranks-given {𝓁, _}
 rihs01-check_topo_ranks = record {
-  loop-u = λ now.
-    (source target : ℕ) → source < now.u → target < now.node_count →
-      Edge now.root.now now.references.now source target →
-      get_or now.ranks.now source 0 < get_or now.ranks.now target 0;
-  loop-v = λ now.
-    ((source target : ℕ) → source < now.u → target < now.node_count →
-      Edge now.root.now now.references.now source target →
-      get_or now.ranks.now source 0 < get_or now.ranks.now target 0) ×
-    ((target : ℕ) → target < now.v →
-      Edge now.root.now now.references.now now.u target →
-      get_or now.ranks.now now.u 0 < get_or now.ranks.now target 0);
+  loop-u = λ now. (source : ℕ) → source < now.u →
+    Certified now.root.now now.references.now now.ranks.now (node now.root.now now.references.now source) source;
 }

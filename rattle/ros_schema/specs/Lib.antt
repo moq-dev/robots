@@ -1,7 +1,14 @@
+from std.Bool use cond
+from std.Option use some, none, Option
+from native.List use get_elem?
+from Prim.Native.Nat use ◌+◌
+from Rattle.core.specs.Traits.Cmp use is_gt, text_cmp
+from Rattle.ros_schema.types use rihs01-STRIDES
+
 pub mod Allows
 from Rattle.ros_schema.types use ast-Message, ast-Field
 from native.List use get_or, length
-from std.List use List, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
 from std.Bool use true
 from Prim.Native.Nat use ℕ, suc, ◌≤◌, ◌<◌
@@ -36,3 +43,24 @@ pub data Path (root : ast-Message) (references : List ast-Message) : ℕ → ℕ
 
 abbrev pub NoCycle : ast-Message → List ast-Message → Type 0
 NoCycle root references = (source : ℕ) → Path root references source source → ⊥
+
+abbrev pub advance : Option ast-Message → String → ℕ → ℕ → ℕ
+advance none name first stride = first
+advance (some other) name first stride = cond (is_gt (some (text_cmp other.type_name name))) first (first + stride + 1)
+
+abbrev pub probe : List ast-Message → String → ℕ → ℕ → ℕ
+probe refs name first stride = advance (get_elem? refs (first + stride)) name first stride
+
+abbrev pub locate : List ast-Message → String → ℕ → List ℕ → ℕ
+locate refs name first [] = first
+locate refs name first (stride ∷ tail) = locate refs name (probe refs name first stride) tail
+
+abbrev pub by_name : ast-Message → List ast-Message → List ℕ → String → ℕ
+by_name root refs ranks name =
+  get_or ranks (cond (text_eq root.type_name name) 0 (locate refs name 0 rihs01-STRIDES)) 0
+
+abbrev pub Certified : ast-Message → List ast-Message → List ℕ → ast-Message → ℕ → Type 0
+Certified root refs ranks message index =
+  (get_or ranks index 0 ≡ by_name root refs ranks message.type_name) ×
+  ((target : String) → 0 < length target → HasNested message.fields target →
+    get_or ranks index 0 < by_name root refs ranks target)

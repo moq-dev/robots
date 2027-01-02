@@ -2193,3 +2193,62 @@ fn bulk_base64_preserves_escaped_and_invalid_quartets_at_block_edges() {
         assert_eq!(bytes.encode_base64(&json(&bad)), Err(InvalidJson));
     }
 }
+
+#[test]
+fn byte_runs_match_scalar_integers_at_every_boundary() {
+    for ty in ["uint8", "int8"] {
+        let scalar = Schema::of(&format!("{ty} value"));
+        let array = Schema::of(&format!("{ty}[] value"));
+        let values = (-130..=257).map(|v| v.to_string()).chain(
+            [
+                "-0", "01", "-03", "1e0", "-1.0", "1.0", "1000", "+1", "1a", "null", "  6 ",
+            ]
+            .map(str::to_string),
+        );
+        for token in values {
+            let one = scalar.encode(&format!(r#"{{"value":{token}}}"#));
+            let run = array.encode(&format!(r#"{{"value":[0, {token} ,1]}}"#));
+            assert_eq!(
+                run.map(|frame| frame[8..].to_vec()),
+                one.map(|frame| vec![0, frame[4], 1]),
+                "{ty} {token}"
+            );
+        }
+    }
+}
+
+#[test]
+fn graph_rank_certificate_agrees_with_transitive_closure() {
+    // All directed graphs on three names, including disconnected components.
+    for graph in 0..512 {
+        let mut paths = [[false; 3]; 3];
+        let mut messages = [String::new(), String::new(), String::new()];
+        for (i, row) in paths.iter_mut().enumerate() {
+            messages[i].push_str("bool value\n");
+            for (j, edge) in row.iter_mut().enumerate() {
+                *edge = graph & (1 << (3 * i + j)) != 0;
+                if *edge {
+                    writeln!(messages[i], "N{j} n{j}").unwrap();
+                }
+            }
+        }
+        for k in 0..3 {
+            for i in 0..3 {
+                for j in 0..3 {
+                    paths[i][j] |= paths[i][k] && paths[k][j];
+                }
+            }
+        }
+        let refs = format!(
+            "example/N2\n{}\n===\nexample/N1\n{}",
+            messages[2], messages[1]
+        );
+        let actual = Schema::new("example/N0", &messages[0], &refs).map(|_| ());
+        let expected = if (0..3).any(|i| paths[i][i]) {
+            Err(InvalidSchema)
+        } else {
+            Ok(())
+        };
+        assert_eq!(actual, expected, "graph {graph}");
+    }
+}

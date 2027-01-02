@@ -88,7 +88,7 @@ fn encode_message(source: Source<'_>, message: &[Field], start: usize, out: &mut
     for field in message.iter() {
         let span = match out.spans.get(slot) { Some(span) => *span, None => return Err(CdrError::MissingField) };
         slot = slot.saturating_add(1);
-        if encode_field(source, field, span.start, out, depth + 1)? != span.end { return Err(CdrError::InvalidJson); }
+        if encode_field(source, field, span, out, depth + 1)? != span.end { return Err(CdrError::InvalidJson); }
     }
     out.spans.truncate(base);
     Ok(end)
@@ -118,7 +118,8 @@ fn blob_slice<'a>(json: &[u8], start: usize, blobs: &'a [u8]) -> Result<(&'a [u8
     }
 }
 
-fn encode_field(source: Source<'_>, ty: &Field, start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
+fn encode_field(source: Source<'_>, ty: &Field, span: Span, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
+    let start = span.start;
     let item = ty.item;
     let limit = match &ty.shape {
         Shape::Scalar => return encode_item(source, item, ty.string_capacity, start, out, depth),
@@ -135,11 +136,16 @@ fn encode_field(source: Source<'_>, ty: &Field, start: usize, out: &mut Output, 
     }
     let (count, end) = match source.bytes {
         ByteInput::Base64 if is_byte => {
-            if !matches!(ty.shape, Shape::Sequence) {
+            // Never size a bounded field's output from unvalidated text.
+            let reserve = if matches!(ty.shape, Shape::Sequence) {
+                span.end.saturating_sub(start).saturating_sub(2) / 4 * 3
+            } else {
                 let length = decoded_len(source.text.as_bytes(), start)?;
                 if length > limit || (is_array && length != limit) { return Err(CdrError::InvalidJson); }
-            }
+                length
+            };
             let before = out.frame.len();
+            out.frame.try_reserve(reserve.min(out.limit.saturating_sub(before))).map_err(|_| CdrError::OutOfMemory)?;
             let end = parse_base64(&mut out.frame, source.text.as_bytes(), start)?;
             (out.frame.len().saturating_sub(before), end)
         }
@@ -150,11 +156,49 @@ fn encode_field(source: Source<'_>, ty: &Field, start: usize, out: &mut Output, 
             append(&mut out.frame, value, out.limit)?;
             (value.len(), end)
         }
-        _ => encode_elements(source, item, ty.string_capacity, limit, if is_byte { MAX_PAYLOAD_BYTES } else { MAX_SEQUENCE }, start, out, depth)?,
+        _ if is_byte => encode_bytes(source.text.as_bytes(), start, matches!(item, Item::Primitive(Primitive::Int8)), limit, out)?,
+        _ => encode_elements(source, item, ty.string_capacity, limit, MAX_SEQUENCE, start, out, depth)?,
     };
     if count > limit || (is_array && count != limit) { return Err(CdrError::InvalidJson); }
     if !is_array { patch_u32(&mut out.frame, length_at, count)?; }
     Ok(end)
+}
+
+/// A byte array is contiguous, with no element padding. Parse its digits
+/// once and push bytes directly without another scalar dispatch.
+fn encode_bytes(json: &[u8], start: usize, signed: bool, limit: usize, out: &mut Output) -> Result<(usize, usize), CdrError> {
+    let mut at = skip_space(json, expect(json, start, b'[')?);
+    if peek(json, at) == b']' { return Ok((0, expect(json, at, b']')?)); }
+    for index in 0..MAX_PAYLOAD_BYTES {
+        if index >= limit { return Err(CdrError::InvalidJson); }
+        let negative = signed && peek(json, at) == b'-';
+        if negative { at = expect(json, at, b'-')?; }
+        let first = peek(json, at);
+        if first < b'0' || first > b'9' { return Err(CdrError::InvalidJson); }
+        let mut value = (first - b'0') as u16;
+        at += 1;
+        if value != 0 {
+            let second = peek(json, at);
+            if second >= b'0' && second <= b'9' {
+                value = value * 10 + (second - b'0') as u16;
+                at += 1;
+                let third = peek(json, at);
+                if third >= b'0' && third <= b'9' {
+                    value = value * 10 + (third - b'0') as u16;
+                    at += 1;
+                }
+            }
+        }
+        let max = if negative { 128u16 } else if signed { 127 } else { 255 };
+        if value > max { return Err(CdrError::InvalidJson); }
+        if out.frame.len() >= out.limit { return Err(CdrError::PayloadTooLarge); }
+        let byte = if negative { 0u8.wrapping_sub(value as u8) } else { value as u8 };
+        out.frame.try_push(byte).map_err(|_| CdrError::OutOfMemory)?;
+        at = skip_space(json, at);
+        if peek(json, at) == b']' { return Ok((index + 1, expect(json, at, b']')?)); }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    Err(CdrError::PayloadTooLarge)
 }
 
 /// Encode the elements of a JSON array as they are read, and return how many there were and where it ends.
@@ -288,6 +332,7 @@ fn encode(schema: &CompiledSchema, text: &str, bytes: ByteInput<'_>) -> Result<V
     for field in root.iter() {
         if matches!(field.item, Item::Struct(_)) && field.shape != Shape::Scalar { hint = json.len() / 8; }
     }
+    if matches!(bytes, ByteInput::Base64) { hint = schema.key_bytes(); }
     let mut frame = Vec::new();
     frame.try_reserve(hint.min(limit)).map_err(|_| CdrError::OutOfMemory)?;
     let mut out = Output { frame, limit, key: Vec::new(), spans: Vec::new() };

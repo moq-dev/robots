@@ -89,45 +89,9 @@ fn append_type_checked(ty: &FieldType, out: &mut String) -> Result<(), Descripto
     append_capped_checked(out, "}")
 }
 
-fn has_nested(fields: &[Field], target: &String) -> bool
-    ensures {
-        result ≡ true → specs.HasNested fields.now target.now
-    }
-    ensures {
-        result ≡ false → ¬ (specs.HasNested fields.now target.now)
-    }
+fn node_at<'a>(root: &'a Message, references: &'a [Message], index: usize) -> Option<&'a Message>
+    ensures { (m : _) → result ≡ Some m → m.now ≡ specs.node root.now references.now index }
 {
-    let mut rest = fields;
-    while let Some((field, after)) = rest.split_first() {
-        if field.ty.nested_type_name.as_str() == target.as_str() { return true; }
-        rest = after;
-    }
-    false
-}
-
-fn node_name<'a>(index: usize, root: &'a Message, references: &'a [Message]) -> &'a String
-    ensures { index ≤ length references.now → result.now ≡ (specs.node root.now references.now index).type_name }
-{
-    if index == 0 { return &root.type_name; }
-    let candidate = match index.checked_sub(1) { Some(value) => value, None => return &root.type_name };
-    match references.get(candidate) { Some(reference) => &reference.type_name, None => &root.type_name }
-}
-
-fn node_has_edge(index: usize, target: usize, root: &Message, references: &[Message]) -> bool
-    ensures { ((index ≤ length references.now) × (target ≤ length references.now)) → result ≡ true → specs.Edge root.now references.now index target }
-    ensures { ((index ≤ length references.now) × (target ≤ length references.now)) → result ≡ false → ¬ (specs.Edge root.now references.now index target) }
-{
-    let target_name = node_name(target, root, references);
-    if target_name.is_empty() { return false; }
-    if index == 0 {
-        return has_nested(&root.fields, target_name);
-    }
-    let candidate = match index.checked_sub(1) { Some(value) => value, None => return false };
-    let reference = match references.get(candidate) { Some(value) => value, None => return false };
-    has_nested(&reference.fields, target_name)
-}
-
-fn node_at<'a>(root: &'a Message, references: &'a [Message], index: usize) -> Option<&'a Message> {
     if index == 0 { return Some(root); }
     references.get(index.checked_sub(1)?)
 }
@@ -139,7 +103,7 @@ pub(crate) fn target_index(root: &Message, references: &[Message], name: &str) -
 
 /// Kahn's algorithm. Each vertex enters the queue exactly when its incoming
 /// count reaches zero. Unused definitions can point to the root (index 0).
-pub(crate) fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<[usize; 513]> {
+fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<[usize; 513]> {
     if references.len() > MAX_REFERENCES { return None; }
     let count = references.len() + 1;
     let mut previous = "";
@@ -186,33 +150,93 @@ pub(crate) fn compute_topo_ranks(root: &Message, references: &[Message]) -> Opti
     Some(ranks)
 }
 
-/// Verify a rank assignment without allocating. Every graph edge must point
-/// to a strictly larger rank, which is a certificate of acyclicity.
+// Compute a rank by name. A name must select the same rank at both ends
+// of every edge. The proof needs only this determinism, never an assumption
+// about whether the reference slice is sorted. Each stride tests one bit
+// of an index in 1..=MAX_REFERENCES.
+fn probe(references: &[Message], name: &String, first: usize, stride: usize) -> Option<usize>
+    ensures { (i : _) → result ≡ Some i → i ≡ specs.probe references.now name.now first stride }
+{
+    let at = first.checked_add(stride)?;
+    let candidate = references.get(at);
+    match candidate {
+        None => Some(first),
+        Some(other) => {
+            if other.type_name.as_str() > name.as_str() { return Some(first); }
+            at.checked_add(1)
+        }
+    }
+}
+
+fn locate(references: &[Message], name: &String, first: usize, strides: &[usize]) -> Option<usize>
+    ensures { (i : _) → result ≡ Some i → i ≡ specs.locate references.now name.now first strides.now }
+{
+    let (stride, tail) = match strides.split_first() { Some(pair) => pair, None => return Some(first) };
+    let next = probe(references, name, first, *stride)?;
+    locate(references, name, next, tail)
+}
+
+const STRIDES: [usize; 10] = [511, 255, 127, 63, 31, 15, 7, 3, 1, 0];
+
+fn rank_for(root: &Message, references: &[Message], ranks: &[usize], name: &String) -> Option<usize>
+    ensures { (r : _) → result ≡ Some r → r ≡ specs.by_name root.now references.now ranks.now name.now }
+{
+    let index = if root.type_name.as_str() == name.as_str() { 0 } else { locate(references, name, 0, &STRIDES)? };
+    match ranks.get(index) { Some(value) => Some(*value), None => None }
+}
+
+fn check_children(root: &Message, references: &[Message], ranks: &[usize], source: usize, fields: &[Field]) -> bool
+    ensures { result ≡ true → (target : _) → 0 < length target → specs.HasNested fields.now target → source < specs.by_name root.now references.now ranks.now target }
+{
+    let mut rest = fields;
+    while let Some((field, after)) = rest.split_first() {
+        let name = &field.ty.nested_type_name;
+        if !name.is_empty() {
+            let dest = match rank_for(root, references, ranks, name) { Some(value) => value, None => return false };
+            if source >= dest { return false; }
+        }
+        rest = after;
+    }
+    true
+}
+
+fn check_node(root: &Message, references: &[Message], ranks: &[usize], message: &Message, index: usize) -> bool
+    ensures { result ≡ true → specs.Certified root.now references.now ranks.now message.now index }
+{
+    let source = match rank_for(root, references, ranks, &message.type_name) { Some(value) => value, None => return false };
+    let rank = match ranks.get(index) { Some(value) => *value, None => return false };
+    if source != rank { return false; }
+    check_children(root, references, ranks, source, &message.fields)
+}
+
 fn check_topo_ranks(root: &Message, references: &[Message], ranks: &[usize]) -> bool
     ensures {
         result ≡ true → (u v : ℕ) → specs.Edge root.now references.now u v → get_or ranks.now u 0 < get_or ranks.now v 0
     }
 {
-    let node_count = match references.len().checked_add(1) { Some(value) => value, None => return false };
-    if ranks.len() < node_count { return false; }
-    for u in 0..node_count {
-        for v in 0..node_count {
-            let source_rank = match ranks.get(u) { Some(rank) => *rank, None => return false };
-            let target_rank = match ranks.get(v) { Some(rank) => *rank, None => return false };
-            if node_has_edge(u, v, root, references) && source_rank >= target_rank { return false; }
-        }
+    let count = match references.len().checked_add(1) { Some(value) => value, None => return false };
+    for u in 0..count {
+        let message = match node_at(root, references, u) { Some(value) => value, None => return false };
+        if !check_node(root, references, ranks, message, u) { return false; }
     }
     true
 }
 
 /// A strictly increasing rank along every edge excludes cycles anywhere in the graph.
+pub(crate) fn verified_ranks(message: &Message, references: &[Message]) -> Option<[usize; 513]>
+    ensures { (r : _) → result ≡ Some r → specs.NoCycle message.now references.now }
+{
+    if message.fields.len() > 512 || references.len() > MAX_REFERENCES { return None; }
+    if message.type_name.is_empty() { return None; }
+    let ranks = compute_topo_ranks(message, references)?;
+    if !check_topo_ranks(message, references, &ranks) { return None; }
+    Some(ranks)
+}
+
 pub fn no_cycle_relation(message: &Message, references: &[Message]) -> bool
     ensures { result ≡ true → specs.NoCycle message.now references.now }
 {
-    if message.fields.len() > 512 || references.len() > MAX_REFERENCES { return false; }
-    if message.type_name.is_empty() { return false; }
-    let ranks = match compute_topo_ranks(message, references) { Some(value) => value, None => return false };
-    check_topo_ranks(message, references, &ranks)
+    match verified_ranks(message, references) { Some(_) => true, None => false }
 }
 
 pub fn references_are_resolved(message: &Message, references: &[Message]) -> bool

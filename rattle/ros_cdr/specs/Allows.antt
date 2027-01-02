@@ -31,6 +31,7 @@ allowances = [
   ("direct::encode_compressed_video", fallible_allocations),
   ("direct::write_text", fallible_allocations),
   ("encode::encode", fallible_allocations),
+  ("encode::encode_bytes", fallible_allocations),
   ("encode::encode_elements", fallible_allocations),
   ("encode::encode_field", fallible_allocations),
   ("encode::encode_item", fallible_allocations),
