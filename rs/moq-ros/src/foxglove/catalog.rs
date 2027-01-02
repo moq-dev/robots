@@ -54,8 +54,7 @@ impl Schemas<'_> {
             .ok_or_else(|| session_error("missing ROS catalog definition"))?;
         let key = (entry.type_name.as_str(), entry.type_hash.as_str());
         if let std::collections::hash_map::Entry::Vacant(slot) = self.verified.entry(key) {
-            let (root, refs) = cli::verified_schema_text(entry, &entry.definition)?;
-            slot.insert(ros2msg(&root, &refs));
+            slot.insert(cli::verified_ros2msg(entry)?);
         }
         self.message(name, &self.verified[&key])
     }

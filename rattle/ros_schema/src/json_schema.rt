@@ -1,7 +1,8 @@
 //! Draft 2020-12 JSON Schema generation from the canonical ROS AST.
 
 use crate::ast::{Message, Shape};
-use crate::rihs01::{append_capped as append, json_escape_capped as json_escape};
+use crate::descriptor::DescriptorError;
+use crate::rihs01::{append_capped_checked as append, json_escape_capped_checked as json_escape};
 
 fn json_type(ty: &crate::ast::FieldType) -> &'static str {
     match ty.name.as_str() {
@@ -15,79 +16,109 @@ fn json_type(ty: &crate::ast::FieldType) -> &'static str {
     }
 }
 
-fn has_reference_name(name: &str, references: &Vec<Message>) -> bool {
-    for reference in references.iter() { if reference.type_name == name { return true; } }
-    false
-}
-
-fn append_schema_atom(ty: &crate::ast::FieldType, root_name: &str, references: &Vec<Message>, out: &mut String) -> bool {
+fn append_schema_atom(ty: &crate::ast::FieldType, root_name: &str, references: &[Message], out: &mut String) -> Result<(), DescriptorError> {
     if !ty.nested_type_name.is_empty() {
         // An unused bundle entry may contain the root type, which has no
         // `$defs` entry of its own.
         if ty.nested_type_name == root_name { return append(out, "\"$ref\":\"#\""); }
-        if !has_reference_name(&ty.nested_type_name, references) { return false; }
+        if !has_reference_name(&ty.nested_type_name, references) { return Err(DescriptorError::Invalid); }
         let mut reference = String::new();
-        if reference.try_push_str("#/$defs/").is_err() { return false; }
+        if reference.try_push_str("#/$defs/").is_err() { return Err(DescriptorError::OutOfMemory); }
         for character in ty.nested_type_name.chars() {
             if character == '~' {
-                if reference.try_push_str("~0").is_err() { return false; }
+                if reference.try_push_str("~0").is_err() { return Err(DescriptorError::OutOfMemory); }
             } else if character == '/' {
-                if reference.try_push_str("~1").is_err() { return false; }
-            } else if reference.try_push(character).is_err() { return false; }
+                if reference.try_push_str("~1").is_err() { return Err(DescriptorError::OutOfMemory); }
+            } else if reference.try_push(character).is_err() { return Err(DescriptorError::OutOfMemory); }
         }
-        return append(out, "\"$ref\":") && json_escape(&reference, out);
+        append(out, "\"$ref\":")?;
+        return json_escape(&reference, out);
     }
-    if !append(out, "\"type\":\"") || !append(out, json_type(ty)) || !append(out, "\"") { return false; }
+    append(out, "\"type\":\"")?;
+    append(out, json_type(ty))?;
+    append(out, "\"")?;
     if (ty.name == "string" || ty.name == "wstring") && ty.string_capacity > 0 {
-        return append(out, ",\"maxLength\":") && append(out, &ty.string_capacity_text);
+        append(out, ",\"maxLength\":")?;
+        append(out, &ty.string_capacity_text)?;
     }
-    true
+    Ok(())
 }
 
-fn append_schema_object_inner(message: &Message, root_name: &str, references: &Vec<Message>, out: &mut String) -> bool {
-    if !append(out, "\"type\":\"object\",\"properties\":{") { return false; }
+fn has_reference_name(name: &str, references: &[Message]) -> bool {
+    for reference in references.iter() { if reference.type_name == name { return true; } }
+    false
+}
+
+fn append_schema_object_inner(message: &Message, root_name: &str, references: &[Message], out: &mut String) -> Result<(), DescriptorError> {
+    append(out, "\"type\":\"object\",\"properties\":{")?;
     if crate::ast::is_empty(message) { return append(out, "},\"additionalProperties\":false"); }
     for (index, field) in message.fields.iter().enumerate() {
-        if index != 0 && !append(out, ",") { return false; }
-        if !json_escape(&field.name, out) || !append(out, ":{") { return false; }
+        if index != 0 { append(out, ",")?; }
+        json_escape(&field.name, out)?;
+        append(out, ":{")?;
         if matches!(field.ty.shape, Shape::Array(_) | Shape::BoundedSequence(_) | Shape::Sequence) {
-            if !append(out, "\"type\":\"array\",\"items\":{") || !append_schema_atom(&field.ty, root_name, references, out) || !append(out, "}") { return false; }
+            append(out, "\"type\":\"array\",\"items\":{")?;
+            append_schema_atom(&field.ty, root_name, references, out)?;
+            append(out, "}")?;
             match field.ty.shape {
-                Shape::Array(_) => if !append(out, ",\"minItems\":") || !append(out, &field.ty.capacity_text) || !append(out, ",\"maxItems\":") || !append(out, &field.ty.capacity_text) { return false; },
-                Shape::BoundedSequence(_) => if !append(out, ",\"minItems\":0,\"maxItems\":") || !append(out, &field.ty.capacity_text) { return false; },
+                Shape::Array(_) => {
+                    append(out, ",\"minItems\":")?;
+                    append(out, &field.ty.capacity_text)?;
+                    append(out, ",\"maxItems\":")?;
+                    append(out, &field.ty.capacity_text)?;
+                }
+                Shape::BoundedSequence(_) => {
+                    append(out, ",\"minItems\":0,\"maxItems\":")?;
+                    append(out, &field.ty.capacity_text)?;
+                }
                 Shape::Sequence | Shape::Scalar => {}
             }
-        } else if !append_schema_atom(&field.ty, root_name, references, out) { return false; }
-        if !append(out, "}") { return false; }
+        } else {
+            append_schema_atom(&field.ty, root_name, references, out)?;
+        }
+        append(out, "}")?;
     }
-    if !append(out, "},\"required\":[") { return false; }
+    append(out, "},\"required\":[")?;
     for (index, field) in message.fields.iter().enumerate() {
-        if index != 0 && !append(out, ",") { return false; }
-        if !json_escape(&field.name, out) { return false; }
+        if index != 0 { append(out, ",")?; }
+        json_escape(&field.name, out)?;
     }
     append(out, "],\"additionalProperties\":false")
 }
 
-fn append_schema_object(message: &Message, root_name: &str, references: &Vec<Message>, out: &mut String) -> bool {
-    append(out, "{") && append_schema_object_inner(message, root_name, references, out) && append(out, "}")
+fn append_schema_object(message: &Message, root_name: &str, references: &[Message], out: &mut String) -> Result<(), DescriptorError> {
+    append(out, "{")?;
+    append_schema_object_inner(message, root_name, references, out)?;
+    append(out, "}")
+}
+
+/// Generate a schema whose `$defs` hold a resolved, unique, acyclic reference
+/// bundle in any order, preserving error cause.
+pub fn json_schema_checked(message: &Message, references: &[Message]) -> Result<String, DescriptorError> {
+    if !crate::rihs01::references_are_resolved(message, references) { return Err(DescriptorError::Invalid); }
+    let mut out = String::new();
+    append(&mut out, "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":")?;
+    json_escape(&message.type_name, &mut out)?;
+    append(&mut out, ",")?;
+    append_schema_object_inner(message, &message.type_name, references, &mut out)?;
+    if !references.is_empty() {
+        append(&mut out, ",\"$defs\":{")?;
+        for (index, reference) in references.iter().enumerate() {
+            if index != 0 { append(&mut out, ",")?; }
+            json_escape(&reference.type_name, &mut out)?;
+            append(&mut out, ":")?;
+            append_schema_object(reference, &message.type_name, references, &mut out)?;
+        }
+        append(&mut out, "}")?;
+    }
+    append(&mut out, "}")?;
+    Ok(out)
 }
 
 /// Generate a schema whose `$defs` hold a resolved, unique, acyclic reference
 /// bundle in any order. Entries the root does not reach are allowed.
 pub fn json_schema_with_references(message: &Message, references: &Vec<Message>) -> String {
-    if !crate::rihs01::references_are_resolved(message, references) { return String::new(); }
-    let mut out = String::new();
-    if !append(&mut out, "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":") || !json_escape(&message.type_name, &mut out) || !append(&mut out, ",") || !append_schema_object_inner(message, &message.type_name, references, &mut out) { return String::new(); }
-    if !references.is_empty() {
-        if !append(&mut out, ",\"$defs\":{") { return String::new(); }
-        for (index, reference) in references.iter().enumerate() {
-            if index != 0 && !append(&mut out, ",") { return String::new(); }
-            if !json_escape(&reference.type_name, &mut out) || !append(&mut out, ":") || !append_schema_object(reference, &message.type_name, references, &mut out) { return String::new(); }
-        }
-        if !append(&mut out, "}") { return String::new(); }
-    }
-    if !append(&mut out, "}") { return String::new(); }
-    out
+    match json_schema_checked(message, references) { Ok(value) => value, Err(_) => String::new() }
 }
 
 pub fn json_schema_with_references_text(type_name: &str, input: &str, references_text: &str) -> String {

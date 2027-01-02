@@ -1,6 +1,7 @@
 //! REP-2011 RIHS01 canonical JSON and SHA-256.
 
 use crate::ast::{Field, FieldType, Message};
+use crate::descriptor::DescriptorError;
 ghost { from native.List use length, get_or };
 
 pub const MAX_HASH_BYTES: usize = 1024 * 1024;
@@ -24,19 +25,35 @@ fn fits(out: &String, added: usize) -> bool {
 /// Append within the canonical-document cap, refusing before allocation.
 pub fn append_capped(out: &mut String, value: &str) -> bool { fits(out, value.len()) && append(out, value) }
 
+/// Append within the canonical-document cap, distinguishing cap overflow from OOM.
+pub fn append_capped_checked(out: &mut String, value: &str) -> Result<(), DescriptorError> {
+    if !fits(out, value.len()) { return Err(DescriptorError::TooLarge); }
+    if append(out, value) { Ok(()) } else { Err(DescriptorError::OutOfMemory) }
+}
+
 /// Append a JSON string within the canonical-document cap.
 pub fn json_escape_capped(value: &str, out: &mut String) -> bool {
-    if !append_capped(out, "\"") { return false; }
+    json_escape_capped_checked(value, out).is_ok()
+}
+
+/// Append a JSON string within the canonical-document cap, preserving error cause.
+pub fn json_escape_capped_checked(value: &str, out: &mut String) -> Result<(), DescriptorError> {
+    append_capped_checked(out, "\"")?;
     for character in value.chars() {
-        let ok = match character {
-            '"' => append_capped(out, "\\\""), '\\' => append_capped(out, "\\\\"),
-            '\n' => append_capped(out, "\\n"), '\r' => append_capped(out, "\\r"), '\t' => append_capped(out, "\\t"),
-            character if (character as u32) < 32 => append_capped(out, control_escape(character)),
-            character => fits(out, character.len_utf8()) && out.try_push(character).is_ok(),
-        };
-        if !ok { return false; }
+        match character {
+            '"' => append_capped_checked(out, "\\\"")?,
+            '\\' => append_capped_checked(out, "\\\\")?,
+            '\n' => append_capped_checked(out, "\\n")?,
+            '\r' => append_capped_checked(out, "\\r")?,
+            '\t' => append_capped_checked(out, "\\t")?,
+            character if (character as u32) < 32 => append_capped_checked(out, control_escape(character))?,
+            character => {
+                if !fits(out, character.len_utf8()) { return Err(DescriptorError::TooLarge); }
+                if out.try_push(character).is_err() { return Err(DescriptorError::OutOfMemory); }
+            }
+        }
     }
-    append_capped(out, "\"")
+    append_capped_checked(out, "\"")
 }
 
 fn control_escape(character: char) -> &'static str {
@@ -57,11 +74,19 @@ fn control_escape(character: char) -> &'static str {
 
 /// Append the ROS TypeDescription field-type object.
 pub fn append_type(ty: &FieldType, out: &mut String) -> bool {
-    if !append_capped(out, "{\"type_id\": ") || !append_capped(out, id_text(ty.type_id)) { return false; }
-    if !append_capped(out, ", \"capacity\": ") || !append_capped(out, &ty.capacity_text) { return false; }
-    if !append_capped(out, ", \"string_capacity\": ") || !append_capped(out, &ty.string_capacity_text) { return false; }
-    if !append_capped(out, ", \"nested_type_name\": ") || !json_escape_capped(&ty.nested_type_name, out) { return false; }
-    append_capped(out, "}")
+    append_type_checked(ty, out).is_ok()
+}
+
+fn append_type_checked(ty: &FieldType, out: &mut String) -> Result<(), DescriptorError> {
+    append_capped_checked(out, "{\"type_id\": ")?;
+    append_capped_checked(out, id_text(ty.type_id))?;
+    append_capped_checked(out, ", \"capacity\": ")?;
+    append_capped_checked(out, &ty.capacity_text)?;
+    append_capped_checked(out, ", \"string_capacity\": ")?;
+    append_capped_checked(out, &ty.string_capacity_text)?;
+    append_capped_checked(out, ", \"nested_type_name\": ")?;
+    json_escape_capped_checked(&ty.nested_type_name, out)?;
+    append_capped_checked(out, "}")
 }
 
 fn has_reference_name(name: &str, references: &[Message]) -> bool {
@@ -190,52 +215,83 @@ pub fn references_are_resolved(message: &Message, references: &[Message]) -> boo
     references_are_acyclic(message, references)
 }
 
-fn append_description(message: &Message, out: &mut String) -> bool {
-    if !append_capped(out, "{\"type_name\": ") || !json_escape_capped(&message.type_name, out) || !append_capped(out, ", \"fields\": [") { return false; }
-    for (index, field) in message.fields.iter().enumerate() {
-        if index != 0 && !append_capped(out, ", ") { return false; }
-        if !append_capped(out, "{\"name\": ") || !json_escape_capped(&field.name, out) || !append_capped(out, ", \"type\": ") || !append_type(&field.ty, out) || !append_capped(out, "}") { return false; }
+/// In an acyclic finite graph, every non-root node having an incoming edge
+/// guarantees every reference is reachable from the root.
+pub fn references_are_reachable(message: &Message, references: &[Message]) -> bool {
+    for target in 1..=references.len() {
+        let mut incoming = false;
+        for source in 0..=references.len() {
+            if node_has_edge(source, target, message, references) { incoming = true; break; }
+        }
+        if !incoming { return false; }
     }
-    append_capped(out, "]}")
+    true
+}
+
+fn append_description_checked(message: &Message, out: &mut String) -> Result<(), DescriptorError> {
+    append_capped_checked(out, "{\"type_name\": ")?;
+    json_escape_capped_checked(&message.type_name, out)?;
+    append_capped_checked(out, ", \"fields\": [")?;
+    for (index, field) in message.fields.iter().enumerate() {
+        if index != 0 { append_capped_checked(out, ", ")?; }
+        append_capped_checked(out, "{\"name\": ")?;
+        json_escape_capped_checked(&field.name, out)?;
+        append_capped_checked(out, ", \"type\": ")?;
+        append_type_checked(&field.ty, out)?;
+        append_capped_checked(out, "}")?;
+    }
+    append_capped_checked(out, "]}")
+}
+
+/// Emit the hashable TypeDescription document, preserving error cause.
+pub fn canonical_json_checked(message: &Message, references: &[Message]) -> Result<String, DescriptorError> {
+    if !references_are_resolved(message, references) { return Err(DescriptorError::Invalid); }
+    let mut previous = "";
+    for reference in references.iter() {
+        if !previous.is_empty() && previous >= reference.type_name.as_str() { return Err(DescriptorError::Invalid); }
+        previous = &reference.type_name;
+    }
+    if !references_are_reachable(message, references) { return Err(DescriptorError::Invalid); }
+    let mut out = String::new();
+    append_capped_checked(&mut out, "{\"type_description\": ")?;
+    append_description_checked(message, &mut out)?;
+    append_capped_checked(&mut out, ", \"referenced_type_descriptions\": [")?;
+    for (index, reference) in references.iter().enumerate() {
+        if index != 0 { append_capped_checked(&mut out, ", ")?; }
+        append_description_checked(reference, &mut out)?;
+    }
+    append_capped_checked(&mut out, "]}")?;
+    Ok(out)
 }
 
 /// Emit the hashable TypeDescription document with a caller-supplied, already
 /// resolved reference set. The set is bounded by the caller's input budget and
 /// every nested name must resolve to one of its entries or the root.
 pub fn canonical_json_with_references(message: &Message, references: &[Message]) -> String {
-    if !references_are_resolved(message, references) { return String::new(); }
-    let mut previous = "";
-    for reference in references.iter() {
-        if !previous.is_empty() && previous >= reference.type_name.as_str() { return String::new(); }
-        previous = &reference.type_name;
-    }
-    for target in 1..=references.len() {
-        let mut incoming = false;
-        for source in 0..=references.len() { if node_has_edge(source, target, message, references) { incoming = true; break; } }
-        if !incoming { return String::new(); }
-    }
-    let mut out = String::new();
-    if !append_capped(&mut out, "{\"type_description\": ") || !append_description(message, &mut out) || !append_capped(&mut out, ", \"referenced_type_descriptions\": [") { return String::new(); }
-    for (index, reference) in references.iter().enumerate() {
-        if index != 0 && !append_capped(&mut out, ", ") { return String::new(); }
-        if !append_description(reference, &mut out) { return String::new(); }
-    }
-    if !append_capped(&mut out, "]}") { return String::new(); }
-    out
+    match canonical_json_checked(message, references) { Ok(value) => value, Err(_) => String::new() }
 }
 
 fn nibble(value: u8) -> char { match value { 0 => '0', 1 => '1', 2 => '2', 3 => '3', 4 => '4', 5 => '5', 6 => '6', 7 => '7', 8 => '8', 9 => '9', 10 => 'a', 11 => 'b', 12 => 'c', 13 => 'd', 14 => 'e', _ => 'f' } }
 
+/// Hash a root definition after resolving its bounded reference set, preserving
+/// error cause. Callers must pass references in canonical lexicographic order.
+pub fn hash_checked(message: &Message, references: &[Message]) -> Result<String, DescriptorError> {
+    let text = canonical_json_checked(message, references)?;
+    let digest = bounded_digest(&text).ok_or(DescriptorError::TooLarge)?;
+    let mut result = String::new();
+    if !append(&mut result, "RIHS01_") { return Err(DescriptorError::OutOfMemory); }
+    for byte in digest {
+        if result.try_push(nibble(byte >> 4)).is_err() || result.try_push(nibble(byte & 15)).is_err() {
+            return Err(DescriptorError::OutOfMemory);
+        }
+    }
+    Ok(result)
+}
+
 /// Hash a root definition after resolving its bounded reference set. Callers
 /// must pass references in canonical lexicographic type-name order.
 pub fn hash_with_references(message: &Message, references: &[Message]) -> String {
-    let text = canonical_json_with_references(message, references);
-    if text.is_empty() || text.len() > MAX_HASH_BYTES { return String::new(); }
-    let digest = match bounded_digest(&text) { Some(value) => value, None => return String::new() };
-    let mut result = String::new();
-    if !append(&mut result, "RIHS01_") { return result; }
-    for byte in digest { if result.try_push(nibble(byte >> 4)).is_err() || result.try_push(nibble(byte & 15)).is_err() { return String::new(); } }
-    result
+    match hash_checked(message, references) { Ok(value) => value, Err(_) => String::new() }
 }
 
 /// Parse a root definition and newline-delimited reference definitions. Each

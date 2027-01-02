@@ -191,7 +191,7 @@ impl Proxies {
             if self.actions.contains_key(name) {
                 continue;
             }
-            let spec = action_result_codec(&catalog.types, action).and_then(|codec| {
+            let spec = ActionResultCodec::compile(&catalog.types, action).and_then(|codec| {
                 let default_payload =
                     action_result_default_payload(&catalog.types, action, &codec)?;
                 Ok(ActionResultSpec {

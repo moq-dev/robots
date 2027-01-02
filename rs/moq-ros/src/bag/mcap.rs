@@ -34,8 +34,13 @@ impl Export {
         })
     }
 
-    /// The ROS catalog carries normalized type descriptions, including for
-    /// IDL sources. Emit the equivalent complete ROS message definition.
+    /// Register a pre-rendered `ros2msg` schema directly (e.g. from Rattle's
+    /// verified `ros2msg_from_type_description`).
+    pub(super) fn ros_schema(&mut self, name: &str, definition: &str) -> Result<u16> {
+        self.writer.schema(name, definition)
+    }
+
+    /// Emit the complete ROS message definition for an internal `.msg` source.
     pub(super) fn ros(&mut self, name: &str, root: &str, refs: &str) -> Result<u16> {
         let mut definition = root.replace("/msg/", "/");
         for reference in refs.split("\n===\n").filter(|s| !s.is_empty()) {

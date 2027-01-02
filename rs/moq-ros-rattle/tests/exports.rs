@@ -97,6 +97,25 @@ fn cdr_binding_reuses_compiled_schema() {
     let frame = [0, 1, 0, 0, 6, 0, 0, 0, b'h', b'e', b'l', b'l', b'o', 0];
     assert_eq!(schema.decode(&frame).unwrap(), r#"{"data":"hello"}"#);
     assert_eq!(schema.encode(r#"{"data":"hello"}"#).unwrap(), frame);
+
+    let idl = "module example { struct CharBox { char c; sequence<char> data; }; };";
+    let canonical = ros_schema::idl_canonical_json_text("example/msg/CharBox", idl, "").unwrap();
+    let hash = ros_schema::hash_idl_text("example/msg/CharBox", idl, "").unwrap();
+    assert_eq!(
+        moq_ros_rattle::ros_cdr::hash_type_description(&canonical).unwrap(),
+        hash
+    );
+    assert_eq!(
+        moq_ros_rattle::ros_cdr::ros2msg_from_type_description(&canonical).unwrap(),
+        "char c\nchar[] data\n"
+    );
+    let from_idl = CompiledSchema::from_idl("example/msg/CharBox", idl, "").unwrap();
+    let from_td = CompiledSchema::from_type_description(&canonical).unwrap();
+    let payload = from_td.encode(r#"{"c":65,"data":[66,67]}"#).unwrap();
+    assert_eq!(
+        from_idl.decode(&payload).unwrap(),
+        r#"{"c":65,"data":[66,67]}"#
+    );
 }
 
 #[test]

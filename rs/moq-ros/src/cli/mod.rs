@@ -2,8 +2,8 @@
 use base64::Engine;
 use bytes::Bytes;
 use moq_ros_dds::{
-    CatalogDefinition, CatalogDescription, CatalogDocument, CatalogFieldType, CatalogTopic,
-    CatalogType, CmdVelFrame, CommandKind, CommandMessage, SchemaCatalog,
+    CatalogDocument, CatalogTopic, CatalogType, CmdVelFrame, CommandKind, CommandMessage,
+    SchemaCatalog,
 };
 use moq_ros_rattle::{CdrError, CompiledSchema};
 use std::collections::HashMap;
@@ -517,20 +517,8 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             let json_schema = doc
                 .types
                 .iter()
-                .find(|x| x.type_name == t.type_name)
-                .and_then(|x| {
-                    // Validate the reconstructed definition before exposing a
-                    // JSON Schema derived from it.  A malformed catalog must
-                    // never turn into an apparently valid empty schema.
-                    // The codec need not support the type to describe it.
-                    let (root, refs) = verified_schema_text(x, &x.definition).ok()?;
-                    let text = moq_ros_dds::ros_schema::json_schema_with_references_text(
-                        &x.type_name,
-                        &root,
-                        &refs,
-                    );
-                    serde_json::from_str::<serde_json::Value>(&text).ok()
-                })
+                .find(|x| x.type_name == t.type_name && x.type_hash == t.type_hash)
+                .and_then(|x| verified_json_schema(x).ok())
                 .ok_or_else(|| {
                     CliError::Session(format!("invalid catalog schema for {}", t.type_name))
                 })?;
@@ -684,110 +672,39 @@ fn compiled(
         .map_err(|error| CliError::Session(format!("invalid schema {name}: {error}")))
 }
 
-fn primitive_name(type_id: u16) -> Option<&'static str> {
-    Some(match type_id {
-        2 => "int8",
-        3 => "uint8",
-        4 => "int16",
-        5 => "uint16",
-        6 => "int32",
-        7 => "uint32",
-        8 => "int64",
-        9 => "uint64",
-        10 => "float32",
-        11 => "float64",
-        14 => "wchar",
-        15 => "bool",
-        16 => "byte",
-        17 | 21 => "string",
-        18 | 22 => "wstring",
-        _ => return None,
-    })
-}
-
-fn field_type_text(field: &CatalogFieldType) -> Result<String, CliError> {
-    let shape = if field.type_id >= 144 {
-        "[]".to_owned()
-    } else if field.type_id >= 96 {
-        format!("[<={}]", field.capacity)
-    } else if field.type_id >= 48 {
-        format!("[{}]", field.capacity)
-    } else {
-        String::new()
-    };
-    let base_id = if field.type_id >= 144 {
-        field.type_id - 144
-    } else if field.type_id >= 96 {
-        field.type_id - 96
-    } else if field.type_id >= 48 {
-        field.type_id - 48
-    } else {
-        field.type_id
-    };
-    // 21 and 22 are the bounded-string scalar IDs.  The bound is carried in
-    // `string_capacity`, while the primitive codec still uses string/wstring
-    // as the textual ROS type.
-    let primitive_id = match base_id {
-        21 => 17,
-        22 => 18,
-        value => value,
-    };
-    let mut base = if primitive_id == 1 {
-        if field.nested_type_name.is_empty() {
-            return Err(CliError::Session(
-                "catalog nested type is missing its name".into(),
-            ));
-        }
-        field.nested_type_name.clone()
-    } else {
-        primitive_name(primitive_id)
-            .ok_or_else(|| {
-                CliError::Session(format!("unsupported catalog type id {}", field.type_id))
-            })?
-            .to_owned()
-    };
-    if matches!(base_id, 21 | 22) || (matches!(base_id, 17 | 18) && field.string_capacity != 0) {
-        base.push_str("<=");
-        base.push_str(&field.string_capacity.to_string());
+/// Serialize and RIHS01-verify a catalog type's REP-2011 `TypeDescription` JSON via Rattle.
+pub(super) fn verified_type_description_json(entry: &CatalogType) -> Result<String, CliError> {
+    if entry.definition.type_description.type_name != entry.type_name {
+        return Err(CliError::Session(format!(
+            "catalog type_name mismatch for {}: definition names {}",
+            entry.type_name, entry.definition.type_description.type_name
+        )));
     }
-    base.push_str(&shape);
-    Ok(base)
-}
-
-fn description_text(description: &CatalogDescription) -> Result<String, CliError> {
-    let mut output = String::new();
-    for field in &description.fields {
-        output.push_str(&field_type_text(&field.field_type)?);
-        output.push(' ');
-        output.push_str(&field.name);
-        output.push('\n');
-    }
-    Ok(output)
-}
-
-/// Reconstruct a catalog definition and its references, and check their RIHS01 hash.
-pub(super) fn verified_schema_text(
-    entry: &CatalogType,
-    definition: &CatalogDefinition,
-) -> Result<(String, String), CliError> {
-    let (root, refs) = catalog_schema_text(definition)?;
-    let hash =
-        moq_ros_dds::ros_schema::hash_msg_with_references_text(&entry.type_name, &root, &refs);
+    let json = serde_json::to_string(&entry.definition).map_err(|error| {
+        CliError::Session(format!(
+            "invalid catalog definition {}: {error}",
+            entry.type_name
+        ))
+    })?;
+    let hash = moq_ros_rattle::ros_cdr::hash_type_description(&json).map_err(|error| {
+        CliError::Session(format!(
+            "invalid catalog definition {}: {error}",
+            entry.type_name
+        ))
+    })?;
     if hash != entry.type_hash {
         return Err(CliError::Session(format!(
-            "catalog RIHS01 hash mismatch for {}: reconstructed {hash} != {}",
+            "catalog RIHS01 hash mismatch for {}: computed {hash} != {}",
             entry.type_name, entry.type_hash
         )));
     }
-    Ok((root, refs))
+    Ok(json)
 }
 
-pub(super) fn catalog_schema(
-    entry: &CatalogType,
-    definition: &CatalogDefinition,
-) -> Result<CompiledSchema, CliError> {
-    let (root, refs) = verified_schema_text(entry, definition)?;
-    CompiledSchema::new(&entry.type_name, &root, &refs).map_err(|error| {
+/// Verify RIHS01 and render `ros2msg` schema text (root + sorted `MSG:` definitions) via Rattle.
+pub(super) fn verified_ros2msg(entry: &CatalogType) -> Result<String, CliError> {
+    let json = verified_type_description_json(entry)?;
+    moq_ros_rattle::ros_cdr::ros2msg_from_type_description(&json).map_err(|error| {
         CliError::Session(format!(
             "invalid catalog schema {}: {error}",
             entry.type_name
@@ -795,27 +712,54 @@ pub(super) fn catalog_schema(
     })
 }
 
-fn catalog_schema_text(definition: &CatalogDefinition) -> Result<(String, String), CliError> {
-    let root = description_text(&definition.type_description)?;
-    let mut references = definition
-        .referenced_type_descriptions
-        .iter()
-        .filter(|description| description.type_name.contains("/msg/"))
-        .cloned()
-        .collect::<Vec<_>>();
-    references.sort_by(|a, b| a.type_name.cmp(&b.type_name));
-    let refs = references
-        .iter()
-        .map(|description| {
-            Ok(format!(
-                "{}\n{}",
-                description.type_name,
-                description_text(description)?
+/// Verify RIHS01 and render Draft 2020-12 JSON Schema directly from Rattle.
+pub(super) fn verified_json_schema(entry: &CatalogType) -> Result<serde_json::Value, CliError> {
+    let json = verified_type_description_json(entry)?;
+    let text =
+        moq_ros_rattle::ros_cdr::json_schema_from_type_description(&json).map_err(|error| {
+            CliError::Session(format!(
+                "invalid catalog JSON schema {}: {error}",
+                entry.type_name
             ))
-        })
-        .collect::<Result<Vec<_>, CliError>>()?
-        .join("\n===\n");
-    Ok((root, refs))
+        })?;
+    serde_json::from_str(&text).map_err(|error| {
+        CliError::Session(format!(
+            "invalid catalog JSON schema {}: {error}",
+            entry.type_name
+        ))
+    })
+}
+
+/// Verify RIHS01 and compile a catalog type directly into a CDR `CompiledSchema`.
+pub(super) fn catalog_schema(entry: &CatalogType) -> Result<CompiledSchema, CliError> {
+    let json = verified_type_description_json(entry)?;
+    CompiledSchema::from_type_description(&json).map_err(|error| {
+        CliError::Session(format!(
+            "invalid catalog schema {}: {error}",
+            entry.type_name
+        ))
+    })
+}
+
+/// Find a catalog type by name and expected RIHS01 hash, verify its description, and compile it.
+pub(super) fn catalog_type_schema(
+    types: &[CatalogType],
+    type_name: &str,
+    expected_hash: &str,
+) -> Result<CompiledSchema, CliError> {
+    let entry = types
+        .iter()
+        .find(|entry| entry.type_name == type_name && entry.type_hash == expected_hash)
+        .ok_or_else(|| {
+            if types.iter().any(|entry| entry.type_name == type_name) {
+                CliError::Session(format!(
+                    "catalog RIHS01 hash mismatch for {type_name}: expected {expected_hash}"
+                ))
+            } else {
+                CliError::Session(format!("remote catalog has no type {type_name}"))
+            }
+        })?;
+    catalog_schema(entry)
 }
 
 fn schema_for_topic(
@@ -826,14 +770,21 @@ fn schema_for_topic(
     let catalog_type = doc
         .types
         .iter()
-        .find(|value| value.type_name == topic.type_name)
-        .ok_or_else(|| CliError::Session(format!("catalog has no type {}", topic.type_name)))?;
-    if catalog_type.type_hash != topic.type_hash {
-        return Err(CliError::Session(format!(
-            "catalog topic/type RIHS01 hash mismatch for {}",
-            topic.name
-        )));
-    }
+        .find(|value| value.type_name == topic.type_name && value.type_hash == topic.type_hash)
+        .ok_or_else(|| {
+            if doc
+                .types
+                .iter()
+                .any(|value| value.type_name == topic.type_name)
+            {
+                CliError::Session(format!(
+                    "catalog topic/type RIHS01 hash mismatch for {}",
+                    topic.name
+                ))
+            } else {
+                CliError::Session(format!("catalog has no type {}", topic.type_name))
+            }
+        })?;
     // An explicit --msg-path workspace is an override when it contains this
     // root.  It is still checked against the catalog hash before it can reach
     // the codec.  Ambient AMENT_PREFIX_PATH remains isolated from the remote
@@ -844,10 +795,10 @@ fn schema_for_topic(
             return compiled(&local, &topic.type_name, &topic.type_hash);
         }
     }
-    // Catalog reconstruction is the zero-ROS default.  A malformed or
-    // hash-inconsistent catalog is an error, rather than a silent decode with
-    // a different wire layout.
-    catalog_schema(catalog_type, &catalog_type.definition)
+    // Direct REP-2011 TypeDescription compilation is the zero-ROS default. A
+    // malformed or hash-inconsistent catalog is an error, rather than a silent
+    // decode with a different wire layout.
+    catalog_schema(catalog_type)
 }
 
 fn print_line(line: &str) -> Result<bool, CliError> {
@@ -1562,6 +1513,8 @@ mod tests {
         assert!(serde_json::from_value::<rpc::LeaseSnapshot>(malformed).is_err());
     }
 
+    use moq_ros_dds::{CatalogDefinition, CatalogDescription, CatalogFieldType};
+
     fn test_catalog() -> (CatalogDocument, String, Vec<u8>) {
         let definition = CatalogDefinition {
             type_description: CatalogDescription {
@@ -2157,16 +2110,16 @@ mod tests {
         let entry = CatalogType {
             type_name: "std_msgs/msg/String".into(),
             type_hash: hash,
-            definition: definition.clone(),
+            definition,
         };
-        assert!(catalog_schema(&entry, &definition).is_ok());
+        assert!(catalog_schema(&entry).is_ok());
         let mut wrong = entry;
         wrong.type_hash = format!("RIHS01_{}", "0".repeat(64));
-        assert!(catalog_schema(&wrong, &definition).is_err());
+        assert!(catalog_schema(&wrong).is_err());
     }
 
     #[test]
-    fn reconstructs_official_nested_catalog_descriptions() {
+    fn compiles_official_nested_catalog_descriptions() {
         for (type_name, type_hash, text) in [
             (
                 "geometry_msgs/msg/Pose",
@@ -2194,13 +2147,13 @@ mod tests {
             let entry = CatalogType {
                 type_name: type_name.into(),
                 type_hash: type_hash.into(),
-                definition: definition.clone(),
+                definition,
             };
             // Keep the assertion tied to the official fixture hash.  The
             // TFMessage value also exercises an unbounded sequence of a nested
             // message, while Image covers byte sequences and transitive Header.
             assert_eq!(entry.type_hash, type_hash);
-            assert!(catalog_schema(&entry, &definition).is_ok(), "{type_name}");
+            assert!(catalog_schema(&entry).is_ok(), "{type_name}");
         }
     }
 
@@ -2215,11 +2168,9 @@ mod tests {
             )
             .unwrap(),
         };
-        assert_eq!(
-            verified_schema_text(&entry, &entry.definition).unwrap(),
-            (text.into(), String::new())
-        );
-        let error = catalog_schema(&entry, &entry.definition).unwrap_err();
+        assert_eq!(verified_ros2msg(&entry).unwrap(), text);
+        assert!(verified_json_schema(&entry).is_ok());
+        let error = catalog_schema(&entry).unwrap_err();
         assert_eq!(
             error.to_string(),
             "invalid catalog schema example/msg/Wide: unsupported CDR encoding"
@@ -2227,7 +2178,7 @@ mod tests {
     }
 
     #[test]
-    fn reconstructs_bounded_catalog_types() {
+    fn compiles_bounded_catalog_types() {
         let definition = CatalogDefinition {
             type_description: CatalogDescription {
                 type_name: "example/msg/Bounded".into(),
@@ -2251,8 +2202,65 @@ mod tests {
         let entry = CatalogType {
             type_name: "example/msg/Bounded".into(),
             type_hash,
-            definition: definition.clone(),
+            definition,
         };
-        assert!(catalog_schema(&entry, &definition).is_ok());
+        assert!(catalog_schema(&entry).is_ok());
+    }
+
+    #[test]
+    fn idl_char_type_description_verifies_compiles_and_renders_ros2msg() {
+        let idl = "module example { struct CharPacket { char single; char fixed[3]; sequence<char, 4> bounded; sequence<char> stream; }; };";
+        let canonical =
+            moq_ros_dds::ros_schema::idl_canonical_json_text("example/msg/CharPacket", idl, "")
+                .unwrap();
+        let idl_hash =
+            moq_ros_dds::ros_schema::hash_idl_text("example/msg/CharPacket", idl, "").unwrap();
+        let msg_hash = moq_ros_dds::ros_schema::hash_msg_with_references_text(
+            "example/msg/CharPacket",
+            "char single\nchar[3] fixed\nchar[<=4] bounded\nchar[] stream\n",
+            "",
+        );
+        assert_ne!(idl_hash, msg_hash);
+
+        let entry = CatalogType {
+            type_name: "example/msg/CharPacket".into(),
+            type_hash: idl_hash.clone(),
+            definition: serde_json::from_str(&canonical).unwrap(),
+        };
+        let mut doc = crate::initial_catalog(None, Vec::new());
+        doc.types.push(entry.clone());
+        doc.topics.push(CatalogTopic {
+            name: "/char_packet".into(),
+            type_name: "example/msg/CharPacket".into(),
+            type_hash: idl_hash.clone(),
+            qos_profile: "reliable".into(),
+            publishable: false,
+        });
+        let wire_catalog = doc.to_json_bytes().unwrap();
+        let remote = CatalogDocument::from_json_bytes(&wire_catalog).unwrap();
+        let schema = schema_for_topic(&remote, &remote.topics[0], &[]).unwrap();
+        let json = r#"{"single":65,"fixed":[66,67,68],"bounded":[69,70],"stream":[71,72]}"#;
+        let frame = schema.encode(json).unwrap();
+        assert_eq!(schema.decode(&frame).unwrap(), json);
+        assert_eq!(
+            verified_ros2msg(&remote.types[0]).unwrap(),
+            "char single\nchar[3] fixed\nchar[<=4] bounded\nchar[] stream\n"
+        );
+        assert!(verified_json_schema(&remote.types[0]).is_ok());
+
+        // A tampered hash (including the `.msg` type_id = 3 hash) must fail closed.
+        let mut tampered = entry.clone();
+        tampered.type_hash = msg_hash;
+        assert!(catalog_schema(&tampered).is_err());
+        assert!(verified_ros2msg(&tampered).is_err());
+        assert!(verified_json_schema(&tampered).is_err());
+        assert!(
+            catalog_type_schema(
+                std::slice::from_ref(&entry),
+                "example/msg/CharPacket",
+                &tampered.type_hash
+            )
+            .is_err()
+        );
     }
 }

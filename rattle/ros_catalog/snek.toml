@@ -52,6 +52,7 @@ exports = [
   "ros_catalog::schema::schema_index",
   "ros_catalog::schema::index_source",
   "ros_catalog::schema::definition",
+  "ros_catalog::schema::references_for_deps",
   "ros_catalog::schema::references_for",
   "ros_catalog::schema::file_references",
 ]

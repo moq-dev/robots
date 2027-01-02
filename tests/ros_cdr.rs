@@ -77,6 +77,36 @@ fn record(operation: &str, inputs: &[&[u8]], result: Result<&[u8], CdrError>) {
     PARITY.lock().unwrap().write_all(line.as_bytes()).unwrap();
 }
 
+fn hash_type_description(definition_json: &str) -> Result<String, CdrError> {
+    let result = ros_cdr::hash_type_description(definition_json);
+    record(
+        "hash_type_description",
+        &[definition_json.as_bytes()],
+        result.as_deref().map(str::as_bytes).map_err(|error| *error),
+    );
+    result
+}
+
+fn ros2msg_from_type_description(definition_json: &str) -> Result<String, CdrError> {
+    let result = ros_cdr::ros2msg_from_type_description(definition_json);
+    record(
+        "ros2msg_from_type_description",
+        &[definition_json.as_bytes()],
+        result.as_deref().map(str::as_bytes).map_err(|error| *error),
+    );
+    result
+}
+
+fn json_schema_from_type_description(definition_json: &str) -> Result<String, CdrError> {
+    let result = ros_cdr::json_schema_from_type_description(definition_json);
+    record(
+        "json_schema_from_type_description",
+        &[definition_json.as_bytes()],
+        result.as_deref().map(str::as_bytes).map_err(|error| *error),
+    );
+    result
+}
+
 #[derive(Debug)]
 struct Schema(Vec<u8>);
 
@@ -86,6 +116,28 @@ impl Schema {
         let inputs = [type_name, definition, references].map(str::as_bytes);
         record(
             "compile_schema_text",
+            &inputs,
+            result.as_deref().map_err(|error| *error),
+        );
+        result.map(Self)
+    }
+
+    fn from_idl(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
+        let result = ros_cdr::compile_idl_text(type_name, definition, references);
+        let inputs = [type_name, definition, references].map(str::as_bytes);
+        record(
+            "compile_idl_text",
+            &inputs,
+            result.as_deref().map_err(|error| *error),
+        );
+        result.map(Self)
+    }
+
+    fn from_type_description(definition_json: &str) -> Result<Self, CdrError> {
+        let result = ros_cdr::compile_type_description(definition_json);
+        let inputs = [definition_json.as_bytes()];
+        record(
+            "compile_type_description",
             &inputs,
             result.as_deref().map_err(|error| *error),
         );
@@ -1706,5 +1758,251 @@ fn exhausted_memory_is_an_error_at_every_allocation() {
             ros_cdr::json_to_cdr_with_blobs(&schema, &spans, frame)
         });
     }
+    let pose_td = include_str!("fixtures/ros_schema/jazzy/canonical/geometry_msgs_Pose.json");
+    sweep("compile_type_description", || {
+        ros_cdr::compile_type_description(pose_td)
+    });
+    sweep("hash_type_description", || {
+        ros_cdr::hash_type_description(pose_td)
+    });
+    sweep("ros2msg_from_type_description", || {
+        ros_cdr::ros2msg_from_type_description(pose_td)
+    });
+    sweep("json_schema_from_type_description", || {
+        ros_cdr::json_schema_from_type_description(pose_td)
+    });
+    sweep("compile_idl_text", || {
+        ros_cdr::compile_idl_text(
+            "example/msg/CharIdl",
+            "typedef string<8> Tag[2]; struct CharIdl { char c; Tag tags; };",
+            "",
+        )
+    });
     assert_eq!(LIVE.get(), live, "a failed call leaked");
+}
+
+#[test]
+fn compile_type_description_and_idl_support_idl_char_and_reject_bad_inputs() {
+    let pose_td = include_str!("fixtures/ros_schema/jazzy/canonical/geometry_msgs_Pose.json");
+    let pose = Schema::from_type_description(pose_td).unwrap();
+    let pose_json =
+        r#"{"position":{"x":1.0,"y":2.0,"z":3.0},"orientation":{"x":0.0,"y":0.0,"z":0.0,"w":1.0}}"#;
+    let pose_frame = pose.encode(pose_json).unwrap();
+    assert_eq!(pose.decode(&pose_frame).unwrap(), pose_json);
+
+    // IDL char (type_id 13, 61, 109, 157) compiles identically from IDL and TypeDescription JSON.
+    let idl = "typedef\tstring<6>\nLabel[2]; struct CharMsg { char single; char fixed[3]; sequence<char, 4> bounded; sequence<char> free; Label labels; };";
+    let from_idl = Schema::from_idl("example/msg/CharMsg", idl, "").unwrap();
+    let td = r#"{"type_description":{"type_name":"example/msg/CharMsg","fields":[{"name":"single","type":{"type_id":13,"capacity":0,"string_capacity":0,"nested_type_name":""}},{"name":"fixed","type":{"type_id":61,"capacity":3,"string_capacity":0,"nested_type_name":""}},{"name":"bounded","type":{"type_id":109,"capacity":4,"string_capacity":0,"nested_type_name":""}},{"name":"free","type":{"type_id":157,"capacity":0,"string_capacity":0,"nested_type_name":""}},{"name":"labels","type":{"type_id":69,"capacity":2,"string_capacity":6,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#;
+    let from_td = Schema::from_type_description(td).unwrap();
+    assert_eq!(from_idl.0, from_td.0);
+
+    let json = r#"{"single":65,"fixed":[66,67,68],"bounded":[69,70],"free":[71,72,73],"labels":["hi","ok"]}"#;
+    let frame = from_td.encode(json).unwrap();
+    assert_eq!(from_idl.decode(&frame).unwrap(), json);
+    assert_eq!(from_td.decode(&frame).unwrap(), json);
+    let b64 = from_td.decode_base64(&frame).unwrap();
+    assert_eq!(from_td.encode_base64(&b64).unwrap(), frame);
+    let meta = from_td.decode_metadata(&frame).unwrap();
+    assert_eq!(from_td.encode_with_blobs(&meta, &frame).unwrap(), frame);
+
+    // Nested IDL char preserves its IDL RIHS01 hash, renders ros2msg, and emits JSON Schema.
+    let nested_idl_td = r#"{"type_description":{"type_name":"example/msg/Parent","fields":[{"name":"child","type":{"type_id":1,"capacity":0,"string_capacity":0,"nested_type_name":"example/msg/Child"}},{"name":"letters","type":{"type_id":109,"capacity":3,"string_capacity":0,"nested_type_name":""}},{"name":"stream","type":{"type_id":157,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[{"type_name":"example/msg/Child","fields":[{"name":"code","type":{"type_id":13,"capacity":0,"string_capacity":0,"nested_type_name":""}},{"name":"tag","type":{"type_id":61,"capacity":4,"string_capacity":0,"nested_type_name":""}}]}]}"#;
+    let nested_msg_td = nested_idl_td
+        .replace("\"type_id\":13", "\"type_id\":3")
+        .replace("\"type_id\":61", "\"type_id\":51")
+        .replace("\"type_id\":109", "\"type_id\":99")
+        .replace("\"type_id\":157", "\"type_id\":147");
+    let idl_hash = hash_type_description(nested_idl_td).unwrap();
+    let msg_hash = hash_type_description(&nested_msg_td).unwrap();
+    assert!(idl_hash.starts_with("RIHS01_"));
+    assert_ne!(idl_hash, msg_hash);
+    assert_eq!(
+        ros2msg_from_type_description(nested_idl_td).unwrap(),
+        concat!(
+            "example/Child child\n",
+            "char[<=3] letters\n",
+            "char[] stream\n",
+            "\n================================================================================\n",
+            "MSG: example/msg/Child\n",
+            "char code\n",
+            "char[4] tag\n",
+        )
+    );
+    let schema_doc = json_schema_from_type_description(nested_idl_td).unwrap();
+    assert!(
+        schema_doc.contains("\"code\":{\"type\":\"integer\"}"),
+        "{schema_doc}"
+    );
+    assert!(
+        schema_doc.contains("\"tag\":{\"type\":\"array\""),
+        "{schema_doc}"
+    );
+
+    // Official Jazzy canonical TypeDescriptions hash, render, emit JSON Schema, and compile.
+    for (expected_hash, doc) in [
+        (
+            "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18",
+            include_str!("fixtures/ros_schema/jazzy/canonical/std_msgs_String.json"),
+        ),
+        (
+            "RIHS01_d501954e9476cea2996984e812054b68026ae0bfae789d9a10b23daf35cc90fa",
+            include_str!("fixtures/ros_schema/jazzy/canonical/geometry_msgs_Pose.json"),
+        ),
+        (
+            "RIHS01_d31d41a9a4c4bc8eae9be757b0beed306564f7526c88ea6a4588fb9582527d47",
+            include_str!("fixtures/ros_schema/jazzy/canonical/sensor_msgs_Image.json"),
+        ),
+        (
+            "RIHS01_e369d0f05a23ae52508854b66f6aa0437f3449d652e8cbf22d5abe85d020f087",
+            include_str!("fixtures/ros_schema/jazzy/canonical/tf2_msgs_TFMessage.json"),
+        ),
+        (
+            "RIHS01_6398fe763154554353930716b225947f93b672f0fb2e49fdd01bb7a7e37933e9",
+            include_str!("fixtures/ros_schema/jazzy/canonical/action_msgs_GoalInfo.json"),
+        ),
+        (
+            "RIHS01_52175dbfda6c51153101d33d2a9da05743f66f02d5ab2ca9ec4709b46b73d704",
+            include_str!(
+                "fixtures/ros_schema/jazzy/canonical/rcl_interfaces_ParameterDescriptor.json"
+            ),
+        ),
+    ] {
+        assert_eq!(hash_type_description(doc).unwrap(), expected_hash);
+        assert!(!ros2msg_from_type_description(doc).unwrap().is_empty());
+        assert!(!json_schema_from_type_description(doc).unwrap().is_empty());
+        assert!(Schema::from_type_description(doc).is_ok());
+    }
+
+    // Unsorted referenced_type_descriptions & reordered JSON keys hash identically and render sorted.
+    let reversed_pose = r#"{"referenced_type_descriptions":[{"fields":[{"type":{"nested_type_name":"","string_capacity":0,"capacity":0,"type_id":11},"name":"x"},{"name":"y","type":{"type_id":11,"capacity":0,"string_capacity":0,"nested_type_name":""}},{"name":"z","type":{"type_id":11,"capacity":0,"string_capacity":0,"nested_type_name":""}},{"name":"w","type":{"type_id":11,"capacity":0,"string_capacity":0,"nested_type_name":""}}],"type_name":"geometry_msgs/msg/Quaternion"},{"type_name":"geometry_msgs/msg/Point","fields":[{"name":"x","type":{"type_id":11,"capacity":0,"string_capacity":0,"nested_type_name":""}},{"name":"y","type":{"type_id":11,"capacity":0,"string_capacity":0,"nested_type_name":""}},{"name":"z","type":{"type_id":11,"capacity":0,"string_capacity":0,"nested_type_name":""}}]}],"type_description":{"type_name":"geometry_msgs/msg/Pose","fields":[{"name":"position","type":{"type_id":1,"capacity":0,"string_capacity":0,"nested_type_name":"geometry_msgs/msg/Point"}},{"name":"orientation","type":{"type_id":1,"capacity":0,"string_capacity":0,"nested_type_name":"geometry_msgs/msg/Quaternion"}}]}}"#;
+    assert_eq!(
+        hash_type_description(reversed_pose).unwrap(),
+        "RIHS01_d501954e9476cea2996984e812054b68026ae0bfae789d9a10b23daf35cc90fa"
+    );
+    assert_eq!(
+        ros2msg_from_type_description(reversed_pose).unwrap(),
+        ros2msg_from_type_description(pose_td).unwrap()
+    );
+    assert_eq!(
+        json_schema_from_type_description(reversed_pose).unwrap(),
+        json_schema_from_type_description(pose_td).unwrap()
+    );
+
+    // wstring is valid TypeDescription (hashing & JSON Schema work) but unsupported by CDR.
+    let wide = r#"{"type_description":{"type_name":"example/msg/Wide","fields":[{"name":"text","type":{"type_id":18,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#;
+    assert!(hash_type_description(wide).unwrap().starts_with("RIHS01_"));
+    assert_eq!(
+        ros2msg_from_type_description(wide).unwrap(),
+        "wstring text\n"
+    );
+    assert!(
+        json_schema_from_type_description(wide)
+            .unwrap()
+            .contains("\"type\":\"string\"")
+    );
+    assert_eq!(
+        Schema::from_type_description(wide).unwrap_err(),
+        UnsupportedEncoding
+    );
+
+    // Malformed / cyclic / unused / out-of-bounds TypeDescription inputs fail closed with exact errors.
+    for (bad, expected) in [
+        ("", InvalidJson),
+        ("{}", InvalidJson),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":17,"capacity":-1,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#,
+            InvalidJson,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":17,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[],"extra":1}"#,
+            UnknownField,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":17,"capacity":0,"string_capacity":0,"nested_type_name":""}}]}}"#,
+            MissingField,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":17,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[],"referenced_type_descriptions":[]}"#,
+            DuplicateField,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/Empty","fields":[]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/String","fields":[{"name":"data","type":{"type_id":17,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":250,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":21,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":17,"capacity":0,"string_capacity":5,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":51,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":3,"capacity":5,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":51,"capacity":4294967296,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"example/msg/Bad","fields":[{"name":"x","type":{"type_id":1,"capacity":0,"string_capacity":0,"nested_type_name":"example/msg/Missing"}}]},"referenced_type_descriptions":[]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"std_msgs/msg/String","fields":[{"name":"data","type":{"type_id":17,"capacity":0,"string_capacity":0,"nested_type_name":""}}]},"referenced_type_descriptions":[{"type_name":"std_msgs/msg/Unused","fields":[{"name":"x","type":{"type_id":3,"capacity":0,"string_capacity":0,"nested_type_name":""}}]}]}"#,
+            InvalidSchema,
+        ),
+        (
+            r#"{"type_description":{"type_name":"example/msg/A","fields":[{"name":"b","type":{"type_id":1,"capacity":0,"string_capacity":0,"nested_type_name":"example/msg/B"}}]},"referenced_type_descriptions":[{"type_name":"example/msg/B","fields":[{"name":"a","type":{"type_id":1,"capacity":0,"string_capacity":0,"nested_type_name":"example/msg/A"}}]}]}"#,
+            InvalidSchema,
+        ),
+    ] {
+        assert_eq!(hash_type_description(bad).unwrap_err(), expected, "{bad}");
+        assert_eq!(
+            ros2msg_from_type_description(bad).unwrap_err(),
+            expected,
+            "{bad}"
+        );
+        assert_eq!(
+            json_schema_from_type_description(bad).unwrap_err(),
+            expected,
+            "{bad}"
+        );
+        assert_eq!(
+            Schema::from_type_description(bad).unwrap_err(),
+            expected,
+            "{bad}"
+        );
+    }
+
+    assert_eq!(
+        hash_type_description(&" ".repeat(1024 * 1024 + 1)).unwrap_err(),
+        PayloadTooLarge
+    );
+    let long_name = format!(
+        r#"{{"type_description":{{"type_name":"std_msgs/msg/String","fields":[{{"name":"{}","type":{{"type_id":17,"capacity":0,"string_capacity":0,"nested_type_name":""}}}}]}},"referenced_type_descriptions":[]}}"#,
+        "a".repeat(4097)
+    );
+    assert_eq!(
+        hash_type_description(&long_name).unwrap_err(),
+        PayloadTooLarge
+    );
+    assert_eq!(
+        Schema::from_idl("pkg/idl/Bad", "struct Bad { long x; };", "").unwrap_err(),
+        InvalidSchema
+    );
 }

@@ -35,10 +35,6 @@ Implementation guidance:
 
 - linux - required for `snek prove --write` and `just upload`
 
-## Required
-
-- [Compile REP-2011 TypeDescription and IDL directly in Rattle, retiring Rust/TS .msg reconstructors](/quest/m0/rattle-type-description-and-idl.md) - provides single proven Rattle `TypeDescription` compilation and RIHS01 verification for `schema/<RIHS01>` consumers
-
 ## Related
 
 - [Consolidate robot cameras and audio into the single ros broadcast as named Hang catalog tracks](/quest/m1/single-broadcast-media-catalog-tracks.md) - co-updates `schemas/ros-catalog.v1.schema.json` before `v0.1.0`

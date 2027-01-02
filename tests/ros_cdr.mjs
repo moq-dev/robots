@@ -7,6 +7,11 @@ const codec = api.ros_cdr;
 const utf8 = new TextEncoder();
 const results = {
 	compile_schema_text: "Result_Vec_u8_ros_cdr_error_CdrError",
+	compile_idl_text: "Result_Vec_u8_ros_cdr_error_CdrError",
+	compile_type_description: "Result_Vec_u8_ros_cdr_error_CdrError",
+	hash_type_description: "Result_String_ros_cdr_error_CdrError",
+	ros2msg_from_type_description: "Result_String_ros_cdr_error_CdrError",
+	json_schema_from_type_description: "Result_String_ros_cdr_error_CdrError",
 	cdr_to_json: "Result_String_ros_cdr_error_CdrError",
 	cdr_to_json_base64: "Result_String_ros_cdr_error_CdrError",
 	cdr_to_json_metadata: "Result_String_ros_cdr_error_CdrError",
@@ -73,6 +78,11 @@ assert.equal(call("json_to_cdr", oversized, "{}"), "PayloadTooLarge");
 assert.equal(call("cdr_to_json", oversized, Uint8Array.of(0, 1, 0, 0)), "PayloadTooLarge");
 const long = " ".repeat(1024 * 1024 + 1);
 assert.equal(call("compile_schema_text", "example/msg/Root", long, ""), "PayloadTooLarge");
+assert.equal(call("compile_idl_text", "example/msg/Root", long, ""), "PayloadTooLarge");
+assert.equal(call("compile_type_description", long), "PayloadTooLarge");
+assert.equal(call("hash_type_description", long), "PayloadTooLarge");
+assert.equal(call("ros2msg_from_type_description", long), "PayloadTooLarge");
+assert.equal(call("json_schema_from_type_description", long), "PayloadTooLarge");
 assert.equal(
 	call("compile_schema_text", "example/msg/Root", "Child c", `example/msg/Child\n${long}`),
 	"PayloadTooLarge",

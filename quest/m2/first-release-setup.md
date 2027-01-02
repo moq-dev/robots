@@ -31,7 +31,6 @@ Sequencing and verification guidance (referencing the `CONTRIBUTING.md` "First r
 ## Required
 
 - [Echo grant_id in LeaseSnapshot and CmdVelFrame and switch operator_key to SHA-256](/quest/m0/rattle-lease-grant-and-sha256-keys.md) - finalizes `grant_id` lease/datagram wire format and SHA-256 `operator_key` before `v0.1.0`
-- [Compile REP-2011 TypeDescription and IDL directly in Rattle, retiring Rust/TS .msg reconstructors](/quest/m0/rattle-type-description-and-idl.md) - fixes IDL `char` (`type_id = 13`) and RIHS01 verification across Rust, Foxglove, MCAP export, and `@moq/ros` before `v0.1.0`
 - [Harden @moq/ros framing and WASM init, cockpit E-stop preemption, and moq-ros mcp bounds](/quest/m2/js-cockpit-estop-and-mcp-hardening.md) - fixes cockpit E-stop stall during release and removes `@moq/ros` top-level-await WASM init before the first npm publish
 - [Move Foxglove and MCP to topic publish tracks and delete the TopicPublish request](/quest/m1/publish-track-clients.md) - changes the publish wire format, which would break clients after `v0.1.0`
 - [Fix MoQ track compression, max_age expiry, timed group batching, datagram policy, 32 MiB cap, and unlisted raw media](/quest/m1/moq-track-policy-compression-and-batching.md) - adds optional `datagram` topic metadata in `ros-catalog.v1.schema.json` and fixes MoQ track framing/caps before `v0.1.0`

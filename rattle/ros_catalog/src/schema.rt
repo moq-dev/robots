@@ -1,7 +1,8 @@
 //! Sorted workspace records. The host enumerates directories and applies
 //! overlays, then submits the selected sources in canonical name order.
 use crate::dds::join;
-use ros_schema::ast::{self, ParseError};
+use ros_schema::ast::{self, ActionPart, ParseError, SrvPart};
+use ros_schema::descriptor::DescriptorError;
 use ros_schema::rihs01::{MAX_REFERENCES, append_capped};
 
 pub fn valid_type_name(name: &str) -> bool {
@@ -36,7 +37,7 @@ pub fn prefer_source(old: &str, next: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub struct Record { pub start: usize, pub middle: usize, pub end: usize }
+pub struct Record { pub start: usize, pub middle: usize, pub deps_start: usize, pub end: usize }
 
 #[derive(Drop)]
 pub struct SchemaIndex { pub records: Vec<Record>, pub bytes: Vec<u8> }
@@ -51,6 +52,32 @@ fn span<'a>(index: &'a SchemaIndex, start: usize, end: usize) -> Option<&'a str>
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SourceError { NoMatchingStruct, Invalid, Limit, OutOfMemory }
 
+fn desc_err(error: DescriptorError) -> SourceError {
+    match error {
+        DescriptorError::OutOfMemory => SourceError::OutOfMemory,
+        DescriptorError::TooLarge => SourceError::Limit,
+        DescriptorError::Invalid => SourceError::Invalid,
+    }
+}
+
+fn index_deps(path: &str, name: &str, body: &str) -> Result<String, SourceError> {
+    if path.ends_with(".srv") {
+        let mut deps = ast::srv_part_dependencies_text(name, body, SrvPart::Request).map_err(desc_err)?;
+        let resp = ast::srv_part_dependencies_text(name, body, SrvPart::Response).map_err(desc_err)?;
+        deps.try_push_str(&resp).map_err(|_| SourceError::OutOfMemory)?;
+        return Ok(deps);
+    }
+    if path.ends_with(".action") {
+        let mut deps = ast::action_part_dependencies_text(name, body, ActionPart::Goal).map_err(desc_err)?;
+        let res = ast::action_part_dependencies_text(name, body, ActionPart::Result).map_err(desc_err)?;
+        deps.try_push_str(&res).map_err(|_| SourceError::OutOfMemory)?;
+        let fb = ast::action_part_dependencies_text(name, body, ActionPart::Feedback).map_err(desc_err)?;
+        deps.try_push_str(&fb).map_err(|_| SourceError::OutOfMemory)?;
+        return Ok(deps);
+    }
+    ast::msg_dependencies_text(name, body).map_err(desc_err)
+}
+
 pub fn index_source(index: &mut SchemaIndex, path: &str, name: &str, input: &str) -> Result<(), SourceError> {
     if index.records.len() >= 16384 || input.len() > ast::MAX_INPUT_BYTES { return Err(SourceError::Limit); }
     if !valid_type_name(name) { return Err(SourceError::Invalid); }
@@ -61,17 +88,23 @@ pub fn index_source(index: &mut SchemaIndex, path: &str, name: &str, input: &str
     let converted;
     let body = if path.ends_with(".idl") {
         converted = match ast::idl_as_msg(name, input) {
-            Ok(msg) => msg, Err(ParseError::NoMatchingStruct) => return Err(SourceError::NoMatchingStruct),
+            Ok(msg) => msg,
+            Err(ParseError::NoMatchingStruct) => return Err(SourceError::NoMatchingStruct),
+            Err(ParseError::OutOfMemory) => return Err(SourceError::OutOfMemory),
             Err(_) => return Err(SourceError::Invalid),
         };
         converted.as_str()
     } else { input };
+    let deps = index_deps(path, name, body)?;
+    if deps.len() > ast::MAX_INPUT_BYTES { return Err(SourceError::Limit); }
     let start = index.bytes.len();
     index.bytes.try_extend_from_copies(name.as_bytes()).map_err(|_| SourceError::OutOfMemory)?;
     let middle = index.bytes.len();
     index.bytes.try_extend_from_copies(body.as_bytes()).map_err(|_| SourceError::OutOfMemory)?;
+    let deps_start = index.bytes.len();
+    index.bytes.try_extend_from_copies(deps.as_bytes()).map_err(|_| SourceError::OutOfMemory)?;
     let end = index.bytes.len();
-    index.records.try_push(Record { start, middle, end }).map_err(|_| SourceError::OutOfMemory)
+    index.records.try_push(Record { start, middle, deps_start, end }).map_err(|_| SourceError::OutOfMemory)
 }
 
 fn lookup(index: &SchemaIndex, name: &str) -> Option<usize> {
@@ -80,26 +113,17 @@ fn lookup(index: &SchemaIndex, name: &str) -> Option<usize> {
 
 pub fn definition(index: &SchemaIndex, name: &str) -> Option<String> {
     let r = index.records.get(lookup(index, name)?)?;
-    join(span(index, r.middle, r.end)?, "", "", "")
+    join(span(index, r.middle, r.deps_start)?, "", "", "")
 }
 
 // Return one unseen child and the byte position at which to resume this
-// record. A second edge to an active record is a cycle.
-fn child(index: &SchemaIndex, root: &str, marks: &[u8], name: &str, body: &str, start: usize) -> Option<Option<(usize, usize)>> {
-    let package = name.split('/').next()?;
+// record's precomputed dependency list. A second edge to an active record is a cycle.
+fn child(index: &SchemaIndex, root: &str, marks: &[u8], deps: &str, start: usize) -> Option<Option<(usize, usize)>> {
     let mut at = start;
-    for raw in body.get(start..body.len())?.split('\n') {
-        at = at.saturating_add(raw.len()).saturating_add(1);
-        if at > body.len() { at = body.len(); }
-        let Some(token) = raw.split_whitespace().next() else { continue; };
-        if token.starts_with('#') || token == "---" { continue; }
-        let ty = match ast::parse_type(token) {
-            Ok(ty) => ty,
-            Err(ParseError::InvalidType) if !token.contains('/') => ast::parse_type(&join(package, "/", token, "")?).ok()?,
-            Err(_) => return None,
-        };
-        let target = ty.nested_type_name.as_str();
-        if !target.contains("/msg/") { continue; }
+    for target in deps.get(start..deps.len())?.split('\n') {
+        at = at.saturating_add(target.len()).saturating_add(1);
+        if at > deps.len() { at = deps.len(); }
+        if target.is_empty() || !target.contains("/msg/") { continue; }
         if target == root { return None; }
         let Some(i) = lookup(index, target) else { continue; };
         match *marks.get(i)? {
@@ -109,10 +133,12 @@ fn child(index: &SchemaIndex, root: &str, marks: &[u8], name: &str, body: &str, 
     Some(None)
 }
 
-pub fn references_for(index: &SchemaIndex, name: &str, body: &str) -> Option<String>
+/// Resolve the transitive `/msg/` closure for a root's newline-separated
+/// direct dependency names (from `ros_schema::ast::*_dependencies_text`).
+pub fn references_for_deps(index: &SchemaIndex, name: &str, deps: &str) -> Option<String>
     ensures { (out : _) → result ≡ Some out → length out ≤ 1048576 }
 {
-    if index.records.len() > 16384 || !valid_type_name(name) || body.len() > ast::MAX_INPUT_BYTES { return None; }
+    if index.records.len() > 16384 || !valid_type_name(name) || deps.len() > ast::MAX_INPUT_BYTES { return None; }
     let mut marks = Vec::new();
     marks.try_resize(index.records.len(), 0u8).ok()?;
     let mut output = String::new();
@@ -123,11 +149,11 @@ pub fn references_for(index: &SchemaIndex, name: &str, body: &str) -> Option<Str
     // Each dependency makes exactly one descent and one ascent. The
     // extra step finishes the root. Never recurse on the native stack.
     for _ in 0..2 * MAX_REFERENCES + 1 {
-        let (ty, text) = if current == index.records.len() { (name, body) } else {
+        let (ty, text, node_deps) = if current == index.records.len() { (name, "", deps) } else {
             let r = index.records.get(current)?;
-            (span(index, r.start, r.middle)?, span(index, r.middle, r.end)?)
+            (span(index, r.start, r.middle)?, span(index, r.middle, r.deps_start)?, span(index, r.deps_start, r.end)?)
         };
-        if let Some((i, next)) = child(index, name, &marks, ty, text, at)? {
+        if let Some((i, next)) = child(index, name, &marks, node_deps, at)? {
             if count >= MAX_REFERENCES { return None; }
             count += 1;
             *marks.get_mut(i)? = 1;
@@ -149,13 +175,22 @@ pub fn references_for(index: &SchemaIndex, name: &str, body: &str) -> Option<Str
     None
 }
 
+pub fn references_for(index: &SchemaIndex, name: &str, body: &str) -> Option<String>
+    ensures { (out : _) → result ≡ Some out → length out ≤ 1048576 }
+{
+    if !valid_type_name(name) || body.len() > ast::MAX_INPUT_BYTES { return None; }
+    let deps = ast::msg_dependencies_text(name, body).ok()?;
+    references_for_deps(index, name, &deps)
+}
+
 // rosidl adds these dependencies to generated service events and action
 // wrappers even though the source does not mention them.
 pub fn file_references(index: &SchemaIndex, path: &str, name: &str) -> Option<String> {
-    let mut body = definition(index, name)?;
+    let r = index.records.get(lookup(index, name)?)?;
+    let mut deps = join(span(index, r.deps_start, r.end)?, "", "", "")?;
     if path.ends_with(".srv") || path.ends_with(".action") {
-        body.try_push_str("\nservice_msgs/msg/ServiceEventInfo info").ok()?;
+        deps.try_push_str("service_msgs/msg/ServiceEventInfo\n").ok()?;
     }
-    if path.ends_with(".action") { body.try_push_str("\nunique_identifier_msgs/msg/UUID goal_id").ok()?; }
-    references_for(index, name, &body)
+    if path.ends_with(".action") { deps.try_push_str("unique_identifier_msgs/msg/UUID\n").ok()?; }
+    references_for_deps(index, name, &deps)
 }

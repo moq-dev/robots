@@ -817,14 +817,10 @@ fn image(width: u32, height: u32) -> Vec<u8> {
     cdr
 }
 
-/// Departed local writers must be pruned from `up`'s `live_topics` and `ros/catalog`
-/// so long-running robots with ephemeral topics do not hit `MAX_LOCAL_TOPICS`.
-#[tokio::test(flavor = "multi_thread")]
-async fn departed_local_topic_is_pruned_from_catalog() {
-    let domain = dds::claim_dds_domain();
-    let relay = Relay::new().await;
-    let mut robot = up(&relay, domain.id()).await;
+type Catalogs = moq_json::snapshot::Consumer<serde_json::Value>;
+type StringWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
+async fn catalogs(relay: &Relay) -> Catalogs {
     let path = moq_ros_dds::ros_bridge::broadcast_path(b"");
     let ros = relay
         .origin
@@ -835,75 +831,143 @@ async fn departed_local_topic_is_pruned_from_catalog() {
         .await
         .unwrap()
         .unwrap();
-    let mut catalogs = moq_json::snapshot::Consumer::<serde_json::Value>::new(
-        ros.track("catalog").unwrap(),
-        Default::default(),
-    );
+    Catalogs::new(ros.track("catalog").unwrap(), Default::default())
+}
 
-    let has_topic = |doc: &serde_json::Value, name: &str| {
-        doc["topics"]
-            .as_array()
-            .is_some_and(|list| list.iter().any(|t| t["name"].as_str() == Some(name)))
-    };
+/// Read catalogs until one lists the topic, or until one does not.
+async fn until_listed(catalogs: &mut Catalogs, name: &str, listed: bool) {
+    timeout(DEADLINE, async {
+        loop {
+            let doc = catalogs.next().await.unwrap().unwrap().value;
+            let topics = doc["topics"].as_array().unwrap();
+            if topics.iter().any(|t| t["name"] == name) == listed {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} never became listed={listed}"));
+}
 
+fn string_writer(node: &rustdds::DomainParticipant, name: &str) -> StringWriter {
     let qos = rustdds::QosPolicyBuilder::new()
         .reliable(Duration::from_millis(100).into())
         .build();
     let ty = moq_ros_dds::dds_type_name("std_msgs/msg/String").unwrap();
-    let node = open_rtps_participant(&domain.dds_config()).unwrap();
     let topic = node
-        .create_topic(
-            "rt/ephemeral_chatter".into(),
-            ty.clone(),
-            &qos,
-            rustdds::TopicKind::NoKey,
-        )
+        .create_topic(format!("rt{name}"), ty, &qos, rustdds::TopicKind::NoKey)
         .unwrap();
-    let publisher = node.create_publisher(&qos).unwrap();
-    let writer = publisher
-        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos.clone()))
-        .unwrap();
+    node.create_publisher(&qos)
+        .unwrap()
+        .create_datawriter_no_key(&topic, Some(qos))
+        .unwrap()
+}
 
+/// Wait until the bridge reads this writer.
+async fn subscribed(writer: &StringWriter) {
+    use futures_util::StreamExt;
+    use rustdds::{StatusEvented, dds::statusevents::DataWriterStatus};
+    let mut events = writer.as_async_status_stream();
     timeout(DEADLINE, async {
         loop {
-            let doc = catalogs.next().await.unwrap().unwrap().value;
-            if has_topic(&doc, "/ephemeral_chatter") {
+            if let DataWriterStatus::PublicationMatched { current, .. } =
+                events.next().await.unwrap()
+                && current.count() > 0
+            {
                 break;
             }
         }
     })
     .await
-    .expect("ephemeral topic never appeared in ros/catalog");
+    .expect("the bridge never subscribed");
+}
 
-    // Drop the local writer: `up` must prune it from `live_topics` and `ros/catalog`.
+/// Departed local writers must be pruned from `up`'s `live_topics` and `ros/catalog`
+/// so long-running robots with ephemeral topics do not hit `MAX_LOCAL_TOPICS`.
+#[tokio::test(flavor = "multi_thread")]
+async fn departed_local_topic_is_pruned_from_catalog() {
+    let domain = dds::claim_dds_domain();
+    let relay = Relay::new().await;
+    let mut robot = up(&relay, domain.id()).await;
+    let mut catalogs = catalogs(&relay).await;
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
+
+    let writer = string_writer(&node, "/ephemeral_chatter");
+    until_listed(&mut catalogs, "/ephemeral_chatter", true).await;
     drop(writer);
-    timeout(DEADLINE, async {
-        loop {
-            let doc = catalogs.next().await.unwrap().unwrap().value;
-            if !has_topic(&doc, "/ephemeral_chatter") {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("departed ephemeral topic was not pruned from ros/catalog");
-
-    // Re-creating the topic must succeed cleanly (old track was dropped).
-    let _writer2 = publisher
-        .create_datawriter_no_key::<Vec<u8>, RawCdrAdapter>(&topic, Some(qos))
-        .unwrap();
-    timeout(DEADLINE, async {
-        loop {
-            let doc = catalogs.next().await.unwrap().unwrap().value;
-            if has_topic(&doc, "/ephemeral_chatter") {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("recreated ephemeral topic never reappeared in ros/catalog");
+    until_listed(&mut catalogs, "/ephemeral_chatter", false).await;
+    // A returning node gets a fresh track.
+    let _writer = string_writer(&node, "/ephemeral_chatter");
+    until_listed(&mut catalogs, "/ephemeral_chatter", true).await;
 
     robot.signal("TERM");
     let (code, log) = robot.exit().await;
     assert_eq!((code, log.as_str()), (Some(0), ""));
+}
+
+fn dump(relay: &Relay, out: &std::path::Path) -> Process {
+    Process::spawn(
+        Command::new(BIN)
+            .args(["dump", &relay.url, "--from", "-30s", "--out"])
+            .arg(out),
+    )
+}
+
+/// One node leaving must not cost the rest of a dump that is reading it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_leaving_mid_dump_does_not_fail_the_dump() {
+    let domain = dds::claim_dds_domain();
+    let relay = Relay::new().await;
+    let _robot = up(&relay, domain.id()).await;
+    let mut catalogs = catalogs(&relay).await;
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
+    let writer = string_writer(&node, "/leaving");
+    until_listed(&mut catalogs, "/leaving", true).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.mcap");
+    let mut dump = dump(&relay, &path);
+    // Without a recorder, only the dump makes the bridge read this topic.
+    subscribed(&writer).await;
+    drop(writer);
+    let (code, log) = timeout(DEADLINE, dump.exit()).await.unwrap();
+    assert_eq!(code, Some(0), "{log}");
+    assert!(path.exists());
+}
+
+/// The flight recorder exists for incidents, so a node that crashes must not
+/// take its last messages with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dump_keeps_the_last_messages_of_a_departed_node() {
+    let domain = dds::claim_dds_domain();
+    let relay = Relay::new().await;
+    let (_robot, _) = start_up(&relay.url, domain.id(), &["--ring", "30s"]).await;
+    let mut catalogs = catalogs(&relay).await;
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
+
+    let writer = string_writer(&node, "/crashing");
+    subscribed(&writer).await;
+    let last = b"\x00\x01\0\0\x05\0\0\0last\0\0\0\0".to_vec();
+    writer.write(last.clone(), None).unwrap();
+    assert!(writer.async_wait_for_acknowledgments().await.unwrap());
+    drop(writer);
+    // Discovery reports one node's changes in order, so once a later topic is
+    // listed the bridge has also seen the first writer leave.
+    for name in ["/later", "/latest"] {
+        let _writer = string_writer(&node, name);
+        until_listed(&mut catalogs, name, true).await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incident.mcap");
+    let (code, log) = timeout(DEADLINE, dump(&relay, &path).exit()).await.unwrap();
+    assert_eq!(code, Some(0), "{log}");
+    let bytes = std::fs::read(path).unwrap();
+    let kept: Vec<_> = mcap::MessageStream::new(&bytes)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|m| m.channel.topic == "/crashing")
+        .map(|m| m.data.into_owned())
+        .collect();
+    assert_eq!(kept, [last]);
 }

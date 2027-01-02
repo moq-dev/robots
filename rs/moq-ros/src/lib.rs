@@ -1367,6 +1367,39 @@ type RawCdrWriter = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 struct LiveTopicHandle {
     refresh: Arc<tokio::sync::Notify>,
     retired: Arc<AtomicBool>,
+    /// When its last local writer left.
+    departed: Option<std::time::Instant>,
+}
+
+/// Retire topics whose writers have all left. With a flight recorder, keep
+/// them listed until their history expires, so a dump still has the last
+/// messages of a node that crashed. Past `limit` topics, retire those that left
+/// first. The topic's own task removes it, so a retired topic stays listed
+/// until that task next runs.
+fn retire_departed(
+    topics: &mut BTreeMap<String, LiveTopicHandle>,
+    active: &BTreeSet<String>,
+    now: std::time::Instant,
+    history: Option<std::time::Duration>,
+    limit: usize,
+) {
+    let mut departed = Vec::new();
+    for (name, topic) in topics.iter_mut() {
+        if active.contains(name) {
+            topic.departed = None;
+        } else {
+            departed.push((*topic.departed.get_or_insert(now), topic));
+        }
+    }
+    departed.sort_by_key(|(since, _)| *since);
+    let lingering = departed.len();
+    for (index, (since, topic)) in departed.into_iter().enumerate() {
+        let expired = history.is_none_or(|age| now.duration_since(since) >= age);
+        if expired || active.len() + lingering - index > limit {
+            topic.retired.store(true, Ordering::Release);
+            topic.refresh.notify_one();
+        }
+    }
 }
 
 struct LiveTopic {
@@ -3872,59 +3905,13 @@ async fn run_up(
                 })
                 .map(|t| t.name.clone())
                 .collect();
-            let mut retired_any = false;
-            for (name, handle) in &live_topics {
-                if !active_live.contains(name) {
-                    handle.retired.store(true, Ordering::Release);
-                    handle.refresh.notify_one();
-                    retired_any = true;
-                }
-            }
-            if retired_any {
-                let drain_limit = live_topics.len();
-                for _ in 0..drain_limit {
-                    let Some(ready) = topics.next().now_or_never().flatten() else {
-                        break;
-                    };
-                    let (mut live, sample): (LiveTopic, _) = ready?;
-                    if live.retired.load(Ordering::Acquire) {
-                        live.retained.prune(&BTreeSet::new(), &mut retained_bytes);
-                        let name = live.topic.name.clone();
-                        drop(live);
-                        live_topics.remove(&name);
-                        latched.remove(&name);
-                        catalog_topics.remove(&name);
-                        catalog_cameras.retain(|c| {
-                            !(c.source_kind.as_deref() == Some("topic") && c.name == name)
-                        });
-                        catalog_audio.retain(|a| {
-                            !(a.source_kind.as_deref() == Some("topic") && a.name == name)
-                        });
-                        catalog_dirty = true;
-                    } else {
-                        if live
-                            .media
-                            .as_ref()
-                            .is_some_and(|m| m.unsupported.load(Ordering::Acquire))
-                        {
-                            live.media = None;
-                            live.media_wanted = false;
-                            catalog_cameras.retain(|camera| camera.name != live.topic.name);
-                            catalog_audio.retain(|audio| audio.name != live.topic.name);
-                            catalog_dirty = true;
-                        }
-                        catalog_dirty |= live.forward(
-                            &graph,
-                            &mut discovery,
-                            sample,
-                            budget.as_ref(),
-                            &mut retained_bytes,
-                            catalog_topics.get_mut(&live.topic.name),
-                        )?;
-                        topics.push(live.ready());
-                    }
-                }
-            }
+            retire_departed(
+                &mut live_topics,
+                &active_live,
+                std::time::Instant::now(),
+                age.filter(|_| budget.is_some()),
+                MAX_LOCAL_TOPICS,
+            );
             for discovered in discovered {
                 let remote_name = discovered.name;
                 if live_topics.contains_key(&remote_name)
@@ -3939,6 +3926,10 @@ async fn run_up(
                     continue;
                 };
                 if live_topics.len() >= MAX_LOCAL_TOPICS {
+                    if active_live.len() <= MAX_LOCAL_TOPICS {
+                        // Departed topics are retiring. Add it on a later pass.
+                        continue;
+                    }
                     return Err(CliError::Session("local ROS topic limit exceeded".into()));
                 }
                 let qos = qos_with_override(&discovered.qos, &remote_name, config_file.as_ref());
@@ -4085,6 +4076,7 @@ async fn run_up(
                     LiveTopicHandle {
                         refresh: refresh.clone(),
                         retired: retired.clone(),
+                        departed: None,
                     },
                 );
                 topics.push(
@@ -4721,6 +4713,66 @@ mod tests {
         assert_eq!(tasks.keys().collect::<Vec<_>>(), ["kept"]);
         aborted.await.unwrap();
         tasks["kept"].abort();
+    }
+
+    #[test]
+    fn departed_topics_stay_until_their_history_expires() {
+        let start = std::time::Instant::now();
+        let second = std::time::Duration::from_secs(1);
+        let fresh = || {
+            ["/a", "/b", "/c"]
+                .map(|name| {
+                    let handle = LiveTopicHandle {
+                        refresh: Default::default(),
+                        retired: Default::default(),
+                        departed: None,
+                    };
+                    (name.to_owned(), handle)
+                })
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+        };
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        let retired = |topics: &BTreeMap<String, LiveTopicHandle>| {
+            topics
+                .iter()
+                .filter(|(_, t)| t.retired.load(Ordering::Acquire))
+                .map(|(name, _)| name.clone())
+                .collect::<BTreeSet<_>>()
+        };
+
+        // Without a recorder there is no history to keep.
+        let mut topics = fresh();
+        retire_departed(&mut topics, &set(&["/a", "/b"]), start, None, 9);
+        assert_eq!(retired(&topics), set(&["/c"]));
+
+        // A writer that returns starts the wait again.
+        let mut topics = fresh();
+        let history = Some(10 * second);
+        let mut pass = |active: &[&str], at: u32, limit| {
+            retire_departed(
+                &mut topics,
+                &set(active),
+                start + at * second,
+                history,
+                limit,
+            );
+            retired(&topics)
+        };
+        assert_eq!(pass(&["/a"], 0, 9), set(&[]));
+        assert_eq!(pass(&["/a", "/b"], 5, 9), set(&[]));
+        assert_eq!(pass(&["/a"], 6, 9), set(&[]));
+        assert_eq!(pass(&["/a"], 10, 9), set(&["/c"]));
+        assert_eq!(pass(&["/a"], 15, 9), set(&["/c"]));
+        assert_eq!(pass(&["/a"], 16, 9), set(&["/b", "/c"]));
+
+        // New topics take the place of the ones that left first.
+        let mut topics = fresh();
+        retire_departed(&mut topics, &set(&["/a", "/b"]), start, history, 3);
+        retire_departed(&mut topics, &set(&["/a"]), start + second, history, 3);
+        assert_eq!(retired(&topics), set(&[]));
+        retire_departed(&mut topics, &set(&["/a", "/d"]), start + second, history, 3);
+        assert_eq!(retired(&topics), set(&["/c"]));
     }
 
     #[test]
