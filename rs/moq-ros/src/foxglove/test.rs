@@ -852,7 +852,7 @@ async fn live_camera_panel_allows_minted_identity_on_legacy_transport() {
         level: 0x1e,
         in_band: true,
     });
-    video.container = hang::catalog::Container::Raw;
+    video.container = hang::catalog::Container::Legacy;
     let mut producer = moq_mux::catalog::Producer::<crate::RosCatalogExt>::new(
         &mut broadcast,
         moq_mux::catalog::Config::default()
@@ -870,10 +870,11 @@ async fn live_camera_panel_allows_minted_identity_on_legacy_transport() {
         });
     }
     cam_route.announce().unwrap();
+    // Hang Legacy container prefixes each frame payload with a varint timestamp (0x00 = 0 us).
     track
         .write_frame(moq_net::frame::Frame::new(
-            producer.clock().now(),
-            Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88]),
+            moq_net::Timestamp::ZERO,
+            Bytes::from_static(&[0x00, 0, 0, 0, 1, 0x65, 0x88]),
         ))
         .unwrap();
 
