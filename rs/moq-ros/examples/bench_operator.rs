@@ -5,10 +5,9 @@
 //! contract but takes each `linear.x` from a stdin line, which lets the harness
 //! number its commands and time every one of them.
 //!
-//! Usage: `bench_operator <relay-url> <operator-id>`. Needs a sourced ROS
-//! environment for the Twist schema. Prints `ready` once the robot has granted the lease, then publishes one datagram per input line.
+//! Usage: `bench_operator <relay-url> <operator-id>`. Prints `ready` once the robot has granted the lease, then publishes one datagram per input line.
 
-use moq_ros_dds::{CmdVelFrame, SchemaCatalog, operator_key, ros_bridge};
+use moq_ros_dds::{CmdVelFrame, operator_key, ros_bridge};
 use std::error::Error;
 use std::io::BufRead;
 use std::time::{Duration, Instant};
@@ -34,8 +33,6 @@ async fn main() -> Result<()> {
     let (Some(url), Some(operator)) = (args.next(), args.next()) else {
         return Err("usage: bench_operator <relay-url> <operator-id>".into());
     };
-
-    let twist = SchemaCatalog::from_env()?.compiled("geometry_msgs/msg/Twist")?;
 
     let origin = moq_tokio::origin::spawn();
     let route = origin.route(
@@ -141,11 +138,8 @@ async fn main() -> Result<()> {
         tokio::select! {
             line = lines.recv() => {
                 let Some(line) = line else { break };
-                let command = serde_json::json!({
-                    "linear": {"x": line.trim().parse::<f64>()?, "y": 0.0, "z": 0.0},
-                    "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
-                });
-                let cdr = twist.encode(&command.to_string())?;
+                let x = line.trim().parse::<f64>()?;
+                let cdr = moq_ros_rattle::ros_cdr::encode_twist_cdr(x, 0.0, 0.0, 0.0, 0.0, 0.0)?;
                 let frame = CmdVelFrame::new(epoch, cdr)?.encode()?;
                 commands.write(moq_net::datagram::Datagram::new(clock.next()?, frame))?;
             }

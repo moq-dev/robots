@@ -239,6 +239,8 @@ mod allocation {
     struct Counter;
 
     thread_local! {
+        static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        static FAIL_AT: Cell<usize> = const { Cell::new(usize::MAX) };
         static BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -247,12 +249,43 @@ mod allocation {
 
     unsafe impl GlobalAlloc for Counter {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let attempt = ATTEMPTS.get();
+            ATTEMPTS.set(attempt.saturating_add(1));
+            if attempt == FAIL_AT.get() {
+                return std::ptr::null_mut();
+            }
             BYTES.set(BYTES.get().saturating_add(layout.size()));
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[test]
+    fn every_handle_allocation_is_fallible_and_cloning_is_free() {
+        let compile =
+            || CompiledSchema::new("example/Data", "Child child", "example/Child\nuint8[] data");
+        ATTEMPTS.set(0);
+        let handle = compile().unwrap();
+        let allocations = ATTEMPTS.get();
+        let shared = handle.clone();
+        drop(handle);
+        assert_eq!(ATTEMPTS.get(), allocations);
+        let json = r#"{"child":{"data":[3,255]}}"#;
+        let frame = shared.encode(json).unwrap();
+        assert_eq!(shared.decode(&frame).unwrap(), json);
+        for at in 0..allocations {
+            ATTEMPTS.set(0);
+            FAIL_AT.set(at);
+            let result = compile();
+            FAIL_AT.set(usize::MAX);
+            assert_eq!(
+                result.unwrap_err(),
+                CdrError::OutOfMemory,
+                "allocation {at}"
+            );
         }
     }
 
@@ -294,12 +327,12 @@ mod allocation {
 mod descriptors {
     use moq_ros_rattle::{
         CdrError::{self, InvalidJson, InvalidSchema, PayloadTooLarge},
-        ros_cdr::{compile_schema_text, json_to_cdr},
+        ros_cdr::{compile_schema_text, json_to_cdr, open_schema},
     };
 
     // A locally valid descriptor reaches the JSON parser, which rejects empty input.
     fn decode_descriptor(bytes: &[u8]) -> Result<Vec<u8>, CdrError> {
-        json_to_cdr(bytes, "")
+        json_to_cdr(&open_schema(bytes)?, "")
     }
 
     #[test]
@@ -321,346 +354,42 @@ mod descriptors {
         }
     }
 
-    /// Hand-written descriptor field, so tests can state contradictions that the
-    /// encoder refuses to produce.
-    #[derive(Clone)]
-    struct RawField {
-        name: &'static str,
-        ty: &'static str,
-        id: u16,
-        capacity: u64,
-        string_capacity: u64,
-        capacity_text: &'static str,
-        string_capacity_text: &'static str,
-        nested: &'static str,
-        shape: u8,
-    }
-
-    const SCALAR: RawField = RawField {
-        name: "a",
-        ty: "uint8",
-        id: 3,
-        capacity: 0,
-        string_capacity: 0,
-        capacity_text: "0",
-        string_capacity_text: "0",
-        nested: "",
-        shape: 0,
-    };
-    const ARRAY: RawField = RawField {
-        id: 51,
-        capacity: 4,
-        capacity_text: "4",
-        shape: 1,
-        ..SCALAR
-    };
-    const TEXT: RawField = RawField {
-        ty: "string",
-        id: 21,
-        string_capacity: 8,
-        string_capacity_text: "8",
-        ..SCALAR
-    };
-    const NESTED: RawField = RawField {
-        ty: "nested_type",
-        id: 1,
-        nested: "example/msg/B",
-        ..SCALAR
-    };
-
-    fn raw_descriptor(messages: &[(&str, &[RawField])]) -> Vec<u8> {
-        fn text(out: &mut Vec<u8>, value: &str) {
-            out.extend((value.len() as u32).to_le_bytes());
-            out.extend(value.as_bytes());
-        }
-        let mut out = b"RSC\x01".to_vec();
-        out.extend((messages.len() as u32).to_le_bytes());
-        for (type_name, fields) in messages {
-            text(&mut out, type_name);
-            out.extend((fields.len() as u32).to_le_bytes());
-            for field in *fields {
-                text(&mut out, field.name);
-                text(&mut out, field.ty);
-                out.extend(field.id.to_le_bytes());
-                out.extend(field.capacity.to_le_bytes());
-                out.extend(field.string_capacity.to_le_bytes());
-                text(&mut out, field.capacity_text);
-                text(&mut out, field.string_capacity_text);
-                text(&mut out, field.nested);
-                out.push(field.shape);
-                text(&mut out, "");
-            }
-        }
-        out
-    }
-
     #[test]
     fn descriptor_decode_rejects_contradictory_fields() {
-        let decode =
-            |field: RawField| decode_descriptor(&raw_descriptor(&[("example/msg/A", &[field])]));
-        // The hand-written layout is the encoder's own.
-        assert_eq!(
-            raw_descriptor(&[("example/msg/A", &[ARRAY])]),
-            compile_schema_text("example/msg/A", "uint8[4] a\n", "").unwrap()
-        );
-        assert_eq!(
-            raw_descriptor(&[("example/msg/A", &[TEXT])]),
-            compile_schema_text("example/msg/A", "string<=8 a\n", "").unwrap()
-        );
-        for field in [
-            SCALAR,
-            ARRAY,
-            TEXT,
-            NESTED,
-            RawField {
-                ty: "char",
-                ..SCALAR
-            },
-            RawField {
-                ty: "char",
-                id: 13,
-                ..SCALAR
-            },
-            RawField {
-                ty: "char",
-                id: 61,
-                ..ARRAY
-            },
-            RawField {
-                id: 99,
-                shape: 2,
-                ..ARRAY
-            },
-            RawField {
-                id: 147,
-                shape: 3,
-                ..SCALAR
-            },
-            RawField {
-                id: 49,
-                ty: "nested_type",
-                nested: "example/srv/B",
-                ..ARRAY
-            },
+        // One record followed by one 18-byte field, lookup and quoted key.
+        let bytes = compile_schema_text("example/A", "uint8[4] a", "").unwrap();
+        assert_eq!(&bytes[..4], b"RSC\x02");
+        assert_eq!(&bytes[40..], br#""a":"#);
+        assert_eq!(decode_descriptor(&bytes), Err(InvalidJson));
+        for (at, byte) in [
+            (3, 1),  // old version
+            (12, 1), // non-contiguous field range
+            (18, 1), // rank outside graph
+            (20, 3), // scalar with capacity
+            (20, 0), // invalid primitive
+            (22, 1), // primitive with target
+            (24, 0), // empty fixed array
+            (28, 1), // string bound on integer
+            (32, 1), // key gap
+            (36, 0), // empty name
+            (38, 1), // out of range permutation
+            (40, b'!'),
+            (41, b'0'),
+            (41, 0xff),
+            (42, b'!'),
+            (43, b'!'),
         ] {
-            assert_eq!(
-                decode(field.clone()),
-                Err(InvalidJson),
-                "rejected {} {}",
-                field.ty,
-                field.id
-            );
+            let mut bad = bytes.clone();
+            bad[at] = byte;
+            assert_eq!(decode_descriptor(&bad), Err(InvalidSchema), "byte {at}");
         }
-        for (reason, field) in [
-            ("empty name", RawField { name: "", ..SCALAR }),
-            (
-                "bad name",
-                RawField {
-                    name: "a b",
-                    ..SCALAR
-                },
-            ),
-            (
-                "unknown type",
-                RawField {
-                    ty: "uint128",
-                    ..SCALAR
-                },
-            ),
-            (
-                "internal type name",
-                RawField {
-                    ty: "idl_char",
-                    id: 13,
-                    ..SCALAR
-                },
-            ),
-            ("wrong id", RawField { id: 4, ..SCALAR }),
-            ("zero id", RawField { id: 0, ..SCALAR }),
-            ("array id on a scalar", RawField { id: 51, ..SCALAR }),
-            ("scalar id on an array", RawField { id: 3, ..ARRAY }),
-            ("sequence id on an array", RawField { id: 99, ..ARRAY }),
-            (
-                "unknown shape",
-                RawField {
-                    id: 195,
-                    shape: 4,
-                    ..SCALAR
-                },
-            ),
-            (
-                "zero array",
-                RawField {
-                    capacity: 0,
-                    capacity_text: "0",
-                    ..ARRAY
-                },
-            ),
-            (
-                "zero bounded sequence",
-                RawField {
-                    id: 99,
-                    shape: 2,
-                    ..SCALAR
-                },
-            ),
-            (
-                "scalar with capacity",
-                RawField {
-                    shape: 0,
-                    id: 3,
-                    ..ARRAY
-                },
-            ),
-            (
-                "sequence with capacity",
-                RawField {
-                    shape: 3,
-                    id: 147,
-                    ..ARRAY
-                },
-            ),
-            (
-                "mismatched capacity text",
-                RawField {
-                    capacity_text: "5",
-                    ..ARRAY
-                },
-            ),
-            (
-                "leading zero",
-                RawField {
-                    capacity_text: "04",
-                    ..ARRAY
-                },
-            ),
-            (
-                "signed text",
-                RawField {
-                    capacity_text: "+4",
-                    ..ARRAY
-                },
-            ),
-            (
-                "empty text",
-                RawField {
-                    capacity_text: "",
-                    ..SCALAR
-                },
-            ),
-            (
-                "JSON in text",
-                RawField {
-                    capacity_text: "4,\"x\":1",
-                    ..ARRAY
-                },
-            ),
-            (
-                "mismatched string text",
-                RawField {
-                    string_capacity_text: "9",
-                    ..TEXT
-                },
-            ),
-            (
-                "bounded string without bound id",
-                RawField { id: 17, ..TEXT },
-            ),
-            (
-                "bound id without bound",
-                RawField {
-                    string_capacity: 0,
-                    string_capacity_text: "0",
-                    ..TEXT
-                },
-            ),
-            (
-                "string bound on an integer",
-                RawField {
-                    ty: "uint8",
-                    id: 3,
-                    ..TEXT
-                },
-            ),
-            (
-                "string bound on a nested type",
-                RawField {
-                    ty: "nested_type",
-                    id: 1,
-                    nested: "example/msg/B",
-                    ..TEXT
-                },
-            ),
-            (
-                "nested name on a primitive",
-                RawField {
-                    nested: "example/msg/B",
-                    ..SCALAR
-                },
-            ),
-            (
-                "nested type without a name",
-                RawField {
-                    nested: "",
-                    ..NESTED
-                },
-            ),
-            (
-                "nested type with a primitive id",
-                RawField { id: 3, ..NESTED },
-            ),
-            (
-                "short nested name",
-                RawField {
-                    nested: "example/B",
-                    ..NESTED
-                },
-            ),
-            (
-                "long nested name",
-                RawField {
-                    nested: "example/msg/B/C",
-                    ..NESTED
-                },
-            ),
-            (
-                "bad nested name",
-                RawField {
-                    nested: "example/msg/9B",
-                    ..NESTED
-                },
-            ),
-            (
-                "bad nested kind",
-                RawField {
-                    nested: "example/idl/B",
-                    ..NESTED
-                },
-            ),
-        ] {
-            assert_eq!(decode(field), Err(InvalidSchema), "accepted {reason}");
-        }
-        for name in [
-            "",
-            "A",
-            "example/A",
-            "example/msg/A/B",
-            "example/msg/",
-            "a b/msg/A",
-        ] {
-            assert_eq!(
-                decode_descriptor(&raw_descriptor(&[(name, &[SCALAR])])),
-                Err(InvalidSchema),
-                "accepted {name:?}"
-            );
-            assert_eq!(
-                decode_descriptor(&raw_descriptor(&[
-                    ("example/msg/A", &[SCALAR]),
-                    (name, &[SCALAR])
-                ])),
-                Err(InvalidSchema)
-            );
-        }
+        let mut nested = compile_schema_text("example/A", "B b", "example/B\nuint8 x").unwrap();
+        nested[26] = 0; // edge to equal rank
+        assert_eq!(decode_descriptor(&nested), Err(InvalidSchema));
+        let mut pair = compile_schema_text("example/A", "bool z\nbool a", "").unwrap();
+        assert_eq!(&pair[56..60], &[1, 0, 0, 0]);
+        pair[56] = 0;
+        assert_eq!(decode_descriptor(&pair), Err(InvalidSchema));
     }
 
     #[test]
@@ -731,14 +460,14 @@ mod descriptors {
             v
         };
         let mut invalid_utf8 = bytes.clone();
-        invalid_utf8[12] = 0xff;
+        invalid_utf8[41] = 0xff;
         for (bad, error) in [
             (changed(0, 0), InvalidSchema),
             (changed(4, 0), InvalidSchema),
             (invalid_utf8, InvalidSchema),
             (changed(4, 514), PayloadTooLarge),
-            (changed(8, 4097), PayloadTooLarge),
-            (changed(12 + name.len(), 513), PayloadTooLarge),
+            (changed(8, u32::MAX), PayloadTooLarge),
+            (changed(16, 513), PayloadTooLarge),
             (vec![0; 4 * 1024 * 1024 + 1], PayloadTooLarge),
         ] {
             assert_eq!(decode_descriptor(&bad), Err(error));

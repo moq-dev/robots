@@ -2604,16 +2604,23 @@ fn retain_tasks(tasks: &mut BTreeMap<String, tokio::task::AbortHandle>, active: 
 
 /// ROS stamps are Unix time, while media timestamps count from the robot's own
 /// clock, whose wall mapping the hang catalog carries.
-fn ros_time_json(
+fn ros_time(
     clock: Option<hang::catalog::Clock>,
     timestamp: moq_net::Timestamp,
-) -> Result<serde_json::Value, CliError> {
+) -> Result<std::time::Duration, CliError> {
     let wall = match clock {
         Some(clock) => clock.wall_clock(timestamp).map_err(session_error)?,
         // A robot whose wall clock is unset has no mapping, so stamp arrival.
         None => kio::clock::wall(),
     };
-    let unix = wall.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
+    Ok(wall.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH))
+}
+
+fn ros_time_json(
+    clock: Option<hang::catalog::Clock>,
+    timestamp: moq_net::Timestamp,
+) -> Result<serde_json::Value, CliError> {
+    let unix = ros_time(clock, timestamp)?;
     Ok(serde_json::json!({
         "sec": unix.as_secs(),
         "nanosec": unix.subsec_nanos(),
@@ -2790,7 +2797,13 @@ fn encode_media(
     value: &serde_json::Value,
     blobs: &[u8],
 ) -> Result<Option<Vec<u8>>, CliError> {
-    match schema.encode_with_blobs(&value.to_string(), blobs) {
+    media_size(schema.encode_with_blobs(&value.to_string(), blobs))
+}
+
+fn media_size(
+    encoded: Result<Vec<u8>, moq_ros_rattle::CdrError>,
+) -> Result<Option<Vec<u8>>, CliError> {
+    match encoded {
         Ok(encoded) => Ok(Some(encoded)),
         Err(moq_ros_rattle::CdrError::PayloadTooLarge) => Ok(None),
         Err(error) => Err(session_error(error)),
@@ -2805,7 +2818,15 @@ fn write_media(
     blobs: &[u8],
     keyframe: bool,
 ) -> Result<(), CliError> {
-    let Some(encoded) = encode_media(schema, value, blobs)? else {
+    write_encoded_media(writer, encode_media(schema, value, blobs)?, keyframe)
+}
+
+fn write_encoded_media(
+    writer: &mut graph::Media,
+    encoded: Option<Vec<u8>>,
+    keyframe: bool,
+) -> Result<(), CliError> {
+    let Some(encoded) = encoded else {
         static REPORTED: std::sync::Once = std::sync::Once::new();
         REPORTED.call_once(|| eprintln!("moq-ros: dropping media frames too large to encode"));
         return Ok(());
@@ -3002,13 +3023,15 @@ impl CameraForward<'_> {
                 if let Some((playback, _)) = playback {
                     playback.pace(frame.timestamp).await?;
                 }
-                let value = serde_json::json!({
-                    "timestamp": ros_time_json(clock, frame.timestamp)?,
-                    "frame_id": selected.frame_id.as_deref().unwrap_or(&camera.name),
-                    "format": format,
-                    "data": {"offset": 0, "length": frame.payload.len()},
-                });
-                write_media(self.writer, schema, &value, &frame.payload, frame.keyframe)?;
+                let unix = ros_time(clock, frame.timestamp)?;
+                let encoded = media_size(moq_ros_rattle::ros_cdr::encode_compressed_video(
+                    i32::try_from(unix.as_secs()).map_err(session_error)?,
+                    unix.subsec_nanos(),
+                    selected.frame_id.as_deref().unwrap_or(&camera.name),
+                    &format,
+                    &frame.payload,
+                ))?;
+                write_encoded_media(self.writer, encoded, frame.keyframe)?;
             }
         } else {
             let mut options = moq_video::decode::Options::default();

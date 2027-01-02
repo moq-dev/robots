@@ -1,16 +1,14 @@
 //! A bounded binary representation of the parsed ROS schema.
 //!
 //! The descriptor is the boundary between schema setup and frame processing.
-//! It contains the already parsed field model, so consumers can compile a
-//! schema once and pass the resulting bytes to a codec for every frame.
+//! Open it once to build the immutable table borrowed by frame codecs.
 
-use core::slice::copy_chunk_at;
-use crate::ast::{Field, FieldType, Message, ParseError, Shape, valid_identifier};
+use crate::ast::{FieldType, Message, ParseError, Shape, valid_identifier};
 
 pub const MAX_DESCRIPTOR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DESCRIPTOR_MESSAGES: usize = 513;
 
-const MAGIC: [u8; 4] = [b'R', b'S', b'C', 1];
+const MAGIC: [u8; 4] = [b'R', b'S', b'C', 2];
 
 /// Why a schema or its binary descriptor was refused.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,18 +41,6 @@ fn push_u16(out: &mut Vec<u8>, value: u16) -> Result<(), DescriptorError> {
 
 fn push_u32(out: &mut Vec<u8>, value: u32) -> Result<(), DescriptorError> {
     append_bytes(out, &value.to_le_bytes())
-}
-
-fn push_u64(out: &mut Vec<u8>, value: u64) -> Result<(), DescriptorError> {
-    append_bytes(out, &value.to_le_bytes())
-}
-
-fn push_string(out: &mut Vec<u8>, value: &str) -> Result<(), DescriptorError> {
-    if value.len() > crate::ast::MAX_TEXT_BYTES { return Err(DescriptorError::TooLarge); }
-    // Check the entire record before writing even the length prefix.
-    check_space(out, 4 + value.len())?;
-    push_u32(out, value.len() as u32)?;
-    append_bytes(out, value.as_bytes())
 }
 
 fn canonical_decimal(text: &str, value: usize) -> bool {
@@ -127,7 +113,7 @@ fn field_names_are_unique(message: &Message) -> bool {
 }
 
 /// Validate a schema once at setup time: local invariants, unique field names,
-/// and a resolved, unique, acyclic reference graph. References may come in any
+/// and a resolved, unique, acyclic reference graph. References arrive in sorted
 /// order and may include entries the root does not reach.
 pub fn validate(root: &Message, references: &[Message]) -> bool {
     if references.len() >= MAX_DESCRIPTOR_MESSAGES || !local_message_valid(root) || !field_names_are_unique(root) { return false; }
@@ -137,133 +123,90 @@ pub fn validate(root: &Message, references: &[Message]) -> bool {
     crate::rihs01::references_are_resolved(root, references)
 }
 
-fn push_field_type(out: &mut Vec<u8>, ty: &FieldType) -> Result<(), DescriptorError> {
-    let tag = match &ty.shape {
-        Shape::Scalar => 0, Shape::Array(_) => 1, Shape::BoundedSequence(_) => 2, Shape::Sequence => 3,
-    };
-    push_string(out, &ty.name)?;
-    push_u16(out, ty.type_id)?;
-    push_u64(out, ty.capacity as u64)?;
-    push_u64(out, ty.string_capacity as u64)?;
-    push_string(out, &ty.capacity_text)?;
-    push_string(out, &ty.string_capacity_text)?;
-    push_string(out, &ty.nested_type_name)?;
-    append_bytes(out, &[tag])
-}
+// RSC2, little endian. The header counts structs and fields. Each struct
+// holds (start, count, topological rank). Field records hold REP-2011's
+// shaped type id, resolved struct index, both bounds and a span of the
+// quoted JSON key. One u16 per field gives the permutation by name.
+pub const FIELD_BYTES: usize = 18;
 
-fn push_message(out: &mut Vec<u8>, message: &Message) -> Result<(), DescriptorError> {
-    if message.fields.len() > crate::ast::MAX_FIELDS { return Err(DescriptorError::TooLarge); }
-    push_string(out, &message.type_name)?;
-    push_u32(out, message.fields.len() as u32)?;
-    for field in message.fields.iter() {
-        push_string(out, &field.name)?;
-        push_field_type(out, &field.ty)?;
-        push_string(out, &field.default_value)?;
+fn push_message(out: &mut Vec<u8>, lookup: &mut Vec<u8>, keys: &mut Vec<u8>, message: &Message, root: &Message, references: &[Message]) -> Result<(), DescriptorError> {
+    if crate::ast::is_empty(message) { return Ok(()); }
+    let mut names = Vec::new();
+    for (i, field) in message.fields.iter().enumerate() {
+        let ty = &field.ty;
+        let index = if ty.nested_type_name.is_empty() { 0 } else {
+            let at = crate::rihs01::target_index(root, references, &ty.nested_type_name).ok_or(DescriptorError::Invalid)?;
+            u16::try_from(at).map_err(|_| DescriptorError::TooLarge)?
+        };
+        push_u16(out, ty.type_id)?;
+        push_u16(out, index)?;
+        push_u32(out, u32::try_from(ty.capacity).map_err(|_| DescriptorError::TooLarge)?)?;
+        push_u32(out, u32::try_from(ty.string_capacity).map_err(|_| DescriptorError::TooLarge)?)?;
+        push_u32(out, u32::try_from(keys.len()).map_err(|_| DescriptorError::TooLarge)?)?;
+        push_u16(out, u16::try_from(field.name.len()).map_err(|_| DescriptorError::TooLarge)?)?;
+        // ROS identifiers are ASCII and cannot contain JSON escapes.
+        append_bytes(keys, b"\"")?;
+        append_bytes(keys, field.name.as_bytes())?;
+        append_bytes(keys, b"\":")?;
+        if message.fields.len() > 1 {
+            names.try_push((field.name.as_bytes(), i)).map_err(|_| DescriptorError::OutOfMemory)?;
+        }
+    }
+    if message.fields.len() == 1 { return push_u16(lookup, 0); }
+    names.sort_unstable();
+    let mut previous: &[u8] = b"";
+    for pair in names.iter() {
+        if previous == pair.0 { return Err(DescriptorError::Invalid); }
+        previous = pair.0;
+        push_u16(lookup, u16::try_from(pair.1).map_err(|_| DescriptorError::TooLarge)?)?;
     }
     Ok(())
 }
 
-/// Encode a parsed root message and its parsed references into a bounded ABI.
-/// The caller (ros_cdr::compile_schema_text) supplies references sorted by
-/// type_name for binary search. Per-frame decode does not recheck the order.
+/// The cap covers both the expanded input model and the compact result.
+/// A long relative type name can expand once for every field.
 pub fn encode(root: &Message, references: &[Message]) -> Result<Vec<u8>, DescriptorError> {
     if references.len() >= MAX_DESCRIPTOR_MESSAGES { return Err(DescriptorError::TooLarge); }
-    if !validate(root, references) { return Err(DescriptorError::Invalid); }
     let mut out = Vec::new();
+    let mut keys = Vec::new();
+    let mut lookup = Vec::new();
+    let count = references.len() + 1;
+    let mut fields = 0usize;
+    let mut expanded = 0usize;
+    let mut pool = 0usize;
+    for i in 0..count {
+        let message = if i == 0 { root } else { references.get(i.saturating_sub(1)).ok_or(DescriptorError::Invalid)? };
+        if !local_message_valid(message) { return Err(DescriptorError::Invalid); }
+        if !crate::ast::is_empty(message) { fields = fields.saturating_add(message.fields.len()); }
+        for field in message.fields.iter() {
+            if !crate::ast::is_empty(message) { pool = pool.saturating_add(field.name.len()).saturating_add(3); }
+            expanded = expanded.saturating_add(field.ty.nested_type_name.len()).saturating_add(field.name.len()).saturating_add(field.default_value.len());
+            if expanded > MAX_DESCRIPTOR_BYTES { return Err(DescriptorError::TooLarge); }
+        }
+    }
+    let ranks = crate::rihs01::verified_ranks(root, references).ok_or(DescriptorError::Invalid)?;
+    let size = 12usize.saturating_add(count.saturating_mul(8))
+        .saturating_add(fields.saturating_mul(FIELD_BYTES + 2)).saturating_add(pool);
+    if size > MAX_DESCRIPTOR_BYTES { return Err(DescriptorError::TooLarge); }
+    out.try_reserve(size).map_err(|_| DescriptorError::OutOfMemory)?;
+    keys.try_reserve(pool).map_err(|_| DescriptorError::OutOfMemory)?;
+    lookup.try_reserve(fields.saturating_mul(2)).map_err(|_| DescriptorError::OutOfMemory)?;
     append_bytes(&mut out, &MAGIC)?;
-    push_u32(&mut out, references.len() as u32 + 1)?;
-    push_message(&mut out, root)?;
-    for reference in references.iter() { push_message(&mut out, reference)?; }
+    push_u32(&mut out, count as u32)?;
+    push_u32(&mut out, u32::try_from(fields).map_err(|_| DescriptorError::TooLarge)?)?;
+    let mut first = 0usize;
+    for i in 0..count {
+        let message = if i == 0 { root } else { references.get(i.saturating_sub(1)).ok_or(DescriptorError::Invalid)? };
+        let n = if crate::ast::is_empty(message) { 0 } else { message.fields.len() };
+        push_u32(&mut out, u32::try_from(first).map_err(|_| DescriptorError::TooLarge)?)?;
+        push_u16(&mut out, u16::try_from(n).map_err(|_| DescriptorError::TooLarge)?)?;
+        let rank = *ranks.get(i).ok_or(DescriptorError::Invalid)?;
+        push_u16(&mut out, u16::try_from(rank).map_err(|_| DescriptorError::Invalid)?)?;
+        first = first.saturating_add(n);
+    }
+    push_message(&mut out, &mut lookup, &mut keys, root, root, references)?;
+    for message in references.iter() { push_message(&mut out, &mut lookup, &mut keys, message, root, references)?; }
+    append_bytes(&mut out, &lookup)?;
+    append_bytes(&mut out, &keys)?;
     Ok(out)
-}
-
-fn take<'a>(bytes: &'a [u8], offset: &mut usize, count: usize) -> Result<&'a [u8], DescriptorError>
-    ensures taken { (it : _) → result ≡ Ok it → length it.now ≡ count }
-{
-    let start = *offset;
-    let end = start.checked_add(count).ok_or(DescriptorError::Invalid)?;
-    if end > bytes.len() { return Err(DescriptorError::Invalid); }
-    *offset = end;
-    Ok(&bytes[start..end])
-}
-
-fn read_u16(bytes: &[u8], offset: &mut usize) -> Result<u16, DescriptorError> {
-    let value: [u8; 2] = copy_chunk_at(take(bytes, offset, 2)?, 0);
-    Ok(u16::from_le_bytes(value))
-}
-
-fn read_u32(bytes: &[u8], offset: &mut usize) -> Result<u32, DescriptorError> {
-    let value: [u8; 4] = copy_chunk_at(take(bytes, offset, 4)?, 0);
-    Ok(u32::from_le_bytes(value))
-}
-
-fn read_u64(bytes: &[u8], offset: &mut usize) -> Result<u64, DescriptorError> {
-    let value: [u8; 8] = copy_chunk_at(take(bytes, offset, 8)?, 0);
-    Ok(u64::from_le_bytes(value))
-}
-
-fn read_string(bytes: &[u8], offset: &mut usize) -> Result<String, DescriptorError> {
-    let length = usize::try_from(read_u32(bytes, offset)?).map_err(|_| DescriptorError::Invalid)?;
-    if length > crate::ast::MAX_TEXT_BYTES { return Err(DescriptorError::TooLarge); }
-    let value = take(bytes, offset, length)?;
-    let mut copy = Vec::new();
-    copy.try_extend_from_copies(value).map_err(|_| DescriptorError::OutOfMemory)?;
-    String::from_utf8(copy).map_err(|_| DescriptorError::Invalid)
-}
-
-fn read_shape(bytes: &[u8], offset: &mut usize, capacity: usize) -> Result<Shape, DescriptorError> {
-    let tag = take(bytes, offset, 1)?[0];
-    Ok(match tag {
-        0 if capacity == 0 => Shape::Scalar,
-        1 => Shape::Array(capacity),
-        2 => Shape::BoundedSequence(capacity),
-        3 if capacity == 0 => Shape::Sequence,
-        _ => return Err(DescriptorError::Invalid),
-    })
-}
-
-fn read_field_type(bytes: &[u8], offset: &mut usize) -> Result<FieldType, DescriptorError> {
-    let name = read_string(bytes, offset)?;
-    let type_id = read_u16(bytes, offset)?;
-    let capacity = usize::try_from(read_u64(bytes, offset)?).map_err(|_| DescriptorError::Invalid)?;
-    let string_capacity = usize::try_from(read_u64(bytes, offset)?).map_err(|_| DescriptorError::Invalid)?;
-    let capacity_text = read_string(bytes, offset)?;
-    let string_capacity_text = read_string(bytes, offset)?;
-    let nested_type_name = read_string(bytes, offset)?;
-    let shape = read_shape(bytes, offset, capacity)?;
-    Ok(FieldType { name, type_id, nested_type_name, capacity, string_capacity, capacity_text, string_capacity_text, shape })
-}
-
-fn read_message(bytes: &[u8], offset: &mut usize) -> Result<Message, DescriptorError> {
-    let type_name = read_string(bytes, offset)?;
-    let field_count = usize::try_from(read_u32(bytes, offset)?).map_err(|_| DescriptorError::Invalid)?;
-    if field_count > crate::ast::MAX_FIELDS { return Err(DescriptorError::TooLarge); }
-    let mut fields = Vec::new();
-    for _ in 0..field_count {
-        let name = read_string(bytes, offset)?;
-        let ty = read_field_type(bytes, offset)?;
-        let default_value = read_string(bytes, offset)?;
-        fields.try_push(Field { name, ty, default_value }).map_err(|_| DescriptorError::OutOfMemory)?;
-    }
-    Ok(Message { type_name, fields })
-}
-
-/// Decode a descriptor produced by [`encode`], checking local invariants only.
-/// This runs per frame, so it stays O(bytes); call [`validate`] at setup time to
-/// also check the reference graph.
-pub fn decode(bytes: &[u8]) -> Result<(Message, Vec<Message>), DescriptorError> {
-    if bytes.len() > MAX_DESCRIPTOR_BYTES { return Err(DescriptorError::TooLarge); }
-    if bytes.get(..MAGIC.len()).ok_or(DescriptorError::Invalid)? != MAGIC { return Err(DescriptorError::Invalid); }
-    let mut offset = MAGIC.len();
-    let count = usize::try_from(read_u32(bytes, &mut offset)?).map_err(|_| DescriptorError::Invalid)?;
-    if count == 0 { return Err(DescriptorError::Invalid); }
-    if count > MAX_DESCRIPTOR_MESSAGES { return Err(DescriptorError::TooLarge); }
-    let root = read_message(bytes, &mut offset)?;
-    let mut references = Vec::new();
-    for _ in 1..count {
-        references.try_push(read_message(bytes, &mut offset)?).map_err(|_| DescriptorError::OutOfMemory)?;
-    }
-    if offset != bytes.len() || !local_message_valid(&root) { return Err(DescriptorError::Invalid); }
-    for reference in references.iter() { if !local_message_valid(reference) { return Err(DescriptorError::Invalid); } }
-    Ok((root, references))
 }

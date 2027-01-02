@@ -6,9 +6,9 @@
 use crate::base64::{decoded_len, parse_base64};
 use crate::error::CdrError;
 use crate::json::{expect, integer, literal, number_end, peek, skip_space, unescape, value_end};
-use crate::schema::{Item, Primitive, Types, load, resolve};
+use crate::schema::{Item, Primitive, CompiledSchema, Field, fields, name};
 use crate::wire::{HEADER_BYTES, MAX_BULK_PAYLOAD_BYTES, MAX_JSON_BYTES, MAX_NESTING, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, append, patch_u32, write};
-use ros_schema::ast::{FieldType, Message, Shape, is_empty};
+use ros_schema::ast::Shape;
 
 /// Where the value of a field starts and ends. No value starts at 0, so that stands for none.
 #[derive(Clone, Copy)]
@@ -20,50 +20,40 @@ enum ByteInput<'a> { Numbers, Base64, Blobs(&'a [u8]) }
 
 /// What stays the same for a whole value.
 #[derive(Clone, Copy)]
-struct Source<'a> { text: &'a str, types: Types<'a>, bytes: ByteInput<'a> }
+struct Source<'a> { text: &'a str, types: &'a CompiledSchema, bytes: ByteInput<'a> }
 
 /// The frame with the most bytes that it may have, and scratch that every object shares. `spans` has those of each object that is open, so it
 /// never exceeds `MAX_NESTING * MAX_FIELDS`.
 #[derive(Drop)]
 struct Output { frame: Vec<u8>, limit: usize, key: Vec<u8>, spans: Vec<Span> }
 
-/// The field of a key that isn't the next one of the schema: a binary search in the names of the message.
-fn find_field(names: &[(&[u8], usize)], key: &[u8]) -> Option<usize> {
-    match names.binary_search_by_key(&key, |entry| entry.0) {
-        Ok(at) => match names.get(at) { Some(entry) => Some(entry.1), None => None },
-        Err(_) => None,
-    }
-}
-
-fn sort_names<'a>(message: &'a Message, names: &mut Vec<(&'a [u8], usize)>) -> Result<(), CdrError> {
-    let mut index = 0usize;
-    for field in message.fields.iter() {
-        if names.try_push((field.name.as_bytes(), index)).is_err() { return Err(CdrError::OutOfMemory); }
-        index = index.saturating_add(1);
-    }
-    names.sort_unstable();
-    Ok(())
+/// Each record carries one entry in the permutation sorted by key.
+fn find_field(schema: &CompiledSchema, message: &[Field], key: &[u8]) -> Result<usize, CdrError> {
+    let at = message.binary_search_by(|entry| {
+        let index = entry.sorted as usize;
+        match message.get(index) {
+            Some(field) => match name(schema, field) { Ok(text) => text.cmp(key), Err(_) => core::cmp::Ordering::Less },
+            None => core::cmp::Ordering::Less,
+        }
+    }).map_err(|_| CdrError::UnknownField)?;
+    Ok(message.get(at).ok_or(CdrError::InvalidSchema)?.sorted as usize)
 }
 
 /// Read the members of an object once, and put the span of each field's value into `out.spans` from `base` on.
-/// Keys in the order of the schema take one comparison each. The first other one sorts the names.
-fn read_members(source: Source<'_>, message: &Message, start: usize, base: usize, out: &mut Output) -> Result<usize, CdrError> {
+/// Keys in the order of the schema take one comparison each. Others use the precompiled permutation.
+fn read_members(source: Source<'_>, message: &[Field], start: usize, base: usize, out: &mut Output) -> Result<usize, CdrError> {
     let json = source.text.as_bytes();
-    let mut names: Vec<(&[u8], usize)> = Vec::new();
     let mut at = skip_space(json, expect(json, start, b'{')?);
     let mut found = 0usize;
     if peek(json, at) == b'}' {
-        return if message.fields.len() == 0 { expect(json, at, b'}') } else { Err(CdrError::MissingField) };
+        return if message.len() == 0 { expect(json, at, b'}') } else { Err(CdrError::MissingField) };
     }
-    'members: while found <= message.fields.len() {
+    'members: while found <= message.len() {
         out.key.clear();
         at = unescape(&mut out.key, json, at, MAX_JSON_BYTES)?;
-        let index = match message.fields.get(found) {
-            Some(field) if field.name.as_bytes() == out.key.as_slice() => found,
-            _ => {
-                if names.is_empty() { sort_names(message, &mut names)?; }
-                match find_field(&names, &out.key) { Some(index) => index, None => return Err(CdrError::UnknownField) }
-            }
+        let index = match message.get(found) {
+            Some(field) if name(source.types, field)? == out.key.as_slice() => found,
+            _ => find_field(source.types, message, &out.key)?,
         };
         let value = skip_space(json, expect(json, skip_space(json, at), b':')?);
         let end = value_end(json, value)?;
@@ -71,34 +61,34 @@ fn read_members(source: Source<'_>, message: &Message, start: usize, base: usize
             Some(span) if span.start == 0 => *span = Span { start: value, end },
             _ => return Err(CdrError::DuplicateField),
         }
-        found += 1;
+        found = found.checked_add(1).ok_or(CdrError::InvalidSchema)?;
         at = skip_space(json, end);
         if peek(json, at) == b'}' {
-            return if found == message.fields.len() { expect(json, at, b'}') } else { Err(CdrError::MissingField) };
+            return if found == message.len() { expect(json, at, b'}') } else { Err(CdrError::MissingField) };
         }
         at = skip_space(json, expect(json, at, b',')?);
     }
     Err(CdrError::DuplicateField)
 }
 
-fn encode_message(source: Source<'_>, message: &Message, start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
+fn encode_message(source: Source<'_>, message: &[Field], start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
     if depth >= MAX_NESTING { return Err(CdrError::InvalidSchema); }
     let json = source.text.as_bytes();
-    if is_empty(message) {
+    if message.is_empty() {
         let at = skip_space(json, expect(json, start, b'{')?);
         if peek(json, at) == b'"' { return Err(CdrError::UnknownField); }
         append(&mut out.frame, &[0], out.limit)?;
         return expect(json, at, b'}');
     }
     let base = out.spans.len();
-    if base > MAX_PAYLOAD_BYTES || message.fields.len() > MAX_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
-    if out.spans.try_resize(base + message.fields.len(), Span { start: 0, end: 0 }).is_err() { return Err(CdrError::OutOfMemory); }
+    if base > MAX_PAYLOAD_BYTES || message.len() > MAX_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    if out.spans.try_resize(base + message.len(), Span { start: 0, end: 0 }).is_err() { return Err(CdrError::OutOfMemory); }
     let end = read_members(source, message, start, base, out)?;
     let mut slot = base;
-    for field in message.fields.iter() {
+    for field in message.iter() {
         let span = match out.spans.get(slot) { Some(span) => *span, None => return Err(CdrError::MissingField) };
         slot = slot.saturating_add(1);
-        if encode_field(source, &field.ty, span.start, out, depth + 1)? != span.end { return Err(CdrError::InvalidJson); }
+        if encode_field(source, field, span, out, depth + 1)? != span.end { return Err(CdrError::InvalidJson); }
     }
     out.spans.truncate(base);
     Ok(end)
@@ -128,8 +118,9 @@ fn blob_slice<'a>(json: &[u8], start: usize, blobs: &'a [u8]) -> Result<(&'a [u8
     }
 }
 
-fn encode_field(source: Source<'_>, ty: &FieldType, start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
-    let item = resolve(ty, source.types)?;
+fn encode_field(source: Source<'_>, ty: &Field, span: Span, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
+    let start = span.start;
+    let item = ty.item;
     let limit = match &ty.shape {
         Shape::Scalar => return encode_item(source, item, ty.string_capacity, start, out, depth),
         Shape::Array(length) => *length,
@@ -145,11 +136,16 @@ fn encode_field(source: Source<'_>, ty: &FieldType, start: usize, out: &mut Outp
     }
     let (count, end) = match source.bytes {
         ByteInput::Base64 if is_byte => {
-            if !matches!(ty.shape, Shape::Sequence) {
+            // Never size a bounded field's output from unvalidated text.
+            let reserve = if matches!(ty.shape, Shape::Sequence) {
+                span.end.saturating_sub(start).saturating_sub(2) / 4 * 3
+            } else {
                 let length = decoded_len(source.text.as_bytes(), start)?;
                 if length > limit || (is_array && length != limit) { return Err(CdrError::InvalidJson); }
-            }
+                length
+            };
             let before = out.frame.len();
+            out.frame.try_reserve(reserve.min(out.limit.saturating_sub(before))).map_err(|_| CdrError::OutOfMemory)?;
             let end = parse_base64(&mut out.frame, source.text.as_bytes(), start)?;
             (out.frame.len().saturating_sub(before), end)
         }
@@ -160,16 +156,54 @@ fn encode_field(source: Source<'_>, ty: &FieldType, start: usize, out: &mut Outp
             append(&mut out.frame, value, out.limit)?;
             (value.len(), end)
         }
-        _ => encode_elements(source, item, ty.string_capacity, limit, if is_byte { MAX_PAYLOAD_BYTES } else { MAX_SEQUENCE }, start, out, depth)?,
+        _ if is_byte => encode_bytes(source.text.as_bytes(), start, matches!(item, Item::Primitive(Primitive::Int8)), limit, out)?,
+        _ => encode_elements(source, item, ty.string_capacity, limit, MAX_SEQUENCE, start, out, depth)?,
     };
     if count > limit || (is_array && count != limit) { return Err(CdrError::InvalidJson); }
     if !is_array { patch_u32(&mut out.frame, length_at, count)?; }
     Ok(end)
 }
 
+/// A byte array is contiguous, with no element padding. Parse its digits
+/// once and push bytes directly without another scalar dispatch.
+fn encode_bytes(json: &[u8], start: usize, signed: bool, limit: usize, out: &mut Output) -> Result<(usize, usize), CdrError> {
+    let mut at = skip_space(json, expect(json, start, b'[')?);
+    if peek(json, at) == b']' { return Ok((0, expect(json, at, b']')?)); }
+    for index in 0..MAX_PAYLOAD_BYTES {
+        if index >= limit { return Err(CdrError::InvalidJson); }
+        let negative = signed && peek(json, at) == b'-';
+        if negative { at = expect(json, at, b'-')?; }
+        let first = peek(json, at);
+        if first < b'0' || first > b'9' { return Err(CdrError::InvalidJson); }
+        let mut value = (first - b'0') as u16;
+        at += 1;
+        if value != 0 {
+            let second = peek(json, at);
+            if second >= b'0' && second <= b'9' {
+                value = value * 10 + (second - b'0') as u16;
+                at += 1;
+                let third = peek(json, at);
+                if third >= b'0' && third <= b'9' {
+                    value = value * 10 + (third - b'0') as u16;
+                    at += 1;
+                }
+            }
+        }
+        let max = if negative { 128u16 } else if signed { 127 } else { 255 };
+        if value > max { return Err(CdrError::InvalidJson); }
+        if out.frame.len() >= out.limit { return Err(CdrError::PayloadTooLarge); }
+        let byte = if negative { 0u8.wrapping_sub(value as u8) } else { value as u8 };
+        out.frame.try_push(byte).map_err(|_| CdrError::OutOfMemory)?;
+        at = skip_space(json, at);
+        if peek(json, at) == b']' { return Ok((index + 1, expect(json, at, b']')?)); }
+        at = skip_space(json, expect(json, at, b',')?);
+    }
+    Err(CdrError::PayloadTooLarge)
+}
+
 /// Encode the elements of a JSON array as they are read, and return how many there were and where it ends.
 /// `limit` is that of the schema, and `most` that of the codec.
-fn encode_elements(source: Source<'_>, item: Item<'_>, capacity: usize, limit: usize, most: usize, start: usize, out: &mut Output, depth: usize) -> Result<(usize, usize), CdrError> {
+fn encode_elements(source: Source<'_>, item: Item, capacity: usize, limit: usize, most: usize, start: usize, out: &mut Output, depth: usize) -> Result<(usize, usize), CdrError> {
     let json = source.text.as_bytes();
     let mut at = skip_space(json, expect(json, start, b'[')?);
     if peek(json, at) == b']' { return Ok((0, expect(json, at, b']')?)); }
@@ -184,10 +218,10 @@ fn encode_elements(source: Source<'_>, item: Item<'_>, capacity: usize, limit: u
     Err(CdrError::PayloadTooLarge)
 }
 
-fn encode_item(source: Source<'_>, item: Item<'_>, capacity: usize, start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
+fn encode_item(source: Source<'_>, item: Item, capacity: usize, start: usize, out: &mut Output, depth: usize) -> Result<usize, CdrError> {
     match item {
         Item::Primitive(primitive) => return encode_primitive(source.text, primitive, capacity, start, &mut out.frame, out.limit),
-        Item::Struct(message) => return encode_message(source, message, start, out, depth),
+        Item::Struct(message) => return encode_message(source, fields(source.types, message)?, start, out, depth),
     }
 }
 
@@ -286,29 +320,38 @@ fn encode_primitive(text: &str, primitive: Primitive, capacity: usize, start: us
     }
 }
 
-fn encode(schema: &[u8], text: &str, bytes: ByteInput<'_>) -> Result<Vec<u8>, CdrError> {
+fn encode(schema: &CompiledSchema, text: &str, bytes: ByteInput<'_>) -> Result<Vec<u8>, CdrError> {
     if text.len() > MAX_JSON_BYTES { return Err(CdrError::PayloadTooLarge); }
     let limit = match bytes { ByteInput::Numbers | ByteInput::Base64 => MAX_PAYLOAD_BYTES, ByteInput::Blobs(_) => MAX_BULK_PAYLOAD_BYTES };
-    let (root, references) = load(schema)?;
-    let source = Source { text, types: Types { root: &root, references: &references }, bytes };
+    let root = fields(schema, 0)?;
+    let source = Source { text, types: schema, bytes };
     let json = text.as_bytes();
-    let mut out = Output { frame: Vec::new(), limit, key: Vec::new(), spans: Vec::new() };
+    // A one-byte struct in an array needs at least eight JSON bytes per
+    // element. Leave growth to actual writes for this high-compression case.
+    let mut hint = json.len();
+    for field in root.iter() {
+        if matches!(field.item, Item::Struct(_)) && field.shape != Shape::Scalar { hint = json.len() / 8; }
+    }
+    if matches!(bytes, ByteInput::Base64) { hint = schema.key_bytes(); }
+    let mut frame = Vec::new();
+    frame.try_reserve(hint.min(limit)).map_err(|_| CdrError::OutOfMemory)?;
+    let mut out = Output { frame, limit, key: Vec::new(), spans: Vec::new() };
     append(&mut out.frame, &[0, 1, 0, 0], limit)?;
-    let end = encode_message(source, &root, skip_space(json, 0), &mut out, 0)?;
+    let end = encode_message(source, root, skip_space(json, 0), &mut out, 0)?;
     if skip_space(json, end) != json.len() { return Err(CdrError::InvalidJson); }
     // An empty root is padded to four bytes, as Fast DDS writes it. All other frames end with their last field.
-    if out.frame.len() == HEADER_BYTES + 1 && is_empty(&root) { append(&mut out.frame, &[0, 0, 0], limit)?; }
+    if out.frame.len() == HEADER_BYTES + 1 && root.is_empty() { append(&mut out.frame, &[0, 0, 0], limit)?; }
     Ok(out.frame)
 }
 
 /// Encode JSON as a CDR1 frame, with each byte sequence as an array of numbers.
-pub fn json_to_cdr(schema: &[u8], json: &str) -> Result<Vec<u8>, CdrError> { encode(schema, json, ByteInput::Numbers) }
+pub fn json_to_cdr(schema: &CompiledSchema, json: &str) -> Result<Vec<u8>, CdrError> { encode(schema, json, ByteInput::Numbers) }
 
 /// Encode JSON as a CDR1 frame, with each byte sequence as a base64 string.
-pub fn json_to_cdr_base64(schema: &[u8], json: &str) -> Result<Vec<u8>, CdrError> { encode(schema, json, ByteInput::Base64) }
+pub fn json_to_cdr_base64(schema: &CompiledSchema, json: &str) -> Result<Vec<u8>, CdrError> { encode(schema, json, ByteInput::Base64) }
 
 /// Encode JSON as a CDR1 frame, with each byte sequence as `{"offset":..,"length":..}` of its bytes in `blobs`. This
 /// reverses `cdr_to_json_metadata`, whose spans are of the frame. The new frame may have up to `MAX_BULK_PAYLOAD_BYTES`.
-pub fn json_to_cdr_with_blobs(schema: &[u8], json: &str, blobs: &[u8]) -> Result<Vec<u8>, CdrError> {
+pub fn json_to_cdr_with_blobs(schema: &CompiledSchema, json: &str, blobs: &[u8]) -> Result<Vec<u8>, CdrError> {
     encode(schema, json, ByteInput::Blobs(blobs))
 }

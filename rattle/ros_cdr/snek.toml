@@ -1,6 +1,12 @@
 deps = ["ros_schema"]
 [rs]
 exports = [
+  "ros_cdr::action::wrap_result",
+  "ros_cdr::action::unwrap_result",
+  "ros_cdr::direct::encode_twist_cdr",
+  "ros_cdr::direct::encode_compressed_video",
+  "ros_cdr::direct::media_header",
+  "ros_cdr::schema::open_schema",
   "ros_cdr::schema::compile_schema_text",
   "ros_cdr::schema::compile_idl_text",
   "ros_cdr::schema::compile_type_description",

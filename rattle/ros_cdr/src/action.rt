@@ -1,0 +1,134 @@
+//! Convert between a standalone Result and GetResult_Response. Both directions
+//! validate the source representation and write little-endian CDR1.
+use crate::error::CdrError;
+use crate::schema::{CompiledSchema, Item, Primitive, fields};
+use crate::wire::{self, MAX_NESTING, MAX_SEQUENCE, MAX_PAYLOAD_BYTES, Wire, append, write, read_u8, read_u16, read_u32, read_u64, take};
+use ros_schema::ast::Shape;
+
+#[derive(Drop)]
+pub struct ActionResult { pub status: i8, pub data: Vec<u8> }
+
+#[derive(Clone, Copy)]
+struct Input<'a> { schema: &'a CompiledSchema, bytes: &'a [u8], wire: Wire, copy_body: bool }
+
+fn scalar(input: Input<'_>, primitive: Primitive, capacity: usize, at: &mut usize, out: &mut Vec<u8>) -> Result<(), CdrError> {
+    let (bytes, wire) = (input.bytes, input.wire);
+    match primitive {
+        Primitive::Text => {
+            let value = wire::read_text(bytes, at, wire, capacity)?;
+            if !input.copy_body {
+                let size = u32::try_from(value.len().saturating_add(1)).map_err(|_| CdrError::PayloadTooLarge)?;
+                write(out, &size.to_le_bytes(), MAX_PAYLOAD_BYTES)?;
+                append(out, value, MAX_PAYLOAD_BYTES)?;
+                append(out, &[0], MAX_PAYLOAD_BYTES)?;
+            }
+        }
+        Primitive::Bool | Primitive::Int8 | Primitive::Uint8 => {
+            let value = read_u8(bytes, at)?;
+            if primitive == Primitive::Bool && value > 1 { return Err(CdrError::InvalidFrame); }
+            if !input.copy_body { append(out, &[value], MAX_PAYLOAD_BYTES)?; }
+        }
+        Primitive::Int16 | Primitive::Uint16 => {
+            let value = read_u16(bytes, at, wire)?;
+            if !input.copy_body { write(out, &value.to_le_bytes(), MAX_PAYLOAD_BYTES)?; }
+        }
+        Primitive::Int32 | Primitive::Uint32 | Primitive::Float32 => {
+            let value = read_u32(bytes, at, wire)?;
+            if !input.copy_body { write(out, &value.to_le_bytes(), MAX_PAYLOAD_BYTES)?; }
+        }
+        Primitive::Int64 | Primitive::Uint64 | Primitive::Float64 => {
+            let value = read_u64(bytes, at, wire)?;
+            if !input.copy_body { write(out, &value.to_le_bytes(), MAX_PAYLOAD_BYTES)?; }
+        }
+    }
+    Ok(())
+}
+
+fn repack(input: Input<'_>, index: u16, at: &mut usize, out: &mut Vec<u8>, depth: usize) -> Result<(), CdrError> {
+    if depth >= MAX_NESTING { return Err(CdrError::InvalidSchema); }
+    let end = wire::begin_struct(input.bytes, at, input.wire)?;
+    let members = fields(input.schema, index)?;
+    if members.is_empty() {
+        read_u8(input.bytes, at)?;
+        if !input.copy_body { append(out, &[0], MAX_PAYLOAD_BYTES)?; }
+    }
+    for field in members.iter() {
+        let structured = matches!(field.item, Item::Struct(_) | Item::Primitive(Primitive::Text));
+        let delimiter = if input.wire.xcdr2 && structured && field.shape != Shape::Scalar {
+            Some(wire::read_end(input.bytes, at, input.wire)?)
+        } else { None };
+        let count = match &field.shape {
+            Shape::Scalar => 1,
+            Shape::Array(size) => *size,
+            Shape::BoundedSequence(_) | Shape::Sequence => {
+                let size = read_u32(input.bytes, at, input.wire)?;
+                if let Shape::BoundedSequence(max) = &field.shape { if size as usize > *max { return Err(CdrError::InvalidFrame); } }
+                if !input.copy_body { write(out, &size.to_le_bytes(), MAX_PAYLOAD_BYTES)?; }
+                size as usize
+            }
+        };
+        if matches!(field.item, Item::Primitive(Primitive::Int8 | Primitive::Uint8)) {
+            if count > MAX_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+            let value = take(input.bytes, at, 1, count)?;
+            if !input.copy_body { append(out, value, MAX_PAYLOAD_BYTES)?; }
+        } else {
+            if count > MAX_SEQUENCE { return Err(CdrError::PayloadTooLarge); }
+            for _ in 0..count {
+                match field.item {
+                    Item::Struct(child) => repack(input, child, at, out, depth + 1)?,
+                    Item::Primitive(primitive) => scalar(input, primitive, field.string_capacity, at, out)?,
+                }
+            }
+        }
+        wire::finish_struct(delimiter, *at)?;
+    }
+    wire::finish_struct(end, *at)
+}
+
+fn convert(schema: &CompiledSchema, bytes: &[u8], status: Option<i8>) -> Result<ActionResult, CdrError> {
+    if bytes.len() > MAX_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    let wire = wire::header(bytes)?;
+    let mut at = wire::HEADER_BYTES;
+    let mut out = Vec::new();
+    out.try_reserve(bytes.len().saturating_add(8).min(MAX_PAYLOAD_BYTES)).map_err(|_| CdrError::OutOfMemory)?;
+    append(&mut out, &[0, 1, 0, 0], MAX_PAYLOAD_BYTES)?;
+    let mut end = None;
+    let code = match status {
+        Some(code) => {
+            append(&mut out, &code.to_le_bytes(), MAX_PAYLOAD_BYTES)?;
+            code
+        }
+        None => {
+            end = wire::begin_struct(bytes, &mut at, wire)?;
+            read_u8(bytes, &mut at)?.cast_signed()
+        }
+    };
+    // A status byte plus the first field's padding shifts the body by
+    // exactly that field's alignment. Every nested alignment must divide it.
+    let shift = schema.body_shift();
+    let copy_body = wire.little && !wire.xcdr2 && shift != 0;
+    let input = Input { schema, bytes, wire, copy_body };
+    repack(input, 0, &mut at, &mut out, 1)?;
+    wire::finish_struct(end, at)?;
+    if !crate::decode::is_padding(bytes.len(), at) { return Err(CdrError::InvalidFrame); }
+    if copy_body {
+        let start = if status.is_some() {
+            let extra = shift.saturating_sub(1);
+            if extra > 7 { return Err(CdrError::InvalidSchema); }
+            append(&mut out, &[0u8; 7][..extra], MAX_PAYLOAD_BYTES)?;
+            wire::HEADER_BYTES
+        } else { wire::HEADER_BYTES.saturating_add(shift) };
+        append(&mut out, bytes.get(start..at).ok_or(CdrError::InvalidFrame)?, MAX_PAYLOAD_BYTES)?;
+    }
+    if status.is_none() && fields(schema, 0)?.is_empty() { append(&mut out, &[0; 3], MAX_PAYLOAD_BYTES)?; }
+    Ok(ActionResult { status: code, data: out })
+}
+
+pub fn wrap_result(schema: &CompiledSchema, bytes: &[u8], status: i8) -> Result<Vec<u8>, CdrError> {
+    let ActionResult { status: _, data } = convert(schema, bytes, Some(status))?;
+    Ok(data)
+}
+
+pub fn unwrap_result(schema: &CompiledSchema, bytes: &[u8]) -> Result<ActionResult, CdrError> {
+    convert(schema, bytes, None)
+}

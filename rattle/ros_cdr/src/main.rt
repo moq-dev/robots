@@ -1,7 +1,9 @@
 #![total]
 #![never_panics]
+pub mod action;
 pub mod base64;
 pub mod decode;
+pub mod direct;
 pub mod encode;
 pub mod error;
 pub mod float;
@@ -10,10 +12,12 @@ pub mod schema;
 pub mod type_description;
 pub mod wire;
 
+pub use action::{wrap_result, unwrap_result};
 pub use decode::{cdr_to_json, cdr_to_json_base64, cdr_to_json_metadata};
 pub use encode::{json_to_cdr, json_to_cdr_base64, json_to_cdr_with_blobs};
+pub use direct::{encode_twist_cdr, encode_compressed_video, media_header};
 pub use error::CdrError;
-pub use schema::{compile_idl_text, compile_schema_text, compile_type_description};
+pub use schema::{open_schema, CompiledSchema, compile_idl_text, compile_schema_text, compile_type_description};
 pub use type_description::{
     hash_type_description, json_schema_from_type_description, ros2msg_from_type_description,
 };

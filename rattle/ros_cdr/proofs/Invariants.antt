@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget, length, ◌-◌, ◌+◌, ◌*◌, 
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.ros_cdr.crate.given as given
 
+abbrev pub action-repack-size {𝓁} : given.action-repack-size-type {𝓁}
+action-repack-size input index at out depth = 64 - depth
+
 -- A struct inside a struct takes a level, of which there are 64. Within one, each caller is above its callees.
 abbrev pub decode-decode_message-size {𝓁} : given.decode-decode_message-size-type {𝓁}
 decode-decode_message-size frame message offset out depth = 4 * (64 - depth)
@@ -9,6 +12,11 @@ abbrev pub decode-decode_struct-size {𝓁} : given.decode-decode_struct-size-ty
 decode-decode_struct-size frame message offset out depth = 4 * (64 - depth) + 1
 abbrev pub decode-decode_collection-size {𝓁} : given.decode-decode_collection-size-type {𝓁}
 decode-decode_collection-size frame ty item offset out depth = 4 * (64 - depth) + 2
+
+abbrev pub decode-byte_numbers {𝓁} : given.decode-byte_numbers-given {𝓁, _}
+decode-byte_numbers = record {
+  bytes = λ now. (now.n ≤ 64) × (length now.digits ≡ 64);
+}
 
 abbrev pub encode-encode_message-size {𝓁} : given.encode-encode_message-size-type {𝓁}
 encode-encode_message-size source message start out depth = 4 * (64 - depth)
@@ -21,8 +29,8 @@ encode-encode_field-size source ty start out depth = 4 * (64 - depth) + 3
 
 abbrev pub encode-read_members {𝓁} : given.encode-read_members-given {𝓁, _}
 encode-read_members = record {
-  members = λ now. now.found ≤ length now.message.now.fields + 1;
-  members-measure = λ now. length now.message.fields + 1 - now.found;
+  members = λ now. now.found ≤ length now.message.now + 1;
+  members-measure = λ now. length now.message + 1 - now.found;
 }
 abbrev pub encode-encode_elements {𝓁} : given.encode-encode_elements-given {𝓁, _}
 encode-encode_elements = record {
@@ -73,6 +81,8 @@ json-integer = record {
 
 abbrev pub base64-emit_base64 {𝓁} : given.base64-emit_base64-given {𝓁, _}
 base64-emit_base64 = record {
+  blocks = λ now. now.at ≤ length now.value.now;
+  blocks-measure = λ now. length now.value - now.at;
   groups = λ now. now.at ≤ length now.value.now;
   groups-measure = λ now. length now.value - now.at;
 }

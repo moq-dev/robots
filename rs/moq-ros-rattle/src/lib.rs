@@ -81,28 +81,52 @@ impl std::error::Error for CdrError {}
 /// (`uint8[N]`, `int8[N]`), including base64 strings and metadata or blob spans.
 #[derive(Clone, Debug)]
 pub struct CompiledSchema {
-    descriptor: Vec<u8>,
+    descriptor: triomphe::Arc<ros_cdr::CompiledSchema>,
+}
+
+impl core::fmt::Debug for ros_cdr::CompiledSchema {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CompiledSchema").finish_non_exhaustive()
+    }
 }
 
 impl CompiledSchema {
+    fn open(bytes: &[u8]) -> Result<Self, CdrError> {
+        Ok(Self {
+            descriptor: triomphe::Arc::try_new(ros_cdr::open_schema(bytes)?)
+                .map_err(|_| CdrError::OutOfMemory)?,
+        })
+    }
+
     /// Parse and check a root definition and the `name\ndefinition` records that it refers to.
     ///
     /// The records are separated by `\n===\n` lines and may come in any order.
     pub fn new(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
         let descriptor = ros_cdr::compile_schema_text(type_name, definition, references)?;
-        Ok(Self { descriptor })
+        Self::open(&descriptor)
     }
 
     /// Parse and check a root `.idl` definition and its references, preserving IDL `char` (`type_id = 13`).
     pub fn from_idl(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
         let descriptor = ros_cdr::compile_idl_text(type_name, definition, references)?;
-        Ok(Self { descriptor })
+        Self::open(&descriptor)
     }
 
     /// Compile a canonical REP-2011 `TypeDescription` JSON document directly into a descriptor.
     pub fn from_type_description(definition_json: &str) -> Result<Self, CdrError> {
         let descriptor = ros_cdr::compile_type_description(definition_json)?;
-        Ok(Self { descriptor })
+        Self::open(&descriptor)
+    }
+
+    /// Wrap this Result payload in a GetResult_Response, realigning nested fields.
+    pub fn wrap_result(&self, frame: &[u8], status: i8) -> Result<Vec<u8>, CdrError> {
+        ros_cdr::wrap_result(&self.descriptor, frame, status)
+    }
+
+    /// Return the status and standalone Result CDR1 payload of a GetResult_Response.
+    pub fn unwrap_result(&self, frame: &[u8]) -> Result<(i8, Vec<u8>), CdrError> {
+        let result = ros_cdr::unwrap_result(&self.descriptor, frame)?;
+        Ok((result.status, result.data))
     }
 
     /// Decode a frame to JSON, with each byte sequence or fixed array as an array of numbers.

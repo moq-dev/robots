@@ -14,5 +14,13 @@ unsafe_code = "allow"
 all = "warn"
 
 [dependencies]
+triomphe = { version = "0.1.17", default-features = false }
 serde = "1"
 serde_json = { version = "1", features = ["raw_value"] }
+
+[dev-dependencies]
+swole = "=0.6.1"
+
+[[bench]]
+name = "cdr"
+harness = false

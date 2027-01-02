@@ -107,8 +107,13 @@ fn json_schema_from_type_description(definition_json: &str) -> Result<String, Cd
     result
 }
 
-#[derive(Debug)]
-struct Schema(Vec<u8>);
+struct Schema(Vec<u8>, ros_cdr::CompiledSchema);
+
+impl std::fmt::Debug for Schema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Schema").field(&self.0).finish()
+    }
+}
 
 impl Schema {
     fn new(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
@@ -119,7 +124,10 @@ impl Schema {
             &inputs,
             result.as_deref().map_err(|error| *error),
         );
-        result.map(Self)
+        result.and_then(|bytes| {
+            let schema = ros_cdr::open_schema(&bytes)?;
+            Ok(Self(bytes, schema))
+        })
     }
 
     fn from_idl(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
@@ -130,7 +138,10 @@ impl Schema {
             &inputs,
             result.as_deref().map_err(|error| *error),
         );
-        result.map(Self)
+        result.and_then(|bytes| {
+            let schema = ros_cdr::open_schema(&bytes)?;
+            Ok(Self(bytes, schema))
+        })
     }
 
     fn from_type_description(definition_json: &str) -> Result<Self, CdrError> {
@@ -141,7 +152,10 @@ impl Schema {
             &inputs,
             result.as_deref().map_err(|error| *error),
         );
-        result.map(Self)
+        result.and_then(|bytes| {
+            let schema = ros_cdr::open_schema(&bytes)?;
+            Ok(Self(bytes, schema))
+        })
     }
 
     fn of(definition: &str) -> Self {
@@ -160,31 +174,31 @@ impl Schema {
     }
 
     fn decode(&self, frame: &[u8]) -> Result<String, CdrError> {
-        self.call("cdr_to_json", frame, ros_cdr::cdr_to_json(&self.0, frame))
+        self.call("cdr_to_json", frame, ros_cdr::cdr_to_json(&self.1, frame))
     }
 
     fn decode_base64(&self, frame: &[u8]) -> Result<String, CdrError> {
-        let result = ros_cdr::cdr_to_json_base64(&self.0, frame);
+        let result = ros_cdr::cdr_to_json_base64(&self.1, frame);
         self.call("cdr_to_json_base64", frame, result)
     }
 
     fn decode_metadata(&self, frame: &[u8]) -> Result<String, CdrError> {
-        let result = ros_cdr::cdr_to_json_metadata(&self.0, frame);
+        let result = ros_cdr::cdr_to_json_metadata(&self.1, frame);
         self.call("cdr_to_json_metadata", frame, result)
     }
 
     fn encode(&self, json: &str) -> Result<Vec<u8>, CdrError> {
-        let result = ros_cdr::json_to_cdr(&self.0, json);
+        let result = ros_cdr::json_to_cdr(&self.1, json);
         self.call("json_to_cdr", json.as_bytes(), result)
     }
 
     fn encode_base64(&self, json: &str) -> Result<Vec<u8>, CdrError> {
-        let result = ros_cdr::json_to_cdr_base64(&self.0, json);
+        let result = ros_cdr::json_to_cdr_base64(&self.1, json);
         self.call("json_to_cdr_base64", json.as_bytes(), result)
     }
 
     fn encode_with_blobs(&self, json: &str, blobs: &[u8]) -> Result<Vec<u8>, CdrError> {
-        let result = ros_cdr::json_to_cdr_with_blobs(&self.0, json, blobs);
+        let result = ros_cdr::json_to_cdr_with_blobs(&self.1, json, blobs);
         let output = result.as_deref().map_err(|error| *error);
         let inputs = [&self.0, json.as_bytes(), blobs];
         record("json_to_cdr_with_blobs", &inputs, output);
@@ -1008,7 +1022,7 @@ fn bulk_frames_have_up_to_64_mib() {
             format!("{{\"data\":{{\"offset\":8,\"length\":{length}}}}}")
         );
         let (encoded, used) =
-            peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.0, &spans, &frame).unwrap());
+            peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.1, &spans, &frame).unwrap());
         assert!(encoded == frame, "{length}");
         assert!(used <= frame.len() + 4096, "{used}");
         // Neither JSON of the bytes themselves takes more than it did.
@@ -1019,7 +1033,7 @@ fn bulk_frames_have_up_to_64_mib() {
     assert_eq!(bytes.decode_metadata(&frame), Err(PayloadTooLarge));
     let span = |length: usize| format!("{{\"data\":{{\"offset\":0,\"length\":{length}}}}}");
     let (result, used) =
-        peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.0, &span(LIMIT - 7), &frame));
+        peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.1, &span(LIMIT - 7), &frame));
     assert_eq!(result, Err(PayloadTooLarge));
     assert!(used < 4096, "{used}");
     // The blobs themselves may be larger than what the frame takes of them.
@@ -1120,7 +1134,7 @@ fn reused_blobs_cannot_amplify() {
     assert_eq!(frame.len(), 8 + 63 * 1024 * 1024);
     for count in [64, 50_000] {
         let text = json(count);
-        let (result, used) = peak(|| ros_cdr::json_to_cdr_with_blobs(&schema.0, &text, &blob));
+        let (result, used) = peak(|| ros_cdr::json_to_cdr_with_blobs(&schema.1, &text, &blob));
         assert_eq!(result, Err(PayloadTooLarge), "{count}");
         // The output doubles as it grows, and is copied as it does.
         assert!(used <= 3 * LIMIT, "{count}: {used}");
@@ -1276,7 +1290,7 @@ fn schemas_are_checked_once() {
     // A descriptor that isn't one, or that is cut short, fails too.
     for end in 0..expected.len() {
         assert_eq!(
-            Schema(expected[..end].to_vec()).decode(&[0, 1, 0, 0]),
+            ros_cdr::open_schema(&expected[..end]).map(|_| ()),
             Err(InvalidSchema)
         );
     }
@@ -1313,9 +1327,10 @@ fn schema_size_limits_are_payload_errors() {
         Schema::new(&format!("{package}/A"), &body, &refs).unwrap_err(),
         PayloadTooLarge
     );
-    let oversized = Schema(vec![0; 4 * 1024 * 1024 + 1]);
-    assert_eq!(oversized.encode("{}"), Err(PayloadTooLarge));
-    assert_eq!(oversized.decode(&[0, 1, 0, 0]), Err(PayloadTooLarge));
+    assert_eq!(
+        ros_cdr::open_schema(&vec![0; 4 * 1024 * 1024 + 1]).map(|_| ()),
+        Err(PayloadTooLarge)
+    );
 }
 
 /// The digits and the exponent of the shortest decimal that std's independent formatter finds.
@@ -1539,7 +1554,7 @@ fn hostile_sizes_are_bounded_before_they_allocate() {
     let most = 1_048_576;
     let json = |count: usize| format!("{{\"data\":[{}0]}}", "0,".repeat(count - 1));
     let text = json(most);
-    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&schema.0, &text));
+    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&schema.1, &text));
     let frame = frame.unwrap();
     assert_eq!(frame.len(), 8 + 4 * most);
     // Only an output that doubles as it grows. A table of spans would take 16 MiB more.
@@ -1559,21 +1574,21 @@ fn hostile_sizes_are_bounded_before_they_allocate() {
         )
     };
     let text = elements(300_000);
-    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&structs.0, &text));
+    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&structs.1, &text));
     assert_eq!(frame.unwrap().len(), 8 + 300_000);
     assert!(used < 1024 * 1024, "{used}");
 
     let bytes = Schema::of("uint8[] data\n");
     let claim = unhex("0001000000000001");
-    let (result, used) = peak(|| ros_cdr::cdr_to_json(&bytes.0, &claim));
+    let (result, used) = peak(|| ros_cdr::cdr_to_json(&bytes.1, &claim));
     assert!(result.is_err() && used < 4096, "{used}");
     let mut large = vec![0u8; 16 * 1024 * 1024];
     large[1] = 1;
     large[4..8].copy_from_slice(&(16 * 1024 * 1024 - 8u32).to_le_bytes());
     // Its JSON would be over 32 MiB as numbers, and over 21 MiB as base64.
     for (result, used) in [
-        peak(|| ros_cdr::cdr_to_json(&bytes.0, &large)),
-        peak(|| ros_cdr::cdr_to_json_base64(&bytes.0, &large)),
+        peak(|| ros_cdr::cdr_to_json(&bytes.1, &large)),
+        peak(|| ros_cdr::cdr_to_json_base64(&bytes.1, &large)),
     ] {
         assert_eq!(result, Err(PayloadTooLarge));
         assert!(used <= 48 * 1024 * 1024, "{used}");
@@ -1734,8 +1749,10 @@ fn exhausted_memory_is_an_error_at_every_allocation() {
             .iter()
             .find(|capture| capture.type_name == type_name)
             .unwrap();
+        sweep("open_schema", || ros_cdr::open_schema(&schema).map(|_| ()));
+        let schema = ros_cdr::open_schema(&schema).unwrap();
         let base64 = ros_cdr::cdr_to_json_base64(&schema, frame).unwrap();
-        // Members out of order also sort the names.
+        // Members out of order use the compiled permutation.
         let (first, rest) =
             json[1..json.len() - 1].split_at(json.find(",\"").unwrap_or(json.len() - 1) - 1);
         let reordered = match rest.strip_prefix(',') {
@@ -2005,4 +2022,284 @@ fn compile_type_description_and_idl_support_idl_char_and_reject_bad_inputs() {
         Schema::from_idl("pkg/idl/Bad", "struct Bad { long x; };", "").unwrap_err(),
         InvalidSchema
     );
+}
+
+#[test]
+fn direct_twist_matches_jazzy_and_rejects_non_finite() {
+    let capture = captures("official")
+        .into_iter()
+        .find(|c| c.type_name == "geometry_msgs/msg/Twist")
+        .unwrap();
+    let encode = |x| ros_cdr::encode_twist_cdr(x, -2.5, 0.0, 0.0, 0.0, 3.75);
+    assert_eq!(encode(1.25).unwrap(), capture.frame);
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(encode(invalid), Err(InvalidJson));
+    }
+    sweep("encode_twist_cdr", || encode(1.25));
+}
+
+#[test]
+fn result_repacking_matches_the_schema_in_both_directions() {
+    for (definition, refs, value) in [
+        ("uint16 x\nstring name", "", r#"{"x":512,"name":"ros"}"#),
+        ("int32 x\nfloat64 y", "", r#"{"x":-77,"y":1.125}"#),
+        (
+            "int32 x\nChild y",
+            "example/Child\nfloat64 value",
+            r#"{"x":-77,"y":{"value":1.125}}"#,
+        ),
+        ("float64 x\nuint16 y", "", r#"{"x":2.0,"y":42}"#),
+        ("uint8[] data", "", r#"{"data":[1,2,3]}"#),
+        ("", "", "{}"),
+    ] {
+        let result = Schema::new("example/Result", definition, refs).unwrap();
+        let mut all = format!("example/Result\n{definition}");
+        if !refs.is_empty() {
+            all.push_str("\n===\n");
+            all.push_str(refs);
+        }
+        let full = Schema::new(
+            "example/GetResult_Response",
+            "int8 status\nResult result",
+            &all,
+        )
+        .unwrap();
+        let payload = result.encode(value).unwrap();
+        let response = full
+            .encode(&format!(r#"{{"status":-6,"result":{value}}}"#))
+            .unwrap();
+        let wrap = || ros_cdr::wrap_result(&result.1, &payload, -6);
+        assert_eq!(wrap().unwrap(), response);
+        let unwrap = || ros_cdr::unwrap_result(&result.1, &response).map(|r| (r.status, r.data));
+        assert_eq!(unwrap().unwrap(), (-6, payload.clone()));
+        for i in 0..response.len() {
+            assert!(ros_cdr::unwrap_result(&result.1, &response[..i]).is_err());
+        }
+        sweep("wrap_result", wrap);
+        sweep("unwrap_result", unwrap);
+    }
+}
+
+#[test]
+fn media_spans_match_schema_encoded_fields_without_allocating() {
+    let time = "builtin_interfaces/Time\nint32 sec\nuint32 nanosec";
+    let header =
+        format!("{time}\n===\nstd_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id");
+    for (kind, definition, tail) in [
+        (
+            "sensor_msgs/msg/Image",
+            "uint32 height\nuint32 width\nstring encoding\nuint8 is_bigendian\nuint32 step\nuint8[] data",
+            r#""height":1,"width":2,"encoding":"y8","is_bigendian":0,"step":2"#,
+        ),
+        (
+            "sensor_msgs/msg/CompressedImage",
+            "string format\nuint8[] data",
+            r#""format":"jpeg""#,
+        ),
+        (
+            "ffmpeg_image_transport_msgs/msg/FFMPEGPacket",
+            "int32 width\nint32 height\nstring encoding\nuint64 pts\nuint8 flags\nbool is_bigendian\nuint8[] data",
+            r#""width":2,"height":1,"encoding":"h264","pts":"9999","flags":1,"is_bigendian":false"#,
+        ),
+        (
+            "foxglove_msgs/msg/CompressedVideo",
+            "string frame_id\nuint8[] data\nstring format",
+            r#""frame_id":"cam","format":"h264""#,
+        ),
+        (
+            "foxglove_msgs/msg/RawAudio",
+            "uint8[] data\nstring format\nuint32 sample_rate\nuint32 number_of_channels",
+            r#""format":"pcm","sample_rate":48000,"number_of_channels":2"#,
+        ),
+    ] {
+        let fox = kind.starts_with("foxglove");
+        let prefix = if fox {
+            "builtin_interfaces/Time timestamp"
+        } else {
+            "std_msgs/Header header"
+        };
+        let schema = Schema::new(
+            kind,
+            &format!("{prefix}\n{definition}"),
+            if fox { time } else { &header },
+        )
+        .unwrap();
+        let stamp = if fox {
+            r#""timestamp":{"sec":-1,"nanosec":43}"#
+        } else {
+            r#""header":{"stamp":{"sec":-1,"nanosec":43},"frame_id":"cam"}"#
+        };
+        let frame = schema
+            .encode(&format!(r#"{{{stamp},{tail},"data":[3,255]}}"#))
+            .unwrap();
+        ATTEMPTS.set(0);
+        let info = ros_cdr::media_header(kind, &frame).unwrap();
+        assert_eq!(ATTEMPTS.get(), 0);
+        assert_eq!((info.sec, info.nanosec), (-1, 43));
+        assert_eq!(
+            &frame[info.payload.offset..][..info.payload.length],
+            &[3, 255]
+        );
+        let id = &frame[info.frame_id.offset..][..info.frame_id.length];
+        assert_eq!(
+            id,
+            if kind.ends_with("RawAudio") {
+                &b""[..]
+            } else {
+                &b"cam"[..]
+            }
+        );
+        let format =
+            std::str::from_utf8(&frame[info.format.offset..][..info.format.length]).unwrap();
+        match kind {
+            "sensor_msgs/msg/Image" => assert_eq!(
+                (format, info.width, info.height, info.step),
+                ("y8", 2, 1, 2)
+            ),
+            "sensor_msgs/msg/CompressedImage" => assert_eq!(format, "jpeg"),
+            "foxglove_msgs/msg/RawAudio" => {
+                assert_eq!((format, info.sample_rate, info.channels), ("pcm", 48000, 2))
+            }
+            "ffmpeg_image_transport_msgs/msg/FFMPEGPacket" => {
+                assert_eq!((format, info.pts, info.flags), ("h264", 9999, 1))
+            }
+            _ => {
+                let encode = || ros_cdr::encode_compressed_video(-1, 43, "cam", "h264", &[3, 255]);
+                assert_eq!(encode().unwrap(), frame);
+                sweep("compressed video", encode);
+            }
+        }
+        for i in 0..frame.len() {
+            assert_eq!(
+                ros_cdr::media_header(kind, &frame[..i]).map(|_| ()),
+                Err(InvalidFrame)
+            );
+        }
+    }
+}
+
+#[test]
+fn bulk_base64_preserves_escaped_and_invalid_quartets_at_block_edges() {
+    let bytes = Schema::of("uint8[] data");
+    let json = |s: &str| format!(r#"{{"data":"{s}"}}"#);
+    let clear = "AQID".repeat(49);
+    let frame = bytes.encode_base64(&json(&clear)).unwrap();
+    for i in 0..clear.len() {
+        let mut text = clear.clone();
+        text.replace_range(i..=i, &format!("\\u{:04x}", clear.as_bytes()[i]));
+        assert_eq!(bytes.encode_base64(&json(&text)).unwrap(), frame);
+        let mut bad = clear.clone();
+        bad.replace_range(i..=i, "~");
+        assert_eq!(bytes.encode_base64(&json(&bad)), Err(InvalidJson));
+    }
+}
+
+#[test]
+fn byte_runs_match_scalar_integers_at_every_boundary() {
+    for ty in ["uint8", "int8"] {
+        let scalar = Schema::of(&format!("{ty} value"));
+        let array = Schema::of(&format!("{ty}[] value"));
+        let values = (-130..=257).map(|v| v.to_string()).chain(
+            [
+                "-0", "01", "-03", "1e0", "-1.0", "1.0", "1000", "+1", "1a", "null", "  6 ",
+            ]
+            .map(str::to_string),
+        );
+        for token in values {
+            let one = scalar.encode(&format!(r#"{{"value":{token}}}"#));
+            let run = array.encode(&format!(r#"{{"value":[0, {token} ,1]}}"#));
+            assert_eq!(
+                run.map(|frame| frame[8..].to_vec()),
+                one.map(|frame| vec![0, frame[4], 1]),
+                "{ty} {token}"
+            );
+        }
+    }
+}
+
+#[test]
+fn graph_rank_certificate_agrees_with_transitive_closure() {
+    // All directed graphs on three names, including disconnected components.
+    for graph in 0..512 {
+        let mut paths = [[false; 3]; 3];
+        let mut messages = [String::new(), String::new(), String::new()];
+        for (i, row) in paths.iter_mut().enumerate() {
+            messages[i].push_str("bool value\n");
+            for (j, edge) in row.iter_mut().enumerate() {
+                *edge = graph & (1 << (3 * i + j)) != 0;
+                if *edge {
+                    writeln!(messages[i], "N{j} n{j}").unwrap();
+                }
+            }
+        }
+        for k in 0..3 {
+            for i in 0..3 {
+                for j in 0..3 {
+                    paths[i][j] |= paths[i][k] && paths[k][j];
+                }
+            }
+        }
+        let refs = format!(
+            "example/N2\n{}\n===\nexample/N1\n{}",
+            messages[2], messages[1]
+        );
+        let actual = Schema::new("example/N0", &messages[0], &refs).map(|_| ());
+        let expected = if (0..3).any(|i| paths[i][i]) {
+            Err(InvalidSchema)
+        } else {
+            Ok(())
+        };
+        assert_eq!(actual, expected, "graph {graph}");
+    }
+}
+
+#[test]
+fn action_results_realign_real_xcdr2_and_big_endian_samples() {
+    for Capture {
+        type_name,
+        frame,
+        json,
+    } in captures("xcdr2").into_iter().chain(captures("official"))
+    {
+        let result = official(&type_name);
+        let mut refs = vec![(type_name.clone(), definition(&type_name))];
+        dependencies(&type_name, &mut refs);
+        let full = Schema::new(
+            "example/GetResult_Response",
+            &format!("int8 status\n{type_name} result"),
+            &join(&refs),
+        )
+        .unwrap();
+        let response = ros_cdr::wrap_result(&result.1, &frame, 4).unwrap();
+        assert_eq!(
+            full.decode(&response).unwrap(),
+            format!(r#"{{"status":4,"result":{json}}}"#),
+            "{type_name}"
+        );
+        let extracted = ros_cdr::unwrap_result(&result.1, &response).unwrap();
+        assert_eq!(extracted.status, 4);
+        assert_eq!(result.decode(&extracted.data).unwrap(), json, "{type_name}");
+    }
+}
+
+#[test]
+fn numeric_runs_preserve_all_bytes_and_empty_sequence_alignment() {
+    for (ty, min) in [("int8", -128), ("uint8", 0)] {
+        let schema = Schema::of(&format!("{ty}[] data"));
+        let digits = (min..min + 256)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"data":[{digits}]}}"#);
+        assert_eq!(schema.decode(&schema.encode(&json).unwrap()).unwrap(), json);
+    }
+    let schema = Schema::of("float64[] samples\nuint8 tail");
+    for numbers in ["", "1.25", "-2.5,3.75,null,0.125"] {
+        let json = format!(r#"{{"samples":[{numbers}],"tail":9}}"#);
+        let frame = schema.encode(&json).unwrap();
+        assert_eq!(schema.decode(&frame).unwrap(), json);
+        for end in 0..frame.len() {
+            assert_eq!(schema.decode(&frame[..end]), Err(InvalidFrame));
+        }
+    }
 }

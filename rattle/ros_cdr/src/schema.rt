@@ -3,7 +3,8 @@
 use crate::error::CdrError;
 use crate::type_description::parse_type_description;
 use crate::wire::MAX_JSON_BYTES;
-use ros_schema::ast::{FieldType, Message, parse_idl, parse_msg};
+use core::slice::copy_chunk_at;
+use ros_schema::ast::{Shape, Message, parse_idl, parse_msg};
 use ros_schema::descriptor::{self, DescriptorError};
 
 /// How a scalar without fields of its own is encoded.
@@ -17,38 +18,47 @@ impl Primitive {
 
 /// What one field, or one element of it, is made of.
 #[derive(Clone, Copy)]
-pub(crate) enum Item<'a> { Primitive(Primitive), Struct(&'a Message) }
+pub(crate) enum Item { Primitive(Primitive), Struct(u16) }
 
-/// A root message, and those that it refers to in the order of their names.
-#[derive(Clone, Copy)]
-pub(crate) struct Types<'a> { pub(crate) root: &'a Message, pub(crate) references: &'a [Message] }
-
-fn find<'a>(name: &str, types: Types<'a>) -> Option<&'a Message> {
-    if types.root.type_name.as_str() == name { return Some(types.root); }
-    match types.references.binary_search_by(|other| other.type_name.as_str().cmp(name)) { Ok(at) => types.references.get(at), Err(_) => None }
+#[derive(Drop)]
+pub(crate) struct Field {
+    pub(crate) item: Item, pub(crate) shape: Shape, pub(crate) string_capacity: usize,
+    key_start: usize, key_end: usize, pub(crate) sorted: u16,
 }
 
-/// Resolve a type by name once, so that no element of a sequence has to.
-pub(crate) fn resolve<'a>(ty: &FieldType, types: Types<'a>) -> Result<Item<'a>, CdrError> {
-    if !ty.nested_type_name.is_empty() {
-        return match find(&ty.nested_type_name, types) { Some(message) => Ok(Item::Struct(message)), None => Err(CdrError::InvalidSchema) };
-    }
-    Ok(Item::Primitive(match ty.name.as_str() {
-        "bool" => Primitive::Bool,
-        "int8" => Primitive::Int8,
-        "uint8" | "byte" | "char" => Primitive::Uint8,
-        "int16" => Primitive::Int16,
-        "uint16" | "wchar" => Primitive::Uint16,
-        "int32" => Primitive::Int32,
-        "uint32" => Primitive::Uint32,
-        "int64" => Primitive::Int64,
-        "uint64" => Primitive::Uint64,
-        "float32" => Primitive::Float32,
-        "float64" => Primitive::Float64,
-        "string" => Primitive::Text,
-        "wstring" => return Err(CdrError::UnsupportedEncoding),
-        _ => return Err(CdrError::InvalidSchema),
-    }))
+#[derive(Clone, Copy)]
+struct Record { start: usize, count: usize, rank: u16 }
+
+/// Immutable after construction. All indices are relative to these three arrays.
+#[derive(Drop)]
+pub struct CompiledSchema { messages: Vec<Record>, fields: Vec<Field>, keys: Vec<u8>, shift: usize }
+
+impl CompiledSchema {
+    pub(crate) fn body_shift(&self) -> usize { self.shift }
+    pub(crate) fn key_bytes(&self) -> usize { self.keys.len() }
+}
+
+pub(crate) fn fields(schema: &CompiledSchema, index: u16) -> Result<&[Field], CdrError>
+    ensures { (slice : _) → result ≡ Ok slice → (index < length schema.now.messages) × (length slice.now ≤ length schema.now.fields) }
+{
+    if index as usize >= schema.messages.len() { return Err(CdrError::InvalidSchema); }
+    let record = schema.messages.get(index as usize).ok_or(CdrError::InvalidSchema)?;
+    let end = record.start.checked_add(record.count).ok_or(CdrError::InvalidSchema)?;
+    if end > schema.fields.len() { return Err(CdrError::InvalidSchema); }
+    Ok(&schema.fields[record.start..end])
+}
+
+pub(crate) fn key<'a>(schema: &'a CompiledSchema, field: &Field) -> Result<&'a [u8], CdrError>
+    ensures { (slice : _) → result ≡ Ok slice → (field.now.key_start + length slice.now ≡ field.now.key_end) × (field.now.key_end ≤ length schema.now.keys) }
+{
+    if field.key_start > field.key_end || field.key_end > schema.keys.len() { return Err(CdrError::InvalidSchema); }
+    Ok(&schema.keys[field.key_start..field.key_end])
+}
+
+pub(crate) fn name<'a>(schema: &'a CompiledSchema, field: &Field) -> Result<&'a [u8], CdrError> {
+    let text = key(schema, field)?;
+    if text.len() < 3 { return Err(CdrError::InvalidSchema); }
+    Ok(&text[1..text.len() - 2])
 }
 
 fn schema_error(error: DescriptorError) -> CdrError {
@@ -63,24 +73,20 @@ fn parse(type_name: &str, definition: &str) -> Result<Message, CdrError> {
     parse_msg(type_name, definition).map_err(|error| schema_error(descriptor::parse_error(error)))
 }
 
-fn check_fields(message: &Message, types: Types<'_>) -> Result<(), CdrError> {
-    for field in message.fields.iter() { resolve(&field.ty, types)?; }
+fn check_fields(message: &Message) -> Result<(), CdrError> {
+    for field in message.fields.iter() {
+        if field.ty.name == "wstring" { return Err(CdrError::UnsupportedEncoding); }
+    }
     Ok(())
 }
 
-/// Build the `RSC\x01` descriptor in one place after validating every field
-/// against the codec's supported primitives and the resolved reference graph.
 fn compile_messages(root: &Message, references: &[Message]) -> Result<Vec<u8>, CdrError> {
-    let types = Types { root, references };
-    check_fields(root, types)?;
-    for reference in references.iter() {
-        check_fields(reference, types)?;
-    }
-    // This refuses a cycle, and a reference with the name of the root.
+    check_fields(root)?;
+    for reference in references.iter() { check_fields(reference)?; }
     descriptor::encode(root, references).map_err(|error| schema_error(error))
 }
 
-/// Parse a root `.msg` definition and its references once, and return a descriptor for each frame's conversion.
+/// Parse a root `.msg` definition and its references once, and return a descriptor to open once per schema.
 ///
 /// The references may come in any order, such as `Header` before `Time`. Every type has to resolve to one
 /// message or a supported primitive, with no cycle.
@@ -107,7 +113,141 @@ pub fn compile_type_description(input: &str) -> Result<Vec<u8>, CdrError> {
     compile_messages(&root, &references)
 }
 
-/// Read a descriptor built by [`compile_messages`].
-pub(crate) fn load(descriptor: &[u8]) -> Result<(Message, Vec<Message>), CdrError> {
-    descriptor::decode(descriptor).map_err(|error| schema_error(error))
+fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], CdrError>
+    ensures taken { (it : _) → result ≡ Ok it → length it.now ≡ n }
+{
+    let start = *at;
+    let end = start.checked_add(n).ok_or(CdrError::InvalidSchema)?;
+    if end > bytes.len() { return Err(CdrError::InvalidSchema); }
+    *at = end;
+    Ok(&bytes[start..end])
+}
+
+fn short(bytes: &[u8], at: &mut usize) -> Result<u16, CdrError> {
+    Ok(u16::from_le_bytes(copy_chunk_at(take(bytes, at, 2)?, 0)))
+}
+
+fn word(bytes: &[u8], at: &mut usize) -> Result<usize, CdrError> {
+    Ok(u32::from_le_bytes(copy_chunk_at(take(bytes, at, 4)?, 0)) as usize)
+}
+
+fn item(id: u16, nested: u16, capacity: usize, rank: u16, records: &[Record]) -> Result<Item, CdrError> {
+    if id == 1 {
+        let target = records.get(nested as usize).ok_or(CdrError::InvalidSchema)?;
+        if target.rank <= rank || capacity != 0 { return Err(CdrError::InvalidSchema); }
+        return Ok(Item::Struct(nested));
+    }
+    if nested != 0 || (capacity != 0) != (id == 21) { return Err(CdrError::InvalidSchema); }
+    Ok(Item::Primitive(match id {
+        2 => Primitive::Int8, 3 | 13 | 16 => Primitive::Uint8,
+        4 => Primitive::Int16, 5 | 14 => Primitive::Uint16,
+        6 => Primitive::Int32, 7 => Primitive::Uint32,
+        8 => Primitive::Int64, 9 => Primitive::Uint64,
+        10 => Primitive::Float32, 11 => Primitive::Float64,
+        15 => Primitive::Bool, 17 | 21 => Primitive::Text,
+        _ => return Err(CdrError::InvalidSchema),
+    }))
+}
+
+fn check_lookup(schema: &CompiledSchema, index: u16) -> Result<(), CdrError> {
+    let members = fields(schema, index)?;
+    let mut previous: &[u8] = b"";
+    for entry in members.iter() {
+        let field = members.get(entry.sorted as usize).ok_or(CdrError::InvalidSchema)?;
+        let text = name(schema, field)?;
+        if text <= previous { return Err(CdrError::InvalidSchema); }
+        previous = text;
+    }
+    Ok(())
+}
+
+/// Import an RSC2 descriptor once, checking the exact partition of fields and
+/// key bytes, strictly increasing ranks and a sorted permutation per struct.
+pub fn open_schema(bytes: &[u8]) -> Result<CompiledSchema, CdrError> {
+    if bytes.len() > descriptor::MAX_DESCRIPTOR_BYTES { return Err(CdrError::PayloadTooLarge); }
+    let mut at = 0usize;
+    if take(bytes, &mut at, 4)? != b"RSC\x02" { return Err(CdrError::InvalidSchema); }
+    let count = word(bytes, &mut at)?;
+    let total = word(bytes, &mut at)?;
+    if count == 0 { return Err(CdrError::InvalidSchema); }
+    if count > descriptor::MAX_DESCRIPTOR_MESSAGES || total > descriptor::MAX_DESCRIPTOR_BYTES / descriptor::FIELD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    let mut schema = CompiledSchema { messages: Vec::new(), fields: Vec::new(), keys: Vec::new(), shift: 0 };
+    let mut next = 0usize;
+    for _ in 0..count {
+        let start = word(bytes, &mut at)?;
+        let n = short(bytes, &mut at)? as usize;
+        let rank = short(bytes, &mut at)?;
+        if n > ros_schema::ast::MAX_FIELDS { return Err(CdrError::PayloadTooLarge); }
+        if next != start || rank as usize >= count { return Err(CdrError::InvalidSchema); }
+        next = start.checked_add(n).ok_or(CdrError::InvalidSchema)?;
+        schema.messages.try_push(Record { start, count: n, rank }).map_err(|_| CdrError::OutOfMemory)?;
+    }
+    if next != total { return Err(CdrError::InvalidSchema); }
+    let records = take(bytes, &mut at, total * descriptor::FIELD_BYTES)?;
+    let lookup = take(bytes, &mut at, total * 2)?;
+    let keys = bytes.get(at..).ok_or(CdrError::InvalidSchema)?;
+    schema.fields.try_reserve(total).map_err(|_| CdrError::OutOfMemory)?;
+    let mut pos = 0usize;
+    let mut order = 0usize;
+    let mut pool = 0usize;
+    for record in schema.messages.iter() {
+        for _ in 0..record.count {
+            let id = short(records, &mut pos)?;
+            let nested = short(records, &mut pos)?;
+            let cap = word(records, &mut pos)?;
+            let string_capacity = word(records, &mut pos)?;
+            let key_start = word(records, &mut pos)?;
+            let size = short(records, &mut pos)? as usize;
+            if size > ros_schema::ast::MAX_TEXT_BYTES { return Err(CdrError::PayloadTooLarge); }
+            if key_start != pool || take(keys, &mut pool, 1)? != b"\"" { return Err(CdrError::InvalidSchema); }
+            let text = core::str::from_utf8(take(keys, &mut pool, size)?).map_err(|_| CdrError::InvalidSchema)?;
+            if !ros_schema::ast::valid_identifier(text) || take(keys, &mut pool, 2)? != b"\":" { return Err(CdrError::InvalidSchema); }
+            let shape = match id / 48 {
+                0 if cap == 0 => Shape::Scalar, 1 if cap != 0 => Shape::Array(cap),
+                2 if cap != 0 => Shape::BoundedSequence(cap), 3 if cap == 0 => Shape::Sequence,
+                _ => return Err(CdrError::InvalidSchema),
+            };
+            let item = item(id % 48, nested, string_capacity, record.rank, &schema.messages)?;
+            let sorted = short(lookup, &mut order)?;
+            schema.fields.try_push(Field { item, shape, string_capacity, key_start, key_end: pool, sorted }).map_err(|_| CdrError::OutOfMemory)?;
+        }
+    }
+    if pool != keys.len() { return Err(CdrError::InvalidSchema); }
+    schema.keys.try_extend_from_copies(keys).map_err(|_| CdrError::OutOfMemory)?;
+    for i in 0..count { check_lookup(&schema, u16::try_from(i).map_err(|_| CdrError::InvalidSchema)?)?; }
+    schema.shift = body_shift(&schema)?;
+    Ok(schema)
+}
+
+/// Alignment of the first scalar, or zero when shifting by that much
+/// could change any later padding. Unused definitions can only disable
+/// the optimization. The rank check bounds the first-field walk.
+fn body_shift(schema: &CompiledSchema) -> Result<usize, CdrError> {
+    let mut maximum = 1usize;
+    for field in schema.fields.iter() {
+        if matches!(field.shape, Shape::Sequence | Shape::BoundedSequence(_)) { maximum = maximum.max(4); }
+        maximum = maximum.max(alignment(field.item));
+    }
+    let mut index = 0u16;
+    for _ in 0..schema.messages.len() {
+        let first = match fields(schema, index)?.first() {
+            None => 1,
+            Some(field) => {
+                if matches!(field.shape, Shape::Sequence | Shape::BoundedSequence(_)) { 4 }
+                else if let Item::Struct(child) = field.item { index = child; continue; }
+                else { alignment(field.item) }
+            }
+        };
+        return Ok(if first == maximum { first } else { 0 });
+    }
+    Err(CdrError::InvalidSchema)
+}
+
+fn alignment(item: Item) -> usize {
+    match item {
+        Item::Struct(_) | Item::Primitive(Primitive::Bool | Primitive::Int8 | Primitive::Uint8) => 1,
+        Item::Primitive(Primitive::Int16 | Primitive::Uint16) => 2,
+        Item::Primitive(Primitive::Int64 | Primitive::Uint64 | Primitive::Float64) => 8,
+        _ => 4,
+    }
 }
