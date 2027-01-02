@@ -191,6 +191,97 @@ test("one operator's sessions at two ranks never take or end each other's grant"
 	expect(high.status.peek()).toBe("active");
 });
 
+test("an E-stop goes out at once while a release waits for its echo, and the handle closes once it is echoed", async () => {
+	const { fake, robot, settle } = await setup({ ttl: 60_000n });
+	const teleop = robot.teleop({ commandPath: ALICE });
+	await clock.drive(teleop.claim());
+	const started = clock.now();
+	const closing = teleop.close();
+	expect(teleop.status.peek()).toBe("closed");
+	const stop = teleop.estop();
+	expect(teleop.status.peek()).toBe("stopping");
+	await clock.drive(Promise.all([stop, closing]));
+	expect(clock.now().since(started).asMillis()).toBeLessThan(50);
+	expect(fake.kernel.state).toMatchObject({ owner: 0n, estop: true });
+	expect(kinds(fake).slice(0, 4)).toEqual(["claim", "heartbeat", "release", "estop"]);
+	expect(teleop.status.peek()).toBe("closed");
+	expect(await refusal(teleop.estop())).toBe("CLOSED");
+	// Its command path is free again. A stop before the close doesn't cut the wait for a release short.
+	const reopened = robot.teleop({ commandPath: ALICE });
+	await settle();
+	await clock.drive(reopened.estop());
+	await clock.drive(reopened.clearEstop());
+	await clock.drive(reopened.claim());
+	await clock.drive(reopened.close());
+	expect(fake.kernel.state).toMatchObject({ owner: 0n, estop: false });
+});
+
+test("an E-stop sent during a release outlasts the connection, until the session is closed again", async () => {
+	const { origin, table, fake, robot } = await setup();
+	const teleop = robot.teleop({ commandPath: ALICE });
+	await clock.drive(teleop.claim());
+	const closing = teleop.close();
+	// The link drops before the stop gets out, and stays down for longer than the lease.
+	origin.set(undefined);
+	const stop = teleop.estop();
+	stop.catch(() => {});
+	await clock.advance(Duration.secs(10));
+	expect(teleop.status.peek()).toBe("stopping");
+	expect(kinds(fake)).not.toContain("estop");
+	origin.set(table);
+	await clock.drive(Promise.all([stop, closing]));
+	expect(kinds(fake)).toContain("estop");
+	expect(teleop.status.peek()).toBe("closed");
+
+	const next = robot.teleop({ commandPath: ALICE });
+	await clock.drive(next.clearEstop());
+	await clock.drive(next.claim());
+	const release = next.close();
+	origin.set(undefined);
+	const stopped = next.estop().catch((error) => error.code);
+	await clock.advance(Duration.secs(10));
+	expect(next.status.peek()).toBe("stopping");
+	// An offline robot's TTL counts as 2 seconds.
+	const started = clock.now();
+	await clock.drive(Promise.all([next.close(), release]));
+	expect(clock.now().since(started).asMillis()).toBeLessThanOrEqual(2000);
+	expect(await stopped).toBe("CLOSED");
+});
+
+test("closing the robot again ends the wait for an E-stop that an offline robot can't echo", async () => {
+	const { origin, robot } = await setup();
+	const teleop = robot.teleop({ commandPath: ALICE });
+	await clock.drive(teleop.claim());
+	const closing = robot.close();
+	origin.set(undefined);
+	const stop = teleop.estop().catch((error) => error.code);
+	await clock.advance(Duration.secs(10));
+	expect(teleop.status.peek()).toBe("stopping");
+	expect(robot.close()).toBe(closing);
+	await clock.advance(Duration.secs(3));
+	expect(teleop.status.peek()).toBe("closed");
+	await clock.drive(closing);
+	expect(await stop).toBe("CLOSED");
+});
+
+test("closing a lower-rank claim does not stall for ttl_ms when the same operator wins at a higher rank", async () => {
+	const LOW = ".ros/cmd/rank-3/bob";
+	const { fake, robot, settle } = await setup({ commands: [BOB, LOW], ttl: 10_000n });
+	const high = robot.teleop({ commandPath: BOB });
+	const low = robot.teleop({ commandPath: LOW });
+	await settle();
+	const highClaim = high.claim();
+	const lowClaim = low.claim().catch((error) => error.code);
+	while (low.status.peek() !== "claiming") await Promise.resolve();
+	const started = clock.now();
+	const closing = low.close();
+	await clock.drive(Promise.all([highClaim, closing]));
+	expect(await lowClaim).toBe("CLOSED");
+	expect(fake.kernel.state).toMatchObject({ owner: operatorKey("bob"), owner_rank: 7, estop: false });
+	// Must settle on the higher-rank grant echo, never waiting the 10 s lease TTL.
+	expect(clock.now().since(started).asMillis()).toBeLessThan(1000);
+});
+
 test("an epoch reset rejects an outstanding claim even before the new identity arrives", () => {
 	const lease = { ...new Kernel(300n).snapshot("r"), lease_epoch: 7n };
 	const idle: TeleopState = { owner: operatorKey("bob"), rank: 3, status: "idle", lease };

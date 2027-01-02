@@ -21,8 +21,18 @@ struct Batch {
 }
 
 impl Batch {
-    fn push(&mut self, ts: u64, payload: &[u8], codec: Option<&CompiledSchema>) -> Result<()> {
+    /// Count a frame, and keep its sample if it fits. A frame too large to
+    /// decode has no payload.
+    fn push(
+        &mut self,
+        ts: u64,
+        payload: Option<&[u8]>,
+        codec: Option<&CompiledSchema>,
+    ) -> Result<()> {
         self.total += 1;
+        let Some(payload) = payload else {
+            return Ok(());
+        };
         if self.remaining == 0 {
             return Ok(());
         }
@@ -139,9 +149,14 @@ impl Robot {
                             },
                         "frame too large"
                     );
-                    let data = frame.read_all().await?;
+                    // Count a frame the codec refuses without buffering it.
+                    let data = if frame.size <= moq_ros_rattle::MAX_DECODE_BYTES as u64 {
+                        Some(frame.read_all().await?)
+                    } else {
+                        None
+                    };
                     if ts >= window.from.unwrap_or(0) {
-                        batch.push(ts, &data, codec.as_ref())?;
+                        batch.push(ts, data.as_deref(), codec.as_ref())?;
                         if !snapshot && batch.total >= max {
                             return Ok(());
                         }

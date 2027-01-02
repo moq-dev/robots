@@ -4,6 +4,9 @@ import { type Effect, Signal } from "@moq/signals";
 import { button, message, node } from "./dom.js";
 import type { View } from "./embed.js";
 
+// Every cockpit on a page hears the same Space, and each stops its own robot.
+const stops = new WeakSet<Event>();
+
 const keys = ["KeyW", "ArrowUp", "KeyS", "ArrowDown", "KeyA", "ArrowLeft", "KeyD", "ArrowRight"];
 
 // The CLI's documented 0.2 m/s at 10 Hz. One radian/s at full steering lock.
@@ -54,7 +57,11 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		claim?.abort();
 		update();
 		try {
-			await view.estop();
+			const echo = view.estop();
+			echo.catch(() => {});
+			// The stop can open a new handle, or take over one that is releasing.
+			if (!view.signal.aborted) session.set(view.control());
+			await echo;
 		} catch (error) {
 			fail(error);
 		} finally {
@@ -113,18 +120,43 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 	const emergency = button("■  E-stop  ·  Space", stop, "stop");
 	const help = node("small", "Hold WASD / arrows or RT + left stick");
 	bar.replaceChildren(status, latency, take, release, help, emergency, note);
+	const active = () => session.peek()?.status.peek() === "active";
+	function deepActiveElement(): Element | null {
+		let current = document.activeElement;
+		while (current?.shadowRoot?.activeElement) current = current.shadowRoot.activeElement;
+		return current;
+	}
+	function editing(target: EventTarget | undefined) {
+		return (
+			(target instanceof HTMLInputElement &&
+				!["range", "checkbox", "radio", "button", "submit", "reset"].includes(target.type)) ||
+			target instanceof HTMLTextAreaElement ||
+			target instanceof HTMLSelectElement ||
+			(target instanceof HTMLElement && target.isContentEditable)
+		);
+	}
+	// Whether Space stops the robot. It always does while driving. Otherwise it needs a robot to
+	// stop, and Space belongs to whatever else holds the focus. A frame hides its keys from us.
+	function spaceActive(): boolean {
+		const focused = deepActiveElement();
+		if (!document.hasFocus() || focused instanceof HTMLIFrameElement) return false;
+		if (active() || claim || releasing || stopping) return true;
+		const free = !focused || focused === document.body || focused === emergency;
+		return free && !editing(document.body) && robot.lease.peek() !== undefined;
+	}
 	function update() {
 		const lease = robot.lease.peek();
 		const handle = session.peek();
 		const state = handle?.status.peek();
-		const active = state === "active";
-		if (!active) reset();
-		help.hidden = !active;
-		release.hidden = !active;
-		take.hidden = active;
+		const isActive = state === "active";
+		if (!isActive) reset();
+		help.hidden = !isActive;
+		release.hidden = !isActive;
+		take.hidden = isActive;
 		take.textContent = lease?.estop ? "Clear E-stop" : "Take control";
 		take.disabled = !lease || !!claim || releasing || stopping || (!!state && state !== "idle" && state !== "closed");
-		const owner = active ? `You · ${handle?.operator}` : lease?.owner ? `Owner ${lease.owner}` : "Unclaimed";
+		emergency.textContent = spaceActive() ? "■  E-stop  ·  Space" : "■  E-stop";
+		const owner = isActive ? `You · ${handle?.operator}` : lease?.owner ? `Owner ${lease.owner}` : "Unclaimed";
 		status.textContent =
 			stopping || state === "stopping"
 				? "Stopping · awaiting echo"
@@ -144,24 +176,20 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		const rtt = effect.get(connection.probe)?.rtt ?? effect.get(connection.sample)?.rtt;
 		latency.textContent = rtt ? `${Math.round(rtt.asMillis())} ms RTT` : "— ms RTT";
 	});
-	const active = () => session.peek()?.status.peek() === "active";
+	// The focus settles after these events.
+	const scheduleUpdate = () => scope.timer(update, Duration.ZERO);
 	function lost() {
 		if (active() || claim) stop();
 	}
 	scope.cleanup(() => claim?.abort());
-	scope.event(window, "blur", lost);
+	scope.event(window, "blur", () => {
+		lost();
+		scheduleUpdate();
+	});
+	scope.event(window, "focus", scheduleUpdate);
 	scope.event(window, "gamepaddisconnected", (event) => {
 		if (event.gamepad.index === padIndex) lost();
 	});
-	function editing(target: EventTarget | undefined) {
-		return (
-			(target instanceof HTMLInputElement &&
-				!["range", "checkbox", "radio", "button", "submit", "reset"].includes(target.type)) ||
-			target instanceof HTMLTextAreaElement ||
-			target instanceof HTMLSelectElement ||
-			(target instanceof HTMLElement && target.isContentEditable)
-		);
-	}
 	function clearKeys() {
 		if (!held.size) return;
 		held.clear();
@@ -171,10 +199,16 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		const target = event.composedPath()[0];
 		const local = target instanceof Node && target.getRootNode() === bar.getRootNode();
 		if (event.metaKey || event.key === "Meta") clearKeys();
-		if (event.code === "Space" && (active() || claim || releasing || stopping)) {
-			event.preventDefault();
-			stop();
-			return;
+		if (event.code === "Space") {
+			const controlling = active() || claim || releasing || stopping;
+			const handled = event.defaultPrevented && !stops.has(event);
+			const plain = !event.ctrlKey && !event.metaKey && !event.altKey && !handled;
+			if (controlling || (plain && spaceActive())) {
+				event.preventDefault();
+				stops.add(event);
+				stop();
+				return;
+			}
 		}
 		if (
 			!active() ||
@@ -201,12 +235,20 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 	const root = bar.getRootNode();
 	scope.event(root, "focusin", (event) => {
 		if (editing(event.composedPath()[0]) && (active() || claim)) void giveBack();
+		update();
+	});
+	scope.event(root, "focusout", (event) => {
+		if (!(event as FocusEvent).relatedTarget) scheduleUpdate();
 	});
 	scope.event(window, "focusin", (event) => {
 		const target = event.composedPath()[0];
 		if (!(target instanceof Node) || target.getRootNode() === root) return;
 		if (editing(target) && (active() || claim)) void giveBack();
 		else lost();
+		update();
+	});
+	scope.event(window, "focusout", (event) => {
+		if (!(event as FocusEvent).relatedTarget) scheduleUpdate();
 	});
 	function send() {
 		const handle = session.peek();

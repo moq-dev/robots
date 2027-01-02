@@ -148,3 +148,38 @@ async fn blocked_write_releases_connection_but_idle_sse_survives() {
         assert!(!server.sessions.lock().contains_key(&session));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_keepalive_connections_are_reclaimed() {
+    let server = server();
+    let mut connections = JoinSet::new();
+    let mut clients = Vec::with_capacity(CONNECTIONS);
+    for _ in 0..CONNECTIONS {
+        let (mut client, socket) = tokio::io::duplex(4096);
+        connections.spawn(connection(server.clone(), socket));
+        client
+            .write_all(b"OPTIONS /mcp HTTP/1.1\r\nHost: [::1]:8766\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 204"),
+            "unexpected response"
+        );
+        clients.push(client);
+    }
+    assert_eq!(connections.len(), CONNECTIONS);
+    tokio::time::advance(READ_TIMEOUT + Duration::from_secs(1)).await;
+    for _ in 0..CONNECTIONS {
+        tokio::time::timeout(Duration::from_secs(1), connections.join_next())
+            .await
+            .expect("idle keep-alive connections were not reclaimed")
+            .unwrap()
+            .unwrap();
+    }
+    assert!(connections.is_empty());
+    drop(clients);
+}

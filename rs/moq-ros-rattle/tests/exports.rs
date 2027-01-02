@@ -134,8 +134,10 @@ fn cdr_binding_reports_typed_errors() {
         );
     }
     assert_eq!(string.decode(&[0, 1, 0, 0]), Err(CdrError::InvalidFrame));
-    let too_large = vec![0; 16 * 1024 * 1024 + 1];
-    assert_eq!(string.decode(&too_large), Err(CdrError::PayloadTooLarge));
+    let mut frame = vec![0; moq_ros_rattle::MAX_DECODE_BYTES + 1];
+    assert_eq!(string.decode(&frame), Err(CdrError::PayloadTooLarge));
+    frame.pop();
+    assert_ne!(string.decode(&frame), Err(CdrError::PayloadTooLarge));
     for (json, error) in [
         (r#"{"data":1}"#, CdrError::InvalidJson),
         (r#"{"data":"x","more":1}"#, CdrError::UnknownField),

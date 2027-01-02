@@ -3,6 +3,7 @@ import { type Broadcast, type Origin, Path } from "@moq/net";
 import { Derived, Effect, type Getter, Signal } from "@moq/signals";
 import { type Catalog, MAX_CATALOG_BYTES, parseCatalog } from "./catalog.js";
 import type { Core } from "./core.js";
+import { type BoundedFrame, FrameError, readBoundedFrame } from "./frame.js";
 import { type Lease, MAX_LEASE_BYTES, parseLease } from "./lease.js";
 import { MessageTypes } from "./message.js";
 import { abortable, asError } from "./wait.js";
@@ -103,11 +104,11 @@ export class Live {
 					for (let group = await track.nextGroup(); group; group = await track.nextGroup()) {
 						// A newer snapshot can cut this read short, and then it is the one to read.
 						const bytes = await readFirst(group, limit, abort).catch((error) =>
-							error instanceof TooLarge ? error : undefined,
+							error instanceof FrameError ? error : undefined,
 						);
 						if (!bytes || abort.aborted) continue;
 						try {
-							if (bytes instanceof TooLarge) throw bytes;
+							if (bytes instanceof FrameError) throw bytes;
 							target.set(parse(bytes));
 							problem.set(undefined);
 						} catch (error) {
@@ -127,19 +128,16 @@ export class Live {
 	}
 }
 
-class TooLarge extends Error {}
-
 /** Read a group's first frame, refusing its announced size before any of it is buffered here. */
 async function readFirst(
-	group: { nextFrame(): Promise<{ size: number; readAll(): Promise<Uint8Array> } | undefined>; close(): void },
+	group: { nextFrame(): Promise<BoundedFrame | undefined>; close(): void },
 	limit: number,
 	abort: AbortSignal,
 ): Promise<Uint8Array | undefined> {
 	try {
 		// Closing the track leaves this group open, and a dead robot process may never finish it.
 		const frame = await abortable(group.nextFrame(), abort);
-		if (frame && frame.size > limit) throw new TooLarge(`snapshot is ${frame.size} bytes, above ${limit}`);
-		return frame && (await abortable(frame.readAll(), abort));
+		return frame && (await readBoundedFrame(frame, limit, abort, "snapshot"));
 	} finally {
 		group.close();
 	}

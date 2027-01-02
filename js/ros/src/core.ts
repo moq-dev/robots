@@ -34,20 +34,30 @@ export type ByteMode = "numbers" | "base64" | "metadata";
 const DECODE = { numbers: "cdr_to_json", base64: "cdr_to_json_base64", metadata: "cdr_to_json_metadata" } as const;
 const ENCODE = { numbers: "json_to_cdr", base64: "json_to_cdr_base64" } as const;
 
-// Synchronous entry points work before Robot.connect. A failed download
-// can be retried by Core.load without poisoning the module cache.
-let [bridge, catalog] = await Promise.allSettled([core.ros_bridge(), core.ros_catalog()]);
+let bridge: Crates["ros_bridge"] | undefined;
+let catalog: Crates["ros_catalog"] | undefined;
+
+const NOT_LOADED = "@moq/ros WASM core is not loaded; await ready() or Robot.connect() first";
 
 /** @internal */
 export function loadedBridge(): Crates["ros_bridge"] {
-	if (bridge.status === "rejected") throw bridge.reason;
-	return bridge.value;
+	if (!bridge) throw new Error(NOT_LOADED);
+	return bridge;
 }
 
 /** @internal */
 export function loadedCatalog(): Crates["ros_catalog"] {
-	if (catalog.status === "rejected") throw catalog.reason;
-	return catalog.value;
+	if (!catalog) throw new Error(NOT_LOADED);
+	return catalog;
+}
+
+/**
+ * Load the WASM core once per realm. {@link Robot.connect} calls this automatically; call it before using standalone
+ * synchronous helpers ({@link operatorKey}, {@link parseCatalog}, {@link parseLease}) without a robot. A failed load
+ * is retried by the next caller.
+ */
+export async function ready(): Promise<void> {
+	await Core.load();
 }
 
 const encoder = new TextEncoder();
@@ -84,12 +94,12 @@ export class Core {
 		Core.#shared ??= Promise.all([
 			core.ros_schema(),
 			core.ros_cdr(),
-			bridge.status === "fulfilled" ? bridge.value : core.ros_bridge(),
-			catalog.status === "fulfilled" ? catalog.value : core.ros_catalog(),
+			bridge ?? core.ros_bridge(),
+			catalog ?? core.ros_catalog(),
 		])
 			.then(([ros_schema, ros_cdr, ros_bridge, ros_catalog]) => {
-				bridge = { status: "fulfilled", value: ros_bridge };
-				catalog = { status: "fulfilled", value: ros_catalog };
+				bridge = ros_bridge;
+				catalog = ros_catalog;
 				return new Core({ ros_schema, ros_cdr, ros_bridge, ros_catalog });
 			})
 			.catch((error) => {
@@ -220,6 +230,7 @@ export class Core {
 	parseCommandPath(path: string): CommandPath {
 		const marker = ".ros/cmd/";
 		const at = path.startsWith(marker) ? 0 : path.indexOf(`/${marker}`);
+		if (at < 0) throw new TypeError(`invalid command path ${JSON.stringify(path)}`);
 		const prefix = path.slice(0, at);
 		this.broadcastPath(prefix);
 		const suffix = path.slice(at + marker.length + (at === 0 ? 0 : 1));
@@ -227,7 +238,7 @@ export class Core {
 		return api.arena(() => {
 			const { fields } = api.ros_bridge.CommandPath.split(api.ros_bridge.parse_command_path(lend(api, suffix)));
 			const segment = suffix.slice(suffix.lastIndexOf("/") + 1);
-			const operator = at < 0 ? "" : api.copyText(api.ros_bridge.unescape_topic(lend(api, segment)));
+			const operator = api.copyText(api.ros_bridge.unescape_topic(lend(api, segment)));
 			if (!fields.valid || operator === "") throw new TypeError(`invalid command path ${JSON.stringify(path)}`);
 			return { prefix, rank: fields.rank, operator };
 		});

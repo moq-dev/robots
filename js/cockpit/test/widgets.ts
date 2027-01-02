@@ -2,6 +2,7 @@
 export { Time } from "@moq/net";
 export { Effect, Signal } from "@moq/signals";
 export { cameraHud } from "../src/cameras.js";
+export { drive } from "../src/drive.js";
 export { fields } from "../src/forms.js";
 export { inspector } from "../src/inspect.js";
 export { scrubber } from "../src/scrubber.js";

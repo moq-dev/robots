@@ -145,7 +145,10 @@ const moved = (base: Base | undefined, lease: Lease) =>
  * @internal
  */
 export function teleopStep(state: TeleopState, event: TeleopEvent): { state: TeleopState; send?: LeaseCommand } {
-	if (state.status === "closed") return { state };
+	// A session that is still releasing can only stop the robot.
+	if (state.status === "closed" && event.kind !== "estop") {
+		return { state: event.kind === "lease" ? { ...state, lease: event.lease } : state };
+	}
 	const { lease } = state;
 	const to = (
 		status: TeleopStatus,
@@ -328,6 +331,9 @@ export class Teleop {
 	#expected: bigint | undefined;
 	#stamp = 0;
 	#closing?: Promise<void>;
+	/** Ends the wait for the echo of a release, for an E-stop sent meanwhile. */
+	#preempt?: AbortController;
+	#sentStopTrack?: Track.Producer;
 
 	/** @internal */
 	constructor(
@@ -433,12 +439,18 @@ export class Teleop {
 
 	/**
 	 * Stop the robot and latch its E-stop, whoever is in control and whatever this operator's rank. It is sent until the
-	 * robot echoes it, through reconnects too. Aborting `signal` ends only the wait for that echo.
+	 * robot echoes it, through reconnects too. It works until {@link close} has finished. Aborting `signal` ends only the
+	 * wait for that echo.
 	 */
 	async estop(options: { signal?: AbortSignal } = {}): Promise<void> {
-		if (this.#closing) throw new TeleopError("CLOSED");
+		if (this.#effect.abort.aborted) throw new TeleopError("CLOSED");
 		this.#sync();
 		this.#dispatch({ kind: "estop" });
+		if (this.#closing && this.#preempt) {
+			// The stop takes the session back, and it closes again once the robot echoes it.
+			this.#closing = undefined;
+			this.#preempt.abort();
+		}
 		await until(
 			this.#state,
 			(state) => {
@@ -471,7 +483,8 @@ export class Teleop {
 	/**
 	 * Release control, if held, and retract the command broadcast. The release is sent at once, so it also works from a
 	 * page's `pagehide`. Resolves once the robot echoes it, or after the lease's TTL, when the robot has stopped by itself.
-	 * An E-stop that isn't echoed yet gets as long to go through. Safe to call more than once.
+	 * An E-stop that isn't echoed yet gets as long to go through. One sent before this resolves keeps the session open
+	 * until the robot echoes it, or until the next call. Safe to call more than once.
 	 */
 	close(): Promise<void> {
 		this.#closing ??= this.#shutdown();
@@ -481,15 +494,23 @@ export class Teleop {
 	async #shutdown(): Promise<void> {
 		const limit = timeoutSignal(Duration.millis(ttlOf(this.#lease.peek())), { signal: this.#effect.abort });
 		const give = () => {};
-		if (this.#state.peek().status === "stopping") {
-			await until(this.#state, (state) => state.status !== "stopping" || undefined, limit).catch(give);
-		}
-		const { owner, status, base } = this.#state.peek();
+		const stopped = (signal: AbortSignal) =>
+			until(this.#state, (state) => state.status !== "stopping" || undefined, signal).catch(give);
+		if (this.#state.peek().status === "stopping") await stopped(limit);
+		const { owner, rank, status, base } = this.#state.peek();
 		this.#dispatch({ kind: "close" });
 		if (status === "active" || status === "claiming") {
 			// A claim in flight is granted first and released after, so wait until both are through.
-			const released = (lease: Lease | undefined) => !lease || (moved(base, lease) && lease.owner !== owner);
-			await until(this.#lease, (lease) => released(lease) || undefined, limit).catch(give);
+			const released = (lease: Lease | undefined) =>
+				!lease || (moved(base, lease) && (lease.owner !== owner || lease.rank !== rank));
+			this.#preempt = new AbortController();
+			const { signal } = this.#preempt;
+			await until(this.#lease, (lease) => released(lease) || undefined, AbortSignal.any([limit, signal])).catch(give);
+			this.#preempt = undefined;
+			if (signal.aborted) {
+				await stopped(this.#effect.abort);
+				return this.close();
+			}
 		}
 		const tracks = this.#tracks.peek();
 		tracks?.motion.finish();
@@ -551,11 +572,16 @@ export class Teleop {
 	#dispatch(event: TeleopEvent): void {
 		const previous = this.#state.peek();
 		const { state, send } = teleopStep(previous, event);
+		if (state.status !== "stopping") this.#sentStopTrack = undefined;
 		if (send) {
 			// Without a track there is no robot to miss it: a grant is already lost, and an E-stop is sent again.
 			// A release after a restart still belongs to the original grant.
 			const identity = previous.base?.identity ?? previous.lease?.broadcast_identity ?? state.lease?.broadcast_identity;
-			this.#tracks.peek()?.lease.writeFrame({ timestamp: this.#now(), payload: commandFrame(send, identity) });
+			const lease = this.#tracks.peek()?.lease;
+			if (lease) {
+				lease.writeFrame({ timestamp: this.#now(), payload: commandFrame(send, identity) });
+				if (send.kind === "estop") this.#sentStopTrack = lease;
+			}
 		}
 		this.#state.set(state);
 		this.#status.set(state.status);
@@ -568,6 +594,12 @@ export class Teleop {
 	#beat(effect: Effect): void {
 		const status = effect.get(this.#status);
 		if (status !== "active" && status !== "stopping") return;
+		const tracks = effect.get(this.#tracks);
+		if (!tracks) return;
+		// If E-stop was triggered before the command track existed (fresh handle or reconnect), transmit it at once.
+		if (status === "stopping" && this.#sentStopTrack !== tracks.lease) {
+			this.#dispatch({ kind: "beat" });
+		}
 		const period = Duration.millis(ttlOf(this.#lease.peek()) / BEATS);
 		const { abort } = effect;
 		effect.spawn(async () => {

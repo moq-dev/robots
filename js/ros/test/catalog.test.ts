@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { catalogSchema, loadedCatalog } from "../src/core.js";
-import { CatalogError, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, parseCatalog } from "../src/index.js";
+import { CatalogError, MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES, parseCatalog, ready } from "../src/index.js";
 import { random } from "./random.js";
+
+await ready();
 
 const fixture = async (name: string) =>
 	new Uint8Array(await Bun.file(new URL(`../../../tests/fixtures/ros_catalog/${name}.json`, import.meta.url)).bytes());

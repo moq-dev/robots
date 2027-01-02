@@ -23,6 +23,9 @@ use std::{
 use tokio::sync::{RwLock, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+// Half of a pool that every client shares, so one HTTP session cannot drain it.
+const PER_SESSION: usize = LIMIT / 2;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     url: RelayUrl,
@@ -247,10 +250,11 @@ struct Session {
     action_slots: Arc<Semaphore>,
     actions: Mutex<HashMap<String, tools::Action>>,
     resources: Mutex<HashMap<String, resources::Watch>>,
+    subscriptions: Arc<Semaphore>,
 }
 
 impl Session {
-    fn new(bridge: Arc<Bridge>) -> (Arc<Self>, mpsc::Receiver<Value>) {
+    fn new(bridge: Arc<Bridge>, subscriptions: usize) -> (Arc<Self>, mpsc::Receiver<Value>) {
         let (events, rx) = mpsc::channel(LIMIT);
         (
             Arc::new(Self {
@@ -261,6 +265,7 @@ impl Session {
                 action_slots: Arc::new(Semaphore::new(LIMIT)),
                 actions: Mutex::default(),
                 resources: Mutex::default(),
+                subscriptions: Arc::new(Semaphore::new(subscriptions)),
             }),
             rx,
         )

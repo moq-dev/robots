@@ -124,23 +124,39 @@ struct Writer {
     velocity: moq_net::datagram::Producer,
     clock: crate::MonotonicTimestamp,
     last_control: Option<moq_net::Timestamp>,
+    // The latest command is a stop that the robot has not echoed.
+    stopping: bool,
 }
 
 impl Writer {
     fn send(&mut self, command: Value) -> Result<moq_net::Timestamp> {
         let time = self.clock.next()?;
+        let stopping = command["kind"] == "estop";
         self.track.write_frame(moq_net::frame::Frame::new(
             time,
             crate::command_bytes(command)?,
         ))?;
         self.last_control = Some(time);
+        self.stopping = stopping;
         Ok(time)
     }
+}
+
+fn command(kind: &str, identity: &str, epoch: Option<u64>, grant_id: Option<u64>) -> Value {
+    let mut command = json!({"kind":kind,"expected_broadcast_identity":identity});
+    if let Some(epoch) = epoch {
+        command["expected_lease_epoch"] = json!(epoch);
+    }
+    if let Some(grant_id) = grant_id {
+        command["grant_id"] = json!(grant_id);
+    }
+    command
 }
 
 pub(super) struct Commands {
     _route: origin::Route,
     writer: Mutex<Writer>,
+    used: Mutex<Instant>,
 }
 
 impl Commands {
@@ -175,8 +191,16 @@ impl Commands {
                 velocity,
                 clock: Default::default(),
                 last_control: None,
+                stopping: false,
             }),
+            used: Mutex::new(Instant::now()),
         })
+    }
+    // A robot that returns must still read a stop it never echoed.
+    fn idle(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) == 1
+            && self.used.lock().elapsed() >= crate::MAX_DDS_ACTION_WAIT
+            && !self.writer.lock().stopping
     }
     pub(super) fn finish(&self) -> Result<track::Finished> {
         let w = self.writer.lock();
@@ -196,25 +220,28 @@ impl Commands {
         }
         Ok(())
     }
-    fn control(
+    pub(super) fn control(
         &self,
         kind: &str,
         identity: &str,
         epoch: Option<u64>,
         grant_id: Option<u64>,
     ) -> Result<moq_net::Timestamp> {
-        let mut command = json!({"kind":kind,"expected_broadcast_identity":identity});
-        if let Some(epoch) = epoch {
-            command["expected_lease_epoch"] = json!(epoch);
-        }
-        if let Some(grant_id) = grant_id {
-            command["grant_id"] = json!(grant_id);
-        }
+        let command = command(kind, identity, epoch, grant_id);
         self.writer.lock().send(command)
+    }
+    // Renew or release a claim. A stop already ends the claim, and must stay
+    // the latest command until the robot echoes it.
+    fn claimed(&self, kind: &str, identity: &str, epoch: Option<u64>, grant_id: u64) -> Result<()> {
+        let mut w = self.writer.lock();
+        if !w.stopping {
+            w.send(command(kind, identity, epoch, Some(grant_id)))?;
+        }
+        Ok(())
     }
     // A returning robot reads the latest command. Once the stop is echoed,
     // leave a heartbeat no grant can match, unless a newer command won.
-    fn answered_stop(&self, time: moq_net::Timestamp, identity: &str) -> Result<()> {
+    pub(super) fn answered_stop(&self, time: moq_net::Timestamp, identity: &str) -> Result<()> {
         let mut w = self.writer.lock();
         if w.last_control == Some(time) {
             w.send(json!({"kind":"heartbeat","expected_broadcast_identity":identity,"expected_lease_epoch":0}))?;
@@ -247,7 +274,7 @@ impl Motion<'_> {
                 .twist(epoch, &moq_ros_dds::zero_twist_payload())
         });
         self.commands
-            .control("release", self.identity, self.epoch, Some(self.grant_id))?;
+            .claimed("release", self.identity, self.epoch, self.grant_id)?;
         self.armed = false;
         zero
     }
@@ -281,6 +308,26 @@ fn velocity(args: &Value) -> Result<Vec<u8>> {
     Ok(schema.encode(
         &json!({"linear":vector("linear","x"),"angular":vector("angular","z")}).to_string(),
     )?)
+}
+
+/// The command path of one robot, which stays open between calls. Opening
+/// another drops those that no call used for as long as an idle session lives.
+pub(super) fn commands(bridge: &Bridge, prefix: &str, path: &str) -> Result<Arc<Commands>> {
+    let mut map = bridge.commands.lock();
+    if let Some(commands) = map.get(prefix) {
+        *commands.used.lock() = Instant::now();
+        return Ok(commands.clone());
+    }
+    map.retain(|_, commands| !commands.idle());
+    ensure!(map.len() < crate::MAX_LOCAL_TOPICS, "command path limit");
+    let path = if prefix.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{prefix}/{path}")
+    };
+    let commands = Arc::new(Commands::new(bridge, path)?);
+    map.insert(prefix.to_owned(), commands.clone());
+    Ok(commands)
 }
 
 async fn changed(reader: &mut crate::LeaseReader, base: &Lease) -> Result<Lease> {
@@ -349,22 +396,7 @@ pub(super) async fn control(
         Ok(())
     };
     validate(&robot.lease().await?)?;
-    let commands = {
-        let mut map = bridge.commands.lock();
-        if let Some(c) = map.get(&robot.prefix) {
-            c.clone()
-        } else {
-            ensure!(map.len() < crate::MAX_LOCAL_TOPICS, "command path limit");
-            let path = if robot.prefix.is_empty() {
-                command.path.clone()
-            } else {
-                format!("{}/{}", robot.prefix, command.path)
-            };
-            let c = Arc::new(Commands::new(bridge, path)?);
-            map.insert(robot.prefix.clone(), c.clone());
-            c
-        }
-    };
+    let commands = commands(bridge, &robot.prefix, &command.path)?;
     let payload = motion.then(|| velocity(args)).transpose()?;
     commands.ready(motion).await?;
     // A new cursor reads the current state even if nothing changed during
@@ -384,9 +416,8 @@ pub(super) async fn control(
                 .context("duration_ms required")?,
         );
         ensure!(
-            duration <= Duration::from_millis(2000)
-                && duration.as_millis() < u128::from(before.ttl_ms),
-            "invalid duration for robot TTL"
+            duration <= Duration::from_millis(2000),
+            "duration_ms is at most 2000"
         );
         let grant_id = crate::grant_id()?;
         commands.control("claim", identity, Some(before.lease_epoch), Some(grant_id))?;
@@ -407,6 +438,11 @@ pub(super) async fn control(
         }
         movement.epoch = Some(epoch);
         let deadline = Instant::now() + duration;
+        // Renew three times per TTL, as `moq-ros pub` does, so the robot cannot
+        // time the lease out and latch its E-stop while it moves.
+        let renew = Duration::from_millis((before.ttl_ms / 3).max(1));
+        let mut heartbeat = tokio::time::interval(renew);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Match the robot's 20 ms dispatch interval. Never catch up missed ticks.
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -415,6 +451,9 @@ pub(super) async fn control(
                 biased;
                 current=changed(&mut reader,&granted)=>return Err(lost(&current?)),
                 _=tokio::time::sleep_until(deadline)=>break,
+                _=heartbeat.tick()=>{
+                    commands.claimed("heartbeat", identity, Some(epoch), grant_id)?;
+                }
                 _=tick.tick()=>commands.twist(epoch,&payload)?
             }
         }

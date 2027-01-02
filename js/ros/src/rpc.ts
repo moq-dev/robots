@@ -2,6 +2,7 @@ import { Duration, timeoutSignal, wall } from "@moq/clock";
 import { Errors, Identity, type Origin, Path, StreamCode, Time, type Track } from "@moq/net";
 import type { Getter } from "@moq/signals";
 import type { Core } from "./core.js";
+import { FrameError, readBoundedFrame } from "./frame.js";
 import { isIdentity, type Lease } from "./lease.js";
 import type { Live, Session } from "./live.js";
 import type { MessageType } from "./message.js";
@@ -293,7 +294,7 @@ export class RpcClient {
 
 			let accepted = false;
 			for (;;) {
-				const frame = await abortable(readFrame(frames), limit);
+				const frame = await readFrame(frames, limit);
 				const ended = judge(request, frame, accepted);
 				accepted ||= frame.kind === "ActionAccepted";
 				if (!ended) {
@@ -364,11 +365,17 @@ async function firstGroup(input: Track.Ordered, done: AbortSignal): Promise<Grou
 }
 
 /** Read one MRPC frame, refusing its announced size before its payload is buffered here. */
-async function readFrame(group: Group): Promise<RpcFrame> {
-	const frame = await group.nextFrame();
+async function readFrame(group: Group, signal: AbortSignal): Promise<RpcFrame> {
+	const frame = await abortable(group.nextFrame(), signal);
 	if (!frame || frame.size === 0) throw new RpcError("DISCONNECTED", "the robot ended the call early");
-	if (frame.size > MAX_RPC_FRAME_BYTES) throw new MrpcError(`RPC frame is ${frame.size} bytes`);
-	return decodeFrame(await frame.readAll());
+	let payload: Uint8Array;
+	try {
+		payload = await readBoundedFrame(frame, MAX_RPC_FRAME_BYTES, signal, "RPC frame");
+	} catch (error) {
+		if (error instanceof FrameError) throw new MrpcError(error.message, { cause: error });
+		throw error;
+	}
+	return decodeFrame(payload);
 }
 
 /** The robot closes its half with an empty frame, and nothing may follow it. */

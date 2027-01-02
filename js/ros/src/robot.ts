@@ -197,9 +197,11 @@ export class Robot {
 
 	/**
 	 * Release every lease, end every subscription and call, and close the connection if this robot made it. Resolves once
-	 * the robot has confirmed the releases, or has stopped by itself. Safe to call more than once.
+	 * the robot has confirmed the releases, or has stopped by itself. An E-stop sent meanwhile is repeated until the robot
+	 * echoes it, or until the next call. Safe to call more than once.
 	 */
 	close(): Promise<void> {
+		if (this.#closing) for (const teleop of this.#teleops.values()) void teleop.close();
 		this.#closing ??= this.#shutdown();
 		return this.#closing;
 	}

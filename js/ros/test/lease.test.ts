@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { LeaseError, operatorKey, parseLease } from "../src/index.js";
+import { LeaseError, operatorKey, parseLease, ready } from "../src/index.js";
 import { MAX_LEASE_BYTES } from "../src/lease.js";
 import { decodeFrame, encodeFrame } from "../src/mrpc.js";
+
+await ready();
 
 const text =
 	'{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}';

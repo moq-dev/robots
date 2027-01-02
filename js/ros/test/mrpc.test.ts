@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import fc from "fast-check";
-import { LeaseError } from "../src/index.js";
+import { LeaseError, ready } from "../src/index.js";
 import { decodeFrame, encodeFrame, MAX_RPC_BODY_BYTES, MrpcError, type RpcFrame } from "../src/mrpc.js";
 import { random } from "./random.js";
+
+await ready();
 
 interface Golden {
 	valid: {

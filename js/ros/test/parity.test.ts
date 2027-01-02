@@ -186,13 +186,21 @@ test("byte sequences decode to views of the frame's own memory, at any depth", (
 		words: Uint16Array.of(7, 65535),
 		one: 5,
 	});
-	// What was decoded can be sent back, and so can a Node buffer.
+	// What was decoded can be sent back, and a Node Buffer works for unsigned byte sequences.
 	const decoded = type.decode(encoded) as { data: Uint8Array; fixed: Int8Array };
 	expect(type.encode(decoded)).toEqual(encoded);
 	expect(decoded.fixed).toEqual(Int8Array.of(-1, 0, 1));
-	expect(type.encode({ ...decoded, data: Buffer.from(decoded.data), fixed: Buffer.from(decoded.fixed) })).toEqual(
-		encoded,
-	);
+	expect(type.encode({ ...decoded, data: Buffer.from(decoded.data) })).toEqual(encoded);
+	// Signed/unsigned typed-array mismatches are rejected instead of reinterpreting two's-complement bytes.
+	for (const mismatch of [
+		{ ...decoded, fixed: Uint8Array.of(255, 0, 1) },
+		{ ...decoded, fixed: Uint8Array.of(0, 1, 2) },
+		{ ...decoded, fixed: Buffer.from(decoded.fixed) },
+		{ ...decoded, data: Int8Array.of(-1, 0, 1) },
+		{ ...decoded, data: Int8Array.of(1, 2, 3) },
+	]) {
+		expect(() => type.encode(mismatch)).toThrow(CdrError);
+	}
 	for (const parts of [null, 1, {}, [null], [[]]]) expect(() => type.encode({ ...decoded, parts })).toThrow(CdrError);
 	// A frame inside a larger buffer, as the transport hands them over.
 	const buffer = new Uint8Array(encoded.length + 32);
@@ -231,7 +239,14 @@ test("a full bulk frame preserves signed occupancy values and rejects overflow",
 	expect(decoded.data[0]).toBe(-1);
 	expect(decoded.data.at(-1)).toBe(-128);
 	expect(type.encode({ data: Uint8Array.of(255).buffer })).toEqual(type.encode({ data: [-1] }));
-	for (const invalid of [[128], [-129], [0.5], { offset: 0, length: 0 }, new Uint8Array(data.length + 1)])
+	for (const invalid of [
+		[128],
+		[-129],
+		[0.5],
+		{ offset: 0, length: 0 },
+		new Uint8Array(data.length + 1),
+		new Int8Array(data.length + 1),
+	])
 		expect(() => type.encode({ data: invalid })).toThrow(CdrError);
 });
 
@@ -362,5 +377,7 @@ test("paths come from the proven namespace", () => {
 	expect(core.commandPath({ prefix: "fleet/r1", rank: 0, operator: "alice" })).toBe("fleet/r1/.ros/cmd/alice");
 	for (const prefix of ["..", "a/../b", "a%2fb", "a//b"])
 		expect(() => core.parseCommandPath(`${prefix}/.ros/cmd/bob`)).toThrow(TypeError);
+	for (const bad of ["", "alice", "a/../b", "fleet/r1"])
+		expect(() => core.parseCommandPath(bad)).toThrow(/invalid command path/);
 	expect(() => core.escape("")).toThrow(TypeError);
 });

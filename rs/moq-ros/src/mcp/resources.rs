@@ -20,10 +20,16 @@ fn unescape(value: &str) -> Result<String> {
     Ok(decoded)
 }
 
-pub(super) struct Watch(tokio::task::JoinHandle<()>);
+/// A subscription's place in its session and in the server.
+type Slot = Arc<[tokio::sync::OwnedSemaphorePermit; 2]>;
+
+pub(super) struct Watch {
+    task: tokio::task::JoinHandle<()>,
+    slot: Slot,
+}
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.0.abort()
+        self.task.abort()
     }
 }
 
@@ -83,7 +89,23 @@ impl Session {
             }
             return Ok(json!({"contents":contents}));
         }
-        let permit = self.bridge.subscriptions.clone().try_acquire_owned()?;
+        // Subscribing again restarts a watch whose track ended, in the slot it has.
+        let held = {
+            let mut resources = self.resources.lock();
+            resources.retain(|_, watch| !watch.task.is_finished());
+            resources.get(uri).map(|watch| watch.slot.clone())
+        };
+        let slot = match held {
+            Some(slot) => slot,
+            None => {
+                let session = self.subscriptions.clone().try_acquire_owned();
+                let server = self.bridge.subscriptions.clone().try_acquire_owned();
+                Arc::new([
+                    session.context("session subscription limit")?,
+                    server.context("server subscription limit")?,
+                ])
+            }
+        };
         let remote = self
             .bridge
             .remote
@@ -101,7 +123,6 @@ impl Session {
         let mut resources = self.resources.lock();
         ensure!(!self.closed.is_cancelled(), "session closed");
         let task = tokio::spawn(async move {
-            let _hold = permit;
             // Drain the track while a notification is pending. A single
             // dirty bit coalesces bursts, including while the host is slow.
             let dirty = tokio::sync::Notify::new();
@@ -147,8 +168,7 @@ impl Session {
                 _=send=>{}
             }
         });
-        resources.retain(|_, v| !v.0.is_finished());
-        resources.insert(uri.to_owned(), Watch(task));
+        resources.insert(uri.to_owned(), Watch { task, slot });
         Ok(json!({}))
     }
 }
@@ -215,7 +235,7 @@ impl Robot {
                 let selection =
                     crate::open_camera_catalog(&camera.broadcast, &camera.source, None).await?;
                 let (selected, catalogs, subscriber) =
-                    subscribe_camera(&camera.broadcast, &camera.source, selection).await?;
+                    subscribe_camera(&camera.broadcast, &camera.source, selection, None).await?;
                 (subscriber, Some((camera, catalogs, selected.name)))
             }
             "topic_list" => (self.ros.track("catalog")?.subscribe(None).await?, None),
@@ -255,7 +275,7 @@ impl Subscription {
                 break;
             }
             let (next, catalogs, subscriber) =
-                subscribe_camera(&camera.broadcast, &camera.source, selection).await?;
+                subscribe_camera(&camera.broadcast, &camera.source, selection, None).await?;
             reader = subscriber.ordered();
             generation = Some((camera, catalogs, next.name));
         }
