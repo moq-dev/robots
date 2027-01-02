@@ -6,6 +6,8 @@ mod mcap;
 pub(super) mod ring;
 
 use super::*;
+pub use export::write as export_origin;
+pub use mcap::Export as McapExport;
 use moq_ros_rattle::ros_bag_core as core_bag;
 pub(super) use ring::Budget;
 pub use ring::Ring;

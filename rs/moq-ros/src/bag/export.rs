@@ -504,7 +504,7 @@ async fn read_topics(
     }
 }
 
-pub(super) async fn write(
+pub async fn write(
     origin: moq_net::origin::Consumer,
     offsets: Option<(Duration, Duration)>,
     out: PathBuf,

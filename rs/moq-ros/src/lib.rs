@@ -49,7 +49,7 @@ const VIDEO_REFS: &str = "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec
 type MediaCatalog = moq_mux::catalog::Producer<RosCatalogExt>;
 type MediaCatalogs = moq_mux::catalog::Consumer<RosCatalogExt>;
 
-mod bag;
+pub mod bag;
 mod cli;
 mod foxglove;
 mod graph;

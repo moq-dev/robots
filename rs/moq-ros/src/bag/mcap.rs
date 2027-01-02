@@ -13,7 +13,7 @@ use std::{
 };
 use tempfile::{NamedTempFile, tempfile_in};
 
-pub(super) struct Export {
+pub struct Export {
     samples: Sort,
     file: NamedTempFile,
     writer: writer::Writer,
@@ -21,8 +21,17 @@ pub(super) struct Export {
     video: CompiledSchema,
 }
 
+impl std::fmt::Debug for Export {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Export")
+            .field("channels", &self.sequences.len())
+            .field("runs", &self.samples.runs.count)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Export {
-    pub(super) fn new(directory: &Path, scratch: &Path, zstd: bool) -> Result<Self> {
+    pub fn new(directory: &Path, scratch: &Path, zstd: bool) -> Result<Self> {
         let file = NamedTempFile::new_in(directory)?;
         let writer = writer::Writer::new(file.reopen()?, scratch, zstd)?;
         Ok(Self {
@@ -36,7 +45,7 @@ impl Export {
 
     /// The ROS catalog carries normalized type descriptions, including for
     /// IDL sources. Emit the equivalent complete ROS message definition.
-    pub(super) fn ros(&mut self, name: &str, root: &str, refs: &str) -> Result<u16> {
+    pub fn ros(&mut self, name: &str, root: &str, refs: &str) -> Result<u16> {
         let mut definition = root.replace("/msg/", "/");
         for reference in refs.split("\n===\n").filter(|s| !s.is_empty()) {
             let (ty, body) = reference
@@ -52,20 +61,20 @@ impl Export {
         self.writer.schema(name, &definition)
     }
 
-    pub(super) fn channel(&mut self, topic: &str, schema: u16) -> Result<u16> {
+    pub fn channel(&mut self, topic: &str, schema: u16) -> Result<u16> {
         self.writer.channel(topic, schema)
     }
 
-    pub(super) fn lease(&mut self) -> Result<u16> {
+    pub fn lease(&mut self) -> Result<u16> {
         self.writer.channel("/moq/lease", 0)
     }
 
-    pub(super) fn camera(&mut self, topic: &str) -> Result<u16> {
+    pub fn camera(&mut self, topic: &str) -> Result<u16> {
         let schema = self.ros(VIDEO_TYPE, VIDEO_MSG, VIDEO_REFS)?;
         self.channel(topic, schema)
     }
 
-    pub(super) fn video(
+    pub fn video(
         &mut self,
         channel: u16,
         ns: u64,
@@ -84,7 +93,7 @@ impl Export {
         self.message(channel, ns, &bytes)
     }
 
-    pub(super) fn message(&mut self, channel: u16, ns: u64, payload: &[u8]) -> Result<()> {
+    pub fn message(&mut self, channel: u16, ns: u64, payload: &[u8]) -> Result<()> {
         let seq = self.sequences.entry(channel).or_default();
         *seq = seq
             .checked_add(1)
@@ -93,7 +102,7 @@ impl Export {
     }
 
     /// Only publish a complete file. Never overwrite an existing incident.
-    pub(super) fn finish(mut self, output: &Path) -> Result<()> {
+    pub fn finish(mut self, output: &Path) -> Result<()> {
         self.samples
             .finish(|key, payload| self.writer.message(key, payload))?;
         self.writer.finish(&self.sequences)?;

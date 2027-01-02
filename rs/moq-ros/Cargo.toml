@@ -80,6 +80,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "stream",
 ] }
+swole = "0.5.0"
 tokio = { version = "1", features = ["test-util"] }
 kio = { version = "0.7.4", features = ["sim"] }
 moq-net = { version = "0.22.6", features = ["test-support"] }
@@ -87,3 +88,11 @@ zenoh = { version = "1.10.2", default-features = false, features = [
   "transport_tcp",
   "unstable",
 ] }
+
+[[bench]]
+name = "crc32"
+harness = false
+
+[[bench]]
+name = "mcap_export"
+harness = false
