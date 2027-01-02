@@ -1,0 +1,310 @@
+//! One complete datagram is the unit of validation. Payloads and inline parameters are spans
+//! into the datagram, including any RTPS alignment bytes after the serialized payload.
+use core::slice::copy_chunk_at;
+use crate::scalar::{EMPTY, Error, Identity, LAST, Span, UDP, UNKNOWN, put, put16, put32, put_sn, short, sn, take, view, word};
+use crate::pl_cdr::{framed, inline, reply_qos, write_list};
+use crate::frag::{Fragments, extent};
+
+pub const PAD: u8 = 1;
+pub const ACKNACK: u8 = 6;
+pub const HEARTBEAT: u8 = 7;
+pub const GAP: u8 = 8;
+pub const INFO_TS: u8 = 9;
+pub const INFO_DST: u8 = 14;
+pub const NACK_FRAG: u8 = 18;
+pub const HEARTBEAT_FRAG: u8 = 19;
+pub const DATA: u8 = 21;
+pub const DATA_FRAG: u8 = 22;
+const MAX_PARTS: usize = 256;
+
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub version: u16,
+    pub vendor: u16,
+    pub prefix: [u8; 12],
+}
+
+#[derive(Clone, Copy)]
+pub struct Bitmap { pub base: u64, pub bits: u32, pub words: [u32; 8] }
+
+pub const NO_BITS: Bitmap = Bitmap { base: 0, bits: 0, words: [0; 8] };
+
+/// Entity IDs are four octets in network order, independent of the endian flag.
+/// first is writerSN, firstSN or gapStart. INFO_TS uses first and last for seconds and fraction.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub kind: u8,
+    pub flags: u8,
+    pub to_end: bool,
+    pub destination: [u8; 12],
+    pub reader: u32,
+    pub writer: u32,
+    pub first: u64,
+    pub last: u64,
+    pub count: u32,
+    pub set: Bitmap,
+    pub fragments: Fragments,
+    pub related: Identity,
+    pub disposed: [u8; 16],
+    pub inline_qos: Span,
+    pub payload: Span,
+}
+
+pub fn part(kind: u8, flags: u8) -> Part {
+    Part { kind, flags, to_end: false, destination: [0; 12], reader: 0, writer: 0,
+        first: 0, last: 0, count: 0, set: NO_BITS,
+        fragments: Fragments { sample: 0, size: 0, first: 0, count: 0 },
+        related: UNKNOWN, disposed: [0; 16], inline_qos: EMPTY, payload: EMPTY }
+}
+
+pub fn header(bytes: &[u8]) -> Result<Header, Error> {
+    if bytes.len() > UDP { return Err(Error::Limit); }
+    if bytes.len() < 24 || !bytes.starts_with(b"RTPS") { return Err(Error::Malformed); }
+    let mut at = 4usize;
+    let version = short(bytes, &mut at, false)?;
+    if version < 0x201 || version > 0x2ff { return Err(Error::Unsupported); }
+    let vendor = short(bytes, &mut at, false)?;
+    let prefix = copy_chunk_at(bytes, 8);
+    if prefix == [0; 12] { return Err(Error::Malformed); }
+    Ok(Header { version, vendor, prefix })
+}
+
+pub fn selected(set: Bitmap, number: u64) -> bool {
+    if number < set.base || number - set.base >= set.bits as u64 || set.bits > 256 { return false; }
+    let bit = number - set.base;
+    if bit >= 256 { return false; }
+    set.words[(bit / 32) as usize] & (0x80000000u32 >> (bit % 32)) != 0
+}
+
+fn bitmap(bytes: &[u8], at: &mut usize, le: bool, fragment: bool) -> Result<Bitmap, Error> {
+    let base = if fragment { word(bytes, at, le)? as u64 } else { sn(bytes, at, le)? };
+    let bits = word(bytes, at, le)?;
+    let max = if fragment { 0xffffffffu64 } else { LAST };
+    if (base == 0 && (fragment || bits != 0)) || bits > 256 || base > max || (bits.saturating_sub(1) as u64) > max - base { return Err(Error::Malformed); }
+    let mut words = [0u32; 8];
+    for i in 0..8usize {
+        if i * 32 < bits as usize { words[i] = word(bytes, at, le)?; }
+    }
+    Ok(Bitmap { base, bits, words })
+}
+
+fn endpoints(bytes: &[u8], at: &mut usize, p: &mut Part) -> Result<(), Error> {
+    p.reader = word(bytes, at, false)?;
+    p.writer = word(bytes, at, false)?;
+    if p.writer == 0 { return Err(Error::Malformed); }
+    Ok(())
+}
+
+fn control(bytes: &[u8], at: &mut usize, p: &mut Part) -> Result<(), Error> {
+    let le = p.flags & 1 != 0;
+    endpoints(bytes, at, p)?;
+    if p.kind != ACKNACK {
+        p.first = sn(bytes, at, le)?;
+        if p.first == 0 { return Err(Error::Malformed); }
+    }
+    match p.kind {
+        ACKNACK => p.set = bitmap(bytes, at, le, false)?,
+        HEARTBEAT => {
+            p.last = sn(bytes, at, le)?;
+            if p.first > p.last.saturating_add(1) { return Err(Error::Malformed); }
+        }
+        GAP => {
+            p.set = bitmap(bytes, at, le, false)?;
+            if p.set.base < p.first { return Err(Error::Malformed); }
+            return Ok(());
+        }
+        NACK_FRAG => p.set = bitmap(bytes, at, le, true)?,
+        HEARTBEAT_FRAG => {
+            p.last = word(bytes, at, le)? as u64;
+            if p.last == 0 { return Err(Error::Malformed); }
+        }
+        _ => return Err(Error::Unsupported),
+    }
+    p.count = word(bytes, at, le)?;
+    Ok(())
+}
+
+pub(crate) fn builtin(writer: u32) -> bool {
+    writer == 0x100c2 || writer == 0x3c2 || writer == 0x4c2
+}
+
+fn data(bytes: &[u8], at: &mut usize, p: &mut Part) -> Result<(), Error> {
+    let le = p.flags & 1 != 0;
+    let fragmented = p.kind == DATA_FRAG;
+    let extra = short(bytes, at, le)?;
+    let offset = short(bytes, at, le)?;
+    if extra != 0 || offset != (if fragmented { 28 } else { 16 }) { return Err(Error::Unsupported); }
+    endpoints(bytes, at, p)?;
+    p.first = sn(bytes, at, le)?;
+    if p.first == 0 { return Err(Error::Malformed); }
+    if fragmented {
+        if p.flags & 4 != 0 { return Err(Error::Unsupported); }
+        p.fragments = Fragments {
+            first: word(bytes, at, le)?, count: short(bytes, at, le)?,
+            size: short(bytes, at, le)?, sample: word(bytes, at, le)?,
+        };
+    } else if p.flags & 12 != 4 && (!builtin(p.writer) || p.flags & 6 != 2) { return Err(Error::Unsupported); }
+    if p.flags & 2 != 0 {
+        let start = *at;
+        p.related = inline(bytes, at, le)?;
+        p.inline_qos = Span { start, end: *at };
+    }
+    p.payload = Span { start: *at, end: bytes.len() };
+    let payload = view(bytes, p.payload)?;
+    if fragmented {
+        let span = extent(p.fragments)?;
+        let len = span.end.saturating_sub(span.start);
+        if len == 0 || len > payload.len() || payload.len() - len > 3 { return Err(Error::Malformed); }
+    } else if p.flags & 4 == 0 {
+        if (p.flags & 8 == 0) != payload.is_empty() { return Err(Error::Malformed); }
+        p.disposed = crate::pl_cdr::disposed(view(bytes, p.inline_qos)?, le, payload, p.writer == 0x100c2)?;
+        if bytes.len() < 20 || &p.disposed[..12] != &bytes[8..20] { return Err(Error::Conflict); }
+    } else if builtin(p.writer) {
+        framed(payload)?;
+    } else if payload.len() < 4 { return Err(Error::Malformed); }
+    *at = bytes.len();
+    Ok(())
+}
+
+fn read(bytes: &[u8], at: &mut usize) -> Result<Part, Error> {
+    let h = take(bytes, at, 2)?;
+    let mut p = part(h[0], h[1]);
+    let le = p.flags & 1 != 0;
+    let len = short(bytes, at, le)? as usize;
+    p.to_end = len == 0 && p.kind != PAD && p.kind != INFO_TS;
+    let end = if p.to_end { bytes.len() } else { (*at).checked_add(len).ok_or(Error::Malformed)? };
+    if end > bytes.len() || (end < bytes.len() && end % 4 != 0) { return Err(Error::Malformed); }
+    let body = &bytes[..end];
+    match p.kind {
+        // INFO_SRC changes sender identity. Security framing cannot be skipped safely.
+        0x0c | 0x30..=0x34 => return Err(Error::Unsupported),
+        INFO_DST => p.destination = copy_chunk_at(take(body, at, 12)?, 0),
+        INFO_TS => {
+            if p.flags & 2 == 0 {
+                p.first = word(body, at, le)? as u64;
+                p.last = word(body, at, le)? as u64;
+            }
+        }
+        DATA | DATA_FRAG => data(body, at, &mut p)?,
+        ACKNACK | HEARTBEAT | GAP | NACK_FRAG | HEARTBEAT_FRAG => control(body, at, &mut p)?,
+        _ => { p.payload = Span { start: *at, end }; *at = end; }
+    }
+    if *at != end { return Err(Error::Malformed); }
+    Ok(p)
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Vec<Part>, Error> {
+    header(bytes)?;
+    let mut at = 20usize;
+    let mut parts = Vec::new();
+    let mut destination = [0u8; 12];
+    for _ in 0..MAX_PARTS {
+        let mut p = read(bytes, &mut at)?;
+        if p.kind == INFO_DST { destination = p.destination; }
+        else { p.destination = destination; }
+        parts.try_push(p).map_err(|_| Error::OutOfMemory)?;
+        if at == bytes.len() { return Ok(parts); }
+    }
+    Err(Error::Limit)
+}
+
+fn write_set(out: &mut Vec<u8>, set: Bitmap, le: bool, fragment: bool) -> Result<(), Error> {
+    if set.bits > 256 { return Err(Error::Limit); }
+    if fragment {
+        put32(out, u32::try_from(set.base).map_err(|_| Error::Limit)?, le)?;
+    } else { put_sn(out, set.base, le)?; }
+    put32(out, set.bits, le)?;
+    for i in 0..8usize {
+        if i * 32 < set.bits as usize { put32(out, set.words[i], le)?; }
+    }
+    Ok(())
+}
+
+fn write_body(out: &mut Vec<u8>, p: Part, backing: &[u8]) -> Result<(), Error> {
+    let le = p.flags & 1 != 0;
+    match p.kind {
+        INFO_DST => return put(out, &p.destination),
+        INFO_TS => {
+            if p.flags & 2 == 0 {
+                put32(out, u32::try_from(p.first).map_err(|_| Error::Limit)?, le)?;
+                put32(out, u32::try_from(p.last).map_err(|_| Error::Limit)?, le)?;
+            }
+            return Ok(());
+        }
+        DATA | DATA_FRAG => {
+            put16(out, 0, le)?;
+            put16(out, if p.kind == DATA { 16 } else { 28 }, le)?;
+        }
+        ACKNACK | HEARTBEAT | GAP | NACK_FRAG | HEARTBEAT_FRAG => {}
+        _ => return put(out, view(backing, p.payload)?),
+    }
+    put32(out, p.reader, false)?;
+    put32(out, p.writer, false)?;
+    if p.kind != ACKNACK { put_sn(out, p.first, le)?; }
+    match p.kind {
+        DATA | DATA_FRAG => {
+            if p.kind == DATA_FRAG {
+                let f = p.fragments;
+                put32(out, f.first, le)?;
+                put16(out, f.count, le)?;
+                put16(out, f.size, le)?;
+                put32(out, f.sample, le)?;
+            }
+            if p.flags & 2 != 0 {
+                if p.inline_qos == EMPTY {
+                    put(out, &reply_qos(p.related, le)?)?;
+                } else {
+                    let raw = view(backing, p.inline_qos)?;
+                    let mut at = 0usize;
+                    if inline(raw, &mut at, le)? != p.related { return Err(Error::Conflict); }
+                    write_list(out, raw, false, le)?;
+                }
+            } else if p.related != UNKNOWN || p.inline_qos != EMPTY { return Err(Error::Malformed); }
+            let payload = view(backing, p.payload)?;
+            if p.kind == DATA && builtin(p.writer) && !payload.is_empty() { return write_list(out, payload, true, le); }
+            return put(out, payload);
+        }
+        ACKNACK | NACK_FRAG => write_set(out, p.set, le, p.kind == NACK_FRAG)?,
+        GAP => return write_set(out, p.set, le, false),
+        HEARTBEAT => put_sn(out, p.last, le)?,
+        HEARTBEAT_FRAG => put32(out, u32::try_from(p.last).map_err(|_| Error::Limit)?, le)?,
+        _ => return Err(Error::Unsupported),
+    }
+    put32(out, p.count, le)
+}
+
+fn write_part(out: &mut Vec<u8>, p: Part, backing: &[u8]) -> Result<(), Error> {
+    let mut at = out.len();
+    if at % 4 != 0 { return Err(Error::Malformed); }
+    put(out, &[p.kind, p.flags, 0, 0])?;
+    let start = out.len();
+    write_body(out, p, backing)?;
+    if start < 2 || start > out.len() || out.len() - start > 65535 { return Err(Error::Limit); }
+    if !p.to_end {
+        let length = (out.len() - start) as u16;
+        let bytes = if p.flags & 1 != 0 { length.to_le_bytes() } else { length.to_be_bytes() };
+        out[start - 2] = bytes[0];
+        out[start - 1] = bytes[1];
+    }
+    // One set of semantic checks for locally constructed and received traffic.
+    let checked = read(out, &mut at)?;
+    if at != out.len() || checked.to_end != p.to_end { return Err(Error::Malformed); }
+    Ok(())
+}
+
+pub fn encode(h: Header, parts: &[Part], backing: &[u8]) -> Result<Vec<u8>, Error> {
+    if parts.is_empty() || parts.len() > MAX_PARTS { return Err(Error::Limit); }
+    let mut out = Vec::new();
+    put(&mut out, b"RTPS")?;
+    put16(&mut out, h.version, false)?;
+    put16(&mut out, h.vendor, false)?;
+    put(&mut out, &h.prefix)?;
+    let mut last = false;
+    for p in parts.iter() {
+        if last { return Err(Error::Malformed); }
+        write_part(&mut out, *p, backing)?;
+        last = p.to_end;
+    }
+    header(&out)?;
+    Ok(out)
+}

@@ -1,0 +1,496 @@
+//! DDSI-RTPS 9.6.2 parameter lists. Value spans refer to the encapsulated PL_CDR payload.
+use crate::scalar::{EMPTY, Error, Identity, LAST, Span, UDP, UNKNOWN, put, put16, put32, short, take, view, word};
+use core::slice::copy_chunk_at;
+
+const MAX_PARAMETERS: usize = 256;
+const NAME: usize = 4096;
+pub const UNKNOWN_SN: u64 = 0xffff_ffff_0000_0000;
+
+#[derive(Clone, Copy)]
+pub struct Parameter { pub id: u16, pub value: Span }
+
+fn next(bytes: &[u8], at: &mut usize, le: bool) -> Result<Parameter, Error> {
+    let id = short(bytes, at, le)?;
+    let len = short(bytes, at, le)? as usize;
+    if len % 4 != 0 || (id == 1 && len != 0) { return Err(Error::Malformed); }
+    let start = *at;
+    take(bytes, at, len)?;
+    Ok(Parameter { id, value: Span { start, end: *at } })
+}
+
+/// Validate framing before a reliable builtin reader advances. Resolve policies and
+/// mandatory extensions in discover, so an unsupported endpoint cannot block SEDP.
+pub(crate) fn framed(bytes: &[u8]) -> Result<(), Error> {
+    let le = encapsulation(bytes)?;
+    let mut at = 4usize;
+    for _ in 0..MAX_PARAMETERS {
+        if next(bytes, &mut at, le)?.id == 1 {
+            if at != bytes.len() { return Err(Error::Malformed); }
+            return Ok(());
+        }
+    }
+    Err(Error::Limit)
+}
+
+pub(crate) fn inline(bytes: &[u8], at: &mut usize, le: bool) -> Result<Identity, Error> {
+    let mut found = UNKNOWN;
+    let mut ids = 0u8;
+    for _ in 0..MAX_PARAMETERS {
+        let p = next(bytes, at, le)?;
+        if p.id & 0x4000 != 0 { return Err(Error::Unsupported); }
+        if p.id == 1 { return Ok(found); }
+        if p.id == 0x83 || p.id == 0x800f {
+            let id = if p.id == 0x83 { 1u8 } else { 2u8 };
+            let value = view(bytes, p.value)?;
+            if value.len() != 24 || ids & id != 0 { return Err(Error::Malformed); }
+            let guid: [u8; 16] = copy_chunk_at(value, 0);
+            let mut offset = 16usize;
+            let high = word(value, &mut offset, le)?;
+            let low = word(value, &mut offset, le)?;
+            let sequence = ((high as u64) << 32) | low as u64;
+            if sequence == 0 || (sequence > LAST && sequence != UNKNOWN_SN) { return Err(Error::Malformed); }
+            let identity = Identity { guid, sequence };
+            if ids != 0 && found != identity { return Err(Error::Conflict); }
+            found = identity;
+            ids |= id;
+        }
+    }
+    Err(Error::Limit)
+}
+
+pub fn reply_qos(identity: Identity, le: bool) -> Result<Vec<u8>, Error> {
+    if identity.sequence == 0 || (identity.sequence > LAST && identity.sequence != UNKNOWN_SN) { return Err(Error::Malformed); }
+    let mut out = Vec::new();
+    for id in [0x83u16, 0x800f] {
+        put16(&mut out, id, le)?;
+        put16(&mut out, 24, le)?;
+        put(&mut out, &identity.guid)?;
+        put32(&mut out, (identity.sequence >> 32) as u32, le)?;
+        put32(&mut out, (identity.sequence & 0xffffffff) as u32, le)?;
+    }
+    put16(&mut out, 1, le)?;
+    put16(&mut out, 0, le)?;
+    Ok(out)
+}
+
+/// Cyclone ROS services use an opaque eight-byte client id and a CDR int64, in-band.
+#[derive(Clone, Copy)]
+pub struct InBand { pub client: [u8; 8], pub sequence: u64 }
+
+pub fn cyclone_identity(cdr: &[u8]) -> Result<InBand, Error> {
+    if cdr.len() < 20 || cdr[0] != 0 || cdr[1] > 1 { return Err(Error::Malformed); }
+    let client = copy_chunk_at(cdr, 4);
+    let seq = copy_chunk_at(cdr, 12);
+    let sequence = if cdr[1] == 1 { u64::from_le_bytes(seq) } else { u64::from_be_bytes(seq) };
+    Ok(InBand { client, sequence })
+}
+
+#[derive(Clone, Copy)]
+pub struct Locator {
+    pub id: u16,
+    pub kind: u32,
+    pub port: u32,
+    pub address: [u8; 16],
+}
+pub const NONE: Locator = Locator { id: 0, kind: 0, port: 0, address: [0; 16] };
+
+#[derive(Clone, Copy)]
+pub struct Qos {
+    pub reliable: bool,
+    pub transient: bool,
+    pub keep_all: bool,
+    pub unsupported: bool,
+    // DDSI Duration_t as seconds in the high word and a binary fraction in the low word.
+    pub deadline: u64,
+    pub liveliness: u32,
+    pub lease: u64,
+    pub depth: u32,
+    pub max_samples: u32,
+    pub max_instances: u32,
+    pub max_per_instance: u32,
+}
+
+#[derive(Drop)]
+pub struct Announcement {
+    pub participant: [u8; 16],
+    pub endpoint: [u8; 16],
+    pub version: u16,
+    pub vendor: u16,
+    pub lease_seconds: u32,
+    pub lease_fraction: u32,
+    pub endpoints: u32,
+    pub locators: Vec<Locator>,
+    pub topic: Span,
+    pub type_name: Span,
+    pub user_data: Span,
+    pub typehash: Span,
+    pub qos: Qos,
+}
+
+pub fn default_qos() -> Qos {
+    Qos { reliable: false, transient: false, depth: 1, keep_all: false, unsupported: false,
+            deadline: LAST, liveliness: 0, lease: LAST,
+            max_samples: u32::MAX, max_instances: u32::MAX, max_per_instance: u32::MAX }
+}
+
+pub fn defaults() -> Announcement {
+    Announcement {
+        participant: [0; 16], endpoint: [0; 16], version: 0, vendor: 0,
+        lease_seconds: 0, lease_fraction: 0, endpoints: 0, locators: Vec::new(),
+        topic: EMPTY, type_name: EMPTY, user_data: EMPTY, typehash: EMPTY,
+        qos: default_qos(),
+    }
+}
+
+fn text(bytes: &[u8], p: Parameter, le: bool, name: bool) -> Result<Span, Error> {
+    let mut start = p.value.start;
+    let len = word(bytes, &mut start, le)? as usize;
+    let end = start.checked_add(len).ok_or(Error::Malformed)?;
+    if len > NAME + 1 { return Err(Error::Limit); }
+    if end > p.value.end || p.value.end - end > 3 { return Err(Error::Malformed); }
+    if !name { return Ok(Span { start, end }); }
+    if end > bytes.len() || len < 2 || end <= start || bytes[end - 1] != 0 { return Err(Error::Malformed); }
+    let value = &bytes[start..end - 1];
+    if core::str::from_utf8(value).is_err() { return Err(Error::Malformed); }
+    for byte in value { if *byte == 0 { return Err(Error::Malformed); } }
+    Ok(Span { start, end: end - 1 })
+}
+
+fn hash(bytes: &[u8], data: Span) -> Result<Span, Error> {
+    let mut found = EMPTY;
+    let mut start = data.start;
+    if data.end > bytes.len() { return Err(Error::Malformed); }
+    for i in data.start..data.end {
+        if bytes[i] == b';' {
+            if i < start { return Err(Error::Malformed); }
+            let entry = &bytes[start..i];
+            if entry.starts_with(b"typehash=") {
+                if found != EMPTY || entry.len() != 80 || !entry.starts_with(b"typehash=RIHS01_") { return Err(Error::Malformed); }
+                for byte in &entry[16..] {
+                    if !((*byte >= b'0' && *byte <= b'9') || (*byte >= b'a' && *byte <= b'f') || (*byte >= b'A' && *byte <= b'F')) { return Err(Error::Malformed); }
+                }
+                found = Span { start: start.saturating_add(9), end: i };
+            }
+            start = i + 1;
+        }
+    }
+    if start <= data.end && bytes[start..data.end].starts_with(b"typehash=") { return Err(Error::Malformed); }
+    Ok(found)
+}
+
+fn limit(v: u32) -> bool { v == u32::MAX || (v != 0 && v <= 0x7fffffff) }
+
+/// DDS 1.4 §2.2.3.13. Our partition is "". The only fnmatch patterns
+/// which accept it consist solely of zero or more unescaped stars.
+fn default_partition(v: &[u8], le: bool) -> Result<bool, Error> {
+    let mut at = 0usize;
+    let count = word(v, &mut at, le)? as usize;
+    // Each CDR string has a length word and at least a padded NUL.
+    if count > v.len() / 8 { return Err(Error::Malformed); }
+    let mut matched = count == 0;
+    for _ in 0..count {
+        let n = word(v, &mut at, le)? as usize;
+        if n == 0 || n > NAME + 1 { return Err(Error::Malformed); }
+        let name = take(v, &mut at, n)?;
+        if name.len() != n || name[n - 1] != 0 || core::str::from_utf8(name).is_err() { return Err(Error::Malformed); }
+        let mut stars = true;
+        for c in &name[..n - 1] {
+            if *c == 0 { return Err(Error::Malformed); }
+            if *c != b'*' { stars = false; }
+        }
+        if stars { matched = true; }
+        take(v, &mut at, (4 - n % 4) % 4)?;
+    }
+    if at != v.len() { return Err(Error::Malformed); }
+    Ok(matched)
+}
+
+fn assign(a: &mut Announcement, bytes: &[u8], p: Parameter, le: bool) -> Result<(), Error> {
+    let v = view(bytes, p.value)?;
+    let mut at = 0usize;
+    match p.id {
+        0x15 | 0x16 => {
+            if v.len() != 4 { return Err(Error::Malformed); }
+            let value = short(v, &mut at, false)?;
+            if p.id == 0x15 { a.version = value; } else { a.vendor = value; }
+        }
+        0x50 | 0x5a => {
+            if v.len() != 16 { return Err(Error::Malformed); }
+            let guid = copy_chunk_at(v, 0);
+            if p.id == 0x50 { a.participant = guid; } else { a.endpoint = guid; }
+        }
+        2 => {
+            if v.len() != 8 { return Err(Error::Malformed); }
+            a.lease_seconds = word(v, &mut at, le)?;
+            a.lease_fraction = word(v, &mut at, le)?;
+            if a.lease_seconds > 0x7fffffff { return Err(Error::Malformed); }
+        }
+        0x58 => {
+            if v.len() != 4 { return Err(Error::Malformed); }
+            a.endpoints = word(v, &mut at, le)?;
+        }
+        0x2f | 0x30 | 0x31 | 0x32 | 0x33 | 0x48 => {
+            // A locator occupies one of the MAX_PARAMETERS entries in discover.
+            if v.len() != 24 { return Err(Error::Malformed); }
+            let kind = word(v, &mut at, le)?;
+            let port = word(v, &mut at, le)?;
+            if (kind == 1 || kind == 2) && (port == 0 || port > 65535) { return Err(Error::Malformed); }
+            a.locators.try_push(Locator { id: p.id, kind, port, address: copy_chunk_at(v, 8) }).map_err(|_| Error::OutOfMemory)?;
+        }
+        5 => a.topic = text(bytes, p, le, true)?,
+        7 => a.type_name = text(bytes, p, le, true)?,
+        0x2c => {
+            a.user_data = text(bytes, p, le, false)?;
+            a.typehash = hash(bytes, a.user_data)?;
+        }
+        0x1a => {
+            if v.len() != 12 { return Err(Error::Malformed); }
+            let kind = word(v, &mut at, le)?;
+            if kind != 1 && kind != 2 { return Err(Error::Unsupported); }
+            a.qos.reliable = kind == 2;
+        }
+        0x1b | 0x23 => {
+            if p.id == 0x1b {
+                if v.len() != 12 { return Err(Error::Malformed); }
+                a.qos.liveliness = word(v, &mut at, le)?;
+                if a.qos.liveliness > 2 { return Err(Error::Unsupported); }
+                a.qos.lease = crate::scalar::sn(v, &mut at, le)?;
+            } else {
+                if v.len() != 8 { return Err(Error::Malformed); }
+                a.qos.deadline = crate::scalar::sn(v, &mut at, le)?;
+            }
+        }
+        0x1d => {
+            if v.len() != 4 { return Err(Error::Malformed); }
+            let kind = word(v, &mut at, le)?;
+            if kind > 3 { return Err(Error::Unsupported); }
+            if kind > 1 { a.qos.unsupported = true; }
+            a.qos.transient = kind != 0;
+        }
+        0x1f => {
+            // DDS OWNERSHIP is exact-match. Local endpoints are SHARED.
+            if v.len() != 4 { return Err(Error::Malformed); }
+            if word(v, &mut at, le)? != 0 { a.qos.unsupported = true; }
+        }
+        0x29 => {
+            if !default_partition(v, le)? { a.qos.unsupported = true; }
+        }
+        0x40 => {
+            if v.len() != 8 { return Err(Error::Malformed); }
+            let kind = word(v, &mut at, le)?;
+            if kind > 1 { return Err(Error::Unsupported); }
+            a.qos.keep_all = kind == 1;
+            if !a.qos.keep_all { a.qos.depth = word(v, &mut at, le)?; }
+            if a.qos.depth == 0 || a.qos.depth > 0x7fffffff { return Err(Error::Malformed); }
+        }
+        0x41 => {
+            if v.len() != 12 { return Err(Error::Malformed); }
+            a.qos.max_samples = word(v, &mut at, le)?;
+            a.qos.max_instances = word(v, &mut at, le)?;
+            a.qos.max_per_instance = word(v, &mut at, le)?;
+            if !limit(a.qos.max_samples) || !limit(a.qos.max_instances) || !limit(a.qos.max_per_instance) { return Err(Error::Malformed); }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn repeatable(id: u16) -> bool {
+    matches!(id, 0 | 0x2f | 0x30 | 0x31 | 0x32 | 0x33 | 0x48)
+}
+
+fn encapsulation(bytes: &[u8]) -> Result<bool, Error> {
+    if bytes.len() > UDP { return Err(Error::Limit); }
+    if bytes.len() < 4 || bytes[0] != 0 || (bytes[1] != 2 && bytes[1] != 3) { return Err(Error::Malformed); }
+    Ok(bytes[1] == 3)
+}
+
+/// Index serialized SEDP changes independently of support for the advertised policies.
+pub(crate) fn endpoint_key(bytes: &[u8]) -> Result<[u8; 16], Error> {
+    let le = encapsulation(bytes)?;
+    let mut at = 4usize;
+    let mut key = [0u8; 16];
+    for _ in 0..MAX_PARAMETERS {
+        let p = next(bytes, &mut at, le)?;
+        if p.id == 1 {
+            if at != bytes.len() || key == [0; 16] { return Err(Error::Malformed); }
+            return Ok(key);
+        }
+        if p.id == 0x5a {
+            let v = view(bytes, p.value)?;
+            if v.len() != 16 || key != [0; 16] { return Err(Error::Malformed); }
+            key = copy_chunk_at(v, 0);
+            if key == [0; 16] { return Err(Error::Malformed); }
+        }
+    }
+    Err(Error::Limit)
+}
+
+pub fn discover(bytes: &[u8]) -> Result<Announcement, Error> {
+    let le = encapsulation(bytes)?;
+    let mut a = defaults();
+    let mut seen = [false; 128];
+    let mut at = 4usize;
+    for _ in 0..MAX_PARAMETERS {
+        let p = next(bytes, &mut at, le)?;
+        if p.id & 0x4000 != 0 { return Err(Error::Unsupported); }
+        if p.id == 1 {
+            if at != bytes.len() { return Err(Error::Malformed); }
+            if a.endpoint == [0; 16] {
+                if a.participant == [0; 16] || a.version == 0 || a.vendor == 0 || a.endpoints == 0 || !seen[2] { return Err(Error::Malformed); }
+            } else if a.topic == EMPTY || a.type_name == EMPTY { return Err(Error::Malformed); }
+            if !seen[0x1a] && a.endpoint[15] == 3 { a.qos.reliable = true; }
+            return Ok(a);
+        }
+        let index = p.id as usize;
+        if index < 128 && !repeatable(p.id) {
+            if seen[index] { return Err(Error::Conflict); }
+            seen[index] = true;
+        }
+        assign(&mut a, bytes, p, le)?;
+    }
+    Err(Error::Limit)
+}
+
+/// Rebuild list headers, retaining the ordering, extension parameters and padding of the sender.
+pub(crate) fn write_list(out: &mut Vec<u8>, bytes: &[u8], encapsulated: bool, little: bool) -> Result<(), Error> {
+    let mut at = 0usize;
+    let mut le = little;
+    if encapsulated {
+        le = encapsulation(bytes)?;
+        put(out, take(bytes, &mut at, 4)?)?;
+    }
+    for _ in 0..MAX_PARAMETERS {
+        let p = next(bytes, &mut at, le)?;
+        let value = view(bytes, p.value)?;
+        if value.len() > 65535 { return Err(Error::Limit); }
+        put16(out, p.id, le)?;
+        put16(out, value.len() as u16, le)?;
+        put(out, value)?;
+        if p.id == 1 {
+            if at != bytes.len() { return Err(Error::Malformed); }
+            return Ok(());
+        }
+    }
+    Err(Error::Limit)
+}
+
+fn field(out: &mut Vec<u8>, id: u16, value: &[u8]) -> Result<(), Error> {
+    if value.len() > UDP || value.len() % 4 != 0 { return Err(Error::Limit); }
+    put16(out, id, true)?;
+    put16(out, value.len() as u16, true)?;
+    put(out, value)
+}
+
+fn variable(out: &mut Vec<u8>, id: u16, value: &[u8], name: bool) -> Result<(), Error> {
+    if value.len() > NAME { return Err(Error::Limit); }
+    let n = value.len() + if name { 1usize } else { 0usize };
+    let pad = (4 - (n % 4)) % 4;
+    put16(out, id, true)?;
+    put16(out, (4 + n + pad) as u16, true)?;
+    put32(out, n as u32, true)?;
+    put(out, value)?;
+    let zeros = [0u8; 4];
+    put(out, &zeros[..n + pad - value.len()])
+}
+
+/// Canonical PL_CDR_LE for a new announcement. The spans in a refer to backing.
+pub fn announce(a: &Announcement, backing: &[u8]) -> Result<Vec<u8>, Error> {
+    if a.locators.len() >= MAX_PARAMETERS { return Err(Error::Limit); }
+    let mut out = Vec::new();
+    put(&mut out, &[0, 3, 0, 0])?;
+    for pair in [(0x15u16, a.version), (0x16u16, a.vendor)] {
+        let value = pair.1.to_be_bytes();
+        field(&mut out, pair.0, &[value[0], value[1], 0, 0])?;
+    }
+    if a.participant != [0; 16] { field(&mut out, 0x50, &a.participant)?; }
+    for loc in a.locators.iter() {
+        if !repeatable(loc.id) || loc.id == 0 { return Err(Error::Malformed); }
+        put16(&mut out, loc.id, true)?;
+        put16(&mut out, 24, true)?;
+        put32(&mut out, loc.kind, true)?;
+        put32(&mut out, loc.port, true)?;
+        put(&mut out, &loc.address)?;
+    }
+    if a.endpoint == [0; 16] {
+        field(&mut out, 0x58, &a.endpoints.to_le_bytes())?;
+        put16(&mut out, 2, true)?;
+        put16(&mut out, 8, true)?;
+        put32(&mut out, a.lease_seconds, true)?;
+        put32(&mut out, a.lease_fraction, true)?;
+    } else {
+        field(&mut out, 0x5a, &a.endpoint)?;
+        variable(&mut out, 5, view(backing, a.topic)?, true)?;
+        variable(&mut out, 7, view(backing, a.type_name)?, true)?;
+        let qos = a.qos;
+        if qos.unsupported { return Err(Error::Unsupported); }
+        put16(&mut out, 0x23, true)?;
+        put16(&mut out, 8, true)?;
+        crate::scalar::put_sn(&mut out, qos.deadline, true)?;
+        put16(&mut out, 0x1b, true)?;
+        put16(&mut out, 12, true)?;
+        put32(&mut out, qos.liveliness, true)?;
+        crate::scalar::put_sn(&mut out, qos.lease, true)?;
+        field(&mut out, 0x1d, &[if qos.transient { 1 } else { 0 }, 0, 0, 0])?;
+        field(&mut out, 0x1a, &[if qos.reliable { 2 } else { 1 }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+        put16(&mut out, 0x40, true)?;
+        put16(&mut out, 8, true)?;
+        put32(&mut out, if qos.keep_all { 1 } else { 0 }, true)?;
+        put32(&mut out, qos.depth, true)?;
+        put16(&mut out, 0x41, true)?;
+        put16(&mut out, 12, true)?;
+        put32(&mut out, qos.max_samples, true)?;
+        put32(&mut out, qos.max_instances, true)?;
+        put32(&mut out, qos.max_per_instance, true)?;
+    }
+    if a.user_data != EMPTY { variable(&mut out, 0x2c, view(backing, a.user_data)?, false)?; }
+    field(&mut out, 1, &[])?;
+    discover(&out)?;
+    Ok(out)
+}
+
+/// Builtin dispose/unregister is the only key-bearing traffic this subset accepts.
+/// Fast DDS sends just a key hash. Cyclone sends a PL_CDR key after the status.
+pub(crate) fn disposed(qos: &[u8], le: bool, key: &[u8], participant: bool) -> Result<[u8; 16], Error> {
+    let mut at = 0usize;
+    let mut status = false;
+    let mut guid = [0u8; 16];
+    for _ in 0..MAX_PARAMETERS {
+        let p = next(qos, &mut at, le)?;
+        if p.id & 0x4000 != 0 { return Err(Error::Unsupported); }
+        if p.id == 1 { break; }
+        let value = view(qos, p.value)?;
+        if p.id == 0x70 {
+            if value.len() != 16 || guid != [0;16] { return Err(Error::Malformed); }
+            guid = copy_chunk_at(value, 0);
+        }
+        if p.id == 0x71 {
+            let mut i = 0usize;
+            if status || value.len() != 4 || word(value, &mut i, false)? & 3 == 0 { return Err(Error::Malformed); }
+            status = true;
+        }
+    }
+    if !status || at != qos.len() { return Err(Error::Malformed); }
+    if !key.is_empty() {
+        let order = encapsulation(key)?;
+        let mut offset = 4usize;
+        let p = next(key, &mut offset, order)?;
+        if p.id != (if participant { 0x50 } else { 0x5a }) || next(key, &mut offset, order)?.id != 1 || offset != key.len() { return Err(Error::Malformed); }
+        let v = view(key, p.value)?;
+        if v.len() != 16 { return Err(Error::Malformed); }
+        let g = copy_chunk_at(v, 0);
+        if guid != [0;16] && g != guid { return Err(Error::Conflict); }
+        guid = g;
+    }
+    if guid == [0;16] { return Err(Error::Malformed); }
+    Ok(guid)
+}
+
+pub fn dispose_qos(guid: [u8; 16]) -> Result<Vec<u8>, Error> {
+    if guid == [0;16] { return Err(Error::Malformed); }
+    let mut out = Vec::new();
+    field(&mut out, 0x70, &guid)?;
+    field(&mut out, 0x71, &[0,0,0,3])?;
+    field(&mut out, 1, &[])?;
+    Ok(out)
+}

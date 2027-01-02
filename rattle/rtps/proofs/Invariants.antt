@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget, ◌+◌, ◌≤◌, ◌≡◌
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.rtps.specs use charged
+from Rattle.rtps.crate.given use frag-accounted-given
+
+abbrev pub frag-accounted {𝓁} : frag-accounted-given {𝓁, _}
+frag-accounted = record {
+  loop-slot = λ now.
+    (now.used + charged now.slot-iterator ≡ charged now.args.slots.now) ×
+    (now.used ≤ now.end) × (now.end ≤ now.args.capacity);
+}

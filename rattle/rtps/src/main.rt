@@ -1,0 +1,11 @@
+#![total]
+#![never_panics]
+
+pub mod scalar;
+pub mod frag;
+pub mod wire;
+pub mod reliable;
+pub mod discovery;
+pub mod pl_cdr;
+
+fn main() {}

@@ -30,6 +30,30 @@ impl core::fmt::Display for ros_mcap::Error {
 
 impl std::error::Error for ros_mcap::Error {}
 
+/// Rust bindings generated from the proven `rtps` Rattle crate.
+pub mod rtps {
+    #![allow(
+        clippy::all,
+        unreachable_patterns,
+        dead_code,
+        improper_ctypes_definitions,
+        rustdoc::all,
+        unused_imports,
+        unused_macros,
+        unused_unsafe
+    )]
+
+    include!(concat!(env!("OUT_DIR"), "/rtps/lib.rs"));
+}
+
+impl core::fmt::Debug for rtps::Writer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Writer")
+            .field("retained_bytes", &rtps::retained(self))
+            .finish_non_exhaustive()
+    }
+}
+
 pub use ros_cdr::CdrError;
 
 impl core::fmt::Display for CdrError {

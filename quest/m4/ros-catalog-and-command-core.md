@@ -4,7 +4,7 @@
 
 Create the proven `#![never_panics]` `#![total]` `rattle/ros_catalog` crate covering the bounded `ros/catalog` v1 JSON document (`rs/moq-ros-dds/src/catalog.rs`), `ros-command.v1` / `ros/lease` wire envelopes (`rs/moq-ros-dds/src/relay.rs`, `rs/moq-ros-dds/src/bridge.rs`), ROS↔DDS topic/type/endpoint naming (`rs/moq-ros-dds/src/dds.rs`, `rs/moq-ros-dds/src/discovery.rs`), RPC header helpers (`rs/moq-ros-dds/src/rpc.rs`), and pure `.msg`/`.srv`/`.action`/`.idl` dependency resolution (`rs/moq-ros-dds/src/schema.rs`), add `schemas/ros-lease.v1.schema.json`, and wire `ros_catalog` into both the existing Rust bridge and `@moq/ros` WASM so catalog and command validation never diverge.
 
-Non-goals: implementing RTPS/DDS UDP sockets (tracked in `/quest/m4/rtps-wire-core.md` and `/quest/m4/native-dds-and-zenoh-drivers.md`), changing any `v1` wire schema fields, or deleting `rs/moq-ros-dds` before the native runtime cutover.
+Non-goals: implementing RTPS/DDS UDP sockets (tracked in `/quest/m4/native-dds-and-zenoh-drivers.md`), changing any `v1` wire schema fields, or deleting `rs/moq-ros-dds` before the native runtime cutover.
 
 ## Plan
 

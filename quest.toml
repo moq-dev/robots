@@ -143,6 +143,17 @@ paths = [
 ]
 run = "just test-crate ros_bridge"
 
+[tests.rtps]
+tier = "gate"
+tags = ["test"]
+paths = [
+  "rattle/rtps/**",
+  "tests/rtps.*",
+  "tests/fixtures/rtps/**",
+  "snek.toml",
+]
+run = "just test-crate rtps"
+
 [tests.zenoh_wire]
 tier = "gate"
 tags = ["test"]
@@ -199,6 +210,7 @@ paths = [
   "tests/fixtures/ros_mcap/**",
   "tests/fixtures/ros_peer/**",
   "tests/fixtures/ros_schema/**",
+  "tests/fixtures/rtps/**",
   "tests/fixtures/zenoh/**",
   "snek.toml",
   "rattle/*/snek.toml",

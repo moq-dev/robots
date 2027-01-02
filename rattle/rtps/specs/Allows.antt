@@ -1,0 +1,57 @@
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, no_more, fallible_allocations
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+    -- Only the checked append grows a datagram, the integer encoders call it.
+    ("scalar::put", fallible_allocations),
+    ("scalar::put16", fallible_allocations),
+    ("scalar::put32", fallible_allocations),
+    ("scalar::put_sn", fallible_allocations),
+    -- Own the bounded list of locators, including cleanup on a failed decode.
+    ("pl_cdr::Announcement::impl-Drop", fallible_allocations),
+    ("pl_cdr::assign", fallible_allocations),
+    ("pl_cdr::discover", fallible_allocations),
+    -- Build the paired standard and legacy inline-QoS parameters.
+    ("pl_cdr::reply_qos", fallible_allocations),
+    -- Build a builtin key hash, disposal status and sentinel.
+    ("pl_cdr::dispose_qos", fallible_allocations),
+    -- Encode existing parameters, or a new participant/endpoint advertisement.
+    ("pl_cdr::write_list", fallible_allocations),
+    ("pl_cdr::variable", fallible_allocations),
+    ("pl_cdr::field", fallible_allocations),
+    ("pl_cdr::announce", fallible_allocations),
+    -- Decoding owns the bounded vector of submessages.
+    ("wire::decode", fallible_allocations),
+    -- Assemble a bounded UDP datagram and its optional inline parameters.
+    ("wire::write_set", fallible_allocations),
+    ("wire::write_body", fallible_allocations),
+    ("wire::write_part", fallible_allocations),
+    ("wire::encode", fallible_allocations),
+    -- Own and drop the parsed discovery advertisement while updating fixed slots.
+    ("discovery::observe", fallible_allocations),
+    -- A writer owns peer slots and history. Attaching reserves a slot. Trimming,
+    -- detaching and cumulative ACK release cached payloads. Publishing copies CDR.
+    ("reliable::Writer::impl-Drop", fallible_allocations),
+    ("reliable::Sample::impl-Drop", fallible_allocations),
+    ("reliable::attach", fallible_allocations),
+    ("reliable::trim", fallible_allocations),
+    ("reliable::detach", fallible_allocations),
+    ("reliable::acknowledge", fallible_allocations),
+    -- Both publication paths store one bounded change. Dispose builds a key/status list.
+    ("reliable::publish", fallible_allocations),
+    ("reliable::dispose", fallible_allocations),
+    ("reliable::record", fallible_allocations),
+    -- Each send owns at most one encoded UDP datagram, including repair and timer paths.
+    ("reliable::SendUdp::impl-Drop", fallible_allocations),
+    ("reliable::addressed", fallible_allocations),
+    ("reliable::emit", fallible_allocations),
+    ("reliable::send", fallible_allocations),
+    ("reliable::probe", fallible_allocations),
+    ("reliable::heartbeat", fallible_allocations),
+    ("reliable::repair", fallible_allocations),
+    ("reliable::respond", fallible_allocations),
+    ("", no_more)
+]

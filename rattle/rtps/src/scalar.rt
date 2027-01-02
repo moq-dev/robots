@@ -1,0 +1,70 @@
+//! RTPS octet strings, endian-sensitive integers and split sequence numbers.
+use core::slice::copy_chunk_at;
+
+pub const UDP: usize = 65507;
+pub const LAST: u64 = 0x7fff_ffff_ffff_ffff;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Error { Malformed, Unsupported, Limit, OutOfMemory, Conflict, Unmatched }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Span { pub start: usize, pub end: usize }
+
+pub const EMPTY: Span = Span { start: 0, end: 0 };
+
+pub fn view(bytes: &[u8], span: Span) -> Result<&[u8], Error> {
+    if span.start > span.end || span.end > bytes.len() { return Err(Error::Malformed); }
+    Ok(&bytes[span.start..span.end])
+}
+
+pub(crate) fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], Error>
+    ensures taken { (it : _) → result ≡ Ok it → length it.now ≡ n }
+{
+    let start = *at;
+    let end = start.checked_add(n).ok_or(Error::Malformed)?;
+    if end > bytes.len() { return Err(Error::Malformed); }
+    *at = end;
+    Ok(&bytes[start..end])
+}
+
+pub(crate) fn short(bytes: &[u8], at: &mut usize, le: bool) -> Result<u16, Error> {
+    let v: [u8; 2] = copy_chunk_at(take(bytes, at, 2)?, 0);
+    Ok(if le { u16::from_le_bytes(v) } else { u16::from_be_bytes(v) })
+}
+
+pub(crate) fn word(bytes: &[u8], at: &mut usize, le: bool) -> Result<u32, Error> {
+    let v: [u8; 4] = copy_chunk_at(take(bytes, at, 4)?, 0);
+    Ok(if le { u32::from_le_bytes(v) } else { u32::from_be_bytes(v) })
+}
+
+pub(crate) fn sn(bytes: &[u8], at: &mut usize, le: bool) -> Result<u64, Error> {
+    let high = word(bytes, at, le)?;
+    let low = word(bytes, at, le)?;
+    if high > 0x7fffffff { return Err(Error::Malformed); }
+    Ok(((high as u64) << 32) | low as u64)
+}
+
+pub(crate) fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    if out.len() > UDP || bytes.len() > UDP - out.len() { return Err(Error::Limit); }
+    out.try_extend_from_copies(bytes).map_err(|_| Error::OutOfMemory)
+}
+
+pub(crate) fn put16(out: &mut Vec<u8>, value: u16, le: bool) -> Result<(), Error> {
+    let bytes = if le { value.to_le_bytes() } else { value.to_be_bytes() };
+    put(out, &bytes)
+}
+
+pub(crate) fn put32(out: &mut Vec<u8>, value: u32, le: bool) -> Result<(), Error> {
+    let bytes = if le { value.to_le_bytes() } else { value.to_be_bytes() };
+    put(out, &bytes)
+}
+
+pub(crate) fn put_sn(out: &mut Vec<u8>, value: u64, le: bool) -> Result<(), Error> {
+    if value > LAST { return Err(Error::Malformed); }
+    put32(out, (value >> 32) as u32, le)?;
+    put32(out, (value & 0xffffffff) as u32, le)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Identity { pub guid: [u8; 16], pub sequence: u64 }
+
+pub const UNKNOWN: Identity = Identity { guid: [0; 16], sequence: 0 };

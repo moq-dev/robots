@@ -32,7 +32,6 @@ Implementation guidance:
 ## Required
 
 - [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - provides `SchemaIndex`, naming, and `SampleIdentity` codecs
-- [Build proven sans-IO RTPS 2.3/DDS protocol core in Rattle (rattle/rtps)](/quest/m4/rtps-wire-core.md) - provides the sans-IO RTPS 2.3 protocol engine
 
 ## Waiting
 

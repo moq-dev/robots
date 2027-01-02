@@ -4,10 +4,11 @@ use std::{
     process::Command,
 };
 
-const CRATES: [&str; 7] = [
+const CRATES: [&str; 8] = [
     "ros_schema",
     "ros_bridge",
     "ros_cdr",
+    "rtps",
     "zenoh_wire",
     "ros_zenoh_core",
     "ros_bag_core",
@@ -61,14 +62,8 @@ fn rewrite_generated(output: &Path, crate_name: &str) {
     collect_rust_files(output, &mut files);
     for path in files {
         let source = fs::read_to_string(&path).expect("read generated Rust source");
-        let source = source
-            .replace(
-                "crate::{rt, simd}",
-                &format!("crate::{crate_name}::{{rt, simd}}"),
-            )
-            .replace("crate::mir", &format!("crate::{crate_name}::mir"))
-            .replace("crate::rt", &format!("crate::{crate_name}::rt"))
-            .replace("crate::simd", &format!("crate::{crate_name}::simd"));
+        // Qualify once. A second pass for `crate::rt` would also match `crate::rtps`.
+        let source = source.replace("crate::", &format!("crate::{crate_name}::"));
         fs::write(path, source).expect("write generated Rust source");
     }
 }

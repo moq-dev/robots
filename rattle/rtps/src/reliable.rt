@@ -1,0 +1,584 @@
+//! Per-writer KeepLast and one receive cursor per matched writer. The driver fans out
+//! by GUID and drains one datagram at a time, including retransmits, for backpressure.
+use core::slice::copy_chunk_at;
+use crate::scalar::{Error, Identity, LAST, Span, UNKNOWN};
+use crate::frag::{Assembly, Fragments, MAX_SAMPLE, fragment, reassemble, vacant};
+use crate::wire::{ACKNACK, DATA, DATA_FRAG, GAP, HEARTBEAT, HEARTBEAT_FRAG, NACK_FRAG, INFO_DST, Bitmap, Header, Part, encode, part, selected};
+use crate::discovery::Endpoint;
+use crate::pl_cdr::{Locator, Qos};
+
+#[derive(Clone, Copy)]
+pub struct ScheduleTimer { pub deadline: u64 }
+
+#[derive(Drop)]
+pub struct SendUdp { pub to: Locator, pub bytes: Vec<u8> }
+
+#[derive(Clone, Copy)]
+pub struct DeliverSample { pub key: Identity, pub related: Identity, pub disposed: [u8; 16], pub payload: Span }
+
+#[derive(Clone, Copy)]
+pub struct Publication {
+    pub sequence: u64,
+    pub matched: usize,
+    pub retained: bool,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Proxy {
+    peer: Endpoint,
+    first: u64,
+    ack: u64,
+    // Best-effort uses ack as a local send cursor, never as a wire acknowledgment.
+    fragment: u32,
+    ack_count: u32,
+    frag_count: u32,
+    have_ack: bool,
+    have_frag: bool,
+}
+
+#[derive(Drop)]
+struct Sample { key: [u8; 16], disposal: bool, sequence: u64, related: Identity, data: Vec<u8> }
+
+#[derive(Drop)]
+pub struct Writer {
+    header: Header,
+    entity: u32,
+    qos: Qos,
+    chunk: u16,
+    cap: usize,
+    depth: usize,
+    peers: Vec<Proxy>,
+    max_peers: usize,
+    history: Vec<Sample>,
+    used: usize,
+    last: u64,
+    count: u32,
+}
+
+fn sedp(entity: u32) -> bool { entity == 0x3c2 || entity == 0x4c2 }
+
+pub fn writer(header: Header, entity: u32, qos: Qos, cap: usize, chunk: u16, max_peers: usize) -> Result<Writer, Error> {
+    // SEDP stores one current change per instance (DDSI-RTPS tables 8.77 and 8.78).
+    let depth = if sedp(entity) { qos.max_instances.min(qos.max_samples) }
+        else { qos.depth.min(qos.max_samples).min(qos.max_per_instance) } as usize;
+    if sedp(entity) && (!qos.transient || !qos.reliable || qos.depth == 0 || qos.max_per_instance == 0) { return Err(Error::Unsupported); }
+    if qos.keep_all || qos.unsupported { return Err(Error::Unsupported); }
+    if cap < 4 || entity == 0 || depth == 0 || chunk < 4 || chunk > 61440 || chunk % 4 != 0 || max_peers == 0 { return Err(Error::Limit); }
+    Ok(Writer { header, entity, qos, cap, depth: depth.min(cap / 4), chunk,
+        peers: Vec::new(), max_peers, history: Vec::new(), used: 0, last: 0, count: 0 })
+}
+
+fn entity(guid: [u8; 16]) -> u32 { u32::from_be_bytes(copy_chunk_at(&guid, 12)) }
+
+fn oldest(w: &Writer) -> u64 {
+    match w.history.first() { Some(s) => s.sequence, None => w.last.saturating_add(1) }
+}
+
+/// A volatile reader starts strictly after the last write. Duplicate SEDP announcements
+/// refresh a locator without resetting acknowledgment progress.
+pub fn attach(w: &mut Writer, peer: Endpoint) -> Result<u64, Error> {
+    if !peer.matched || peer.writer || !crate::discovery::compatible(w.qos, peer.qos) { return Err(Error::Unmatched); }
+    if sedp(w.entity) && (!peer.qos.reliable || !peer.qos.transient) { return Err(Error::Unmatched); }
+    for proxy in w.peers.iter_mut() {
+        if proxy.peer.guid == peer.guid {
+            proxy.peer.to = peer.to;
+            return Ok(proxy.first);
+        }
+    }
+    if w.peers.len() >= w.max_peers { return Err(Error::Limit); }
+    let first = if peer.qos.transient { oldest(w) } else { w.last.saturating_add(1) };
+    w.peers.try_push(Proxy { peer, first, ack: first.saturating_sub(1), fragment: 1, ack_count: 0, frag_count: 0,
+        have_ack: false, have_frag: false }).map_err(|_| Error::OutOfMemory)?;
+    Ok(first)
+}
+
+fn minimum_ack(w: &Writer) -> u64 {
+    let mut ack = w.last;
+    for peer in w.peers.iter() { if peer.peer.qos.reliable { ack = ack.min(peer.ack); } }
+    ack
+}
+
+pub fn wait_for_acknowledgments(w: &Writer, through: u64) -> bool {
+    through <= w.last && minimum_ack(w) >= through
+}
+
+pub fn retained(w: &Writer) -> usize { w.used }
+
+/// Volatile data is reclaimable only after all reliable ACKs and all best-effort sends.
+/// KeepLast may replace an unstarted sample, but never split an active send.
+fn trim(w: &mut Writer, incoming: usize) -> Result<(), Error> {
+    let mut through = w.last;
+    let mut active = u64::MAX;
+    for peer in w.peers.iter() {
+        through = through.min(peer.ack);
+        if peer.fragment > 1 { active = active.min(peer.ack.saturating_add(1)); }
+    }
+    if sedp(w.entity) {
+        // A disposal need only survive until the last existing reader has seen it.
+        let mut live = 0usize;
+        let history = w.history.as_mut_slice();
+        for i in 0..history.len() {
+            if history[i].disposal && history[i].sequence <= through {
+                w.used = w.used.saturating_sub(history[i].data.len());
+            } else if live <= i {
+                if live != i { history.swap(live, i); }
+                live += 1;
+            }
+        }
+        if live <= w.history.len() { w.history.truncate(live); }
+        return Ok(());
+    }
+    if w.qos.transient { through = 0; }
+    let mut n = 0usize;
+    let mut left = w.history.len();
+    let mut used = w.used;
+    for sample in w.history.iter() {
+        if sample.sequence > through && (incoming == 0 || (left < w.depth && used <= w.cap.saturating_sub(incoming))) { break; }
+        if sample.sequence >= active { return Err(Error::Limit); }
+        used = used.saturating_sub(sample.data.len());
+        n = n.saturating_add(1);
+        left = left.saturating_sub(1);
+    }
+    if n != 0 && n <= w.history.len() {
+        w.history.as_mut_slice().rotate_left(n);
+        w.history.truncate(left);
+        w.used = used;
+    }
+    Ok(())
+}
+
+pub fn detach(w: &mut Writer, guid: [u8; 16]) -> bool {
+    let mut found = false;
+    let mut index = 0usize;
+    for (i, proxy) in w.peers.iter().enumerate() {
+        if proxy.peer.guid == guid { index = i; found = true; break; }
+    }
+    if found && index < w.peers.len() {
+        let last = w.peers.len() - 1;
+        let replacement = w.peers[last];
+        w.peers[index] = replacement;
+        w.peers.truncate(last);
+        let _ = trim(w, 0);
+    }
+    found
+}
+
+pub fn publish(w: &mut Writer, data: &[u8], related: Identity) -> Result<Publication, Error> {
+    let key = if sedp(w.entity) { crate::pl_cdr::endpoint_key(data)? } else { [0; 16] };
+    record(w, data, related, key, false)
+}
+
+/// Store the actual inline list in history. Disposal is a sequenced change even without CDR.
+pub fn dispose(w: &mut Writer, guid: [u8; 16]) -> Result<Publication, Error> {
+    if !crate::wire::builtin(w.entity) || &guid[..12] != &w.header.prefix[..] { return Err(Error::Conflict); }
+    let qos = crate::pl_cdr::dispose_qos(guid)?;
+    record(w, &qos, UNKNOWN, guid, true)
+}
+
+fn record(w: &mut Writer, data: &[u8], related: Identity, key: [u8; 16], disposal: bool) -> Result<Publication, Error>
+    ensures stored { (p : _) → result ≡ Ok p → (p.bytes ≤ w.old.cap) × (p.sequence ≡ w.old.last + 1) }
+{
+    if data.len() < 4 || data.len() > MAX_SAMPLE || data.len() > w.cap || w.last >= LAST - 1 { return Err(Error::Limit); }
+    if related != UNKNOWN && (related.sequence == 0 || (related.sequence > LAST && related.sequence != crate::pl_cdr::UNKNOWN_SN)) { return Err(Error::Malformed); }
+    let sequence = w.last + 1;
+    let matched = w.peers.len();
+    let cap = w.cap;
+    let keyed = sedp(w.entity);
+    let keep = matched > 0 || (w.qos.transient && !(keyed && disposal));
+    let mut replace = w.history.len();
+    if keyed {
+        if &key[..12] != &w.header.prefix[..] || key[15] != (if w.entity == 0x3c2 { 3 } else { 4 }) { return Err(Error::Conflict); }
+        let mut used = w.used;
+        for (i, sample) in w.history.iter().enumerate() {
+            if sample.key == key {
+                replace = i;
+                used = used.saturating_sub(sample.data.len());
+                break;
+            }
+        }
+        if keep && (used > cap - data.len() || (replace == w.history.len() && replace >= w.depth)) { return Err(Error::Limit); }
+    }
+    let mut bytes = Vec::new();
+    if keep {
+        // Finish all fallible allocations before discarding history.
+        bytes.try_extend_from_copies(data).map_err(|_| Error::OutOfMemory)?;
+        w.history.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+    }
+    if replace < w.history.len() {
+        w.used = w.used.saturating_sub(w.history.remove(replace).data.len());
+    }
+    if keep {
+        if !keyed { trim(w, data.len())?; }
+        if w.used > cap - data.len() || w.history.len() >= w.depth { return Err(Error::Limit); }
+        w.history.try_push(Sample { key, disposal, sequence, related, data: bytes }).map_err(|_| Error::OutOfMemory)?;
+        w.used += data.len();
+    }
+    if w.used > cap { return Err(Error::Limit); }
+    w.last = sequence;
+    Ok(Publication { sequence, matched, retained: keep, bytes: w.used })
+}
+
+fn proxy(w: &Writer, guid: [u8; 16]) -> Result<Proxy, Error> {
+    for p in w.peers.iter() { if p.peer.guid == guid { return Ok(*p); } }
+    Err(Error::Unmatched)
+}
+
+fn addressed(h: Header, to: Endpoint, p: Part, bytes: &[u8]) -> Result<SendUdp, Error> {
+    let mut dst = part(INFO_DST, 1);
+    dst.destination = copy_chunk_at(&to.guid, 0);
+    Ok(SendUdp { to: to.to, bytes: encode(h, &[dst, p], bytes)? })
+}
+
+/// SEDP replacements leave holes. A GAP must stop before the next live instance.
+fn locate(w: &Writer, sequence: u64) -> usize {
+    if !sedp(w.entity) {
+        return usize::try_from(sequence.saturating_sub(oldest(w))).unwrap_or(w.history.len());
+    }
+    for (i, s) in w.history.iter().enumerate() {
+        if s.sequence >= sequence { return i; }
+    }
+    w.history.len()
+}
+
+fn emit(w: &Writer, target: Proxy, sequence: u64, number: u32) -> Result<SendUdp, Error> {
+    if sequence == 0 || sequence > w.last || number == 0 { return Err(Error::Malformed); }
+    let first = oldest(w).max(target.first);
+    let mut p = part(GAP, 1);
+    p.reader = entity(target.peer.guid);
+    p.writer = w.entity;
+    p.first = sequence;
+    if sequence < first {
+        p.set.base = first;
+        return addressed(w.header, target.peer, p, &[]);
+    }
+    let index = locate(w, sequence);
+    let Some(s) = w.history.get(index) else {
+        p.set.base = w.last.saturating_add(1);
+        return addressed(w.header, target.peer, p, &[]);
+    };
+    if s.sequence != sequence {
+        p.set.base = s.sequence;
+        return addressed(w.header, target.peer, p, &[]);
+    }
+    let len = s.data.len();
+    if len > MAX_SAMPLE { return Err(Error::Limit); }
+    if s.disposal {
+        if number != 1 { return Err(Error::Malformed); }
+        p.kind = DATA;
+        p.flags = 3;
+        p.inline_qos = Span { start: 0, end: len };
+    } else if len > w.chunk as usize {
+        p.kind = DATA_FRAG;
+        p.fragments = Fragments { sample: len as u32, size: w.chunk, first: number, count: 1 };
+        p.payload = fragment(len, w.chunk, number)?;
+    } else {
+        if number != 1 { return Err(Error::Malformed); }
+        p.kind = DATA;
+        p.flags = 5;
+        p.payload = Span { start: 0, end: len };
+    }
+    if s.related != UNKNOWN { p.flags |= 2; p.related = s.related; }
+    addressed(w.header, target.peer, p, &s.data)
+}
+
+/// For best-effort, drain each peer in increasing sequence and fragment order.
+/// Commit progress only after successfully constructing the datagram.
+pub fn send(w: &mut Writer, guid: [u8; 16], sequence: u64, number: u32) -> Result<SendUdp, Error> {
+    let target = proxy(w, guid)?;
+    let action = emit(w, target, sequence, number)?;
+    if target.peer.qos.reliable || sequence <= target.ack || sequence < oldest(w) { return Ok(action); }
+    if sequence != oldest(w).max(target.ack.saturating_add(1)) || number != target.fragment { return Err(Error::Conflict); }
+    let index = locate(w, sequence);
+    let s = w.history.get(index).ok_or(Error::Unmatched)?;
+    let more = !s.disposal && (number as usize).saturating_mul(w.chunk as usize) < s.data.len();
+    for peer in w.peers.iter_mut() {
+        if peer.peer.guid == guid {
+            peer.ack = if more { sequence.saturating_sub(1) } else { sequence };
+            peer.fragment = if more { number.saturating_add(1) } else { 1 };
+            break;
+        }
+    }
+    if !more { trim(w, 0)?; }
+    Ok(action)
+}
+
+pub fn heartbeat(w: &mut Writer, guid: [u8; 16], fragmented: u64, now: u64, period: u64) -> Result<(SendUdp, ScheduleTimer), Error> {
+    let target = proxy(w, guid)?;
+    if !target.peer.qos.reliable || period == 0 { return Err(Error::Unmatched); }
+    let mut p = part(HEARTBEAT, 1);
+    p.writer = w.entity;
+    p.reader = entity(guid);
+    p.first = oldest(w).max(target.first);
+    p.last = w.last;
+    p.count = w.count.wrapping_add(1);
+    if fragmented != 0 {
+        if fragmented < p.first || w.chunk == 0 { return Err(Error::Unmatched); }
+        let index = locate(w, fragmented);
+        let s = w.history.get(index).ok_or(Error::Unmatched)?;
+        if s.sequence != fragmented { return Err(Error::Unmatched); }
+        if s.disposal || s.data.len() <= w.chunk as usize { return Err(Error::Malformed); }
+        p.kind = HEARTBEAT_FRAG;
+        p.first = fragmented;
+        p.last = ((s.data.len() - 1) / (w.chunk as usize) + 1) as u64;
+    }
+    let action = addressed(w.header, target.peer, p, &[])?;
+    w.count = p.count;
+    Ok((action, ScheduleTimer { deadline: now.saturating_add(period) }))
+}
+
+/// A duplicate or delayed count must not resurrect an old repair request.
+fn newer(count: u32, prior: u32) -> bool { count != prior && count.wrapping_sub(prior) < 0x80000000 }
+
+pub fn acknowledge(w: &mut Writer, guid: [u8; 16], p: Part) -> Result<bool, Error> {
+    if (p.destination != [0; 12] && p.destination != w.header.prefix) || p.writer != w.entity || p.reader != entity(guid) || p.set.bits > 256 { return Err(Error::Conflict); }
+    if p.kind == ACKNACK {
+        if (p.set.base == 0 && p.set.bits != 0) || p.set.base.saturating_sub(1) > w.last { return Err(Error::Malformed); }
+    } else if p.kind != NACK_FRAG || p.set.base == 0 || p.first == 0 || p.first > w.last { return Err(Error::Malformed); }
+    let mut found = false;
+    for target in w.peers.iter_mut() {
+        if target.peer.guid == guid && target.peer.qos.reliable {
+            if p.kind == ACKNACK {
+                if target.have_ack && !newer(p.count, target.ack_count) { return Ok(false); }
+                target.have_ack = true;
+                target.ack_count = p.count;
+                target.ack = target.ack.max(p.set.base.saturating_sub(1));
+            } else {
+                if target.have_frag && !newer(p.count, target.frag_count) { return Ok(false); }
+                target.have_frag = true;
+                target.frag_count = p.count;
+            }
+            found = true;
+            break;
+        }
+    }
+    if !found { return Err(Error::Unmatched); }
+    trim(w, 0)?;
+    Ok(true)
+}
+
+/// Drive once for each set bit in a fresh ACKNACK/NACK_FRAG. For an ACKNACK,
+/// the caller iterates fragments of that sequence, starting at one.
+pub fn repair(w: &Writer, guid: [u8; 16], request: Part, bit: u32, number: u32) -> Result<SendUdp, Error> {
+    let n = request.set.base.checked_add(bit as u64).ok_or(Error::Limit)?;
+    if request.writer != w.entity || request.reader != entity(guid) || !selected(request.set, n) { return Err(Error::Conflict); }
+    if request.kind == NACK_FRAG {
+        emit(w, proxy(w, guid)?, request.first, u32::try_from(n).map_err(|_| Error::Limit)?)
+    } else if request.kind == ACKNACK { emit(w, proxy(w, guid)?, n, number) }
+    else { Err(Error::Malformed) }
+}
+
+/// One cursor for each local reader and remote writer pair.
+#[derive(Clone, Copy)]
+pub struct Reader {
+    pub header: Header,
+    pub entity: u32,
+    pub remote: Endpoint,
+    pub reliable: bool,
+    pub next: u64,
+    // A GAP or HEARTBEAT can cover several buffered samples with holes between them.
+    pub resume: u64,
+    pub count: u32,
+}
+
+pub fn reader(header: Header, entity: u32, qos: Qos, remote: Endpoint) -> Result<Reader, Error> {
+    if !remote.writer || !remote.matched || entity == 0 || !crate::discovery::compatible(remote.qos, qos) { return Err(Error::Unmatched); }
+    Ok(Reader { header, entity, remote, reliable: qos.reliable, next: 1, resume: 1, count: 0 })
+}
+
+pub(crate) fn for_reader(r: &Reader, h: Header, p: Part) -> bool {
+    r.remote.matched && r.remote.writer && (p.destination == [0; 12] || p.destination == r.header.prefix) && p.writer == entity(r.remote.guid) &&
+        &r.remote.guid[..12] == &h.prefix[..] && (p.reader == 0 || p.reader == r.entity)
+}
+
+pub(crate) fn local_guid(r: &Reader) -> [u8; 16] {
+    let mut guid = [0u8; 16];
+    guid[..12].copy_from_slice(&r.header.prefix);
+    guid[12..].copy_from_slice(&r.entity.to_be_bytes());
+    guid
+}
+
+/// In-order DATA borrows the packet. Fragments and reliable reorder storage
+/// share the driver's fixed arena. Drain queued deliveries after cursor changes.
+pub fn receive(r: &mut Reader, h: Header, p: Part, bytes: &[u8], arena: &mut [u8], slots: &mut Vec<Assembly>, now: u64, ttl: u64) -> Result<Option<DeliverSample>, Error>
+    ensures monotone { r.old.next ≤ r.new.next }
+    ensures ordered { (s : _) → result ≡ Ok (Some s) → (r.new.next ≡ s.key.sequence + 1) × (r.old.reliable ≡ true → s.key.sequence ≡ r.old.next) }
+{
+    if !for_reader(r, h, p) || p.first == 0 || p.first > LAST { return Err(Error::Unmatched); }
+    if p.first < r.next { return Ok(None); }
+    if p.kind != DATA && p.kind != DATA_FRAG { return Err(Error::Malformed); }
+    let key = Identity { guid: r.remote.guid, sequence: p.first };
+    let mut related = p.related;
+    let mut payload = p.payload;
+    if p.kind == DATA_FRAG || (r.reliable && p.first > r.next) {
+        let a = reassemble(arena, slots, now, ttl, r, h, p, bytes)?;
+        if a.missing != 0 || (r.reliable && p.first != r.next) { return Ok(None); }
+        payload = Span { start: a.region.start, end: a.region.bits };
+        related = a.related;
+    } else { crate::scalar::view(bytes, payload)?; }
+    r.next = p.first + 1;
+    Ok(Some(DeliverSample { key, related, disposed: p.disposed, payload }))
+}
+
+/// Return one ordered sample (always in the arena), or None at the first hole.
+pub fn drain(r: &mut Reader, slots: &mut Vec<Assembly>, arena: &[u8]) -> Result<Option<DeliverSample>, Error>
+    ensures monotone { r.old.next ≤ r.new.next }
+    ensures ordered { (s : _) → result ≡ Ok (Some s) → (s.key.sequence ≡ r.old.next) × (s.key.sequence < r.new.next) × (r.new.next ≤ max (s.key.sequence + 1) r.old.resume) }
+{
+    let local = local_guid(r);
+    let mut delivered = None;
+    for slot in slots.iter_mut() {
+        if slot.reader != local || slot.key.guid != r.remote.guid || slot.key.sequence == 0 { continue; }
+        if slot.key.sequence < r.next { *slot = vacant(); continue; }
+        if slot.key.sequence == r.next && slot.missing == 0 {
+            let a = *slot;
+            if a.key.sequence > LAST || a.region.bits > arena.len() || a.region.start >= a.region.bits { return Err(Error::Conflict); }
+            let end = if a.disposed != [0; 16] && a.region.bits - a.region.start == 1 { a.region.start } else { a.region.bits };
+            let payload = Span { start: a.region.start, end };
+            *slot = vacant();
+            delivered = Some(DeliverSample { key: a.key, related: a.related, disposed: a.disposed, payload });
+            break;
+        }
+    }
+    if let Some(d) = delivered {
+        if d.key.sequence != r.next || d.key.sequence > LAST { return Err(Error::Conflict); }
+        r.next = d.key.sequence + 1;
+        if r.next < r.resume { r.next = advance(r, slots, r.resume); }
+    }
+    Ok(delivered)
+}
+
+/// On match and while awaiting the first heartbeat, request the writer's range.
+pub fn probe(r: &mut Reader, now: u64, period: u64) -> Result<(SendUdp, ScheduleTimer), Error> {
+    if !r.reliable || period == 0 { return Err(Error::Unmatched); }
+    let mut p = part(ACKNACK, 1);
+    p.writer = entity(r.remote.guid);
+    p.reader = r.entity;
+    p.set.base = r.next;
+    p.count = r.count.wrapping_add(1);
+    let action = addressed(r.header, r.remote, p, &[])?;
+    r.count = p.count;
+    Ok((action, ScheduleTimer { deadline: now.saturating_add(period) }))
+}
+
+/// Request up to one RTPS bitmap window. Assembly maps use low bits first,
+/// whereas ACKNACK and NACK_FRAG number from the high bit of each word.
+fn holes(base: u64, last: u64, assembly: Option<Assembly>, arena: &[u8]) -> Result<Bitmap, Error> {
+    let mut set = crate::wire::NO_BITS;
+    set.base = base;
+    if base == 0 || base > last { return Ok(set); }
+    set.bits = (last - base + 1).min(256) as u32;
+    for i in 0..256usize {
+        if i >= set.bits as usize { break; }
+        if let Some(a) = assembly {
+            let n = usize::try_from((base - 1).saturating_add(i as u64)).map_err(|_| Error::Conflict)?;
+            let pos = a.region.bits.saturating_add(n / 8);
+            if pos >= a.region.end || pos >= arena.len() { return Err(Error::Conflict); }
+            if arena[pos] & (1u8 << (n % 8)) != 0 { continue; }
+        }
+        set.words[i / 32] |= 0x80000000u32 >> (i % 32);
+    }
+    Ok(set)
+}
+
+fn missing_fragments(a: Assembly, last: u64, arena: &[u8]) -> Result<Bitmap, Error> {
+    let reg = a.region;
+    if reg.end > arena.len() || reg.bits > reg.end || a.size < 4 || reg.start >= reg.bits { return Err(Error::Conflict); }
+    let total = 1 + (reg.bits - reg.start - 1) / a.size as usize;
+    if last > total as u64 { return Err(Error::Malformed); }
+    holes((a.contiguous as u64).saturating_add(1), if last == 0 { total as u64 } else { last }, Some(a), arena)
+}
+
+/// A writer can lose history after we received it. Preserve completed changes
+/// even when a GAP or the new firstSN would otherwise skip them.
+fn advance(r: &Reader, slots: &[Assembly], until: u64) -> u64
+    ensures { (r.now.next ≤ result) × (result ≤ max r.now.next until) }
+{
+    let local = local_guid(r);
+    let mut next = until;
+    for a in slots.iter() {
+        if a.reader == local && a.key.guid == r.remote.guid && a.key.sequence >= r.next && a.missing == 0 {
+            next = next.min(a.key.sequence);
+        }
+    }
+    next.min(until).max(r.next)
+}
+
+/// Consume a GAP, or answer a heartbeat. A final heartbeat with no holes needs no reply.
+/// DDSI-RTPS §8.4.14.1: a sample NACK is legal only if all fragments are missing.
+/// Send the cumulative ACK and one bounded fragment repair window in the same packet.
+pub fn respond(r: &mut Reader, h: Header, p: Part, slots: &[Assembly], arena: &[u8]) -> Result<Option<SendUdp>, Error>
+    ensures monotone { r.old.next ≤ r.new.next }
+{
+    if !for_reader(r, h, p) || !r.reliable { return Err(Error::Unmatched); }
+    if p.first == 0 || p.first > LAST { return Err(Error::Malformed); }
+    let mut next = r.next;
+    if p.kind == GAP {
+        if p.set.base < p.first || p.set.base > LAST || p.set.bits > 256 { return Err(Error::Malformed); }
+        if next >= p.first && next < p.set.base { next = p.set.base; }
+        let mut skip = 0u64;
+        for i in 0..256u64 {
+            if !selected(p.set, next.saturating_add(i)) { break; }
+            skip = i + 1;
+        }
+        r.resume = r.resume.max(next.saturating_add(skip));
+        r.next = advance(r, slots, r.resume);
+        return Ok(None);
+    }
+    let mut ack = part(ACKNACK, 3);
+    ack.reader = r.entity;
+    ack.writer = p.writer;
+    ack.count = r.count.wrapping_add(1);
+    let local = local_guid(r);
+    let mut partial = vacant();
+    if p.kind == HEARTBEAT {
+        if p.last > LAST || p.first > p.last.saturating_add(1) { return Err(Error::Malformed); }
+        next = next.max(p.first).max(r.resume);
+        ack.set = holes(next, p.last, None, &[])?;
+        for a in slots.iter() {
+            let sn = a.key.sequence;
+            if a.reader != local || a.key.guid != r.remote.guid || !selected(ack.set, sn) { continue; }
+            let i = sn.saturating_sub(ack.set.base);
+            if i < 256 { ack.set.words[i as usize / 32] &= !(0x80000000u32 >> (i % 32)); }
+            if a.missing > 0 && (partial.key.sequence == 0 || sn < partial.key.sequence) { partial = *a; }
+        }
+        if next <= p.last { ack.flags = 1; }
+        else if p.flags & 2 != 0 {
+            r.resume = next;
+            r.next = advance(r, slots, next);
+            return Ok(None);
+        }
+    } else if p.kind == HEARTBEAT_FRAG {
+        if p.first < next { return Ok(None); }
+        if p.last == 0 || p.last > 0xffffffff { return Err(Error::Malformed); }
+        ack.kind = NACK_FRAG;
+        ack.flags = 1;
+        ack.first = p.first;
+        ack.set = holes(1, p.last, None, arena)?;
+        for a in slots.iter() {
+            if a.reader == local && a.key.guid == r.remote.guid && a.key.sequence == p.first {
+                if a.missing == 0 { return Ok(None); }
+                ack.set = missing_fragments(*a, p.last, arena)?;
+                break;
+            }
+        }
+        if ack.set.bits == 0 { return Ok(None); }
+    } else { return Err(Error::Unsupported); }
+    let action = if partial.key.sequence != 0 {
+        let mut nack = part(NACK_FRAG, 1);
+        nack.reader = ack.reader;
+        nack.writer = ack.writer;
+        nack.count = ack.count;
+        nack.first = partial.key.sequence;
+        nack.set = missing_fragments(partial, 0, arena)?;
+        let mut dst = part(INFO_DST, 1);
+        dst.destination = copy_chunk_at(&r.remote.guid, 0);
+        SendUdp { to: r.remote.to, bytes: encode(r.header, &[dst, ack, nack], &[])? }
+    } else { addressed(r.header, r.remote, ack, &[])? };
+    r.count = ack.count;
+    if p.kind == HEARTBEAT {
+        r.resume = next;
+        r.next = advance(r, slots, next);
+    }
+    Ok(Some(action))
+}

@@ -1,0 +1,182 @@
+//! One participant and a caller-sized endpoint table per remote prefix. Time is monotonic ms.
+use crate::scalar::{Error, view};
+use crate::pl_cdr::{Announcement, Locator, NONE, Qos, discover};
+use crate::wire::Header;
+
+#[derive(Clone, Copy)]
+pub struct Participant {
+    pub prefix: [u8; 12],
+    pub endpoints: u32,
+    pub deadline: u64,
+    pub meta: Locator,
+    pub user: Locator,
+    pub shm_only: bool,
+    pub bridge: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Endpoint {
+    pub guid: [u8; 16],
+    pub to: Locator,
+    pub inherited: bool,
+    pub qos: Qos,
+    pub writer: bool,
+    pub matched: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Change { ParticipantSeen, ShmOnly, Bridge, ReaderMatched, WriterMatched, Incompatible, Expired, Removed }
+
+/// ReaderMatched means a remote reader can receive from our writer. WriterMatched means
+/// our reader can receive from that writer. Neither implies the other.
+#[derive(Clone, Copy)]
+pub struct DiscoveryEvent {
+    pub change: Change,
+    pub participant: Participant,
+    pub endpoint: Endpoint,
+}
+
+pub fn empty_peer() -> Participant {
+    Participant { prefix: [0; 12], endpoints: 0, deadline: 0, meta: NONE, user: NONE, shm_only: false, bridge: false }
+}
+
+pub fn empty_endpoint() -> Endpoint {
+    Endpoint { guid: [0; 16], to: NONE, inherited: false, qos: crate::pl_cdr::default_qos(), writer: false, matched: false }
+}
+
+pub fn compatible(offered: Qos, requested: Qos) -> bool
+    ensures { result ≡ true → requested.reliable ≡ true → offered.reliable ≡ true }
+    ensures { result ≡ true → requested.transient ≡ true → offered.transient ≡ true }
+{
+    !offered.unsupported && !requested.unsupported &&
+        (!requested.reliable || offered.reliable) && (!requested.transient || offered.transient) &&
+        offered.deadline <= requested.deadline && offered.liveliness >= requested.liveliness && offered.lease <= requested.lease
+}
+
+fn udp(l: Locator) -> bool { l.kind == 1 || l.kind == 2 }
+
+/// Routes are supplied by the socket driver. IPv4 occupies the final four octets.
+#[derive(Clone, Copy)]
+pub struct Subnet { pub kind: u32, pub address: [u8; 16], pub prefix: u8 }
+
+fn reachable(loc: Locator, routes: &[Subnet]) -> bool {
+    if routes.is_empty() { return true; }
+    for route in routes.iter() {
+        if route.kind != loc.kind { continue; }
+        let start = if loc.kind == 1 { 12usize } else { 0usize };
+        let len = route.prefix as usize;
+        let end = start + len / 8;
+        if end > 16 || &route.address[start..end] != &loc.address[start..end] { continue; }
+        let rem = len % 8;
+        if rem == 0 || (end < 16 && (route.address[end] >> (8 - rem)) == (loc.address[end] >> (8 - rem))) { return true; }
+    }
+    false
+}
+
+/// Use the first reachable unicast, otherwise the first reachable multicast. Only an
+/// absent endpoint list inherits participant defaults, even for an unknown transport.
+fn route(a: &Announcement, routes: &[Subnet], unicast: u16, multicast: u16, vendor: u16,
+    fallback: Locator, fallback_shm: bool) -> (Locator, bool, bool) {
+    let mut found = false;
+    let mut shm = false;
+    let mut has_udp = false;
+    let mut to = NONE;
+    for loc in a.locators.iter() {
+        if loc.id != unicast && loc.id != multicast { continue; }
+        found = true;
+        if vendor == 0x10f && (loc.kind == 16 || loc.kind == 19) { shm = true; }
+        if udp(*loc) {
+            has_udp = true;
+            if (!udp(to) || (to.id == multicast && loc.id == unicast)) && reachable(*loc, routes) { to = *loc; }
+        }
+    }
+    if found { (to, shm && !has_udp, false) } else { (fallback, fallback_shm, true) }
+}
+
+fn matches(endpoint: Endpoint, local: Qos) -> bool {
+    udp(endpoint.to) && if endpoint.writer { compatible(endpoint.qos, local) } else { compatible(local, endpoint.qos) }
+}
+
+fn spdp(old: Participant, h: Header, a: &Announcement, now: u64, routes: &[Subnet]) -> Result<Participant, Error> {
+    if a.endpoint != [0; 16] || &a.participant[..12] != &h.prefix[..] || &a.participant[12..] != &[0,0,1,0xc1] ||
+        a.vendor != h.vendor || a.version < 0x201 || a.version > 0x2ff { return Err(Error::Conflict); }
+    let ms = (a.lease_seconds as u64) * 1000 + (((a.lease_fraction as u64) * 1000) >> 32);
+    if ms == 0 || now == u64::MAX { return Err(Error::Malformed); }
+    let mut p = empty_peer();
+    p.prefix = h.prefix;
+    p.endpoints = a.endpoints;
+    p.deadline = now.saturating_add(ms);
+    p.bridge = old.bridge && old.deadline > now;
+    p.meta = route(a, routes, 0x32, 0x33, h.vendor, NONE, false).0;
+    let (user, shm_only, _) = route(a, routes, 0x31, 0x48, h.vendor, NONE, false);
+    p.user = user;
+    p.shm_only = shm_only;
+    Ok(p)
+}
+
+pub fn expire_peer(peer: &mut Participant, slots: &mut Vec<Endpoint>, now: u64) -> Option<DiscoveryEvent> {
+    if peer.deadline == 0 || peer.deadline > now { return None; }
+    let old = *peer;
+    *peer = empty_peer();
+    slots.as_mut_slice().fill(empty_endpoint());
+    Some(DiscoveryEvent { change: Change::Expired, participant: old, endpoint: empty_endpoint() })
+}
+
+pub fn remove_endpoint(peer: Participant, slots: &mut Vec<Endpoint>, guid: [u8; 16]) -> Result<DiscoveryEvent, Error> {
+    if guid == [0; 16] || &guid[..12] != &peer.prefix[..] { return Err(Error::Conflict); }
+    for slot in slots.iter_mut() {
+        if slot.guid == guid {
+            let endpoint = *slot;
+            *slot = empty_endpoint();
+            return Ok(DiscoveryEvent { change: Change::Removed, participant: peer, endpoint });
+        }
+    }
+    Err(Error::Unmatched)
+}
+
+/// Call with a validated builtin writer's PL_CDR payload. A pair of local endpoints
+/// on a topic shares one table. Timers drive expire_peer even when no packets arrive.
+/// An Expired result consumes the old lease only. Detach its matches and replay the input.
+pub fn observe(peer: &mut Participant, slots: &mut Vec<Endpoint>, now: u64, h: Header, writer: u32,
+    bytes: &[u8], topic: &[u8], type_name: &[u8], local: Qos, routes: &[Subnet]) -> Result<DiscoveryEvent, Error> {
+    if let Some(event) = expire_peer(peer, slots, now) { return Ok(event); }
+    if h.prefix == [0; 12] || (peer.deadline != 0 && peer.prefix != h.prefix) { return Err(Error::Conflict); }
+    let a = discover(bytes)?;
+    if writer == 0x100c2 {
+        let next = spdp(*peer, h, &a, now, routes)?;
+        for slot in slots.iter_mut() {
+            if slot.inherited {
+                slot.to = next.user;
+                slot.matched = matches(*slot, local);
+            }
+        }
+        *peer = next;
+        let change = if next.shm_only { Change::ShmOnly } else { Change::ParticipantSeen };
+        return Ok(DiscoveryEvent { change, participant: next, endpoint: empty_endpoint() });
+    }
+    if peer.deadline <= now || peer.bridge { return Err(Error::Unmatched); }
+    let remote_writer = writer == 0x3c2;
+    if (!remote_writer && writer != 0x4c2) || &a.endpoint[..12] != &h.prefix[..] ||
+        a.endpoint[15] != (if remote_writer { 3 } else { 4 }) ||
+        (a.participant != [0; 16] && &a.participant[..12] != &h.prefix[..]) { return Err(Error::Conflict); }
+    let name = view(bytes, a.topic)?;
+    let ty = view(bytes, a.type_name)?;
+    if remote_writer && name == b"rt/__moq_ros_bridge_origin" && ty == b"moq::ros::BridgeOrigin" {
+        peer.bridge = true;
+        slots.as_mut_slice().fill(empty_endpoint());
+        return Ok(DiscoveryEvent { change: Change::Bridge, participant: *peer, endpoint: empty_endpoint() });
+    }
+    if name != topic || ty != type_name { return Err(Error::Unmatched); }
+    let (to, shm_only, inherited) = route(&a, routes, 0x2f, 0x30, h.vendor, peer.user, peer.shm_only);
+    let mut endpoint = Endpoint { guid: a.endpoint, to, inherited, qos: a.qos, writer: remote_writer, matched: false };
+    endpoint.matched = matches(endpoint, local);
+    let mut index = slots.len();
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.guid == a.endpoint { index = i; break; }
+        if slot.guid == [0; 16] { index = i; }
+    }
+    if index >= slots.len() { return Err(Error::Limit); }
+    slots[index] = endpoint;
+    let change = if shm_only { Change::ShmOnly } else if !endpoint.matched { Change::Incompatible } else if remote_writer { Change::WriterMatched } else { Change::ReaderMatched };
+    Ok(DiscoveryEvent { change, participant: *peer, endpoint })
+}

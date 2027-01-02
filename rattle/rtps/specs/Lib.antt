@@ -1,0 +1,11 @@
+pub mod Allows
+
+from Rattle.rtps.types use frag-Assembly
+from RattleGenerated.Prelude use cond, eqb
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from std.List use List, [], ◌∷◌
+
+-- Sum the full reservations of every live slot, including the fragment maps.
+abbrev pub charged : List frag-Assembly → ℕ
+charged [] = 0
+charged (slot ∷ rest) = cond (eqb slot.key.sequence 0) 0 (slot.region.end - slot.region.start) + charged rest

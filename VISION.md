@@ -17,6 +17,7 @@
 - **Proven sans-IO core (`rattle/`):**
   - `ros_schema`: bounded `.msg`/`.srv`/`.action`/`.idl` parser, RIHS01 type hasher, and Draft 2020-12 JSON Schema generator (`ros/catalog` JSON is assembled/parsed in Rust and TypeScript against `schemas/ros-catalog.v1.schema.json` with enforced byte/entry bounds).
   - `ros_cdr`: schema-driven bidirectional XCDR1/XCDR2 ↔ JSON codec with strict bounds and OOM-safe allocation caps.
+  - `rtps`: sans-IO ROS 2 NoKey DDS wire codec, discovery, bounded fragmentation and reliable delivery. Native socket integration is separate.
   - `ros_bridge`: MRPC framing, DDS QoS → MoQ track policy (`RELIABLE`/`BEST_EFFORT`, native `TRANSIENT_LOCAL` latched retention, priority classes, stream vs datagram tracks), and deterministic teleop lease / dead-man E-stop state machine.
   - `ros_mcap` encodes and validates MCAP records and coordinates bounded sorted runs. Rust supplies scratch files and Zstandard compression.
   - `ros_bag_core` manages ring retention, read-through cache policy and the replay playhead. Rust owns the pool, object downloads and clocks.
