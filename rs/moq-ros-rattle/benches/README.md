@@ -66,3 +66,15 @@ Five `quest gate` runs of `swole bench 8ac4cab --bench cdr` with alternating bas
 Grid blob encode had no demonstrated improvement in any of the five runs. A 10 MiB source plus destination can fit in this processor's L3, so the warm copy can beat the cold DRAM estimate. Graph setup includes formatting and parsing definitions. It takes one extra allocation for shared ownership. Cloning an open Rust handle takes no allocations.
 
 The instruction simulator estimated 68% and 51% fewer cycles for Twist decode and encode, 59% and 72% fewer for PointCloud2 base64 and 36% fewer for compiling a chain of 16 references. Simulation guided iteration. The table uses wall time and hardware counters.
+
+### Contiguous numeric decode
+
+Five further alternating pairs under `quest gate` compared 917644f with 220c946 on the same host. The decimal byte loop stages up to 64 bytes per append. The little-endian double loop aligns the start of a nonempty array once. These are incremental changes relative to the table above. Every pair favored the new decoder.
+
+| CDR1 numbers | Before ns | After ns | Paired change | Cycles/B before / after | Simulated cycle change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PointCloud2 decode | 206,090 | 48,224 | -76.6% | 31.945 / 7.490 | -74.8% |
+| Odometry decode | 1,618.8 | 1,495.5 | -7.9% | 11.694 / 10.797 | -3.2% |
+| Imu decode | 816.1 | 778.3 | -4.6% | 13.686 / 13.207 | -0.8% |
+
+The encoder showed no additional improvement. The paired changes were +1.0% for PointCloud2, +2.4% for Odometry and +0.1% for Imu. Two Odometry pairs were slower and three were inconclusive. Its simulated encoder instruction count stayed at 68,183.
