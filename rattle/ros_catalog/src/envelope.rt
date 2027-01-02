@@ -1,0 +1,239 @@
+//! Exact integer tokens, including in MRPC status snapshots. No f64 step.
+use crate::catalog::unsigned;
+use ros_cdr::json::{decode_string, emit, quoted, emit_u64, expect, literal, number_end, peek, skip_space};
+use ros_bridge::mrpc::valid_identity;
+
+// The largest full snapshot reader is bag export. Live transports may
+// admit smaller frames before buffering them.
+pub fn lease_bytes() -> usize { 1048576 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind { Claim, Heartbeat, Release, Takeover, Estop, ClearEstop, Twist }
+
+#[derive(PartialEq, Eq, Drop)]
+pub struct CommandMessage {
+    pub kind: CommandKind,
+    pub expected_broadcast_identity: Option<String>,
+    pub expected_lease_epoch: Option<u64>,
+    pub grant_id: Option<u64>,
+}
+
+#[derive(PartialEq, Eq, Drop)]
+pub struct LeaseSnapshot {
+    pub broadcast_identity: String, pub lease_epoch: u64, pub owner: u64, pub rank: u8,
+    pub estop: bool, pub estop_rank: u8, pub changed_at: u64, pub ttl_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Span { start: usize, end: usize }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schema { Command, Lease, Status }
+
+fn slot(schema: Schema, key: &str) -> Option<usize> {
+    match schema {
+        Schema::Command => match key {
+            "kind" => Some(0), "expected_broadcast_identity" => Some(1),
+            "expected_lease_epoch" => Some(2), "grant_id" => Some(3), _ => None,
+        },
+        Schema::Lease => match key {
+            "broadcast_identity" => Some(0), "lease_epoch" => Some(1), "owner" => Some(2),
+            "rank" => Some(3), "estop" => Some(4), "estop_rank" => Some(5),
+            "changed_at" => Some(6), "ttl_ms" => Some(7), _ => None,
+        },
+        Schema::Status => if key == "lease" { Some(0) } else { None },
+    }
+}
+
+fn text(b: &[u8], start: usize, scratch: &mut Vec<u8>, limit: usize) -> Option<usize> {
+    scratch.clear();
+    decode_string(scratch, b, start, limit, true).ok()
+}
+
+// Fully consume extensions, including their punctuation. Match serde_json's
+// 128-level recursion limit even for a subtree that will be discarded.
+fn any(b: &[u8], start: usize, scratch: &mut Vec<u8>, depth: usize) -> Option<usize> {
+    let token = peek(b, start);
+    match token {
+        b'"' => return text(b, start, scratch, lease_bytes()),
+        b't' => return literal(b, start, b"true"),
+        b'f' => return literal(b, start, b"false"),
+        b'n' => return literal(b, start, b"null"),
+        b'[' | b'{' => {},
+        _ => return number_end(b, start).ok(),
+    }
+    if depth >= 127 { return None; }
+    let close = if token == b'{' { b'}' } else { b']' };
+    let mut at = skip_space(b, expect(b, start, token).ok()?);
+    if peek(b, at) == close { return expect(b, at, close).ok(); }
+    'items: while at < b.len() {
+        let before = at;
+        if token == b'{' {
+            at = skip_space(b, text(b, at, scratch, lease_bytes())?);
+            at = skip_space(b, expect(b, at, b':').ok()?);
+        }
+        at = skip_space(b, any(b, at, scratch, depth + 1)?);
+        if peek(b, at) == close { return expect(b, at, close).ok(); }
+        at = skip_space(b, expect(b, at, b',').ok()?);
+        if at <= before { return None; }
+    }
+    None
+}
+
+// A command is a closed struct. Snapshot maps keep the last occurrence
+// of a decoded key, as JSON.parse does.
+fn fields(b: &[u8], schema: Schema) -> Option<[Span; 8]> {
+    if core::str::from_utf8(b).is_err() { return None; }
+    let limit = if schema == Schema::Command { 4096 } else { lease_bytes() };
+    let mut found = [Span { start: 0, end: 0 }; 8];
+    let mut scratch = Vec::new();
+    let mut at = skip_space(b, expect(b, skip_space(b, 0), b'{').ok()?);
+    'members: while at < b.len() {
+        let before = at;
+        at = skip_space(b, text(b, at, &mut scratch, limit)?);
+        let index = slot(schema, core::str::from_utf8(&scratch).ok()?);
+        let start = skip_space(b, expect(b, at, b':').ok()?);
+        // Commands have only scalar values. Never grow a temporary buffer
+        // to the size of an invalid, peer-supplied command string.
+        if schema == Schema::Command && matches!(peek(b, start), b'[' | b'{') { return None; }
+        let end = if schema == Schema::Command && peek(b, start) == b'"' {
+            text(b, start, &mut scratch, limit)?
+        } else if schema == Schema::Status && index.is_none() {
+            // The MRPC host has parsed this status. Skip unrelated values
+            // (including messages larger than one lease) without copying.
+            ros_cdr::json::value_end(b, start).ok()?
+        } else { any(b, start, &mut scratch, 1)? };
+        if let Some(i) = index {
+            let entry = found.get_mut(i)?;
+            if schema == Schema::Command && entry.start != 0 { return None; }
+            *entry = Span { start, end };
+        } else if schema == Schema::Command { return None; }
+        at = skip_space(b, end);
+        if peek(b, at) == b'}' {
+            let last = expect(b, at, b'}').ok()?;
+            return if skip_space(b, last) == b.len() { Some(found) } else { None };
+        }
+        at = skip_space(b, expect(b, at, b',').ok()?);
+        if at <= before { return None; }
+    }
+    None
+}
+
+fn string(b: &[u8], span: Span) -> Option<String> {
+    let mut bytes = Vec::new();
+    if text(b, span.start, &mut bytes, 4096)? != span.end { return None; }
+    String::from_utf8(bytes).ok()
+}
+
+fn number(b: &[u8], span: Span, max: u64) -> Option<u64>
+    ensures { (n : _) → result ≡ Some n → n ≤ max }
+{
+    let (n, end) = unsigned(b, span.start, max).ok()?;
+    if end == span.end { Some(n) } else { None }
+}
+
+fn nullable(b: &[u8], span: Span) -> Option<Option<u64>> {
+    if span.start == 0 || literal(b, span.start, b"null") == Some(span.end) { Some(None) }
+    else { Some(Some(number(b, span, u64::MAX)?)) }
+}
+
+pub fn decode_command(b: &[u8]) -> Option<CommandMessage>
+    ensures { (cmd : _) → result ≡ Some cmd → length b.now ≤ 1048576 }
+    ensures { (cmd : _) → result ≡ Some cmd → (id : _) → cmd.grant_id ≡ Some id → 0 < id }
+{
+    if b.len() > 1048576 { return None; }
+    let f = fields(b, Schema::Command)?;
+    let kind = match string(b, f[0])?.as_str() {
+        "claim" => CommandKind::Claim, "heartbeat" => CommandKind::Heartbeat,
+        "release" => CommandKind::Release, "takeover" => CommandKind::Takeover,
+        "estop" => CommandKind::Estop, "clear_estop" => CommandKind::ClearEstop,
+        _ => return None,
+    };
+    let identity = if f[1].start == 0 { None } else {
+        let name = string(b, f[1])?;
+        if name.is_empty() || name.chars().count() > 256 { return None; }
+        Some(name)
+    };
+    let epoch = nullable(b, f[2])?;
+    let grant_id = nullable(b, f[3])?;
+    if let Some(0) = grant_id { return None; }
+    Some(CommandMessage { kind, expected_broadcast_identity: identity, expected_lease_epoch: epoch, grant_id })
+}
+
+pub fn targets(command: &CommandMessage, robot: &str) -> bool {
+    match &command.expected_broadcast_identity { Some(name) => name.as_str() == robot, None => true }
+}
+
+pub fn valid_command(b: &[u8]) -> bool { decode_command(b).is_some() }
+
+// The SDK always emits the two nullable fields. Keep the exact original
+// decimal tokens until checked, before crossing a narrowing WASM ABI.
+pub fn encode_command(kind: &str, epoch: &str, grant: &str, identity: &str) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out ≤ 1048576 }
+{
+    if kind.len() > 11 || epoch.len() > 20 || grant.len() > 20 || identity.len() > 1024 { return None; }
+    let mut out = Vec::new();
+    emit(&mut out, b"{\"kind\":").ok()?;
+    quoted(&mut out, kind.as_bytes(), true).ok()?;
+    emit(&mut out, b",\"expected_lease_epoch\":").ok()?;
+    emit(&mut out, epoch.as_bytes()).ok()?;
+    emit(&mut out, b",\"grant_id\":").ok()?;
+    emit(&mut out, grant.as_bytes()).ok()?;
+    if kind != "estop" {
+        emit(&mut out, b",\"expected_broadcast_identity\":").ok()?;
+        quoted(&mut out, identity.as_bytes(), true).ok()?;
+    }
+    emit(&mut out, b"}").ok()?;
+    if out.len() > 1048576 || !valid_command(&out) { return None; }
+    Some(out)
+}
+
+pub fn decode_lease(b: &[u8]) -> Option<LeaseSnapshot>
+    ensures { (lease : _) → result ≡ Some lease → length b.now ≤ 1048576 }
+{
+    if b.len() > 1048576 { return None; }
+    let f = fields(b, Schema::Lease)?;
+    let identity = string(b, f[0])?;
+    if !valid_identity(identity.as_bytes()) { return None; }
+    let estop = if literal(b, f[4].start, b"true") == Some(f[4].end) { true }
+        else if literal(b, f[4].start, b"false") == Some(f[4].end) { false }
+        else { return None; };
+    Some(LeaseSnapshot {
+        broadcast_identity: identity, lease_epoch: number(b, f[1], u64::MAX)?,
+        owner: number(b, f[2], u64::MAX)?, rank: number(b, f[3], 255)? as u8,
+        estop, estop_rank: number(b, f[5], 255)? as u8,
+        changed_at: number(b, f[6], u64::MAX)?, ttl_ms: number(b, f[7], u64::MAX)?,
+    })
+}
+
+pub fn status_lease(b: &[u8]) -> Option<LeaseSnapshot> {
+    if b.len() > 4194304 { return None; }
+    let s = fields(b, Schema::Status)?[0];
+    if s.start > s.end || s.end > b.len() { return None; }
+    decode_lease(&b[s.start..s.end])
+}
+
+pub fn encode_lease(s: &LeaseSnapshot) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → length out ≤ 4096 }
+{
+    if !valid_identity(s.broadcast_identity.as_bytes()) { return None; }
+    let mut out = Vec::new();
+    emit(&mut out, b"{\"broadcast_identity\":").ok()?;
+    quoted(&mut out, s.broadcast_identity.as_bytes(), true).ok()?;
+    emit(&mut out, b",\"lease_epoch\":").ok()?;
+    emit_u64(&mut out, s.lease_epoch).ok()?;
+    emit(&mut out, b",\"owner\":").ok()?;
+    emit_u64(&mut out, s.owner).ok()?;
+    emit(&mut out, b",\"rank\":").ok()?;
+    emit_u64(&mut out, s.rank as u64).ok()?;
+    emit(&mut out, b",\"estop\":").ok()?;
+    if s.estop { emit(&mut out, b"true").ok()?; } else { emit(&mut out, b"false").ok()?; }
+    emit(&mut out, b",\"estop_rank\":").ok()?;
+    emit_u64(&mut out, s.estop_rank as u64).ok()?;
+    emit(&mut out, b",\"changed_at\":").ok()?;
+    emit_u64(&mut out, s.changed_at).ok()?;
+    emit(&mut out, b",\"ttl_ms\":").ok()?;
+    emit_u64(&mut out, s.ttl_ms).ok()?;
+    emit(&mut out, b"}").ok()?;
+    if out.len() > 4096 { None } else { Some(out) }
+}

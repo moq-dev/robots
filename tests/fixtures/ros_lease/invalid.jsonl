@@ -1,0 +1,14 @@
+null
+[]
+{}
+{"broadcast_identity":"robot-1","lease_epoch":"1","owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":-1,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":-0,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":1.5,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":1e3,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":18446744073709551616,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":256,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"robot-1","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":0,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"a\u0000","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}
+{"broadcast_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","lease_epoch":9007199254740993,"owner":5803779529149266183,"rank":5,"estop":false,"estop_rank":0,"changed_at":18446744073709551615,"ttl_ms":2000}

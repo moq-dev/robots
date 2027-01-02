@@ -34,7 +34,6 @@ Implementation guidance:
 ## Required
 
 - [Bridge local-to-remote topic publications and leased /cmd_vel in moq-ros join](/quest/m3/join-bidirectional-publish.md) - defines the bidirectional `join --allow-write` / `--allow-teleop` behavior wired into `rattle/moq_ros`
-- [Verify and harden moq-ros across live relay restarts](/quest/m3/relay-restart-resilience.md) - defines the `Observation::disconnects` fail-safe E-stop and relay-restart behavior wired into `rattle/moq_ros`
 - [Port Foxglove WebSocket and MCP Streamable HTTP/JSON-RPC protocol cores to native Rattle](/quest/m4/foxglove-and-mcp-protocol-core.md) - provides proven Foxglove and MCP protocol state machines
 - [Build native Rattle RTPS/DDS and rmw_zenoh I/O drivers](/quest/m4/native-dds-and-zenoh-drivers.md) - provides native `ros_dds`, `ros_zenoh`, and `ros_peer`
 - [Build native Rattle MoQ client, media hardware seam, and cloud archive drivers](/quest/m4/native-moq-media-and-archive-drivers.md) - provides native `ros_moq_io`, `ros_archive_io`, and `ros_media_io`

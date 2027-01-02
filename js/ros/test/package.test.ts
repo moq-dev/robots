@@ -39,9 +39,9 @@ await robot.close();
 	);
 });
 
-test("the npm tarball ships all three WASM modules and no tests", () => {
+test("the npm tarball ships all four WASM modules and no tests", () => {
 	const files = run("find", installed, "-type", "f");
-	for (const crate of ["ros_schema", "ros_cdr", "ros_bridge"]) {
+	for (const crate of ["ros_schema", "ros_cdr", "ros_bridge", "ros_catalog"]) {
 		expect(files).toContain(`/dist/core/${crate}/index.wasm`);
 	}
 	expect(files).not.toContain("/test/");

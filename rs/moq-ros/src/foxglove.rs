@@ -36,7 +36,6 @@ use write::{Access, Writer};
 
 type Result<T> = std::result::Result<T, CliError>;
 type Socket = WebSocketStream<TcpStream>;
-type Snapshots = moq_json::snapshot::Consumer<Value>;
 
 // Service call opcode, two IDs and length-prefixed "cdr".
 const MAX_INPUT: usize = rpc::MAX_RPC_FRAME_BYTES + 16;
@@ -203,9 +202,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
         .connect(url::Url::parse(options.url.as_str()).map_err(session_error)?)
         .await
         .map_err(session_error)?;
-    let mut robots = remote
-        .follow(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-        .map_err(session_error)?;
+    let mut robots = crate::relay::Robots::new(remote.clone(), connection.monitor());
     let mut bridge: Option<Arc<Bridge>> = None;
     let origins = Arc::new(options.origins);
     let mut clients = tokio::task::JoinSet::new();
@@ -218,6 +215,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => break,
             result = connection.closed() => return result.map_err(session_error),
             robot = robots.available() => {
@@ -272,24 +270,6 @@ pub(super) async fn run(options: Options) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn snapshots(ros: &broadcast::Consumer, name: &str, max: usize) -> Result<Snapshots> {
-    let mut config = moq_json::snapshot::consumer::Config::default();
-    config.max_size = Some(max);
-    Ok(Snapshots::new(
-        ros.track(name).map_err(session_error)?,
-        config,
-    ))
-}
-
-async fn next(reader: &mut Snapshots) -> Result<Value> {
-    Ok(reader
-        .next()
-        .await
-        .map_err(session_error)?
-        .ok_or_else(|| session_error("ROS snapshot stream ended"))?
-        .value)
 }
 
 fn text(value: Value) -> Message {
@@ -437,7 +417,7 @@ async fn serve(mut socket: Socket, bridge: Arc<Bridge>) -> Result<()> {
         info["supportedEncodings"] = json!(["cdr"]);
     }
     send(&mut socket, text(info)).await?;
-    let mut catalogs = snapshots(&bridge.ros, "catalog", MAX_CATALOG_BYTES)?;
+    let mut catalogs = crate::catalog_snapshots(&bridge.ros)?;
     let mut graph = Graph::default();
     let mut panels = Panels::default();
     loop {

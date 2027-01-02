@@ -1,7 +1,7 @@
 #![doc = "ROS 2 RTPS/DDS bridge primitives shared by the moq-ros binary."]
 #![allow(unexpected_cfgs, dead_code, unused_imports)]
 
-pub use moq_ros_rattle::{ros_bridge, ros_schema};
+pub use moq_ros_rattle::{ros_bridge, ros_catalog, ros_schema};
 
 pub mod bridge;
 pub mod dds;

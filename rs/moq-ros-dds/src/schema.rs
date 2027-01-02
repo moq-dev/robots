@@ -1,7 +1,7 @@
 //! Bounded schema discovery at the `$AMENT_PREFIX_PATH` boundary.
 
 use crate::catalog::{CatalogAction, CatalogDefinition, CatalogService, CatalogType};
-use crate::ros_schema;
+use crate::{ros_catalog as core, ros_schema};
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 const MAX_FILES: usize = 16_384;
 const MAX_BYTES_PER_FILE: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 12;
-const MAX_TYPE_NAME: usize = 512;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchemaEntry {
@@ -21,8 +20,9 @@ pub struct SchemaEntry {
     pub type_hash: String,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchemaCatalog {
+    index: core::SchemaIndex,
     entries: BTreeMap<String, SchemaEntry>,
 }
 
@@ -76,6 +76,15 @@ impl fmt::Display for SchemaError {
 }
 impl std::error::Error for SchemaError {}
 
+impl Default for SchemaCatalog {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            index: core::schema_index(),
+        }
+    }
+}
+
 impl SchemaCatalog {
     pub fn new() -> Self {
         Self::default()
@@ -116,32 +125,29 @@ impl SchemaCatalog {
     /// a package that came from a different root.
     fn from_definitions(files: BTreeMap<String, (PathBuf, String)>) -> Result<Self, SchemaError> {
         let mut catalog = Self::new();
-        let definitions = files.clone();
+        let mut selected = Vec::new();
         for (type_name, (source, definition)) in files {
-            // rosidl adds these dependencies to generated service events and
-            // action wrappers even though the source does not mention them.
-            let reference_source = match source.extension().and_then(|s| s.to_str()) {
-                Some("srv") => format!("{definition}\nservice_msgs/msg/ServiceEventInfo info"),
-                Some("action") => format!(
-                    "{definition}\nservice_msgs/msg/ServiceEventInfo info\nunique_identifier_msgs/msg/UUID goal_id"
-                ),
-                Some("idl") => match ros_schema::idl_dependencies_text(&type_name, &definition) {
-                    Ok(dependencies) => dependencies,
-                    Err(ros_schema::IdlError::NoMatchingStruct) => {
-                        // Generated service IDL can define only Foo_Request and Foo_Response.
-                        eprintln!(
-                            "warning: skipping {} with no struct for {type_name}",
-                            source.display()
-                        );
-                        continue;
-                    }
-                    Err(ros_schema::IdlError::InvalidDefinition) => {
-                        return Err(SchemaError::InvalidDefinition { path: source });
-                    }
-                },
-                _ => definition.clone(),
-            };
-            let references = references_for(&type_name, &reference_source, &definitions);
+            let path = source.to_str().ok_or(SchemaError::InvalidTypeName)?;
+            match core::index_source(&mut catalog.index, path, &type_name, &definition) {
+                Ok(()) => selected.push((type_name, source, definition)),
+                Err(core::SourceError::NoMatchingStruct) => {
+                    eprintln!(
+                        "warning: skipping {} with no struct for {type_name}",
+                        source.display()
+                    );
+                }
+                Err(_) => return Err(SchemaError::InvalidDefinition { path: source }),
+            }
+        }
+        for (type_name, source, definition) in selected {
+            let references = core::file_references(
+                &catalog.index,
+                source.to_str().ok_or(SchemaError::InvalidTypeName)?,
+                &type_name,
+            )
+            .ok_or_else(|| SchemaError::InvalidDefinition {
+                path: source.clone(),
+            })?;
             let hash = match source.extension().and_then(|value| value.to_str()) {
                 Some("srv") => ros_schema::hash_srv_text(&type_name, &definition, &references),
                 Some("action") => {
@@ -216,7 +222,9 @@ impl SchemaCatalog {
         type_name: &str,
         definition: &str,
     ) -> Result<&SchemaEntry, SchemaError> {
-        validate_type_name(type_name)?;
+        if !core::valid_type_name(type_name) {
+            return Err(SchemaError::InvalidTypeName);
+        }
         let mut definitions = self
             .entries
             .iter()
@@ -231,21 +239,7 @@ impl SchemaCatalog {
             type_name.to_owned(),
             (PathBuf::new(), definition.to_owned()),
         );
-        let references = references_for(type_name, definition, &definitions);
-        let hash = ros_schema::hash_msg_with_references_text(type_name, definition, &references);
-
-        if !valid_type_hash(&hash) {
-            return Err(SchemaError::MissingTypeHash {
-                path: PathBuf::from(type_name),
-            });
-        }
-        let entry = SchemaEntry {
-            type_name: type_name.to_owned(),
-            source: PathBuf::new(),
-            definition: definition.to_owned(),
-            type_hash: hash,
-        };
-        self.entries.insert(type_name.to_owned(), entry);
+        *self = Self::from_definitions(definitions)?;
         self.entries
             .get(type_name)
             .ok_or_else(|| SchemaError::InvalidDefinition {
@@ -271,23 +265,18 @@ impl SchemaCatalog {
             .entries
             .get(type_name)
             .ok_or_else(|| SchemaError::UnknownType(type_name.to_owned()))?;
-        let definitions = self
-            .entries
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    (value.source.clone(), value.definition.clone()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let references = references_for(type_name, &entry.definition, &definitions);
-        moq_ros_rattle::CompiledSchema::new(type_name, &entry.definition, &references).map_err(
-            |source| SchemaError::Compile {
+        let definition = core::definition(&self.index, type_name).ok_or_else(|| {
+            SchemaError::InvalidDefinition {
+                path: entry.source.clone(),
+            }
+        })?;
+        let references = self.references(type_name, &definition)?;
+        moq_ros_rattle::CompiledSchema::new(type_name, &definition, &references).map_err(|source| {
+            SchemaError::Compile {
                 type_name: type_name.to_owned(),
                 source,
-            },
-        )
+            }
+        })
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -302,15 +291,6 @@ impl SchemaCatalog {
             .filter(|e| valid_type_hash(&e.type_hash))
             .map(|e| (e.type_name.clone(), e.type_hash.clone()))
             .collect::<BTreeMap<_, _>>();
-        let definitions = self
-            .iter()
-            .map(|e| {
-                (
-                    e.type_name.clone(),
-                    (e.source.clone(), e.definition.clone()),
-                )
-            })
-            .collect();
         for entry in self.iter().filter(|e| e.type_name.contains("/action/")) {
             let sections = split_interface_sections(&entry.definition, 3);
             let [goal, result, feedback] = sections.as_slice() else {
@@ -347,16 +327,19 @@ impl SchemaCatalog {
                 } else {
                     "service_msgs/ServiceEventInfo info"
                 };
-                let refs = references_for(
+                let Some(refs) = core::references_for(
+                    &self.index,
                     base,
                     &format!("{body}\nunique_identifier_msgs/UUID goal_id\n{event}"),
-                    &definitions,
-                );
+                ) else {
+                    continue;
+                };
                 let section = format!("{base}_{part}\n{body}");
-                let mut records: Vec<_> = refs.split("\n===\n").collect();
-                records.push(&section);
-                records.sort_unstable();
-                let refs = records.join("\n===\n");
+                let refs = if refs.is_empty() {
+                    section
+                } else {
+                    format!("{refs}\n===\n{section}")
+                };
                 let hash = if part == "Feedback" {
                     ros_schema::hash_msg_with_references_text(&name, &wrapper, &refs)
                 } else {
@@ -374,16 +357,6 @@ impl SchemaCatalog {
     /// response messages.  Service discovery uses these values to advertise
     /// the wire contract without a YAML allowlist.
     pub fn services(&self) -> Vec<CatalogService> {
-        let definitions = self
-            .entries
-            .iter()
-            .map(|(name, entry)| {
-                (
-                    name.clone(),
-                    (entry.source.clone(), entry.definition.clone()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
         self.entries
             .values()
             .filter(|entry| entry.type_name.contains("/srv/"))
@@ -398,8 +371,8 @@ impl SchemaCatalog {
                 let name = base.rsplit('/').next()?;
                 let request_name = format!("{package}/srv/{name}_Request");
                 let response_name = format!("{package}/srv/{name}_Response");
-                let request_refs = references_for(&request_name, request, &definitions);
-                let response_refs = references_for(&response_name, response, &definitions);
+                let request_refs = core::references_for(&self.index, &request_name, request)?;
+                let response_refs = core::references_for(&self.index, &response_name, response)?;
                 let request_hash = ros_schema::hash_msg_with_references_text(
                     &request_name,
                     request,
@@ -426,16 +399,6 @@ impl SchemaCatalog {
 
     /// Return action goal, result, and feedback message contracts.
     pub fn actions(&self) -> Vec<CatalogAction> {
-        let definitions = self
-            .entries
-            .iter()
-            .map(|(name, entry)| {
-                (
-                    name.clone(),
-                    (entry.source.clone(), entry.definition.clone()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
         self.entries
             .values()
             .filter(|entry| entry.type_name.contains("/action/"))
@@ -457,9 +420,9 @@ impl SchemaCatalog {
                 let goal_name = format!("{package}/action/{name}_Goal");
                 let result_name = format!("{package}/action/{name}_Result");
                 let feedback_name = format!("{package}/action/{name}_Feedback");
-                let goal_refs = references_for(&goal_name, goal, &definitions);
-                let result_refs = references_for(&result_name, result, &definitions);
-                let feedback_refs = references_for(&feedback_name, feedback, &definitions);
+                let goal_refs = core::references_for(&self.index, &goal_name, goal)?;
+                let result_refs = core::references_for(&self.index, &result_name, result)?;
+                let feedback_refs = core::references_for(&self.index, &feedback_name, feedback)?;
                 let goal_hash =
                     ros_schema::hash_msg_with_references_text(&goal_name, goal, &goal_refs);
                 let result_hash =
@@ -488,16 +451,6 @@ impl SchemaCatalog {
     /// Materialize request/response and action wrapper message definitions for
     /// catalog clients that do not have a ROS installation available.
     pub fn catalog_rpc_types_for(&self, roots: &[String]) -> Result<Vec<CatalogType>, SchemaError> {
-        let definitions = self
-            .entries
-            .iter()
-            .map(|(name, entry)| {
-                (
-                    name.clone(),
-                    (entry.source.clone(), entry.definition.clone()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
         let mut result = Vec::new();
         for entry in self.entries.values() {
             if !roots.iter().any(|root| {
@@ -538,7 +491,7 @@ impl SchemaCatalog {
                     name,
                     suffix
                 );
-                let refs = references_for(&type_name, &section, &definitions);
+                let refs = self.references(&type_name, &section)?;
                 let text =
                     ros_schema::canonical_json_with_references_text(&type_name, &section, &refs);
                 if text.is_empty() {
@@ -569,31 +522,25 @@ impl SchemaCatalog {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let definitions = self
-            .entries
-            .iter()
-            .map(|(name, entry)| {
-                (
-                    name.clone(),
-                    (entry.source.clone(), entry.definition.clone()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut wanted = roots
-            .into_iter()
-            .map(|root| root.as_ref().to_owned())
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut pending = wanted.iter().cloned().collect::<Vec<_>>();
-        while let Some(root) = pending.pop() {
-            let Some((_, definition)) = definitions.get(&root) else {
+        let mut wanted = std::collections::BTreeSet::new();
+        for root in roots {
+            let name = root.as_ref();
+            let Some(entry) = self.entries.get(name) else {
                 continue;
             };
-            for reference in references_for(&root, definition, &definitions).split("\n===\n") {
-                let Some((name, _)) = reference.split_once('\n') else {
-                    continue;
-                };
-                if wanted.insert(name.to_owned()) {
-                    pending.push(name.to_owned());
+            wanted.insert(name.to_owned());
+            // The core already returned the complete transitive closure.
+            let refs = core::file_references(
+                &self.index,
+                entry.source.to_str().ok_or(SchemaError::InvalidTypeName)?,
+                name,
+            )
+            .ok_or_else(|| SchemaError::InvalidDefinition {
+                path: entry.source.clone(),
+            })?;
+            for record in refs.split("\n===\n") {
+                if let Some((ty, _)) = record.split_once('\n') {
+                    wanted.insert(ty.to_owned());
                 }
             }
         }
@@ -605,10 +552,15 @@ impl SchemaCatalog {
             if types.len() >= crate::catalog::MAX_CATALOG_ENTRIES {
                 return Err(SchemaError::TooManyCatalogTypes);
             }
-            let references = references_for(&entry.type_name, &entry.definition, &definitions);
+            let source = core::definition(&self.index, &entry.type_name).ok_or_else(|| {
+                SchemaError::InvalidDefinition {
+                    path: entry.source.clone(),
+                }
+            })?;
+            let references = self.references(&entry.type_name, &source)?;
             let text = ros_schema::canonical_json_with_references_text(
                 &entry.type_name,
-                &entry.definition,
+                &source,
                 &references,
             );
             if text.is_empty() {
@@ -627,6 +579,14 @@ impl SchemaCatalog {
             });
         }
         Ok(types)
+    }
+
+    fn references(&self, name: &str, source: &str) -> Result<String, SchemaError> {
+        core::references_for(&self.index, name, source).ok_or_else(|| {
+            SchemaError::InvalidDefinition {
+                path: PathBuf::from(name),
+            }
+        })
     }
 }
 
@@ -721,11 +681,10 @@ fn collect_files(
                 slot.insert((entry_path, definition));
             }
             std::collections::btree_map::Entry::Occupied(mut slot)
-                if slot.get().0.extension().and_then(|value| value.to_str()) == Some("idl")
-                    && matches!(
-                        entry_path.extension().and_then(|value| value.to_str()),
-                        Some("msg" | "srv" | "action")
-                    ) =>
+                if core::prefer_source(
+                    slot.get().0.to_str().ok_or(SchemaError::InvalidTypeName)?,
+                    entry_path.to_str().ok_or(SchemaError::InvalidTypeName)?,
+                ) =>
             {
                 slot.insert((entry_path, definition));
             }
@@ -735,116 +694,12 @@ fn collect_files(
     Ok(())
 }
 
-/// Return only the transitive message definitions needed by a message root.
-///
-/// Schema discovery also sees service, action, and IDL files. Those are useful
-/// to the bridge catalog, but they must never become references for a `.msg`
-/// compiler simply because they happen to share a package name.
-pub fn references_for(
-    root: &str,
-    definition: &str,
-    all: &BTreeMap<String, (PathBuf, String)>,
-) -> String {
-    let mut wanted = std::collections::BTreeSet::new();
-    let mut pending = vec![(root.to_owned(), definition.to_owned())];
-    while let Some((current, text)) = pending.pop() {
-        let package = current.split('/').next().unwrap_or_default();
-        for line in text.lines() {
-            let token = line
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .split('[')
-                .next()
-                .unwrap_or_default();
-            let token = token.replace("::", "/");
-            if token.is_empty()
-                || matches!(
-                    token.as_str(),
-                    "bool"
-                        | "byte"
-                        | "char"
-                        | "float32"
-                        | "float64"
-                        | "int8"
-                        | "uint8"
-                        | "int16"
-                        | "uint16"
-                        | "int32"
-                        | "uint32"
-                        | "int64"
-                        | "uint64"
-                        | "string"
-                        | "wstring"
-                )
-            {
-                continue;
-            }
-            let candidate = if token.matches('/').count() >= 2 {
-                token.clone()
-            } else if let Some((pkg, name)) = token.split_once('/') {
-                format!("{pkg}/msg/{name}")
-            } else {
-                format!("{package}/msg/{token}")
-            };
-            if candidate == root || wanted.contains(&candidate) {
-                continue;
-            }
-            if !candidate.contains("/msg/") {
-                continue;
-            }
-            if let Some((_, nested)) = all.get(&candidate) {
-                wanted.insert(candidate.clone());
-                pending.push((candidate, nested.clone()));
-            }
-        }
-    }
-    wanted
-        .into_iter()
-        .filter_map(|name| all.get(&name).map(|(_, text)| format!("{name}\n{text}")))
-        .collect::<Vec<_>>()
-        .join("\n===\n")
-}
-
 fn valid_type_hash(value: &str) -> bool {
-    value.len() == 71
-        && value.starts_with("RIHS01_")
-        && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn validate_type_name(type_name: &str) -> Result<(), SchemaError> {
-    if type_name.is_empty()
-        || type_name.len() > MAX_TYPE_NAME
-        || type_name.split('/').count() != 3
-        || type_name.split('/').any(|part| {
-            part.is_empty()
-                || part
-                    .bytes()
-                    .any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
-        })
-    {
-        return Err(SchemaError::InvalidTypeName);
-    }
-    Ok(())
+    crate::ros_bridge::valid_hash(value.as_bytes())
 }
 
 fn type_name_for_path(path: &Path) -> Option<String> {
-    let file = path.file_stem()?.to_str()?;
-    let parent = path.parent()?;
-    let parent_kind = parent.file_name()?.to_str()?;
-    let extension = path.extension()?.to_str()?;
-    let kind = match parent_kind {
-        "msg" | "srv" | "action" => parent_kind,
-        "idl" if extension == "idl" => "msg",
-        _ => return None,
-    };
-    if !matches!(extension, "msg" | "srv" | "action" | "idl") {
-        return None;
-    }
-    let package = parent.parent()?.file_name()?.to_str()?;
-    let type_name = format!("{package}/{kind}/{file}");
-    validate_type_name(&type_name).ok()?;
-    Some(type_name)
+    core::type_name_for_path(path.to_str()?)
 }
 
 #[cfg(test)]
@@ -920,6 +775,44 @@ mod tests {
     }
 
     #[test]
+    fn idl_char_survives_workspace_hashing_and_catalog_construction() {
+        let catalog = SchemaCatalog::from_definitions(BTreeMap::from([
+            (
+                "pkg/msg/Foo".into(),
+                (
+                    "pkg/msg/Foo.idl".into(),
+                    include_str!("../../../tests/fixtures/ros_catalog/characters/pkg/msg/Foo.idl")
+                        .into(),
+                ),
+            ),
+            (
+                "pkg/msg/Parent".into(),
+                (
+                    "pkg/msg/Parent.msg".into(),
+                    include_str!(
+                        "../../../tests/fixtures/ros_catalog/characters/pkg/msg/Parent.msg"
+                    )
+                    .into(),
+                ),
+            ),
+        ]))
+        .unwrap();
+        let types = catalog.catalog_types_for(["pkg/msg/Parent"]).unwrap();
+        // Independent REP-2011 documents and SHA-256 of Python json.dumps.
+        let expected: Vec<CatalogType> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/ros_catalog/characters/types.json"
+        ))
+        .unwrap();
+        assert_eq!(types, expected);
+        let schema = catalog.compiled("pkg/msg/Parent").unwrap();
+        let value = r#"{"child":{"value":255,"fixed":[0,128],"data":[42]},"legacy":3}"#;
+        assert_eq!(
+            schema.decode(&schema.encode(value).unwrap()).unwrap(),
+            value
+        );
+    }
+
+    #[test]
     fn matching_idl_errors_still_abort_discovery() {
         for idl in [
             "struct Foo {}; struct Foo {};",
@@ -976,15 +869,17 @@ mod tests {
             (PathBuf::new(), "float64 x".into()),
         );
 
-        let references = references_for(
-            "tf2_msgs/msg/TFMessage",
-            "geometry_msgs/TransformStamped[] transforms",
-            &definitions,
+        let catalog = SchemaCatalog::from_definitions(definitions).unwrap();
+        let references = catalog
+            .references(
+                "tf2_msgs/msg/TFMessage",
+                "geometry_msgs/TransformStamped[] transforms",
+            )
+            .unwrap();
+        assert_eq!(
+            references,
+            "geometry_msgs/msg/Vector3\nfloat64 x\n===\ngeometry_msgs/msg/Transform\nVector3 translation\n===\ngeometry_msgs/msg/TransformStamped\nTransform transform"
         );
-        assert!(references.contains("geometry_msgs/msg/TransformStamped"));
-        assert!(references.contains("geometry_msgs/msg/Transform\n"));
-        assert!(references.contains("geometry_msgs/msg/Vector3"));
-        assert!(!references.contains("tf2_msgs/msg/Transform"));
     }
 
     #[test]
@@ -1008,11 +903,16 @@ mod tests {
         );
         definitions.insert(
             "example/srv/Child".into(),
-            (PathBuf::new(), "string value\n---\nstring result".into()),
+            (
+                PathBuf::from("example/srv/Child.srv"),
+                "string value\n---\nstring result".into(),
+            ),
         );
-        let refs = references_for("example/msg/Root", "example/Child child", &definitions);
-        assert!(refs.contains("example/msg/Child"));
-        assert!(!refs.contains("example/srv/Child"));
+        let catalog = SchemaCatalog::from_definitions(definitions).unwrap();
+        let refs = catalog
+            .references("example/msg/Root", "example/Child child")
+            .unwrap();
+        assert_eq!(refs, "example/msg/Child\nstring value");
     }
 
     #[test]

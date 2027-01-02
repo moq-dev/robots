@@ -6,7 +6,8 @@ import { Effect, Signal } from "@moq/signals";
 import { ros_bridge } from "#core";
 import type { Catalog } from "../src/catalog.js";
 import type { Core } from "../src/core.js";
-import { type Lease, operatorKey, wideIntegerReviver } from "../src/lease.js";
+import { type Lease, operatorKey } from "../src/lease.js";
+import { wideIntegerReviver } from "./exact.js";
 
 const api = await ros_bridge();
 const reviveCommand = wideIntegerReviver("expected_lease_epoch", "grant_id");

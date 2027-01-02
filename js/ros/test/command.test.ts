@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { validCommand } from "../src/command.js";
-import { wideIntegerReviver } from "../src/lease.js";
+import { lend, loadedCatalog } from "../src/core.js";
+import { wideIntegerReviver } from "./exact.js";
 
 const schema = await Bun.file(new URL("../../../schemas/ros-command.v1.schema.json", import.meta.url)).text();
 const validate = new Ajv2020({ strictRequired: false }).compile(JSON.parse(schema));
@@ -24,7 +24,11 @@ for (const kind of ["valid", "invalid"]) {
 		const file = new URL(`../../../tests/fixtures/ros_command/${kind}.jsonl`, import.meta.url);
 		for (const line of (await Bun.file(file).text()).trim().split("\n")) {
 			const command = JSON.parse(line, exact);
-			expect(validCommand(command), line).toBe(kind === "valid");
+			const api = loadedCatalog();
+			expect(
+				api.arena(() => api.ros_catalog.valid_command(lend(api, line))),
+				line,
+			).toBe(kind === "valid");
 			const valid =
 				validate(JSON.parse(line)) &&
 				[command.grant_id, command.expected_lease_epoch].every(

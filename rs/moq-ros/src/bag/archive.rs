@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::TryStreamExt;
 use moq_archive::{Consumer, Producer, Store, producer};
 use moq_net::{broadcast, origin};
@@ -120,7 +120,7 @@ impl Recording {
 
 // An outage can withdraw the robot for good, which looks like a clean end.
 // Exit with an error so a supervisor starts a fresh recording.
-const ENDED: &str = "robot broadcast ended before recording was stopped, the archive is sealed";
+const ENDED: &str = "robot broadcast ended during recording";
 
 pub(super) async fn record(
     origin: origin::Consumer,
@@ -138,17 +138,19 @@ pub(super) async fn record(
         writers: JoinSet::new(),
         finishers: BTreeMap::new(),
     };
+    let mut relay = crate::relay::Relay::new(connection.monitor());
     let ros = origin.request("ros", None).await?;
-    let mut config = moq_json::snapshot::consumer::Config::default();
-    config.max_size = Some(MAX_CATALOG_BYTES);
-    let mut catalogs =
-        moq_json::snapshot::Consumer::<serde_json::Value>::new(ros.track("catalog")?, config);
+    let mut catalogs = catalog_snapshots(&ros)?;
     let pool = ros.info().pool.clone();
     let flush = session.config.flush;
     session.add("ros".into(), ros).await?;
     let result = tokio::select! {
+        biased;
+        lost = relay.lost() => match lost {
+            Ok(None) => Err(anyhow::anyhow!("record relay disconnected")),
+            Ok(Some(error)) | Err(error) => Err(anyhow::anyhow!("record relay disconnected: {error}")),
+        },
         _ = cli::shutdown_signal() => Ok(()),
-        result = connection.closed() => Err(anyhow::anyhow!("record connection closed: {result:?}")),
         result = report_pressure(pool, flush) => result,
         result = async {
             loop {
@@ -178,8 +180,13 @@ pub(super) async fn record(
             }
         } => result,
     };
-    session.finish().await?;
-    result
+    // A source error can beat the monitor. Finish every remaining writer
+    // and give the same recovery instruction even if flushing failed.
+    session
+        .finish()
+        .await
+        .and(result)
+        .context("recording interrupted, restart with a fresh prefix")
 }
 
 // Charges include bytes already flushed and evicted. A burst above the

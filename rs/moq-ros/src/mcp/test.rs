@@ -172,7 +172,14 @@ pub(super) fn bridge() -> Arc<Bridge> {
     )
     .unwrap();
     let outbound = moq_tokio::origin::spawn();
+    // These tests serve local routes, so drop the dial before it runs.
+    let monitor = moq_tokio::connect::Config::default()
+        .init(Default::default())
+        .unwrap()
+        .connect(url::Url::parse(options.url.as_str()).unwrap())
+        .monitor();
     Arc::new(Bridge {
+        monitor,
         options,
         remote: outbound.consume(),
         outbound,

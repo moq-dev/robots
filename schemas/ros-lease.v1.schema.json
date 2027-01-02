@@ -1,0 +1,29 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://moq.dev/schemas/ros-lease.v1.schema.json",
+	"title": "ROS lease v1",
+	"description": "The ros/lease snapshot is a UTF-8 JSON object. Unsigned integer fields are unquoted decimal tokens without sign, fraction or exponent. Unknown members are extensions.",
+	"type": "object",
+	"additionalProperties": true,
+	"required": ["broadcast_identity", "lease_epoch", "owner", "rank", "estop", "estop_rank", "changed_at", "ttl_ms"],
+	"properties": {
+		"broadcast_identity": {
+			"description": "The causal fence identity occupies 1 through 256 UTF-8 bytes and contains no NUL.",
+			"type": "string",
+			"minLength": 1,
+			"maxLength": 256,
+			"pattern": "^[^\\u0000]+$"
+		},
+		"lease_epoch": { "$ref": "#/$defs/u64" },
+		"owner": { "$ref": "#/$defs/u64" },
+		"rank": { "$ref": "#/$defs/u8" },
+		"estop": { "type": "boolean" },
+		"estop_rank": { "$ref": "#/$defs/u8" },
+		"changed_at": { "$ref": "#/$defs/u64" },
+		"ttl_ms": { "$ref": "#/$defs/u64" }
+	},
+	"$defs": {
+		"u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+		"u8": { "type": "integer", "minimum": 0, "maximum": 255 }
+	}
+}

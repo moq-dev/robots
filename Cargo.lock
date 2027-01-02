@@ -3097,11 +3097,16 @@ dependencies = [
  "rustdds",
  "serde",
  "serde_json",
+ "speedy",
 ]
 
 [[package]]
 name = "moq-ros-rattle"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "moq-ros-zenoh"

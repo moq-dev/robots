@@ -5,16 +5,19 @@ use base64::Engine;
 use bytes::Bytes;
 pub mod media;
 use moq_mux::catalog::Stream as _;
+#[cfg(test)]
+use moq_ros_dds::LocatorKind;
 use moq_ros_dds::{
     BridgeConfig, CatalogClock, CatalogDocument, CatalogTopic, CmdVelFrame, CommandKind,
     CommandMessage, DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, RawCdrAdapter, SchemaCatalog,
     dds_topic_name, dds_type_name, ros_action_type_name, ros_service_type_name, ros_topic_name,
     ros_type_name,
 };
-use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator, LocatorKind};
+use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator};
 use moq_ros_dds::{action_endpoint, service_endpoint};
 
 use moq_ros_rattle::ros_bridge::prefix_matches;
+use moq_ros_rattle::ros_catalog::decode_lease;
 use rustdds::RTPSEntity;
 use rustdds::dds::qos::HasQoSPolicy;
 use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
@@ -57,6 +60,7 @@ pub use graph::Rmw;
 mod mcp;
 mod media_writer;
 mod motion;
+mod relay;
 mod retained;
 pub mod rpc;
 mod topic_forward;
@@ -440,6 +444,11 @@ impl fmt::Display for CliError {
     }
 }
 impl std::error::Error for CliError {}
+impl From<moq_json::Error> for CliError {
+    fn from(error: moq_json::Error) -> Self {
+        session_error(error)
+    }
+}
 impl From<moq_ros_dds::DdsError> for CliError {
     fn from(value: moq_ros_dds::DdsError) -> Self {
         Self::Dds(value)
@@ -2169,33 +2178,28 @@ fn grant_id() -> Result<u64, CliError> {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommandWire {
-    kind: String,
-    // Omission is allowed, explicit null is not a string.
-    #[serde(default, deserialize_with = "present_identity")]
-    expected_broadcast_identity: Option<String>,
-    #[serde(default)]
-    expected_lease_epoch: Option<u64>,
-    #[serde(default)]
-    grant_id: Option<u64>,
+// Preserve the Rust publishers' original member order. The browser writes
+// its identity last. Both projections pass the same wire grammar.
+fn encode_command(
+    kind: &str,
+    identity: &str,
+    epoch: Option<u64>,
+    grant_id: u64,
+) -> Result<Vec<u8>, CliError> {
+    command_bytes(serde_json::json!({
+        "kind": kind,
+        "expected_broadcast_identity": identity,
+        "expected_lease_epoch": epoch,
+        "grant_id": grant_id,
+    }))
 }
 
-fn present_identity<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(de).map(Some)
-}
-
-fn command_kind(value: &str) -> Option<CommandKind> {
-    match value {
-        "claim" => Some(CommandKind::Claim),
-        "heartbeat" => Some(CommandKind::Heartbeat),
-        "release" => Some(CommandKind::Release),
-        "takeover" => Some(CommandKind::Takeover),
-        "estop" => Some(CommandKind::Estop),
-        "clear_estop" => Some(CommandKind::ClearEstop),
-        _ => None,
+fn command_bytes(command: serde_json::Value) -> Result<Vec<u8>, CliError> {
+    let bytes = serde_json::to_vec(&command).map_err(session_error)?;
+    if !moq_ros_rattle::ros_catalog::valid_command(&bytes) {
+        return Err(session_error("invalid ros-command.v1 envelope"));
     }
+    Ok(bytes)
 }
 
 fn decode_command(
@@ -2203,30 +2207,12 @@ fn decode_command(
     trusted_path: &str,
     robot: &str,
 ) -> Result<CommandMessage, CliError> {
-    if value.len() > 1024 * 1024 {
-        return Err(CliError::Session("command frame exceeds 1 MiB".into()));
-    }
-    // Serde also accepts positional arrays for structs with named fields.
-    if !value.trim_ascii_start().starts_with(b"{") {
-        return Err(session_error("command must be a JSON object"));
-    }
-    let wire: CommandWire = serde_json::from_slice(value).map_err(session_error)?;
-    if wire.grant_id == Some(0) {
-        return Err(session_error("grant_id must be non-zero"));
-    }
-    // A new robot can join the retained command track before the previous
-    // robot's route has gone offline. Check the fence at the receiver.
-    if let Some(identity) = &wire.expected_broadcast_identity
-        && (identity != robot || identity.is_empty() || identity.chars().count() > 256)
-    {
+    let wire = moq_ros_rattle::ros_catalog::decode_command(value)
+        .ok_or_else(|| session_error("invalid ros-command.v1 envelope"))?;
+    if !moq_ros_rattle::ros_catalog::targets(&wire, robot) {
         return Err(session_error("command targets a different robot broadcast"));
     }
-    if trusted_path.len() > 4096 {
-        return Err(CliError::Session("command frame exceeds its bound".into()));
-    }
-    let kind =
-        command_kind(&wire.kind).ok_or_else(|| CliError::Session("unknown command kind".into()))?;
-    let mut command = CommandMessage::from_relay_path(trusted_path.to_owned(), kind, [])
+    let mut command = CommandMessage::from_relay_path(trusted_path, wire.kind, [])
         .map_err(|error| CliError::Session(error.to_string()))?;
     command.expected_lease_epoch = wire.expected_lease_epoch;
     command.grant_id = wire.grant_id;
@@ -2333,7 +2319,7 @@ fn observe_fastdds_transport(
 /// What to report about a FastDDS writer with shared memory and no UDP locator.
 fn shared_memory_only(writer: &rustdds::discovery::WriterProxy) -> Option<DiscoveryObservation> {
     // RTPS 2.5 section 8.2.4.1: a GUID prefix starts with the vendor, and eProsima is 01.0F.
-    let fastdds = writer.remote_writer_guid.to_bytes().starts_with(&[1, 15]);
+    let fastdds = moq_ros_rattle::ros_catalog::fastdds(&writer.remote_writer_guid.to_bytes());
     let locators = || {
         (writer.unicast_locator_list.iter())
             .chain(&writer.multicast_locator_list)
@@ -2347,10 +2333,10 @@ fn shared_memory_only(writer: &rustdds::discovery::WriterProxy) -> Option<Discov
                 locator_kind(fastdds, kind.unwrap_or(-1))
             })
     };
-    if !fastdds
-        || !locators().any(|kind| kind == LocatorKind::SharedMemory)
-        || locators().any(|kind| matches!(kind, LocatorKind::Udpv4 | LocatorKind::Udpv6))
-    {
+    let mask = locators().fold(0, |mask, kind| {
+        moq_ros_rattle::ros_catalog::locator(mask, kind, true)
+    });
+    if !moq_ros_rattle::ros_catalog::shm_only(fastdds, mask) {
         return None;
     }
     Some(DiscoveryObservation {
@@ -2366,29 +2352,75 @@ fn shared_memory_only(writer: &rustdds::discovery::WriterProxy) -> Option<Discov
 /// Classify an RTPS locator kind. Vendors assign those past TCP themselves:
 /// FastDDS 2 has shared memory at 16, and FastDDS 3 on at 16 plus its major
 /// version, while 16 is also CycloneDDS's iceoryx.
-fn locator_kind(fastdds: bool, kind: i32) -> LocatorKind {
-    match kind {
-        1 => LocatorKind::Udpv4,
-        2 => LocatorKind::Udpv6,
-        16..32 if fastdds => LocatorKind::SharedMemory,
-        _ => LocatorKind::Unknown,
-    }
+use moq_ros_rattle::ros_catalog::locator_kind;
+
+fn catalog_snapshots(
+    ros: &moq_net::broadcast::Consumer,
+) -> Result<moq_json::snapshot::Consumer<serde_json::Value>, CliError> {
+    let mut config = moq_json::snapshot::consumer::Config::default();
+    config.max_size = Some(MAX_CATALOG_BYTES);
+    Ok(moq_json::snapshot::Consumer::new(
+        ros.track("catalog").map_err(session_error)?,
+        config,
+    ))
 }
 
 fn decode_remote_catalog(value: serde_json::Value) -> Result<CatalogDocument, CliError> {
     let bytes = serde_json::to_vec(&value).map_err(session_error)?;
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return Err(CliError::Session(
-            "remote catalog exceeds the 1 MiB bound".into(),
-        ));
-    }
     CatalogDocument::from_json_bytes(&bytes).map_err(|error| CliError::Session(error.to_string()))
 }
 
-fn parse_rpc_lease(value: serde_json::Value) -> Result<rpc::LeaseSnapshot, CliError> {
-    let lease: rpc::LeaseSnapshot = serde_json::from_value(value).map_err(session_error)?;
-    rpc::CausalFence::new(&lease.broadcast_identity, lease.lease_epoch).map_err(session_error)?;
-    Ok(lease)
+// Retain the live reader's frame budget. Bag export and the SDK have
+// their own pre-buffering limits.
+const MAX_LIVE_LEASE_BYTES: u64 = 64 * 1024;
+
+type LeaseSample = moq_json::Timed<rpc::LeaseSnapshot>;
+
+/// Full, bounded snapshots of the robot's live lease track.
+pub struct LeaseReader(futures_util::stream::BoxStream<'static, moq_json::Result<LeaseSample>>);
+
+impl fmt::Debug for LeaseReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LeaseReader").finish_non_exhaustive()
+    }
+}
+
+impl LeaseReader {
+    pub fn new(ros: &moq_net::broadcast::Consumer) -> moq_json::Result<Self> {
+        use moq_net::track::{Range, Start, Subscription};
+        let track = ros.track("lease")?;
+        // The bridge writes full snapshots only. Like the SDK, read frame
+        // zero of each latest group, keeping exact tokens and duplicate
+        // keys until the shared decoder sees them. The stream owns a partial
+        // read across select! cancellation. A corrupt lease ends the reader
+        // so an old fence cannot remain active.
+        Ok(Self(Box::pin(async_stream::try_stream! {
+            let subscription = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
+            let mut groups = track.subscribe(subscription).await?.ordered();
+            while let Some(mut group) = groups.next_group().await? {
+                tokio::task::consume_budget().await;
+                // A superseded group may disappear during either read.
+                let Ok(Some(mut frame)) = group.next_frame().await else { continue };
+                if frame.size > MAX_LIVE_LEASE_BYTES {
+                    Err(moq_json::Error::TooLarge(MAX_LIVE_LEASE_BYTES as usize))?;
+                }
+                let Ok(bytes) = frame.read_all().await else { continue };
+                let value = decode_lease(&bytes).ok_or_else(|| moq_json::Error::Json("invalid ros/lease".into()))?;
+                yield moq_json::Timed { at: frame.timestamp, value };
+            }
+        })))
+    }
+
+    pub async fn next(&mut self) -> moq_json::Result<Option<LeaseSample>> {
+        use futures_util::TryStreamExt;
+        self.0.try_next().await
+    }
+
+    async fn snapshot(&mut self) -> moq_json::Result<LeaseSample> {
+        self.next()
+            .await?
+            .ok_or_else(|| moq_json::Error::Json("ros/lease ended before a snapshot".into()))
+    }
 }
 
 fn local_topic_name(prefix: &str, remote: &str) -> Option<String> {
@@ -3163,16 +3195,16 @@ async fn track_added(
     tracks: &mut moq_net::broadcast::Tracks,
     wanted: &str,
     kind: moq_net::broadcast::Kind,
-) -> bool {
-    while let Ok(Some(event)) = tracks.next().await {
+) -> Result<(), moq_net::Error> {
+    while let Some(event) = tracks.next().await? {
         if let moq_net::broadcast::TracksEvent::Added { name, info, .. } = event
             && name.as_ref() == wanted
             && info.kind() == kind
         {
-            return true;
+            return Ok(());
         }
     }
-    false
+    Err(moq_net::Error::Closed)
 }
 
 async fn subscribe_commands(
@@ -3185,9 +3217,9 @@ async fn subscribe_commands(
         {
             return Some(sub.ordered());
         }
-        if !track_added(&mut tracks, "lease", moq_net::broadcast::Kind::Track).await {
-            return None;
-        }
+        track_added(&mut tracks, "lease", moq_net::broadcast::Kind::Track)
+            .await
+            .ok()?;
     }
 }
 
@@ -3301,7 +3333,10 @@ async fn consume_cmd_vel_track(
                 }
             }
             _ => {
-                if !track_added(&mut tracks, "cmd_vel", moq_net::broadcast::Kind::Datagrams).await {
+                if track_added(&mut tracks, "cmd_vel", moq_net::broadcast::Kind::Datagrams)
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 continue;
@@ -3583,14 +3618,8 @@ async fn run_up(
         handler,
     )
     .map_err(session_error)?;
-    println!(
-        "moq-ros up connected {} domain={} schemas={}",
-        url.redacted(),
-        dds.domain_id,
-        schemas.len()
-    );
-
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
+    let mut relay = relay::Relay::new(connection.monitor());
     let mut routes = tokio::task::JoinSet::new();
     let mut announcements = remote_consumer
         .scope(".ros/cmd", &moq_net::Prefixes::all())
@@ -3606,6 +3635,20 @@ async fn run_up(
     } else {
         None
     };
+    let writer = cmd_writer
+        .as_ref()
+        .and_then(graph::Writer::guid)
+        .map(|id| {
+            let guid = u128::from_be_bytes(id.to_bytes());
+            format!(" cmd_vel_writer={guid:032x}")
+        })
+        .unwrap_or_default();
+    println!(
+        "moq-ros up connected {} domain={} schemas={}{writer}",
+        url.redacted(),
+        dds.domain_id,
+        schemas.len()
+    );
     let mut motion = motion::Motion {
         bridge: command_bridge,
         gate: rpc_gate,
@@ -3683,8 +3726,13 @@ async fn run_up(
                     motion.expire()?;
                     continue;
                 }
-                Some(command) = command_rx.recv() => {
-                    motion.command(command)?;
+                input = motion::input(&mut relay, &mut command_rx) => {
+                    match input? {
+                        motion::Input::Lost => {
+                            motion.relay_lost().await?;
+                        }
+                        motion::Input::Command(command) => motion.command(command)?,
+                    }
                     // Even a continuously ready channel must let shutdown run.
                     tokio::task::yield_now().await;
                     continue;
@@ -3935,48 +3983,14 @@ async fn run_up(
     result
 }
 
-// A GOAWAY can hand over to another session while the old one still
-// serves. Only a gap in service (even between observations) ends join.
-async fn join_relay_closed(connection: &moq_tokio::Connection) -> Result<(), CliError> {
-    use moq_tokio::connection::Phase;
-    let monitor = connection.monitor();
-    let mut state = monitor.state();
-    let result = loop {
-        if state.disconnects != 0 {
-            break match state.phase {
-                Phase::Disconnected { failure, .. } | Phase::Closed { failure, .. } => {
-                    failure.map_or(Ok(()), Err)
-                }
-                _ => return Err(session_error("join relay disconnected")),
-            };
-        }
-        tokio::select! {
-            biased;
-            closed = connection.closed() => break closed,
-            next = monitor.lifecycle_changed(state.lifecycle_revision) => {
-                state = next.map_err(session_error)?;
-            }
-        }
-    };
-    match result {
-        Ok(())
-        | Err(moq_tokio::Error::MoqNet(moq_net::Error::Session(moq_net::SessionError::Cancel))) => {
-            Ok(())
-        }
-        Err(error) => Err(session_error(format!("join connection closed: {error}"))),
-    }
-}
-
-// The convenience snapshot consumer skips malformed frames until another
-// group. A corrupt lease must instead stop the old fence from serving RPCs.
-fn join_snapshots(
+// Surface malformed catalogs instead of silently waiting for another group.
+fn join_catalogs(
     track: moq_net::track::Consumer,
-    limit: usize,
 ) -> futures_util::stream::BoxStream<'static, Result<serde_json::Value, moq_json::Error>> {
     use moq_net::track::{Range, Start, Subscription};
     Box::pin(async_stream::try_stream! {
         let mut config = moq_json::snapshot::consumer::Config::default();
-        config.max_size = Some(limit);
+        config.max_size = Some(MAX_CATALOG_BYTES);
         let mut decoder = moq_json::snapshot::Decoder::<serde_json::Value>::new(config);
         let subscription = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
         let mut groups = track.subscribe(subscription).await?.ordered();
@@ -4145,12 +4159,8 @@ impl JoinSession {
         let prefix = self.prefix.as_str();
         let decode_image = self.decode_image;
         let rendition = &self.rendition;
-        let mut lease_reader = join_snapshots(broadcast.track("lease")?, 64 * 1024);
-        let initial = lease_reader
-            .try_next()
-            .await?
-            .ok_or_else(|| session_error("ros/lease ended before a snapshot"))?;
-        let lease = parse_rpc_lease(initial)?;
+        let mut lease_reader = LeaseReader::new(&broadcast)?;
+        let lease = lease_reader.snapshot().await?.value;
         let identity = broadcast
             .info()
             .identity
@@ -4158,7 +4168,7 @@ impl JoinSession {
             .ok_or_else(|| session_error("missing ROS route identity"))?;
         replay.send_replace(JoinMode::initial(identity, &lease));
         proxies.lease(lease)?;
-        let mut catalog_reader = join_snapshots(broadcast.track("catalog")?, MAX_CATALOG_BYTES);
+        let mut catalog_reader = join_catalogs(broadcast.track("catalog")?);
         let mode = replay.subscribe();
         let media = JoinMedia {
             origin: consumer.clone(),
@@ -4179,9 +4189,9 @@ impl JoinSession {
         while !catalog_done || !lease_done {
             graph.observe(&mut self.discovery)?;
             tokio::select! {
-                snapshot = lease_reader.try_next(), if !lease_done => {
+                snapshot = lease_reader.next(), if !lease_done => {
                     if let Some(snapshot) = snapshot? {
-                        proxies.lease(parse_rpc_lease(snapshot)?)?;
+                        proxies.lease(snapshot.value)?;
                     } else {
                         lease_done = true;
                     }
@@ -4445,9 +4455,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 _ = &mut shutdown => return Ok(()),
                 connected = connect => connected.map_err(session_error)?,
             };
-            let mut following = consumer
-                .follow(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
-                .map_err(session_error)?;
+            let mut following = relay::Robots::new(consumer.clone(), connection.monitor());
             let transport = rpc_transport(origin.clone(), consumer.clone())?;
             println!(
                 "moq-ros join connected {} prefix={} domain={} schemas={}",
@@ -4467,8 +4475,6 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 consumer,
                 transport,
             };
-            let disconnected = join_relay_closed(&connection);
-            tokio::pin!(disconnected);
             let mut robot = None;
             loop {
                 // The same wait interrupts initial lease acquisition, live forwarding
@@ -4477,12 +4483,12 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                     tokio::select! {
                         biased;
                         _ = &mut shutdown => JoinEvent::Stop(Ok(())),
-                        result = &mut disconnected => JoinEvent::Stop(result),
+                        // Only the end of the reconnect loop is terminal.
+                        result = connection.closed() => JoinEvent::Stop(result.map_err(session_error)),
                         next = following.available() => match next {
                             Ok(next) => JoinEvent::Robot(next),
-                            // Closed here means the origin itself has ended.
-                            Err(moq_net::Error::Closed) => JoinEvent::Stop(Err(session_error("join origin closed"))),
-                            Err(error) => JoinEvent::from(error),
+                            Err(moq_tokio::Error::MoqNet(error)) if !matches!(error, moq_net::Error::Closed) => JoinEvent::from(error),
+                            Err(error) => JoinEvent::Stop(Err(session_error(error))),
                         },
                     }
                 };

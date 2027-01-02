@@ -1,6 +1,6 @@
 # @moq/ros-cockpit
 
-Open a robot served by `moq-ros up` from a secure browser context with WebCodecs. Exact 64-bit lease values require `JSON.parse` reviver `context.source`. Use Chrome or Edge 114+, Firefox 135+, or Safari 18.4+ on macOS or iOS. Headless use on Node requires Node 21+. The SDK checks for this feature before connecting.
+Open a robot served by `moq-ros up` from a secure browser context with WebCodecs.
 
 Import the registration subpath in your app entry.
 

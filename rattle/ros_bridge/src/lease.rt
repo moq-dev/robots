@@ -169,8 +169,8 @@ pub fn estop(state: Lease, operator: u64, verified_rank: u8, now: u64) -> LeaseR
 
 pub fn clear_estop(state: Lease, operator: u64, verified_rank: u8, expected_epoch: Option<u64>, now: u64) -> LeaseResult
     ensures { result.accepted ≡ true → (result.state.owner ≡ 0) × (result.state.grant_id ≡ 0) }
-    ensures { ¬ (specs.EpochMatches state expected_epoch) → result.state ≡ state }
-    ensures { ¬ (specs.EpochMatches state expected_epoch) → result.accepted ≡ false }
+    ensures { result.accepted ≡ true → expected_epoch ≡ Some state.lease_epoch }
+    ensures { ¬ (expected_epoch ≡ Some state.lease_epoch) → (result.accepted ≡ false) × (result.state ≡ state) × (result.emit_zero_twist ≡ false) × (result.state_changed ≡ false) }
     ensures { result.accepted ≡ true → result.state.estop ≡ false }
     ensures { result.accepted ≡ true → state.estop_rank ≤ verified_rank }
     ensures { result.accepted ≡ true → state.lease_epoch < result.state.lease_epoch }
@@ -179,7 +179,7 @@ pub fn clear_estop(state: Lease, operator: u64, verified_rank: u8, expected_epoc
 {
     if operator == 0 || !state.estop || verified_rank < state.estop_rank || now < state.last_heartbeat { rejected(state) }
     else { match expected_epoch {
-        None => transition(state, 0, 0, 0, 0, false, 0, now, LeaseEvent::ClearEstop, false),
+        None => rejected(state),
         Some(epoch) => if state.lease_epoch != epoch { rejected(state) } else { transition(state, 0, 0, 0, 0, false, 0, now, LeaseEvent::ClearEstop, false) },
     } }
 }

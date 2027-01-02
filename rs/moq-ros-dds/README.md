@@ -14,7 +14,9 @@ contains two dedicated tracks. `lease` is a reliable, ordered stream with priori
 127. It carries the bounded JSON objects defined by
 [`schemas/ros-command.v1.schema.json`](../../schemas/ros-command.v1.schema.json),
 which are limited to `claim`, `heartbeat`, `release`, `takeover`, `estop`
-and `clear_estop`. The robot drops legacy `publish` frames. Non-motion
+and `clear_estop`. To clear a stop, supply the current lease epoch in
+`expected_lease_epoch`. The robot refuses missing, null or stale epochs.
+The robot drops legacy `publish` frames. Non-motion
 writes use the allowlisted `.ros/pub` RPC. Each claim or takeover can supply a
 fresh non-zero 64-bit `grant_id`. Its heartbeats and release must repeat that ID.
 Only a legacy claim without an ID accepts either command without one. A supplied

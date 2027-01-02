@@ -36,14 +36,7 @@ pub(crate) async fn remote_catalog(
         .request(moq_ros_dds::ros_bridge::broadcast_path(b""), None)
         .await
         .map_err(|error| CliError::Session(format!("ros broadcast request failed: {error}")))?;
-    let mut config = moq_json::snapshot::consumer::Config::default();
-    config.max_size = Some(MAX_CATALOG_BYTES);
-    let mut catalog_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
-        broadcast.track("catalog").map_err(|error| {
-            CliError::Session(format!("ros catalog track unavailable: {error}"))
-        })?,
-        config,
-    );
+    let mut catalog_reader = catalog_snapshots(&broadcast)?;
     let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), catalog_reader.next())
         .await
         .map_err(|_| CliError::Session("timed out waiting for ros/catalog".into()))?
@@ -67,20 +60,11 @@ pub(crate) async fn remote_catalog(
             .ok_or_else(|| session_error("ros/catalog ended"))?;
         catalog = decode_remote_catalog(snapshot.value)?;
     }
-    let mut lease_config = moq_json::snapshot::consumer::Config::default();
-    lease_config.max_size = Some(64 * 1024);
-    let mut lease_reader = moq_json::snapshot::Consumer::<serde_json::Value>::new(
-        broadcast
-            .track("lease")
-            .map_err(|error| CliError::Session(format!("ros lease track unavailable: {error}")))?,
-        lease_config,
-    );
-    let lease_value = tokio::time::timeout(std::time::Duration::from_secs(10), lease_reader.next())
+    let mut reader = LeaseReader::new(&broadcast)?;
+    let lease = tokio::time::timeout(std::time::Duration::from_secs(10), reader.snapshot())
         .await
-        .map_err(|_| CliError::Session("timed out waiting for ros/lease".into()))?
-        .map_err(|error| CliError::Session(format!("ros lease snapshot failed: {error}")))?
-        .ok_or_else(|| CliError::Session("ros/lease ended before a snapshot".into()))?;
-    let lease = parse_rpc_lease(lease_value.value)?;
+        .map_err(|_| CliError::Session("timed out waiting for ros/lease".into()))??
+        .value;
     Ok((connection, origin, consumer, broadcast, catalog, lease))
 }
 

@@ -78,6 +78,13 @@ test("bounded JSON preview extracts numeric fields without expanding large blobs
 	expect(numbers.size).toBeLessThanOrEqual(FIELD_LIMIT);
 	expect(JSON.parse(json).data.data).toHaveLength(16);
 	expect(JSON.parse(json).ranges.at(-1)).toBe("…");
+
+	// Own enumerable properties only; deep nesting and long strings stay bounded.
+	const inherited = Object.assign(Object.create({ hidden: 99 }), { visible: 1, text: "a".repeat(5000) });
+	const bounded = preview(inherited);
+	expect(bounded.numbers.has("hidden")).toBe(false);
+	expect(bounded.numbers.get("visible")).toBe(1);
+	expect(JSON.parse(bounded.json).text).toHaveLength(4097);
 });
 
 test("video paces the ROS cursor, holding a faster camera until the slower one leaves", () => {
@@ -286,6 +293,336 @@ test("fixed arrays, persistent charts and cancelled scrubs in Chromium", async (
 		expect(result.count).toBe(1);
 		expect(result.signed).toContain("-1");
 		expect(result.values.map((v) => v === 1)).toEqual([true, false, true, false, true, false]);
+	} finally {
+		await browser.close();
+	}
+});
+
+test("inspector caches style and canvas context, wraps ring buffer, and follows ancestor theme changes in Chromium", async () => {
+	const bundle = await Bun.build({ entrypoints: [`${import.meta.dir}/widgets.ts`], target: "browser" });
+	const url = `data:text/javascript;base64,${Buffer.from(await bundle.outputs[0].arrayBuffer()).toString("base64")}`;
+	const browser = await chromium.launch({ executablePath: process.env.RIG_CHROME });
+	try {
+		const page = await browser.newPage();
+		const result = await page.evaluate(async (url) => {
+			const { inspector, style } = (await import(url)) as typeof import("./widgets.js");
+			let gcsCalls = 0;
+			let getContextCalls = 0;
+			let treeWrites = 0;
+			const origGcs = window.getComputedStyle.bind(window);
+			window.getComputedStyle = ((...args: Parameters<typeof getComputedStyle>) => {
+				gcsCalls++;
+				return origGcs(...args);
+			}) as typeof getComputedStyle;
+			const origGetContext = HTMLCanvasElement.prototype.getContext;
+			HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, ...args: unknown[]) {
+				if (args[0] === "2d") getContextCalls++;
+				return (origGetContext as (...a: unknown[]) => unknown).apply(this, args);
+			} as typeof HTMLCanvasElement.prototype.getContext;
+
+			// Mount inside an ancestor theme wrapper + shadow DOM using the cockpit stylesheet.
+			const themeAncestor = document.createElement("div");
+			themeAncestor.style.setProperty("--color-accent-ink", "#00ff00");
+			const host = document.createElement("div");
+			themeAncestor.append(host);
+			document.body.append(themeAncestor);
+			const shadow = host.attachShadow({ mode: "open" });
+			const st = document.createElement("style");
+			st.textContent = style;
+			const output = document.createElement("div");
+			shadow.append(st, output);
+
+			let clock = 0;
+			const draw = inspector(output, () => clock);
+			const gcsOnMount = gcsCalls;
+
+			const pre = output.querySelector("pre");
+			if (!pre) throw new Error("missing pre");
+			const desc = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+			if (desc?.set && desc.get) {
+				Object.defineProperty(pre, "textContent", {
+					get() {
+						return desc.get?.call(this);
+					},
+					set(value) {
+						treeWrites++;
+						desc.set?.call(this, value);
+					},
+				});
+			}
+
+			// Draw 200 monotonically increasing points within < 1 second so the 160-point ring buffer wraps.
+			for (let i = 0; i < 200; i++) {
+				clock = i * 4; // 0..796 ms (< 1000 ms)
+				draw({ ramp: i, steady: 5 });
+			}
+			const gcsDuring200Frames = gcsCalls;
+			const ctxDuring200Frames = getContextCalls;
+
+			// Inspect rendered pixel color of the steady horizontal line (y = 16) before theme change.
+			const canvases = output.querySelectorAll("canvas");
+			const rampCtx = canvases[0]?.getContext("2d");
+			const steadyCtx = canvases[1]?.getContext("2d");
+			if (!rampCtx || !steadyCtx) throw new Error("missing canvas contexts");
+			// Restore spy counter before checking ctx calls (we called getContext twice here for verification).
+			const initialSteadyPixel = Array.from(steadyCtx.getImageData(80, 16, 1, 1).data);
+			// On a 0..199 ramp after 160-sample wrap (values 40..199), left edge is low (y ~ 30) and right edge is high (y ~ 2).
+			const rampLeftLowAlpha = rampCtx.getImageData(2, 29, 1, 2).data[3] + rampCtx.getImageData(2, 30, 1, 1).data[3];
+			const rampRightHighAlpha =
+				rampCtx.getImageData(157, 2, 1, 2).data[3] + rampCtx.getImageData(157, 3, 1, 1).data[3];
+
+			// Identical formatted preview skips pre.textContent writes.
+			treeWrites = 0;
+			clock = 850;
+			draw({ ramp: 199, steady: 5 });
+			draw({ ramp: 199, steady: 5 });
+			const writesOnUnchanged = treeWrites;
+
+			// Change theme on an ancestor element above the shadow host.
+			themeAncestor.style.setProperty("--color-accent-ink", "#ff00aa");
+			clock = 950;
+			draw({ ramp: 200, steady: 5 });
+			const gcsBefore1s = gcsCalls;
+
+			// Once 1000 ms elapses, the next frame refreshes --_accent from the ancestor and repaints sparklines.
+			clock = 1000;
+			draw({ ramp: 201, steady: 5 });
+			const gcsAt1s = gcsCalls;
+			const updatedSteadyPixel = Array.from(steadyCtx.getImageData(80, 16, 1, 1).data);
+
+			return {
+				gcsOnMount,
+				gcsDuring200Frames,
+				ctxDuring200Frames,
+				writesOnUnchanged,
+				gcsBefore1s,
+				gcsAt1s,
+				initialSteadyPixel,
+				updatedSteadyPixel,
+				rampLeftLowAlpha,
+				rampRightHighAlpha,
+			};
+		}, url);
+
+		expect(result.gcsOnMount).toBe(1);
+		expect(result.gcsDuring200Frames).toBe(1);
+		expect(result.ctxDuring200Frames).toBe(2); // 1 per series, never per frame
+		expect(result.writesOnUnchanged).toBe(0);
+		expect(result.gcsBefore1s).toBe(1);
+		expect(result.gcsAt1s).toBe(2);
+		// Initial theme #00ff00 -> high green, low red/blue
+		expect(result.initialSteadyPixel[1]).toBeGreaterThan(200);
+		expect(result.initialSteadyPixel[0]).toBeLessThan(50);
+		// Updated ancestor theme #ff00aa -> high red, low green, high blue
+		expect(result.updatedSteadyPixel[0]).toBeGreaterThan(200);
+		expect(result.updatedSteadyPixel[1]).toBeLessThan(50);
+		expect(result.updatedSteadyPixel[2]).toBeGreaterThan(140);
+		// Ring buffer wrapped cleanly in chronological order (low on left, high on right)
+		expect(result.rampLeftLowAlpha).toBeGreaterThan(0);
+		expect(result.rampRightHighAlpha).toBeGreaterThan(0);
+	} finally {
+		await browser.close();
+	}
+});
+
+test("cameraHud throttles per-frame timestamps to 4 Hz, skips unchanged writes, and reacts immediately to errors/config", async () => {
+	const bundle = await Bun.build({ entrypoints: [`${import.meta.dir}/widgets.ts`], target: "browser" });
+	const url = `data:text/javascript;base64,${Buffer.from(await bundle.outputs[0].arrayBuffer()).toString("base64")}`;
+	const browser = await chromium.launch({ executablePath: process.env.RIG_CHROME });
+	try {
+		const page = await browser.newPage();
+		const result = await page.evaluate(async (url) => {
+			const { cameraHud, Effect, Signal, Time } = (await import(url)) as typeof import("./widgets.js");
+			const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+			const broadcastError = new Signal<unknown>(undefined);
+			const broadcastStatus = new Signal<string>("offline");
+			const sourceError = new Signal<unknown>(undefined);
+			const config = new Signal<{ codec: string } | undefined>(undefined);
+			const videoError = new Signal<unknown>(undefined);
+			const display = new Signal<{ width: number; height: number } | undefined>(undefined);
+			const stats = new Signal<{ bytes: number } | undefined>(undefined);
+			const rendererError = new Signal<unknown>(undefined);
+			const timestamp = new Signal<ReturnType<typeof Time.Timestamp.fromMicros> | undefined>(undefined);
+			const catalog = new Signal<{ clock?: { unix_origin_us: number } } | undefined>({
+				clock: { unix_origin_us: 1_000_000 },
+			});
+
+			let writes = 0;
+			const hud = document.createElement("small");
+			const desc = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+			if (desc?.set && desc.get) {
+				Object.defineProperty(hud, "textContent", {
+					get() {
+						return desc.get?.call(this);
+					},
+					set(value) {
+						writes++;
+						desc.set?.call(this, value);
+					},
+				});
+			}
+
+			let mono = 0;
+			let wall = 2_000; // 2_000_000 us wall -> 1_000_000 us since origin
+			let tick = () => {};
+			let intervalMs = 0;
+			const scope = new Effect();
+			scope.interval = (run, period) => {
+				tick = run;
+				intervalMs = period.asMillis();
+			};
+
+			cameraHud(
+				scope,
+				hud,
+				{
+					broadcast: { out: { error: broadcastError, status: broadcastStatus } },
+					video: {
+						source: { out: { error: sourceError, config } },
+						out: { error: videoError, display, stats },
+					},
+					renderer: { out: { error: rendererError, timestamp } },
+					catalog,
+				},
+				undefined,
+				{ monotonic: () => mono, wall: () => wall },
+			);
+
+			await flush();
+			const initialText = hud.textContent;
+			const initialWrites = writes;
+
+			// Status transition updates immediately.
+			broadcastStatus.set("live");
+			await flush();
+			const liveStatusText = hud.textContent;
+
+			// Codec + resolution appear immediately.
+			config.set({ codec: "vp8" });
+			display.set({ width: 640, height: 480 });
+			await flush();
+			const configuredText = hud.textContent;
+
+			// 120 decoded video frames (2 s at 60 Hz) trigger ZERO immediate HUD DOM writes.
+			const writesBeforeFrames = writes;
+			for (let f = 1; f <= 120; f++) {
+				timestamp.set(Time.Timestamp.fromMicros(950_000 + f * 100));
+			}
+			await flush();
+			const writesAfter120Frames = writes - writesBeforeFrames;
+
+			// 4 Hz interval tick updates latency using frame arrival time (not adding inter-frame wait);
+			// advancing wall clock by 80 ms without a new frame keeps the reported latency steady at 38 ms.
+			wall = 2_080;
+			mono = 250;
+			tick();
+			const textAfterTick = hud.textContent;
+			const writesBeforeRepeatTick = writes;
+			wall = 2_120;
+			mono = 500;
+			tick();
+			const writesOnIdenticalTick = writes - writesBeforeRepeatTick;
+
+			// Once stalled for >= 1 s without a new frame, latency reflects wall-clock staleness.
+			wall = 3_500;
+			mono = 750;
+			tick();
+			const textWhenStalled = hud.textContent;
+
+			// A fresh frame resets arrival latency cleanly.
+			wall = 3_500;
+			timestamp.set(Time.Timestamp.fromMicros(2_462_000));
+			await flush();
+
+			// Bitrate updates once >= 1000 ms has elapsed.
+			stats.set({ bytes: 125_000 });
+			mono = 1000;
+			tick();
+			const textAfterBitrate = hud.textContent;
+
+			// Resolution change updates immediately without waiting for the interval.
+			display.set({ width: 1280, height: 720 });
+			await flush();
+			const textAfterResize = hud.textContent;
+
+			// Error updates immediately and clearing restores the HUD immediately.
+			rendererError.set(new Error("decoder reset"));
+			await flush();
+			const textOnError = hud.textContent;
+			rendererError.set(undefined);
+			await flush();
+			const textAfterRecovery = hud.textContent;
+
+			// DVR mode shows "Seeking" before the first timestamp, then seconds on the 4 Hz tick.
+			const dvrHud = document.createElement("small");
+			const dvrTs = new Signal<ReturnType<typeof Time.Timestamp.fromMicros> | undefined>(undefined);
+			let dvrTick = () => {};
+			const dvrScope = new Effect();
+			dvrScope.interval = (run) => {
+				dvrTick = run;
+			};
+			cameraHud(
+				dvrScope,
+				dvrHud,
+				{
+					broadcast: { out: { error: broadcastError, status: broadcastStatus } },
+					video: {
+						source: { out: { error: sourceError, config } },
+						out: { error: videoError, display, stats },
+					},
+					renderer: { out: { error: rendererError, timestamp: dvrTs } },
+					catalog,
+				},
+				0n,
+				{ monotonic: () => mono, wall: () => wall },
+			);
+			await flush();
+			const dvrSeekingText = dvrHud.textContent;
+			dvrTs.set(Time.Timestamp.fromMicros(1_250_000));
+			await flush();
+			const dvrBeforeTickText = dvrHud.textContent;
+			dvrTick();
+			const dvrAfterTickText = dvrHud.textContent;
+			dvrScope.close();
+
+			scope.close();
+			return {
+				intervalMs,
+				initialText,
+				initialWrites,
+				liveStatusText,
+				configuredText,
+				writesAfter120Frames,
+				textAfterTick,
+				writesOnIdenticalTick,
+				textWhenStalled,
+				textAfterBitrate,
+				textAfterResize,
+				textOnError,
+				textAfterRecovery,
+				dvrSeekingText,
+				dvrBeforeTickText,
+				dvrAfterTickText,
+			};
+		}, url);
+
+		expect(result.intervalMs).toBe(250);
+		expect(result.initialText).toBe("offline");
+		expect(result.initialWrites).toBe(1);
+		expect(result.liveStatusText).toBe("live");
+		expect(result.configuredText).toBe("vp8  ·  640×480  ·  — kb/s  ·  — ms");
+		expect(result.writesAfter120Frames).toBe(0);
+		expect(result.textAfterTick).toBe("vp8  ·  640×480  ·  — kb/s  ·  38 ms");
+		expect(result.writesOnIdenticalTick).toBe(0);
+		expect(result.textWhenStalled).toBe("vp8  ·  640×480  ·  — kb/s  ·  1538 ms");
+		expect(result.textAfterBitrate).toBe("vp8  ·  640×480  ·  1000 kb/s  ·  38 ms");
+		expect(result.textAfterResize).toBe("vp8  ·  1280×720  ·  1000 kb/s  ·  38 ms");
+		expect(result.textOnError).toBe("decoder reset");
+		expect(result.textAfterRecovery).toBe("vp8  ·  1280×720  ·  1000 kb/s  ·  38 ms");
+		expect(result.dvrSeekingText).toBe("vp8  ·  1280×720  ·  — kb/s  ·  Seeking");
+		expect(result.dvrBeforeTickText).toBe("vp8  ·  1280×720  ·  — kb/s  ·  Seeking");
+		expect(result.dvrAfterTickText).toBe("vp8  ·  1280×720  ·  — kb/s  ·  1.25 s");
 	} finally {
 		await browser.close();
 	}

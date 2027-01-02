@@ -1,6 +1,6 @@
 //! The RPC wire and Rattle use complete encapsulated CDR. RustDDS passes the
 //! representation separately to adapters and adds the header on transmission.
-use super::RawCdrError;
+use super::{RawCdrError, ros_catalog};
 use bytes::Bytes;
 use rustdds::RepresentationIdentifier;
 use rustdds::dds::adapters::no_key::{
@@ -75,52 +75,58 @@ pub struct RequestId {
 }
 
 pub fn in_band_header(endpoint: rustdds::GUID) -> bool {
-    // Vendor portion of generated Cyclone DDS GUIDs (OMG vendor 01:10).
-    endpoint.to_bytes().starts_with(&[0x01, 0x10])
+    ros_catalog::in_band_header(&endpoint.to_bytes())
+}
+
+fn sample_identity(id: rustdds::SampleIdentity) -> Option<[u8; 24]> {
+    ros_catalog::sample_identity(&id.writer_guid.to_bytes(), id.sequence_number.into())
 }
 
 impl RequestId {
     pub fn from_request(sample: rustdds::no_key::DataSample<Vec<u8>>) -> Option<(Self, Vec<u8>)> {
         let identity = sample.sample_info().sample_identity();
-        let mut data = sample.into_value();
-        let header = if in_band_header(identity.writer_guid) {
-            let bytes = data.get(4..20)?.try_into().ok()?;
-            data.drain(4..20);
-            Some(bytes)
-        } else {
-            None
-        };
-        Some((Self { identity, header }, data))
+        let data = sample.into_value();
+        if !in_band_header(identity.writer_guid) {
+            return Some((
+                Self {
+                    identity,
+                    header: None,
+                },
+                data,
+            ));
+        }
+        let header = ros_catalog::request_header(&data)?;
+        Some((
+            Self {
+                identity,
+                header: Some(header),
+            },
+            ros_catalog::strip_header(&data, &header)?,
+        ))
     }
 
     pub fn response(&self, sample: rustdds::no_key::DataSample<Vec<u8>>) -> Option<Vec<u8>> {
         if let Some(header) = self.header {
-            let mut data = sample.into_value();
-            if data.get(4..20)? != header {
-                return None;
-            }
-            data.drain(4..20);
-            Some(data)
-        } else if sample.sample_info().related_sample_identity() == Some(self.identity) {
-            Some(sample.into_value())
-        } else {
-            None
+            return ros_catalog::strip_header(&sample.into_value(), &header);
         }
+        let related = sample.sample_info().related_sample_identity()?;
+        ros_catalog::matches_reply(&sample_identity(self.identity)?, &sample_identity(related)?)
+            .then(|| sample.into_value())
     }
 
-    pub fn encapsulate(&self, mut data: Vec<u8>) -> Result<Vec<u8>, RawCdrError> {
-        if let Some(header) = self.header {
-            if !data.starts_with(HEADER) {
-                return Err(RawCdrError::UnsupportedEncoding);
+    pub fn encapsulate(&self, data: Vec<u8>) -> Result<Vec<u8>, RawCdrError> {
+        let Some(header) = self.header else {
+            return Ok(data);
+        };
+        ros_catalog::encapsulate(&data, &header).ok_or_else(|| {
+            if data.starts_with(HEADER) {
+                RawCdrError::TooLarge
+            } else {
+                RawCdrError::UnsupportedEncoding
             }
-            if data.len() > MAX_RPC_BYTES - header.len() {
-                return Err(RawCdrError::TooLarge);
-            }
-            if data.len() == HEADER.len() {
-                data.push(0);
-            }
-            data.splice(4..4, header);
-        }
-        Ok(data)
+        })
     }
 }
+
+#[cfg(test)]
+mod test;

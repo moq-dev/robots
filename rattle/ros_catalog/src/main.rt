@@ -1,0 +1,10 @@
+#![total]
+#![never_panics]
+
+pub mod catalog;
+pub mod schema;
+pub mod dds;
+pub mod motion;
+pub mod envelope;
+
+fn main() {}

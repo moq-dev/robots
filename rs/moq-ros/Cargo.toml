@@ -82,7 +82,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 swole = "0.5.0"
 tokio = { version = "1", features = ["test-util"] }
-kio = { version = "0.7.4", features = ["sim"] }
+kio = { version = "0.7.4", features = ["manual", "sim"] }
 moq-net = { version = "0.22.6", features = ["test-support"] }
 zenoh = { version = "1.10.2", default-features = false, features = [
   "transport_tcp",

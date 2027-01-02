@@ -11,7 +11,7 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const core = fileURLToPath(new URL("../dist/core/", import.meta.url));
 // Build beside the target, then swap, so a concurrent reader never loads half a core.
 const staging = fileURLToPath(new URL(`../dist/.core-${process.pid}/`, import.meta.url));
-const crates = ["ros_schema", "ros_cdr", "ros_bridge"];
+const crates = ["ros_schema", "ros_cdr", "ros_bridge", "ros_catalog"];
 
 const snek = (...args: string[]) => execFileSync("snek", args, { cwd: repo, stdio: "inherit" });
 

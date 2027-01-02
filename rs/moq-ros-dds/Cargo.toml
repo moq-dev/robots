@@ -24,3 +24,6 @@ moq-tokio = "0.22.6"
 rustdds = { version = "0.15.1", default-features = false, features = [
   "mio_08",
 ] }
+
+[dev-dependencies]
+speedy = "0.8"

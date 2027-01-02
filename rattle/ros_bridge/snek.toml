@@ -22,6 +22,7 @@ exports = [
   "ros_bridge::qos::snapshot_upsert",
   "ros_bridge::qos::writer_update",
   "ros_bridge::mrpc::valid_hash",
+  "ros_bridge::mrpc::valid_identity",
   "ros_bridge::mrpc::encode_frame",
   "ros_bridge::mrpc::decode_frame",
   "ros_bridge::mrpc::decode_status",

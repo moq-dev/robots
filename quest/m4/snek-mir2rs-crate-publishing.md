@@ -30,10 +30,6 @@ Implementation guidance:
    - Confirm `scripts/policy-check.sh` and `.gitignore` continue forbidding checked-in `src/generated/**` artifacts while allowing `snek release` to materialize transiently during packaging and publishing.
    - Run `nix develop --command just ci --all` and `snek release plan --no-check`.
 
-## Required
-
-- [Port ros/catalog, command/lease envelopes, DDS naming, and workspace schema resolution to native Rattle](/quest/m4/ros-catalog-and-command-core.md) - provides `rattle/ros_catalog`
-
 ## Waiting
 
 - kixel-ai/snek: https://github.com/kixel-ai/snek/issues/945 (`snek release` publishing pure-Rattle `snek.toml`-only crates without a checked-in Cargo workspace), https://github.com/kixel-ai/snek/issues/960 (`mir2rs` cross-crate dependency linking across published crates), and https://github.com/kixel-ai/snek/issues/948 / https://github.com/kixel-ai/snek/issues/934 (`Display`/`Error`/doc-comment emission; plus https://github.com/kixel-ai/snek/issues/972 if `moq-ros-zenoh` bundles `zenoh_wire` + `ros_zenoh_core` via `library.toml`)

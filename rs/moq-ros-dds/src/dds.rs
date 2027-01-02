@@ -243,92 +243,10 @@ pub fn open_rtps_participant(config: &DdsConfig) -> Result<rustdds::DomainPartic
         .map_err(|error| DdsError::Runtime(error.to_string()))
 }
 
-/// Convert a ROS graph topic name to the DDS topic name used by the ROS 2
-/// RTPS mapping. ROS topic names always have a leading slash, while the DDS
-/// topic is prefixed with `rt` and keeps the remaining path unchanged.
-pub fn dds_topic_name(ros_name: &str) -> Option<String> {
-    if !ros_name.starts_with('/')
-        || ros_name.len() > MAX_TOPIC_BYTES
-        || ros_name.contains("..")
-        || ros_name.contains('\0')
-    {
-        return None;
-    }
-    Some(format!("rt{ros_name}"))
-}
-
-/// Convert a ROS 2 DDS topic name back to the ROS graph spelling.
-pub fn ros_topic_name(dds_name: &str) -> Option<String> {
-    let rest = dds_name.strip_prefix("rt/")?;
-    if rest.is_empty() || rest.len() + 1 > MAX_TOPIC_BYTES || rest.contains("..") {
-        return None;
-    }
-    Some(format!("/{rest}"))
-}
-
-/// Convert the generated ROS 2 DDS type spelling to the canonical ROS type
-/// name used by AMENT schema catalogs and RIHS01 hashing.
-pub fn ros_type_name(dds_name: &str) -> Option<String> {
-    let (package, type_name) = dds_name.split_once("::msg::dds_::")?;
-    if package.is_empty() || type_name.len() < 2 || !type_name.ends_with('_') {
-        return None;
-    }
-    let type_name = &type_name[..type_name.len() - 1];
-    if type_name.is_empty() || type_name.contains('/') || package.contains('/') {
-        return None;
-    }
-    Some(format!("{package}/msg/{type_name}"))
-}
-
-/// Convert generated ROS 2 service/action endpoint type spellings to their
-/// canonical interface names.  Request/response wrapper suffixes are removed
-/// so discovery can join the two DDS endpoints without an identity allowlist.
-pub fn ros_service_type_name(dds_name: &str) -> Option<String> {
-    let (package, type_name) = dds_name.split_once("::srv::dds_::")?;
-    let type_name = type_name.strip_suffix('_')?;
-    let type_name = type_name
-        .strip_suffix("_Request")
-        .or_else(|| type_name.strip_suffix("_Response"))
-        .unwrap_or(type_name);
-    if package.is_empty() || type_name.is_empty() || type_name.contains('/') {
-        return None;
-    }
-    Some(format!("{package}/srv/{type_name}"))
-}
-
-pub fn ros_action_type_name(dds_name: &str) -> Option<String> {
-    let (package, type_name) = dds_name.split_once("::action::dds_::")?;
-    let type_name = type_name.strip_suffix('_')?;
-    let type_name = type_name
-        .strip_suffix("_SendGoal_Request")
-        .or_else(|| type_name.strip_suffix("_SendGoal_Response"))
-        .or_else(|| type_name.strip_suffix("_GetResult_Request"))
-        .or_else(|| type_name.strip_suffix("_GetResult_Response"))
-        .or_else(|| type_name.strip_suffix("_CancelGoal_Request"))
-        .or_else(|| type_name.strip_suffix("_FeedbackMessage"))
-        .or_else(|| type_name.strip_suffix("_Goal"))
-        .or_else(|| type_name.strip_suffix("_Result"))
-        .or_else(|| type_name.strip_suffix("_Feedback"))
-        .unwrap_or(type_name);
-    if package.is_empty() || type_name.is_empty() || type_name.contains('/') {
-        return None;
-    }
-    Some(format!("{package}/action/{type_name}"))
-}
-
-/// Convert a canonical ROS message type to the generated DDS type spelling.
-pub fn dds_type_name(ros_name: &str) -> Option<String> {
-    let (package, type_name) = ros_name.split_once("/msg/")?;
-    if package.is_empty()
-        || type_name.is_empty()
-        || package.contains('/')
-        || type_name.contains('/')
-        || type_name.contains("..")
-    {
-        return None;
-    }
-    Some(format!("{package}::msg::dds_::{type_name}_"))
-}
+pub use crate::ros_catalog::{
+    dds_topic_name, dds_type_name, ros_action_type_name, ros_service_type_name, ros_topic_name,
+    ros_type_name,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DdsTopic {

@@ -2,6 +2,25 @@
 use super::*;
 use moq_ros_dds::{BridgeError, CommandResult};
 
+pub(super) enum Input {
+    Lost,
+    Command(Result<CommandMessage, CliError>),
+}
+
+/// A queued release must not turn a known link loss into an unlatched stop.
+/// Keep the bias local to motion so busy command paths can't starve discovery.
+pub(super) async fn input(
+    relay: &mut relay::Relay,
+    commands: &mut tokio::sync::mpsc::Receiver<Result<CommandMessage, CliError>>,
+) -> Result<Input, CliError> {
+    tokio::select! {
+        biased;
+        lost = relay.lost() => lost.map(|_| Input::Lost)
+            .map_err(|error| session_error(format!("up connection closed: {error}"))),
+        Some(command) = commands.recv() => Ok(Input::Command(command)),
+    }
+}
+
 /// How long a stopping bridge waits for the last `/cmd_vel` to be acknowledged. RustDDS repeats an unacknowledged sample
 /// every 100 ms, so this allows for a few losses. `main` adds its own `SHUTDOWN`, and Docker kills after 10 seconds.
 const ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -19,6 +38,18 @@ pub(super) struct Motion {
 }
 
 impl Motion {
+    pub async fn relay_lost(&mut self) -> Result<(), CliError> {
+        if self
+            .transition(LiveCommandBridge::shutdown)
+            .emitted_zero_twist
+        {
+            self.stop()?;
+            self.publish()?;
+            self.wait_for_stop().await;
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, command: &CommandMessage) -> Result<CommandResult, BridgeError> {
         self.transition(|bridge, now| bridge.apply(command, now))
     }
@@ -126,6 +157,10 @@ impl Motion {
             eprintln!("moq-ros: could not stop /cmd_vel: {error}");
         }
         // This also covers a stop that was written just before the bridge ended.
+        self.wait_for_stop().await;
+    }
+
+    async fn wait_for_stop(&self) {
         if let Some(writer) = &self.writer
             && !writer.wait_for_ack(ACK_TIMEOUT).await
         {

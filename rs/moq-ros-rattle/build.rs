@@ -4,10 +4,11 @@ use std::{
     process::Command,
 };
 
-const CRATES: [&str; 8] = [
+const CRATES: &[&str] = &[
     "ros_schema",
     "ros_bridge",
     "ros_cdr",
+    "ros_catalog",
     "rtps",
     "zenoh_wire",
     "ros_zenoh_core",
@@ -19,8 +20,11 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mir2rs_scalar)");
     println!("cargo:rustc-check-cfg=cfg(mir2rs_test_sets)");
     println!("cargo:rerun-if-changed=../../snek.toml");
-    emit_watch_path(Path::new("../../tests/fixtures/ros_rpc"));
-    for crate_name in CRATES {
+    emit_watch_path(Path::new("../../schemas"));
+    for fixture in ["ros_rpc", "ros_catalog", "ros_command", "ros_lease"] {
+        emit_watch_path(&Path::new("../../tests/fixtures").join(fixture));
+    }
+    for &crate_name in CRATES {
         println!("cargo:rerun-if-changed=../../rattle/{crate_name}/snek.toml");
         emit_watch_path(&Path::new("../../rattle").join(crate_name).join("mir"));
     }
@@ -30,7 +34,7 @@ fn main() {
     let manifest_dir = Path::new(&manifest_dir_value);
     let out_dir = Path::new(&out_dir_value);
 
-    for crate_name in CRATES {
+    for &crate_name in CRATES {
         let output = out_dir.join(crate_name);
         fs::create_dir_all(&output).expect("create generated output directory");
         run_snek(manifest_dir, &["fetch", crate_name]);

@@ -37,7 +37,7 @@ impl Batch {
             }
             serde_json::from_str(&decoded)?
         } else {
-            json!(crate::parse_rpc_lease(serde_json::from_slice(payload)?)?)
+            json!(moq_ros_rattle::ros_catalog::decode_lease(payload).context("invalid ros/lease")?)
         };
         let sample = json!({"media_ts":ts,"data":data});
         let bytes = sample.to_string().len() + usize::from(!self.samples.is_empty());
@@ -131,7 +131,12 @@ impl Robot {
                         return Ok(());
                     }
                     ensure!(
-                        frame.size <= if lease { 65536 } else { cli::MAX_CDR as u64 },
+                        frame.size
+                            <= if lease {
+                                crate::MAX_LIVE_LEASE_BYTES
+                            } else {
+                                cli::MAX_CDR as u64
+                            },
                         "frame too large"
                     );
                     let data = frame.read_all().await?;

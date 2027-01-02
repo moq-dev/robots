@@ -19,7 +19,7 @@ Implementation guidance:
 2. **Tighten `rattle/ros_zenoh_core` & `rattle/ros_bridge/src/mrpc.rt`:**
    - In `rattle/ros_zenoh_core/src/discovery.rt:37, 53`: parameterize the bridge node name (instead of hardcoding `"moq_ros_bridge"`) and reject or validate conflicting duplicate `put == true` updates for an existing `gid`.
    - In `rattle/ros_bridge/src/mrpc.rt:66-71, 99`: distinguish `body > MAX_RPC_FRAME_BYTES` (`FrameError::TooLarge`), `bytes.len() < body + 4` (`FrameError::Truncated`), and trailing bytes (`FrameError::Invalid`); enforce `status` byte consistency with `has_status` in `encode_frame` (empty or `"null"` when `!has_status`, non-empty when `has_status`).
-   - **Unify strict lowercase `RIHS01_` validation (REP-2011):** restrict `valid_hash` in `rattle/ros_bridge/src/mrpc.rt:30`, `schemas/ros-catalog.v1.schema.json:77`, `rs/moq-ros-dds/src/catalog.rs:321`, and `rs/moq-ros-dds/src/schema.rs:584` to lowercase `[0-9a-f]{64}`, matching `rattle/ros_zenoh_core/src/keys.rt:32-36`.
+   - **Unify strict lowercase `RIHS01_` validation (REP-2011):** restrict `valid_hash` in `rattle/ros_bridge/src/mrpc.rt:30` (which `rattle/ros_catalog/src/catalog.rt` and `rs/moq-ros-dds/src/schema.rs` now delegate to), `schemas/ros-catalog.v1.schema.json:77`, and `rs/moq-ros-dds/src/dds.rs` to lowercase `[0-9a-f]{64}`, matching `rattle/ros_zenoh_core/src/keys.rt:32-36`.
 3. **Add missing MIR postconditions & consolidate `tests/fail_alloc.rs`:**
    - Add MIR `ensures` postconditions proving valid slice bounds for:
      - `mrpc::decode_frame` (`hash_start <= hash_end <= bytes.len()`, `identity_start <= identity_end <= bytes.len()`, `payload_start <= payload_end <= bytes.len()`, `status_start <= bytes.len()`),
@@ -30,7 +30,7 @@ Implementation guidance:
    - Replace `snapshot_remove`'s silent `saturating_sub` (`rattle/ros_bridge/src/qos.rt:118`) or prove non-underflow precondition cleanly, and guard `rs/moq-ros/src/retained.rs:60` with `saturating_sub` / `checked_sub` fail-closed accounting.
    - Replace the 3 inlined `FailAlloc` copies in `tests/ros_bridge.rs`, `tests/ros_schema.rs`, and `tests/ros_cdr.rs` with shared `tests/fail_alloc.rs` (updating `quest.toml` path entries for those 3 test gates).
 4. **Verification:**
-   - Regenerate affected `mir/` directories (`snek prove --write --affected zenoh_wire ros_zenoh_core ros_bridge`), publish with `just upload`, verify `snek upload --check`, and run `nix develop --command just ci --all`.
+   - Regenerate affected `mir/` directories (`snek prove --write --affected zenoh_wire ros_zenoh_core ros_bridge ros_catalog`), publish with `just upload`, verify `snek upload --check`, and run `nix develop --command just ci --all`.
 
 ## Hosts
 

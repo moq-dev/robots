@@ -561,15 +561,21 @@ pub async fn write(
     // The lease always has a snapshot, so a late answer means a busy link.
     let mut patient = window;
     patient.edge_wait = moq_net::cache::DEFAULT_EXPIRY;
-    let leases = patient.read(&ros, "lease", MAX_CATALOG_BYTES, |first, frame| {
-        ensure!(first, "expected full lease snapshots");
-        parse_rpc_lease(serde_json::from_slice(&frame.payload)?)?;
-        let ns = window.stamp(frame.timestamp)?;
-        if window.state(ns) {
-            writer(&export)?.message(lease, ns, &frame.payload)?;
-        }
-        Ok(())
-    });
+    let leases = patient.read(
+        &ros,
+        "lease",
+        moq_ros_rattle::ros_catalog::lease_bytes(),
+        |first, frame| {
+            ensure!(first, "expected full lease snapshots");
+            moq_ros_rattle::ros_catalog::decode_lease(&frame.payload)
+                .context("invalid ros/lease")?;
+            let ns = window.stamp(frame.timestamp)?;
+            if window.state(ns) {
+                writer(&export)?.message(lease, ns, &frame.payload)?;
+            }
+            Ok(())
+        },
+    );
     // Give expiring topics the same bounded fan-out as camera discovery.
     // Stored data can be drained one track at a time.
     // Bound simultaneous metadata histories to the size of one bulk frame.

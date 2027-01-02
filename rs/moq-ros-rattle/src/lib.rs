@@ -19,6 +19,7 @@ macro_rules! bindings {
 bindings!(ros_schema);
 bindings!(ros_bridge);
 bindings!(ros_cdr);
+bindings!(ros_catalog);
 bindings!(ros_bag_core);
 bindings!(ros_mcap);
 
@@ -154,4 +155,26 @@ pub mod ros_zenoh_core {
         unused_unsafe
     )]
     include!(concat!(env!("OUT_DIR"), "/ros_zenoh_core/lib.rs"));
+}
+
+// The snapshot producer uses serde_json::Value, while MRPC nests the
+// same envelope in its status JSON. Preserve integer tokens in both.
+impl serde::Serialize for ros_catalog::LeaseSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = ros_catalog::encode_lease(self)
+            .ok_or_else(|| serde::ser::Error::custom("invalid ros/lease snapshot"))?;
+        let json = serde_json::value::RawValue::from_string(
+            String::from_utf8(bytes).map_err(serde::ser::Error::custom)?,
+        )
+        .map_err(serde::ser::Error::custom)?;
+        json.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ros_catalog::LeaseSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let json = Box::<serde_json::value::RawValue>::deserialize(de)?;
+        ros_catalog::decode_lease(json.get().as_bytes())
+            .ok_or_else(|| serde::de::Error::custom("invalid ros/lease snapshot"))
+    }
 }
