@@ -1,5 +1,17 @@
 [rs]
 exports = [
+  "ros_bridge::paths::samples_path",
+  "ros_bridge::paths::results_path",
+  "ros_bridge::paths::parse_sender_path",
+  "ros_bridge::publish_wire::encode_sample",
+  "ros_bridge::publish_wire::decode_sample",
+  "ros_bridge::publish_wire::encode_record",
+  "ros_bridge::publish_wire::decode_record",
+  "ros_bridge::publish::publishable_topic",
+  "ros_bridge::publish::admit_publish",
+  "ros_bridge::publish::estimate_clock",
+  "ros_bridge::publish::publish_deadline",
+  "ros_bridge::publish::append_range",
   "ros_bridge::paths::check_path",
   "ros_bridge::paths::escape_topic",
   "ros_bridge::paths::unescape_topic",
