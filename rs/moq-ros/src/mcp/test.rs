@@ -163,23 +163,30 @@ async fn a_camera_viewer_moves_past_a_retired_track() {
     assert_eq!(selected.name, "video.g2");
 }
 
+/// These tests serve local routes, so drop the dial before it runs. A resource
+/// watch ends with the dial, so a test of one holds on to it instead.
 pub(super) fn bridge() -> Arc<Bridge> {
+    dialing_bridge().0
+}
+
+pub(super) fn dialing_bridge() -> (Arc<Bridge>, impl Sized) {
+    // A relay that never answers keeps the dial waiting.
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("tcp://{}/bot", relay.local_addr().unwrap());
     let options = Options::parse(
-        RelayUrl::parse("tcp://localhost/bot").unwrap(),
+        RelayUrl::parse(&url).unwrap(),
         ["--allow-teleop", "--command-path", ".ros/cmd/rank-1/agent"]
             .into_iter()
             .map(str::to_owned),
     )
     .unwrap();
     let outbound = moq_tokio::origin::spawn();
-    // These tests serve local routes, so drop the dial before it runs.
-    let monitor = moq_tokio::connect::Config::default()
+    let connection = moq_tokio::connect::Config::default()
         .init(Default::default())
         .unwrap()
-        .connect(url::Url::parse(options.url.as_str()).unwrap())
-        .monitor();
-    Arc::new(Bridge {
-        monitor,
+        .connect(url::Url::parse(options.url.as_str()).unwrap());
+    let bridge = Arc::new(Bridge {
+        monitor: connection.monitor(),
         options,
         remote: outbound.consume(),
         outbound,
@@ -190,7 +197,8 @@ pub(super) fn bridge() -> Arc<Bridge> {
         subscriptions: Arc::new(Semaphore::new(LIMIT)),
         motion: Mutex::default(),
         commands: Mutex::default(),
-    })
+    });
+    (bridge, (connection, relay))
 }
 
 #[tokio::test]
@@ -250,4 +258,176 @@ async fn clear_rechecks_the_lease_after_waiting_for_command_demand() {
         result = control => assert_eq!(fence::error_data(&result.unwrap_err())["code"],"STALE_FENCE"),
         item = subscription.next_group() => panic!("stale clear was dispatched: {}", item.is_ok()),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sequential_teleop_cmd_reuses_commands_and_emits_heartbeats() {
+    let bridge = bridge();
+    let identity = moq_net::Identity::random();
+    let ros = bridge
+        .outbound
+        .route(
+            "ros",
+            origin::RouteOptions::default().with_identity(identity.clone(), 0),
+        )
+        .unwrap();
+    let lease_track = ros
+        .broadcast()
+        .create_track(
+            "lease",
+            track::Info::default().with_timescale(moq_net::Timescale::MICRO),
+        )
+        .unwrap();
+    let mut lease_producer = crate::snapshot_producer(lease_track);
+    let ttl_ms = 300u64;
+    let mut reducer = moq_ros_dds::LiveCommandBridge::new(moq_ros_dds::BridgeConfig {
+        lease_ttl_ms: ttl_ms,
+        ..Default::default()
+    });
+    let mut seq = 1u64;
+    let id_str = identity.as_str().to_owned();
+    let initial = crate::rpc_lease_snapshot(reducer.lease(), &id_str);
+    lease_producer
+        .update(
+            &json!(initial),
+            moq_net::Timestamp::from_micros(seq).unwrap(),
+        )
+        .unwrap();
+    seq += 1;
+
+    let path = ".ros/cmd/rank-1/agent";
+    let remote = bridge.remote.clone().with_hidden(true);
+    let id_str2 = identity.as_str().to_owned();
+    let heartbeats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hb_count = heartbeats.clone();
+    let driver = tokio::spawn(async move {
+        let mut announced = remote.announced();
+        loop {
+            if let Some(moq_net::announce::Event::Present(a)) = announced.next().await
+                && a.prefix.as_str() == path
+            {
+                break;
+            }
+        }
+        let cmd_broadcast = remote.request(path, None).await.unwrap();
+        let mut sub = cmd_broadcast
+            .track("lease")
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap()
+            .ordered();
+        // Keep cmd_vel subscribed across both sequential teleop_cmd calls.
+        let mut vel = cmd_broadcast.datagrams("cmd_vel").unwrap();
+        let start = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut last_epoch = reducer.lease().lease_epoch;
+        loop {
+            let now_ms = start.elapsed().as_millis() as u64;
+            tokio::select! {
+                _ = tick.tick() => {
+                    let result = reducer.tick(now_ms);
+                    if result.state.lease_epoch != last_epoch {
+                        last_epoch = result.state.lease_epoch;
+                        let snapshot = crate::rpc_lease_snapshot(result.state, &id_str2);
+                        lease_producer
+                            .update(&json!(snapshot), moq_net::Timestamp::from_micros(seq).unwrap())
+                            .unwrap();
+                        seq += 1;
+                    }
+                }
+                _ = vel.recv() => {}
+                group = sub.next_group() => {
+                    let Ok(Some(mut group)) = group else { break };
+                    while let Ok(Some(frame)) = group.read_frame().await {
+                        let cmd = crate::decode_command(&frame.payload, path, &id_str2).unwrap();
+                        if cmd.kind == CommandKind::Heartbeat {
+                            hb_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let result = reducer.apply(&cmd, start.elapsed().as_millis() as u64).unwrap();
+                        if result.state.lease_epoch != last_epoch {
+                            last_epoch = result.state.lease_epoch;
+                            let snapshot = crate::rpc_lease_snapshot(result.state, &id_str2);
+                            lease_producer
+                                .update(&json!(snapshot), moq_net::Timestamp::from_micros(seq).unwrap())
+                                .unwrap();
+                            seq += 1;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let robot = bridge.robot(String::new()).await.unwrap();
+    // First teleop_cmd runs longer than ttl_ms (400 ms > 300 ms), requiring heartbeats.
+    let args1 = json!({
+        "linear": 0.2,
+        "angular": 0.0,
+        "duration_ms": 400,
+        "fence": fence::token(&initial)
+    });
+    let first = tokio::time::timeout(
+        Duration::from_secs(5),
+        fence::control(&bridge, &robot, &args1, true),
+    )
+    .await
+    .expect("first teleop_cmd timed out")
+    .unwrap();
+    assert_eq!(first["lease"]["owner"], 0);
+    assert_eq!(first["lease"]["estop"], false);
+    assert!(
+        heartbeats.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "expected heartbeats during motion, saw {}",
+        heartbeats.load(std::sync::atomic::Ordering::SeqCst)
+    );
+
+    // Second sequential teleop_cmd reuses bridge.commands while velocity.priority().is_some() is already true.
+    let args2 = json!({
+        "linear": -0.2,
+        "angular": 0.0,
+        "duration_ms": 100,
+        "fence": first["fence"]
+    });
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        fence::control(&bridge, &robot, &args2, true),
+    )
+    .await
+    .expect("second teleop_cmd hung waiting on velocity.priority_changed()")
+    .unwrap();
+    assert_eq!(second["lease"]["owner"], 0);
+    assert_eq!(second["lease"]["estop"], false);
+    driver.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_fleet_command_path_is_dropped_unless_its_stop_is_unanswered() {
+    let bridge = bridge();
+    let path = ".ros/cmd/rank-1/agent";
+    let open = |robot| fence::commands(&bridge, robot, path).unwrap();
+    let stopped = open("stopped");
+    let time = stopped.control("estop", "run", None, None).unwrap();
+    let busy = open("busy");
+    drop((open("idle"), stopped));
+    let listed = || {
+        let mut robots: Vec<_> = bridge.commands.lock().keys().cloned().collect();
+        robots.sort();
+        robots
+    };
+    tokio::time::advance(crate::MAX_DDS_ACTION_WAIT - Duration::from_secs(1)).await;
+    drop(open("recent"));
+    assert_eq!(listed(), ["busy", "idle", "recent", "stopped"]);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(open("next"));
+    assert_eq!(listed(), ["busy", "next", "recent", "stopped"]);
+    drop(busy);
+    // `open` marks a path as used, so reach the stopped one directly.
+    let stopped = bridge.commands.lock()["stopped"].clone();
+    stopped.answered_stop(time, "run").unwrap();
+    drop(stopped);
+    drop(open("last"));
+    assert_eq!(listed(), ["last", "next", "recent"]);
+    // The robot can return to a path that was dropped.
+    drop(open("idle"));
 }

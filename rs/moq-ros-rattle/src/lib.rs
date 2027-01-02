@@ -23,6 +23,9 @@ bindings!(ros_catalog);
 bindings!(ros_bag_core);
 bindings!(ros_mcap);
 
+/// The largest frame [`CompiledSchema::decode`] takes. Skip a larger one before reading its body.
+pub const MAX_DECODE_BYTES: usize = 16 * 1024 * 1024;
+
 impl core::fmt::Display for ros_mcap::Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "MCAP {self:?}")

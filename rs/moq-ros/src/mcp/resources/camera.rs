@@ -36,17 +36,45 @@ impl Capture {
         budget: &mut usize,
     ) -> Result<String> {
         // Padded base64 consumes four bytes per three input bytes.
-        // PNG writes IEND in Drop and can swallow a short write. Leave
-        // one extra byte to detect truncation even if write_to succeeds.
-        let mut bytes = vec![0; *budget / 4 * 3 + 1];
-        let mut out = std::io::Cursor::new(bytes.as_mut_slice());
-        image.write_to(&mut out, format)?;
+        let mut out = Bounded {
+            bytes: Default::default(),
+            limit: *budget as u64 / 4 * 3,
+            full: false,
+        };
+        let written = image.write_to(&mut out, format);
         self.check()?;
-        let len = usize::try_from(out.position())?;
-        ensure!(len < bytes.len(), "snapshot limit exceeded");
-        let data = base64::engine::general_purpose::STANDARD.encode(&bytes[..len]);
+        ensure!(!out.full, "snapshot limit exceeded");
+        written?;
+        let data = base64::engine::general_purpose::STANDARD.encode(out.bytes.into_inner());
         charge(budget, data.len())?;
         Ok(data)
+    }
+}
+
+/// A buffer that grows up to `limit`. PNG writes its last chunk in Drop and
+/// swallows the error, so `full` records a refused write.
+struct Bounded {
+    bytes: std::io::Cursor<Vec<u8>>,
+    limit: u64,
+    full: bool,
+}
+
+impl std::io::Write for Bounded {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.position().saturating_add(data.len() as u64) > self.limit {
+            self.full = true;
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.write(data)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for Bounded {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.bytes.seek(to)
     }
 }
 
@@ -154,7 +182,7 @@ impl Robot {
             source,
             retained,
         } = self.camera(text(args, "camera")?, live).await?;
-        let (tracks, _live) = if window.from.is_some() {
+        let (tracks, mut opened) = if window.from.is_some() {
             (
                 if live {
                     let edge = broadcast
@@ -172,9 +200,9 @@ impl Robot {
             )
         } else {
             let selection = crate::open_camera_catalog(&broadcast, &source, None).await?;
-            let (selected, catalogs, subscriber) =
+            let (selected, _, subscriber) =
                 subscribe_camera(&broadcast, &source, selection).await?;
-            (vec![(0, selected)], Some((catalogs, subscriber)))
+            (vec![(0, selected)], Some(subscriber))
         };
         let max = if window.from.is_none() {
             1
@@ -186,7 +214,9 @@ impl Robot {
         // Native decoders are thread-affine. A dropped request must also
         // interrupt a worker waiting for its next frame.
         static DECODERS: Semaphore = Semaphore::const_new(2);
-        let permit = DECODERS.try_acquire()?;
+        let permit = DECODERS
+            .try_acquire()
+            .context("camera decoders are busy, try again")?;
         let cancel = CancellationToken::new();
         let _cancel = cancel.clone().drop_guard();
         let window = Window {
@@ -230,7 +260,12 @@ impl Robot {
                         to: next.map_or(window.to, |end| window.to.min(end.saturating_sub(1))),
                     };
                     let track = broadcast.track(&selected.name)?;
-                    let mut reader = range.subscribe(&track).await?.ordered();
+                    // A live snapshot reads the subscription that found its track.
+                    let mut reader = match opened.take() {
+                        Some(subscriber) => subscriber,
+                        None => range.subscribe(&track).await?,
+                    }
+                    .ordered();
                     let edge = if live && range.from.is_some() {
                         track.subscribe(None).await?.largest().await
                     } else {

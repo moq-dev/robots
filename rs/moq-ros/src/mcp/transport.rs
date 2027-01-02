@@ -19,7 +19,6 @@ const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 // One GET stream and one simultaneous POST per supported session. Share
 // the global operation pool between at least two independent HTTP clients.
 const CONNECTIONS: usize = 2 * LIMIT;
-const PER_SESSION: usize = LIMIT / 2;
 // Give each loopback read phase the quest's 10 s budget (twice the DDS
 // RPC wait), independent of how often the peer trickles in bytes.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,7 +117,8 @@ fn success(id: &Value, result: Value) -> Value {
 }
 
 async fn stdio(bridge: Arc<Bridge>) -> Result<()> {
-    let (session, mut events) = Session::new(bridge);
+    // The only client of this process, so it may use every subscription.
+    let (session, mut events) = Session::new(bridge, LIMIT);
     let mut pending = JoinSet::new();
     // A blocked Tokio stdin task prevents runtime shutdown on relay loss or
     // SIGTERM. The OS retires this dedicated reader when the process exits.
@@ -285,7 +285,7 @@ impl Http {
             }
         }
         let id = moq_net::Identity::random().to_string();
-        let (session, events) = Session::new(self.bridge.clone());
+        let (session, events) = Session::new(self.bridge.clone(), PER_SESSION);
         sessions.insert(
             id.clone(),
             Client {

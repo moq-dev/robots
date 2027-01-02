@@ -20,10 +20,13 @@ fn unescape(value: &str) -> Result<String> {
     Ok(decoded)
 }
 
-pub(super) struct Watch(tokio::task::JoinHandle<()>);
+pub(super) struct Watch {
+    task: tokio::task::JoinHandle<()>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.0.abort()
+        self.task.abort()
     }
 }
 
@@ -83,7 +86,24 @@ impl Session {
             }
             return Ok(json!({"contents":contents}));
         }
-        let permit = self.bridge.subscriptions.clone().try_acquire_owned()?;
+        {
+            let mut resources = self.resources.lock();
+            resources.retain(|_, watch| !watch.task.is_finished());
+            if resources.contains_key(uri) {
+                return Ok(json!({}));
+            }
+        }
+        let slot = self
+            .subscriptions
+            .clone()
+            .try_acquire_owned()
+            .context("session subscription limit")?;
+        let permit = self
+            .bridge
+            .subscriptions
+            .clone()
+            .try_acquire_owned()
+            .context("server subscription limit")?;
         let remote = self
             .bridge
             .remote
@@ -147,8 +167,7 @@ impl Session {
                 _=send=>{}
             }
         });
-        resources.retain(|_, v| !v.0.is_finished());
-        resources.insert(uri.to_owned(), Watch(task));
+        resources.insert(uri.to_owned(), Watch { task, _slot: slot });
         Ok(json!({}))
     }
 }
