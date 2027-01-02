@@ -584,13 +584,14 @@ async fn concurrent_tracks_and_large_frames_respect_assembly_budget() -> Result<
         assert_eq!(count, TRACKS);
     }
 
-    // Part B: many tracks + large frames (16 tracks x 8 MiB = 128 MiB > 2x the
-    // 64 MiB assembly budget, plus a max-sized 32 MiB MoQ frame and a direct
-    // 64 MiB budget reservation) stay strictly within ASSEMBLY_BUDGET_BYTES.
+    // Part B: 32 concurrent tracks x 512 KiB + one full-budget 4 MiB frame
+    // (= 20 MiB > 5x a 4 MiB AssemblyBudget) stay strictly within budget
+    // without deadlock while exercising multi-track spills and full-budget FIFO
+    // admission.
     {
-        const TRACKS: usize = 16;
-        const LARGE_FRAME: usize = 8 * 1024 * 1024;
-        const MAX_MOQ_FRAME: usize = 32 * 1024 * 1024;
+        const BUDGET: usize = 4 * 1024 * 1024;
+        const TRACKS: usize = 32;
+        const LARGE_FRAME: usize = 512 * 1024;
         let b = broadcast::Info::new().produce();
         let info = track::Info::default()
             .with_timescale(Timescale::NANO)
@@ -617,21 +618,21 @@ async fn concurrent_tracks_and_large_frames_respect_assembly_budget() -> Result<
                 latched: false,
             });
         }
-        let mut max_payload = vec![0xA5u8; MAX_MOQ_FRAME];
-        max_payload[0..4].copy_from_slice(&[0, 1, 0, 0]);
-        let mut max_tr = b.create_track("t/max32m", info).unwrap();
-        max_tr.write_frame(Frame::new(
+        let mut full_payload = vec![0xA5u8; BUDGET];
+        full_payload[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        let mut full_tr = b.create_track("t/full4m", info).unwrap();
+        full_tr.write_frame(Frame::new(
             Timestamp::from_nanos(500)?,
-            Bytes::from(max_payload),
+            Bytes::from(full_payload),
         ))?;
-        finished.push(max_tr.finish()?);
+        finished.push(full_tr.finish()?);
         topics.push(Topic {
-            name: "t/max32m".into(),
-            channel: export.channel("/max32m", schema)?,
+            name: "t/full4m".into(),
+            channel: export.channel("/full4m", schema)?,
             latched: false,
         });
 
-        let budget = AssemblyBudget::new(ASSEMBLY_BUDGET_BYTES);
+        let budget = AssemblyBudget::new(BUDGET);
         let peak_reserved = Arc::new(AtomicUsize::new(0));
         let stop_monitor = Arc::new(AtomicBool::new(false));
         let monitor = {
@@ -666,24 +667,47 @@ async fn concurrent_tracks_and_large_frames_respect_assembly_budget() -> Result<
         monitor.await?;
 
         assert!(
-            peak_reserved.load(Ordering::Relaxed) <= ASSEMBLY_BUDGET_BYTES,
+            peak_reserved.load(Ordering::Relaxed) <= BUDGET,
             "reserved assembly bytes exceeded budget"
         );
-        assert_eq!(budget.permits.available_permits(), ASSEMBLY_BUDGET_BYTES);
+        assert_eq!(budget.permits.available_permits(), BUDGET);
         assert!(!budget.is_busy());
-
-        // Direct full-budget admission (64 MiB = media::MAX_MEDIA_BYTES) must
-        // always succeed without deadlocking.
-        let full = budget.acquire(media::MAX_MEDIA_BYTES as u64).await?;
-        assert_eq!(budget.permits.available_permits(), 0);
-        drop(full);
-        assert_eq!(budget.permits.available_permits(), ASSEMBLY_BUDGET_BYTES);
 
         let bytes = std::fs::read(file)?;
         let messages: Vec<_> = ::mcap::MessageStream::new(&bytes)?.collect::<Result<_, _>>()?;
         assert_eq!(messages.len(), TRACKS + 1);
-        assert_eq!(messages.last().unwrap().data.len(), MAX_MOQ_FRAME);
+        assert_eq!(messages.last().unwrap().data.len(), BUDGET);
         drop(finished);
+    }
+
+    // Part C: full 64 MiB ASSEMBLY_BUDGET_BYTES worst-case concurrency (32 x 16 MiB
+    // plus one full 64 MiB bulk frame = 576 MiB total) never exceeds 64 MiB in
+    // flight and never deadlocks.
+    {
+        let budget = AssemblyBudget::new(ASSEMBLY_BUDGET_BYTES);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let sizes = std::iter::repeat_n(16 * 1024 * 1024u64, 32)
+            .chain(std::iter::once(media::MAX_MEDIA_BYTES as u64));
+        try_join_all(sizes.map(|size| {
+            let budget = Arc::clone(&budget);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            async move {
+                let charge = budget.charge(size) as usize;
+                let permit = budget.acquire(size).await?;
+                let now = active.fetch_add(charge, Ordering::AcqRel) + charge;
+                peak.fetch_max(now, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                active.fetch_sub(charge, Ordering::AcqRel);
+                drop(permit);
+                anyhow::Ok(())
+            }
+        }))
+        .await?;
+        assert!(peak.load(Ordering::Relaxed) <= ASSEMBLY_BUDGET_BYTES);
+        assert_eq!(budget.permits.available_permits(), ASSEMBLY_BUDGET_BYTES);
+        assert!(!budget.is_busy());
     }
     Ok(())
 }
