@@ -62,7 +62,7 @@ While an operator holds the lease, the robot only takes calls from them. Calls a
 
 ## Bundlers
 
-The package loads the bridge and catalog WASM at module initialization so `operatorKey`, `parseCatalog`, and `parseLease` stay synchronous. If that download fails, `operatorKey` throws the load error until a successful `Robot.connect` loads the bridge again. `Robot.connect` also loads the schema and CDR modules. All four use `new URL("./index.wasm", import.meta.url)`. Vite and native ES modules both find them. Vite's dev server pre-bundles dependencies without their assets, so exclude this one:
+The package loads its four WASM modules lazily with no top-level `await`, so importing `@moq/ros` has no side effects. `Robot.connect` loads them automatically; call `await ready()` once before using `operatorKey`, `parseCatalog`, or `parseLease` without a robot. A failed load is not cached and is retried by the next `ready()` or `Robot.connect()`. All four use `new URL("./index.wasm", import.meta.url)`. Vite and native ES modules both find them. Vite's dev server pre-bundles dependencies without their assets, so exclude this one:
 
 ```ts
 export default { optimizeDeps: { exclude: ["@moq/ros"] } };

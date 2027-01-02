@@ -61,12 +61,13 @@ assert(!process.getActiveResourcesInfo().includes("Timeout"), "Robot.close() lef
 	expect(output.trim()).toBe(".ros/cmd/rank-3/alice undefined");
 });
 
-test("the npm tarball recovers from a failed bridge download in the same module cache", () => {
+test("the npm tarball has no top-level await and recovers from a failed WASM load", () => {
 	writeFileSync(
 		join(temporary, "retry.mjs"),
 		`
 import assert from "node:assert/strict";
 import { renameSync } from "node:fs";
+import { createRequire } from "node:module";
 import { Origin } from "@moq/net";
 import { Signal } from "@moq/signals";
 const wasm = "node_modules/@moq/ros/dist/core/ros_bridge/index.wasm";
@@ -75,14 +76,22 @@ let sdk;
 const connect = () => sdk.Robot.connect({ connection: { origin } });
 renameSync(wasm, wasm + ".offline");
 try {
+	// Node's require(esm) throws ERR_REQUIRE_ASYNC_MODULE if any module in the graph uses top-level await.
+	const syncSdk = createRequire(import.meta.url)("@moq/ros");
+	assert.equal(typeof syncSdk.ready, "function");
+	// Importing @moq/ros does not fetch or read any WASM file.
 	sdk = await import("@moq/ros");
-	assert.throws(() => sdk.operatorKey("alice"), { code: "ENOENT" });
+	assert.throws(() => sdk.operatorKey("alice"), /not loaded/);
+	assert.throws(() => sdk.parseCatalog(new Uint8Array()), /not loaded/);
+	assert.throws(() => sdk.parseLease(new Uint8Array()), /not loaded/);
+	await assert.rejects(sdk.ready(), { code: "ENOENT" });
 	await assert.rejects(connect(), { code: "ENOENT" });
 } finally {
 	renameSync(wasm + ".offline", wasm);
 }
-const robot = await connect();
+await sdk.ready();
 assert.equal(sdk.operatorKey("alice"), 5803779529149266183n);
+const robot = await connect();
 await robot.close();
 `,
 	);

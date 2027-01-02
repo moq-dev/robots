@@ -183,3 +183,80 @@ test("closing the robot inside onFeedback ends the call, and nothing fails unhan
 	await clock.advance(Duration.secs(5));
 	expect(unhandled).toEqual([]);
 });
+
+test("an oversized or truncated RPC answer frame fails with MrpcError without buffering", async () => {
+	const { table } = connection();
+	const fake = new FakeRobot(core, table, { catalog });
+	const root = core.actionPath("", "/move");
+	const path = Path.from(root, ".server/robot/0123456789abcdef");
+	const route = table.route(path, { hidden: true });
+	route.announce();
+	cleanup.push(
+		() => fake.stop(),
+		() => route.close(),
+	);
+
+	for (const kind of ["oversized", "truncated", "overflow"] as const) {
+		let reads = 0;
+		const server = {
+			track: () => ({
+				subscribe: () => ({
+					ordered: () => ({
+						close: () => {},
+						async nextGroup() {
+							let sent = false;
+							return {
+								close: () => {},
+								async nextFrame() {
+									if (sent) return undefined;
+									sent = true;
+									if (kind === "oversized") {
+										return {
+											size: 4 * 1024 * 1024 + 5,
+											async readChunk() {
+												reads++;
+												return undefined;
+											},
+										};
+									}
+									if (kind === "truncated") {
+										let step = 0;
+										return {
+											size: 64,
+											async readChunk() {
+												reads++;
+												return step++ === 0 ? new Uint8Array(16) : undefined;
+											},
+										};
+									}
+									let step = 0;
+									return {
+										size: 16,
+										async readChunk() {
+											reads++;
+											return step++ < 2 ? new Uint8Array(12) : undefined;
+										},
+									};
+								},
+							};
+						},
+					}),
+				}),
+			}),
+		};
+		const proxied = new Proxy(table, {
+			get: (target, key) => {
+				if (key === "request") return () => ({ broadcast: async () => server, close: () => {} });
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const robot = await Robot.connect({ connection: { origin: new Signal<Origin.Table | undefined>(proxied) } });
+		cleanup.push(() => robot.close());
+		await clock.advance(Duration.millis(1));
+		const error = await code(robot.sendAction("/move", { value: 1 }));
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).name).toBe("MrpcError");
+		if (kind === "oversized") expect(reads).toBe(0);
+	}
+});

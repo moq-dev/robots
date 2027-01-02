@@ -4,6 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Time, type Track } from "@moq/net";
 import fc from "fast-check";
 import { Core } from "../src/core.js";
+import { FrameError, readBoundedFrame } from "../src/frame.js";
 import { Robot, type Sample } from "../src/index.js";
 import { MessageType, TWIST } from "../src/message.js";
 import { SnapshotDiff } from "../src/topic.js";
@@ -106,6 +107,64 @@ test("a frame over the bulk bound fails on its header alone", async () => {
 	const pending = track.appendFrame({ timestamp: Time.Timestamp.fromMicros(1), size: 64 * 1024 * 1024 + 1 });
 	await expect(clock.drive(done)).rejects.toThrow("topic frame");
 	pending.abort();
+});
+
+test("readBoundedFrame rejects oversized headers, chunk overflows, and early EOF truncation without slack bytes", async () => {
+	const never = new AbortController().signal;
+	const chunked = (size: number, chunks: Uint8Array[]) => {
+		let index = 0;
+		let reads = 0;
+		return {
+			get reads() {
+				return reads;
+			},
+			frame: {
+				size,
+				async readChunk() {
+					reads++;
+					return chunks[index++];
+				},
+			},
+		};
+	};
+
+	// Oversized header rejected before reading any chunk.
+	const big = chunked(1025, [new Uint8Array(1025)]);
+	const bigErr = await readBoundedFrame(big.frame, 1024, never, "topic frame").catch((error) => error);
+	expect(bigErr).toBeInstanceOf(FrameError);
+	expect((bigErr as FrameError).code).toBe("TOO_LARGE");
+	expect(big.reads).toBe(0);
+
+	// Chunk overflow above declared frame.size rejected with FrameError("OVERFLOW").
+	const over = chunked(100, [new Uint8Array(60).fill(1), new Uint8Array(50).fill(2)]);
+	const overErr = await readBoundedFrame(over.frame, 1024, never, "topic frame").catch((error) => error);
+	expect(overErr).toBeInstanceOf(FrameError);
+	expect((overErr as FrameError).code).toBe("OVERFLOW");
+
+	// Early EOF truncation (70 of 100 bytes) rejected with FrameError("TRUNCATED"), never zero-padded.
+	const short = chunked(100, [new Uint8Array(40).fill(3), new Uint8Array(30).fill(4)]);
+	const shortErr = await readBoundedFrame(short.frame, 1024, never, "topic frame").catch((error) => error);
+	expect(shortErr).toBeInstanceOf(FrameError);
+	expect((shortErr as FrameError).code).toBe("TRUNCATED");
+
+	// Single chunk returns zero-copy view; multi-chunk joins once into exact size.
+	const singleChunk = Uint8Array.of(9, 8, 7);
+	const single = chunked(3, [singleChunk]);
+	expect(await readBoundedFrame(single.frame, 1024, never)).toBe(singleChunk);
+
+	const multi = chunked(5, [Uint8Array.of(1, 2), new Uint8Array(0), Uint8Array.of(3, 4, 5)]);
+	expect(await readBoundedFrame(multi.frame, 1024, never)).toEqual(Uint8Array.of(1, 2, 3, 4, 5));
+
+	// Abort stops an in-flight read immediately.
+	const controller = new AbortController();
+	const stalled = {
+		size: 16,
+		readChunk: () => new Promise<Uint8Array | undefined>(() => {}),
+	};
+	const reading = readBoundedFrame(stalled, 1024, controller.signal);
+	const reason = new Error("cancelled");
+	controller.abort(reason);
+	await expect(reading).rejects.toBe(reason);
 });
 
 test("a later iterator cannot clear the latest reader's failure", async () => {

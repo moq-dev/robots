@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { lend, loadedCatalog } from "../src/core.js";
+import { Core, lend, loadedCatalog } from "../src/core.js";
 import { wideIntegerReviver } from "./exact.js";
+
+await Core.load();
 
 const schema = await Bun.file(new URL("../../../schemas/ros-command.v1.schema.json", import.meta.url)).text();
 const validate = new Ajv2020({ strictRequired: false }).compile(JSON.parse(schema));

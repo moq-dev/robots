@@ -1,7 +1,8 @@
 import { Duration, timeoutSignal } from "@moq/clock";
-import type { Frame, Track } from "@moq/net";
+import type { Track } from "@moq/net";
 import { Effect, type Getter, Signal } from "@moq/signals";
 import type { Core } from "./core.js";
+import { FrameError, readBoundedFrame } from "./frame.js";
 import { RETRY, type Session } from "./live.js";
 import type { MessageType } from "./message.js";
 import { MAX_BULK_PAYLOAD_BYTES, MessageTypeError } from "./message.js";
@@ -227,27 +228,6 @@ interface Received {
 /** The track broke off, unlike a frame that could not be decoded. */
 class TrackLost extends Error {}
 
-// A frame can outlive a reader when other subscribers still want it. Stop collecting at
-// cancellation, even if the producer keeps writing. Grow with actual bytes, not the header.
-async function payloadOf(frame: Frame.Consumer, signal: AbortSignal): Promise<Uint8Array> {
-	if (frame.created !== undefined) return frame.readAll();
-	let buffer = new Uint8Array();
-	let used = 0;
-	for (;;) {
-		signal.throwIfAborted();
-		const chunk = await abortable(frame.readChunk(), signal);
-		if (!chunk) return buffer;
-		const size = used + chunk.length;
-		if (size > buffer.length) {
-			const grown = new Uint8Array(Math.min(frame.size, Math.max(size, buffer.length * 2)));
-			grown.set(buffer);
-			buffer = grown;
-		}
-		buffer.set(chunk, used);
-		used = size;
-	}
-}
-
 /**
  * Each new frame of a track, in order, until its declared end or `stop`. Throws {@link TrackLost} if it breaks off
  * before.
@@ -284,7 +264,9 @@ async function* frames(
 					if (repeated) yield repeated;
 					break;
 				}
-				if (frame.size > MAX_BULK_PAYLOAD_BYTES) throw new RangeError(`topic frame is ${frame.size} bytes`);
+				if (frame.size > MAX_BULK_PAYLOAD_BYTES) {
+					throw new FrameError("TOO_LARGE", `topic frame is ${frame.size} bytes, above ${MAX_BULK_PAYLOAD_BYTES}`);
+				}
 				// Only the group observes maxDelay. While a frame is incomplete, waiting for its
 				// successor makes expiry interrupt the payload read. Keep that header for the next turn.
 				// A lossless group should keep reading its original route until the payload finishes.
@@ -294,7 +276,10 @@ async function* frames(
 					if (expires) pending = header();
 				}
 				const signal = pending ? AbortSignal.any([stop, cut.signal]) : stop;
-				const payload = await payloadOf(frame, signal).catch(() => undefined);
+				const payload = await readBoundedFrame(frame, MAX_BULK_PAYLOAD_BYTES, signal, "topic frame").catch((error) => {
+					if (error instanceof FrameError) throw error;
+					return undefined;
+				});
 				if (stop.aborted) return;
 				if (!payload) {
 					diff?.abandon();

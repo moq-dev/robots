@@ -118,9 +118,13 @@ class Blobs {
 		const offset = this.#size;
 		let bytes: Uint8Array;
 		if (value instanceof ArrayBuffer) bytes = new Uint8Array(value);
-		else if (value instanceof Uint8Array || value instanceof Int8Array)
+		else if (value instanceof Int8Array) {
+			if (base !== INT8) throw new CdrError("InvalidJson", field);
 			bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-		else {
+		} else if (value instanceof Uint8Array) {
+			if (base === INT8) throw new CdrError("InvalidJson", field);
+			bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+		} else {
 			if (!Array.isArray(value) && !(ArrayBuffer.isView(value) && !(value instanceof DataView)))
 				throw new CdrError("InvalidJson", field);
 			const items = value as ArrayLike<number>;

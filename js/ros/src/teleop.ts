@@ -328,6 +328,7 @@ export class Teleop {
 	#expected: bigint | undefined;
 	#stamp = 0;
 	#closing?: Promise<void>;
+	#abortRelease?: AbortController;
 
 	/** @internal */
 	constructor(
@@ -471,25 +472,45 @@ export class Teleop {
 	/**
 	 * Release control, if held, and retract the command broadcast. The release is sent at once, so it also works from a
 	 * page's `pagehide`. Resolves once the robot echoes it, or after the lease's TTL, when the robot has stopped by itself.
-	 * An E-stop that isn't echoed yet gets as long to go through. Safe to call more than once.
+	 * An E-stop that isn't echoed yet gets as long to go through. Aborting `options.signal` abandons only a pending
+	 * release-echo wait so teardown finishes immediately (for example, to preempt a stalled release with an E-stop).
+	 * Safe to call more than once.
 	 */
-	close(): Promise<void> {
-		this.#closing ??= this.#shutdown();
+	close(options: { signal?: AbortSignal } = {}): Promise<void> {
+		if (!this.#closing) {
+			const abort = new AbortController();
+			this.#abortRelease = abort;
+			this.#closing = this.#shutdown(abort.signal).finally(() => {
+				if (this.#abortRelease === abort) this.#abortRelease = undefined;
+			});
+		}
+		const { signal } = options;
+		if (signal && this.#abortRelease) {
+			const abort = this.#abortRelease;
+			if (signal.aborted) abort.abort(signal.reason);
+			else {
+				const onAbort = () => abort.abort(signal.reason);
+				signal.addEventListener("abort", onAbort, { once: true });
+				void this.#closing.finally(() => signal.removeEventListener("abort", onAbort));
+			}
+		}
 		return this.#closing;
 	}
 
-	async #shutdown(): Promise<void> {
+	async #shutdown(abortRelease: AbortSignal): Promise<void> {
 		const limit = timeoutSignal(Duration.millis(ttlOf(this.#lease.peek())), { signal: this.#effect.abort });
 		const give = () => {};
 		if (this.#state.peek().status === "stopping") {
 			await until(this.#state, (state) => state.status !== "stopping" || undefined, limit).catch(give);
 		}
-		const { owner, status, base } = this.#state.peek();
+		const { owner, rank, status, base } = this.#state.peek();
 		this.#dispatch({ kind: "close" });
 		if (status === "active" || status === "claiming") {
 			// A claim in flight is granted first and released after, so wait until both are through.
-			const released = (lease: Lease | undefined) => !lease || (moved(base, lease) && lease.owner !== owner);
-			await until(this.#lease, (lease) => released(lease) || undefined, limit).catch(give);
+			const released = (lease: Lease | undefined) =>
+				!lease || (moved(base, lease) && (lease.owner !== owner || lease.rank !== rank));
+			const wait = AbortSignal.any([limit, abortRelease]);
+			await until(this.#lease, (lease) => released(lease) || undefined, wait).catch(give);
 		}
 		const tracks = this.#tracks.peek();
 		tracks?.motion.finish();

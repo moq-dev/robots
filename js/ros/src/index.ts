@@ -18,7 +18,7 @@ export {
 	MAX_CATALOG_ENTRIES,
 	parseCatalog,
 } from "./catalog.js";
-export { CdrError, type CdrErrorCode } from "./core.js";
+export { CdrError, type CdrErrorCode, ready } from "./core.js";
 export { discoverFleet, Fleet, type FleetRobot, MAX_FLEET } from "./fleet.js";
 export { type Lease, LeaseError, operatorKey, parseLease } from "./lease.js";
 export { MessageTypeError } from "./message.js";
