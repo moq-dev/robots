@@ -107,8 +107,13 @@ fn json_schema_from_type_description(definition_json: &str) -> Result<String, Cd
     result
 }
 
-#[derive(Debug)]
-struct Schema(Vec<u8>);
+struct Schema(Vec<u8>, ros_cdr::CompiledSchema);
+
+impl std::fmt::Debug for Schema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Schema").field(&self.0).finish()
+    }
+}
 
 impl Schema {
     fn new(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
@@ -119,7 +124,10 @@ impl Schema {
             &inputs,
             result.as_deref().map_err(|error| *error),
         );
-        result.map(Self)
+        result.and_then(|bytes| {
+            let schema = ros_cdr::open_schema(&bytes)?;
+            Ok(Self(bytes, schema))
+        })
     }
 
     fn from_idl(type_name: &str, definition: &str, references: &str) -> Result<Self, CdrError> {
@@ -130,7 +138,10 @@ impl Schema {
             &inputs,
             result.as_deref().map_err(|error| *error),
         );
-        result.map(Self)
+        result.and_then(|bytes| {
+            let schema = ros_cdr::open_schema(&bytes)?;
+            Ok(Self(bytes, schema))
+        })
     }
 
     fn from_type_description(definition_json: &str) -> Result<Self, CdrError> {
@@ -141,7 +152,10 @@ impl Schema {
             &inputs,
             result.as_deref().map_err(|error| *error),
         );
-        result.map(Self)
+        result.and_then(|bytes| {
+            let schema = ros_cdr::open_schema(&bytes)?;
+            Ok(Self(bytes, schema))
+        })
     }
 
     fn of(definition: &str) -> Self {
@@ -160,31 +174,31 @@ impl Schema {
     }
 
     fn decode(&self, frame: &[u8]) -> Result<String, CdrError> {
-        self.call("cdr_to_json", frame, ros_cdr::cdr_to_json(&self.0, frame))
+        self.call("cdr_to_json", frame, ros_cdr::cdr_to_json(&self.1, frame))
     }
 
     fn decode_base64(&self, frame: &[u8]) -> Result<String, CdrError> {
-        let result = ros_cdr::cdr_to_json_base64(&self.0, frame);
+        let result = ros_cdr::cdr_to_json_base64(&self.1, frame);
         self.call("cdr_to_json_base64", frame, result)
     }
 
     fn decode_metadata(&self, frame: &[u8]) -> Result<String, CdrError> {
-        let result = ros_cdr::cdr_to_json_metadata(&self.0, frame);
+        let result = ros_cdr::cdr_to_json_metadata(&self.1, frame);
         self.call("cdr_to_json_metadata", frame, result)
     }
 
     fn encode(&self, json: &str) -> Result<Vec<u8>, CdrError> {
-        let result = ros_cdr::json_to_cdr(&self.0, json);
+        let result = ros_cdr::json_to_cdr(&self.1, json);
         self.call("json_to_cdr", json.as_bytes(), result)
     }
 
     fn encode_base64(&self, json: &str) -> Result<Vec<u8>, CdrError> {
-        let result = ros_cdr::json_to_cdr_base64(&self.0, json);
+        let result = ros_cdr::json_to_cdr_base64(&self.1, json);
         self.call("json_to_cdr_base64", json.as_bytes(), result)
     }
 
     fn encode_with_blobs(&self, json: &str, blobs: &[u8]) -> Result<Vec<u8>, CdrError> {
-        let result = ros_cdr::json_to_cdr_with_blobs(&self.0, json, blobs);
+        let result = ros_cdr::json_to_cdr_with_blobs(&self.1, json, blobs);
         let output = result.as_deref().map_err(|error| *error);
         let inputs = [&self.0, json.as_bytes(), blobs];
         record("json_to_cdr_with_blobs", &inputs, output);
@@ -1008,7 +1022,7 @@ fn bulk_frames_have_up_to_64_mib() {
             format!("{{\"data\":{{\"offset\":8,\"length\":{length}}}}}")
         );
         let (encoded, used) =
-            peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.0, &spans, &frame).unwrap());
+            peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.1, &spans, &frame).unwrap());
         assert!(encoded == frame, "{length}");
         assert!(used <= frame.len() + 4096, "{used}");
         // Neither JSON of the bytes themselves takes more than it did.
@@ -1019,7 +1033,7 @@ fn bulk_frames_have_up_to_64_mib() {
     assert_eq!(bytes.decode_metadata(&frame), Err(PayloadTooLarge));
     let span = |length: usize| format!("{{\"data\":{{\"offset\":0,\"length\":{length}}}}}");
     let (result, used) =
-        peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.0, &span(LIMIT - 7), &frame));
+        peak(|| ros_cdr::json_to_cdr_with_blobs(&bytes.1, &span(LIMIT - 7), &frame));
     assert_eq!(result, Err(PayloadTooLarge));
     assert!(used < 4096, "{used}");
     // The blobs themselves may be larger than what the frame takes of them.
@@ -1120,7 +1134,7 @@ fn reused_blobs_cannot_amplify() {
     assert_eq!(frame.len(), 8 + 63 * 1024 * 1024);
     for count in [64, 50_000] {
         let text = json(count);
-        let (result, used) = peak(|| ros_cdr::json_to_cdr_with_blobs(&schema.0, &text, &blob));
+        let (result, used) = peak(|| ros_cdr::json_to_cdr_with_blobs(&schema.1, &text, &blob));
         assert_eq!(result, Err(PayloadTooLarge), "{count}");
         // The output doubles as it grows, and is copied as it does.
         assert!(used <= 3 * LIMIT, "{count}: {used}");
@@ -1276,7 +1290,7 @@ fn schemas_are_checked_once() {
     // A descriptor that isn't one, or that is cut short, fails too.
     for end in 0..expected.len() {
         assert_eq!(
-            Schema(expected[..end].to_vec()).decode(&[0, 1, 0, 0]),
+            ros_cdr::open_schema(&expected[..end]).map(|_| ()),
             Err(InvalidSchema)
         );
     }
@@ -1313,9 +1327,10 @@ fn schema_size_limits_are_payload_errors() {
         Schema::new(&format!("{package}/A"), &body, &refs).unwrap_err(),
         PayloadTooLarge
     );
-    let oversized = Schema(vec![0; 4 * 1024 * 1024 + 1]);
-    assert_eq!(oversized.encode("{}"), Err(PayloadTooLarge));
-    assert_eq!(oversized.decode(&[0, 1, 0, 0]), Err(PayloadTooLarge));
+    assert_eq!(
+        ros_cdr::open_schema(&vec![0; 4 * 1024 * 1024 + 1]).map(|_| ()),
+        Err(PayloadTooLarge)
+    );
 }
 
 /// The digits and the exponent of the shortest decimal that std's independent formatter finds.
@@ -1539,7 +1554,7 @@ fn hostile_sizes_are_bounded_before_they_allocate() {
     let most = 1_048_576;
     let json = |count: usize| format!("{{\"data\":[{}0]}}", "0,".repeat(count - 1));
     let text = json(most);
-    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&schema.0, &text));
+    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&schema.1, &text));
     let frame = frame.unwrap();
     assert_eq!(frame.len(), 8 + 4 * most);
     // Only an output that doubles as it grows. A table of spans would take 16 MiB more.
@@ -1559,21 +1574,21 @@ fn hostile_sizes_are_bounded_before_they_allocate() {
         )
     };
     let text = elements(300_000);
-    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&structs.0, &text));
+    let (frame, used) = peak(|| ros_cdr::json_to_cdr(&structs.1, &text));
     assert_eq!(frame.unwrap().len(), 8 + 300_000);
     assert!(used < 1024 * 1024, "{used}");
 
     let bytes = Schema::of("uint8[] data\n");
     let claim = unhex("0001000000000001");
-    let (result, used) = peak(|| ros_cdr::cdr_to_json(&bytes.0, &claim));
+    let (result, used) = peak(|| ros_cdr::cdr_to_json(&bytes.1, &claim));
     assert!(result.is_err() && used < 4096, "{used}");
     let mut large = vec![0u8; 16 * 1024 * 1024];
     large[1] = 1;
     large[4..8].copy_from_slice(&(16 * 1024 * 1024 - 8u32).to_le_bytes());
     // Its JSON would be over 32 MiB as numbers, and over 21 MiB as base64.
     for (result, used) in [
-        peak(|| ros_cdr::cdr_to_json(&bytes.0, &large)),
-        peak(|| ros_cdr::cdr_to_json_base64(&bytes.0, &large)),
+        peak(|| ros_cdr::cdr_to_json(&bytes.1, &large)),
+        peak(|| ros_cdr::cdr_to_json_base64(&bytes.1, &large)),
     ] {
         assert_eq!(result, Err(PayloadTooLarge));
         assert!(used <= 48 * 1024 * 1024, "{used}");
@@ -1734,8 +1749,10 @@ fn exhausted_memory_is_an_error_at_every_allocation() {
             .iter()
             .find(|capture| capture.type_name == type_name)
             .unwrap();
+        sweep("open_schema", || ros_cdr::open_schema(&schema).map(|_| ()));
+        let schema = ros_cdr::open_schema(&schema).unwrap();
         let base64 = ros_cdr::cdr_to_json_base64(&schema, frame).unwrap();
-        // Members out of order also sort the names.
+        // Members out of order use the compiled permutation.
         let (first, rest) =
             json[1..json.len() - 1].split_at(json.find(",\"").unwrap_or(json.len() - 1) - 1);
         let reordered = match rest.strip_prefix(',') {

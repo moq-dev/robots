@@ -29,6 +29,13 @@ function call(operation, ...inputs) {
 			region.write(bytes);
 			return region;
 		});
+		if (operation.startsWith("cdr_to_") || operation.startsWith("json_to_cdr")) {
+			const opened = api.types.Result_ros_cdr_schema_CompiledSchema_ros_cdr_error_CdrError.split(
+				codec.open_schema(regions[0]),
+			);
+			if (opened.tag === "Err") return codec.CdrError.split(opened.fields._0).tag;
+			regions[0] = opened.fields._0;
+		}
 		const { tag, fields } = api.types[results[operation]].split(codec[operation](...regions));
 		if (tag === "Err") return codec.CdrError.split(fields._0).tag;
 		const text = results[operation].startsWith("Result_String");

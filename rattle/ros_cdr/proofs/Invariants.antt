@@ -21,8 +21,8 @@ encode-encode_field-size source ty start out depth = 4 * (64 - depth) + 3
 
 abbrev pub encode-read_members {𝓁} : given.encode-read_members-given {𝓁, _}
 encode-read_members = record {
-  members = λ now. now.found ≤ length now.message.now.fields + 1;
-  members-measure = λ now. length now.message.fields + 1 - now.found;
+  members = λ now. now.found ≤ length now.message.now + 1;
+  members-measure = λ now. length now.message + 1 - now.found;
 }
 abbrev pub encode-encode_elements {𝓁} : given.encode-encode_elements-given {𝓁, _}
 encode-encode_elements = record {

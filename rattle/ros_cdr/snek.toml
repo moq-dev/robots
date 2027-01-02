@@ -1,6 +1,7 @@
 deps = ["ros_schema"]
 [rs]
 exports = [
+  "ros_cdr::schema::open_schema",
   "ros_cdr::schema::compile_schema_text",
   "ros_cdr::schema::compile_idl_text",
   "ros_cdr::schema::compile_type_description",

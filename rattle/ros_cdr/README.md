@@ -2,7 +2,7 @@
 
 `ros_cdr` converts ROS 2 CDR frames to JSON and back, with no IO. It shares `ros_schema`'s message model, and `snek` emits the same implementation as Rust and browser WASM.
 
-`compile_schema_text` (`.msg`), `compile_idl_text` (`.idl`), and `compile_type_description` (REP-2011 `TypeDescription` JSON) parse and check a definition and its references once, in any order, and build an `RSC\x01` descriptor through one shared compiler. `hash_type_description`, `ros2msg_from_type_description`, and `json_schema_from_type_description` share `ros_cdr::json`'s proven RFC 8259 lexer and validate REP-2011 `TypeDescription` JSON directly without round-tripping through `.msg` text. The other exports take that descriptor, so no frame parses schema text.
+`compile_schema_text` (`.msg`), `compile_idl_text` (`.idl`), and `compile_type_description` (REP-2011 `TypeDescription` JSON) parse and check a definition and its references once, in any order, and build an `RSC\x02` descriptor through one shared compiler. `hash_type_description`, `ros2msg_from_type_description`, and `json_schema_from_type_description` share `ros_cdr::json`'s proven RFC 8259 lexer and validate REP-2011 `TypeDescription` JSON directly without round-tripping through `.msg` text. Pass those bytes once to `open_schema`. Each frame borrows the resulting immutable `CompiledSchema`. The Rust wrapper shares the handle across clones.
 
 Every byte format below applies to both sequences (`uint8[]`, `int8[]`) and fixed arrays (`uint8[N]`, `int8[N]`). Base64 and blob inputs must match fixed lengths and stay within bounded sequence capacities before the codec writes their bytes.
 
@@ -51,5 +51,5 @@ Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSche
 | Spans of blobs are strict, and stay in the blobs. | **Tested** by tables of spans that are malformed, out of bounds or too long for their field. |
 | `json_to_cdr_with_blobs` reverses `cdr_to_json_metadata`. | **Tested** with every capture, and byte for byte with frames of up to 64 MiB in Rust and WASM. |
 | Fields that reuse a blob can't grow a frame over 64 MiB. | **Tested** with up to 50,000 spans of one blob, by the error and the peak of allocated bytes. |
-| REP-2011 `TypeDescription` JSON validation, RIHS01 hashing, `ros2msg` rendering, and `RSC\x01` compilation preserve exact `type_id`s (including IDL `char` `13`) and reject malformed, cyclic, or unused references. | Acyclicity is **proven** by `ros_schema`'s bounded rank verifier; `json` lexer termination and bounds are **proven** by `Invariants.antt`. Exact RIHS01 hashes, `ros2msg` output, CDR round-trips, and OOM handling are **tested** in Rust and WASM. |
+| REP-2011 `TypeDescription` JSON validation, RIHS01 hashing, `ros2msg` rendering, and `RSC\x02` compilation preserve exact `type_id`s (including IDL `char` `13`) and reject malformed, cyclic, or unused references. | Acyclicity is **proven** by `ros_schema`'s bounded rank verifier; `json` lexer termination and bounds are **proven** by `Invariants.antt`. Exact RIHS01 hashes, `ros2msg` output, CDR round-trips, and OOM handling are **tested** in Rust and WASM. |
 <!-- /proven -->

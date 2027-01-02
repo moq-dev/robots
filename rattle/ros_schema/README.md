@@ -6,7 +6,7 @@ The parser refuses oversized input, malformed identifiers and types, duplicate s
 
 Use the `*_with_references_text` bindings with an empty reference string for standalone messages. Reference records are sorted by normalized type name, and records prefixed with `idl:` are parsed with the IDL parser. The IDL bindings (`hash_idl_text`, `idl_canonical_json_text`, `idl_dependencies_text`) return `IdlError` so catalog discovery can skip files with no matching struct while rejecting duplicate or malformed definitions (including invalid type names). `msg_dependencies_text` and the `srv_part_*` / `action_part_*` bindings extract normalized dependencies and per-section hashes/canonical JSON without line scanning in callers.
 
-The internal `RSC\x01` descriptor is bounded to 4 MiB including the root and up to 512 references. Use `ros_cdr::compile_schema_text`, `ros_cdr::compile_idl_text`, or `ros_cdr::compile_type_description` to validate and compile a schema once for repeated frame conversions, and `ros_cdr`'s `*_type_description` bindings (which reuse `ros_cdr::json`) to hash, render `ros2msg`, or emit JSON Schema directly from REP-2011 `TypeDescription` JSON.
+The internal `RSC\x02` descriptor is bounded to 4 MiB including the root and up to 512 references. Use `ros_cdr::compile_schema_text`, `ros_cdr::compile_idl_text`, or `ros_cdr::compile_type_description` followed by `ros_cdr::open_schema` to build an immutable handle for repeated frame conversions, and `ros_cdr`'s `*_type_description` bindings (which reuse `ros_cdr::json`) to hash, render `ros2msg`, or emit JSON Schema directly from REP-2011 `TypeDescription` JSON.
 
 <!-- proven -->
 | Claim | Evidence |
@@ -22,7 +22,7 @@ The internal `RSC\x01` descriptor is bounded to 4 MiB including the root and up 
 | Bounds are canonical, positive decimal values and message fields are unique and text-bounded. | **Tested** by zero, leading-zero, duplicate-field, and oversized-text cases in Rust and WASM. |
 | IDL lowering preserves ROS distinctions: `char` (id 13, against 3 in `.msg`), wide strings, empty structs, sequence bounds, and stacked annotations. | **Tested** by comparing IDL hashes with their `.msg` equivalents in Rust and WASM. |
 | Canonical JSON and JSON Schema output never grows past `MAX_HASH_BYTES`. | **Tested** by over-budget messages in Rust and WASM; every append checks the cap first. |
-| `descriptor::decode` checks every local field invariant in O(bytes), without the reference graph. | **Tested** by per-field tampering and by truncating and mutating every byte in Rust. |
+| `ros_cdr::open_schema` checks the field ranges, ranks, key spans and permutation before exposing the table. | **Tested** by per-field tampering and by truncating and mutating every byte in Rust. |
 | `ros_cdr::compile_schema_text`, `compile_idl_text`, and `compile_type_description` sort references and reject unresolved, duplicate, or cyclic ones. | Acyclicity is **proven** by the bounded rank verifier. Resolution, reachability, uniqueness, and ordering are **tested** in Rust and WASM. |
 | Rust and browser bindings share one implementation. | **Tested** through `snek.toml` exports for both generated targets. |
 <!-- /proven -->

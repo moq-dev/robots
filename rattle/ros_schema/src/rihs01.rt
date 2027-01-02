@@ -134,7 +134,7 @@ fn node_has_edge(index: usize, target: usize, root: &Message, references: &[Mess
 
 /// Build a certifying rank assignment by bounded relaxation. A cycle keeps
 /// increasing some rank on every pass, so the bounded pass limit rejects it.
-fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<[usize; 513]> {
+pub(crate) fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<[usize; 513]> {
     if references.len() > MAX_REFERENCES { return None; }
     let node_count = references.len().checked_add(1)?;
     // One slot for the root plus MAX_REFERENCES.
