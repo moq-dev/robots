@@ -17,6 +17,8 @@ import uuid
 engine = os.environ.get("CONTAINER_ENGINE", "podman")
 image = os.environ.get("ZENOH_IMAGE")
 bridge = os.environ.get("MOQ_ROS_BIN", "target/debug/moq-ros")
+# Domains 10 to 99 belong to the tests that claim one at random.
+DDS_DOMAIN_ID = os.environ.get("DDS_DOMAIN_ID", "8")
 name = "robots-zenoh-" + uuid.uuid4().hex
 env = {k: v for k, v in os.environ.items() if not k.startswith("MOQ_")}
 env.pop("AMENT_PREFIX_PATH", None)
@@ -185,11 +187,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-rmw-z
     stack.enter_context(start([bridge, "up", url, "--rmw", "zenoh"], "up connected",
                               AMENT_PREFIX_PATH=prefix, ROS_DOMAIN_ID="78"))
     stack.enter_context(start([bridge, "join", url, "--rmw", "dds", "--prefix", "/proxy"],
-                              "join connected", AMENT_PREFIX_PATH=prefix, ROS_DOMAIN_ID="79"))
+                              "join connected", AMENT_PREFIX_PATH=prefix, ROS_DOMAIN_ID=DDS_DOMAIN_ID))
     run("bun", "tests/zenoh_browser.mjs", "http://127.0.0.1:" + web + "/")
     stack.callback(subprocess.run, [engine, "rm", "--force", "--ignore", name+"-dds"])
     run(engine, "run", "--rm", "--name", name+"-dds", "--network", "host",
-        "-e", "RMW_IMPLEMENTATION=rmw_fastrtps_cpp", "-e", "ROS_DOMAIN_ID=79",
+        "-e", "RMW_IMPLEMENTATION=rmw_fastrtps_cpp", "-e", f"ROS_DOMAIN_ID={DDS_DOMAIN_ID}",
         "-e", "FASTDDS_BUILTIN_TRANSPORTS=UDPv4", image, "python3", "-u", "-c", operator)
     # A second domain on the same router exercises the native Zenoh join
     # path and auto selection, without a DDS participant in that domain.
