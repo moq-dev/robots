@@ -72,9 +72,9 @@ fn snapshot(route: &moq_net::origin::Route, name: &str) -> Snapshot {
     )
 }
 
-fn lease(generation: u64) -> Value {
+fn lease(identity: &str, generation: u64) -> Value {
     json!({
-        "broadcast_identity":format!("robot-{generation}"), "lease_epoch":generation, "owner":0,
+        "broadcast_identity":identity, "lease_epoch":generation, "owner":0,
         "rank":0, "estop":false, "estop_rank":0, "changed_at":0, "ttl_ms":0
     })
 }
@@ -88,9 +88,13 @@ struct Robot {
 
 impl Robot {
     fn start(&mut self, generation: u64) {
+        self.announce(self.route.identity().as_str(), generation);
+    }
+
+    fn announce(&mut self, identity: &str, generation: u64) {
         self.lease
             .update(
-                &lease(generation),
+                &lease(identity, generation),
                 moq_net::Timestamp::from_micros(1).unwrap(),
             )
             .unwrap();
@@ -234,11 +238,25 @@ impl Rig {
         }
     }
 
-    async fn check_fence(&self, generation: u64) {
+    fn recorded_topic(&mut self) -> Robot {
+        // The writer can match before the reader discovers it. Only reliable
+        // DDS can recover the first sample in that order. Keep both samples.
+        let profile = "reliable|volatile|2";
+        self.catalog["qos_profiles"] = json!([profile]);
+        self.catalog["topics"][0]["qos_profile"] = json!(profile);
+        let mut robot = self.robot();
+        robot.announce("recorded", 1);
+        robot.track.write_frame(sample(1000, b'a')).unwrap();
+        robot.track.write_frame(sample(1200, b'b')).unwrap();
+        robot
+    }
+
+    async fn check_fence(&self, robot: &Robot, generation: u64) {
         use futures_util::StreamExt;
         use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
 
-        let snapshot = serde_json::from_value(lease(generation)).unwrap();
+        let id = robot.route.identity();
+        let snapshot = serde_json::from_value(lease(id.as_str(), generation)).unwrap();
         let (sent, mut received) = tokio::sync::mpsc::channel(1);
         let mut server = rpc::RpcServer::new(
             self.origin.clone(),
@@ -294,7 +312,7 @@ impl Rig {
             let fence = received.recv().await.unwrap();
             assert_eq!(
                 fence,
-                rpc::CausalFence::new(format!("robot-{generation}"), generation).unwrap()
+                rpc::CausalFence::new(id.as_str(), generation).unwrap()
             );
         })
         .await
@@ -429,6 +447,7 @@ async fn a_joined_topic_survives_an_expired_group_and_a_recreated_track() {
     let mut rig = Rig::new(96).await;
     let mut reader = rig.reader();
     let mut robot = rig.robot();
+    robot.start(1);
     drop(robot.track);
     let publish = || {
         let info = track_info().with_max_age(Duration::from_secs(1));
@@ -439,11 +458,6 @@ async fn a_joined_topic_survives_an_expired_group_and_a_recreated_track() {
             .unwrap()
     };
     let mut track = publish();
-    robot
-        .lease
-        .update(&lease(1), moq_net::Timestamp::from_micros(1).unwrap())
-        .unwrap();
-    robot.route.announce().unwrap();
     let (_join, _session) = rig.join().await;
     let ms = deliver(&mut reader, &mut track, 60_000, b'a').await;
     let _stalled = track.append_group(sample(ms, b's')).unwrap();
@@ -467,7 +481,7 @@ async fn startup_and_restarts_gate_topics_and_proxies_on_each_new_lease() {
     let original = rig.elected().await;
     let ms = deliver(&mut reader, &mut old.track, 60_000, b'a').await;
 
-    rig.check_fence(9).await;
+    rig.check_fence(&old, 9).await;
     old.route.withdraw();
     rig.withdrawn().await;
     let incomplete = rig.robot();
@@ -488,7 +502,7 @@ async fn startup_and_restarts_gate_topics_and_proxies_on_each_new_lease() {
     assert!(!old.track.demand().wanted());
     old.track.write_frame(sample(ms, b'!')).unwrap();
     deliver(&mut reader, &mut next.track, 1, b'b').await;
-    rig.check_fence(1).await;
+    rig.check_fence(&next, 1).await;
     assert_eq!(rig.writers(MARKER), [marker]);
 }
 
@@ -543,25 +557,13 @@ async fn sigterm_while_waiting_for_robot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finite_recording_replays_from_start_then_yields_to_live_robot() {
     let mut rig = Rig::new(100).await;
-    // The writer can match before the reader discovers it. Only reliable
-    // DDS can recover the first sample in that order. Keep both samples.
-    let profile = "reliable|volatile|2";
-    rig.catalog["qos_profiles"] = json!([profile]);
-    rig.catalog["topics"][0]["qos_profile"] = json!(profile);
-    let mut robot = rig.robot();
-    robot.start(1);
-    robot.track.write_frame(sample(1000, b'a')).unwrap();
-    robot.track.write_frame(sample(1200, b'b')).unwrap();
+    let robot = rig.recorded_topic();
     let _track = robot.track.finish().unwrap();
     let _lease = robot.lease.finish().unwrap();
     let _catalog = robot.catalog.finish().unwrap();
     let (_join, _session) = rig.join().await;
     rig.elected().await;
-    let qos = rustdds::QosPolicyBuilder::new()
-        .reliable(DEADLINE.into())
-        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 2 })
-        .build();
-    let mut reader = rig.reader_for("/cloud", "std_msgs::msg::dds_::String_", qos);
+    let mut reader = rig.reader_for("/cloud", "std_msgs::msg::dds_::String_", reliable_pair());
     // The first group predates the live edge and is only sent on replay.
     for expected in b"ab" {
         let received = observe(|| reader.take_next_sample().unwrap()).await;
@@ -600,7 +602,10 @@ async fn malformed_control_frames_fail_closed() {
         let mut lease_track = (bad != "lease").then(|| snapshot(&route, "lease"));
         if let Some(track) = &mut lease_track {
             track
-                .update(&lease(1), moq_net::Timestamp::from_micros(1).unwrap())
+                .update(
+                    &lease(route.identity().as_str(), 1),
+                    moq_net::Timestamp::from_micros(1).unwrap(),
+                )
                 .unwrap();
         }
         let mut broken = route.broadcast().create_track(bad, track_info()).unwrap();
@@ -679,7 +684,7 @@ async fn old_camera_cannot_supply_a_new_robot() {
     // Only the cheaper camera is announced to the client. The replacement
     // robot can serve calls, but must not pull that old camera.
     observe(|| next.catalog.demand().wanted().then_some(())).await;
-    rig.check_fence(2).await;
+    rig.check_fence(&next, 2).await;
     assert!(!old_catalog.demand().wanted());
     old_route.withdraw();
     observe(|| new_catalog.demand().wanted().then_some(())).await;
@@ -709,4 +714,138 @@ async fn live_media_on_lite06_has_independent_route_identities() {
     robot.start(1);
     let (_join, _session) = rig.join().await;
     observe(|| catalog.demand().wanted().then_some(())).await;
+}
+
+fn reliable_pair() -> rustdds::QosPolicies {
+    rustdds::QosPolicyBuilder::new()
+        .reliable(DEADLINE.into())
+        .history(rustdds::dds::qos::policy::History::KeepLast { depth: 2 })
+        .build()
+}
+
+// Keep the lease open until the reader has matched the writer and the
+// independent RPC proxies have come online. A live subscription would
+// already deliver b, then a second writer would replay a and b after EOF.
+async fn recorded_pair(
+    rig: &Rig,
+    mut reader: Reader,
+    lease: Snapshot,
+    payload: impl Fn(&[u8]) -> u8,
+) {
+    use rustdds::dds::statusevents::{DataReaderStatus, StatusEvented};
+    let writer = observe(|| match reader.try_recv_status()? {
+        DataReaderStatus::SubscriptionMatched {
+            current, writer, ..
+        } if current.count() > 0 => Some(writer),
+        _ => None,
+    })
+    .await;
+    rig.elected().await;
+    assert!(
+        reader.take_next_sample().unwrap().is_none(),
+        "forwarded before lease EOF"
+    );
+    let _lease = lease.finish().unwrap();
+    for (index, expected) in b"ab".iter().enumerate() {
+        let received = observe(|| reader.take_next_sample().unwrap()).await;
+        let id = received.sample_info().sample_identity();
+        assert_eq!(payload(&received.into_value()), *expected, "{id:?}");
+        assert_eq!(id.writer_guid, writer);
+        assert_eq!(id.sequence_number, (index + 1).into());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_topic_waits_for_lease_eof() {
+    let mut rig = Rig::new(185).await;
+    let reader = rig.reader_for("/cloud", "std_msgs::msg::dds_::String_", reliable_pair());
+    // A recorded catalog can name a mic whose path now belongs to a live robot.
+    let path = "cam/mic.hang";
+    rig.catalog["audio"] =
+        json!([{"name":"mic","track":path,"source_kind":"device","source":"mic"}]);
+    let _audio = rig.subscribe("/audio/mic", "foxglove_msgs::msg::dds_::CompressedAudio_");
+    let mic = rig.origin.route(path, Default::default()).unwrap();
+    let mic_catalog = mic
+        .broadcast()
+        .create_track(moq_mux::catalog::hang::Catalog::DEFAULT_NAME, track_info())
+        .unwrap();
+    let robot = rig.recorded_topic();
+    let _track = robot.track.finish().unwrap();
+    let _catalog = robot.catalog.finish().unwrap();
+    let (_join, _session) = rig.join().await;
+    recorded_pair(&rig, reader, robot.lease, |cdr| cdr[8]).await;
+    assert!(!mic_catalog.demand().wanted());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_camera_waits_for_lease_eof() {
+    use hang::catalog::{Container, VideoCodec, VideoConfig};
+    let mut rig = Rig::new(186).await;
+    let path = "cam/front.hang";
+    rig.catalog["topics"] = json!([]);
+    rig.catalog["cameras"] =
+        json!([{"name":"front","track":path,"source_kind":"device","source":"/dev/video0"}]);
+    let reader = rig.reader_for(
+        "/cam/front",
+        "foxglove_msgs::msg::dds_::CompressedVideo_",
+        reliable_pair(),
+    );
+    let mut robot = rig.robot();
+    // Make the live route lookup succeed too, so pinning cannot hide an early read.
+    let route = rig
+        .origin
+        .route(
+            path,
+            moq_net::origin::RouteOptions::default().with_identity(robot.route.identity(), 0),
+        )
+        .unwrap();
+    let mut media = route.broadcast().clone();
+    let mut catalog =
+        moq_mux::catalog::Producer::<()>::new(&mut media, Default::default()).unwrap();
+    let mut config = VideoConfig::new(VideoCodec::VP8);
+    config.container = Container::Raw;
+    for name in ["video", "replacement"] {
+        let mut list = catalog.modify(None).unwrap();
+        list.video.renditions.clear();
+        list.video.renditions.insert(name.into(), config.clone());
+        list.commit().unwrap();
+    }
+    catalog.finish().unwrap();
+    let mut video = media
+        .create_track("video", track_info().with_max_age(None))
+        .unwrap();
+    // At the capture restart the replacement supersedes the old track.
+    for (ms, byte) in [(1000, b'a'), (1200, b'!')] {
+        video
+            .write_frame(moq_net::frame::Frame::new(
+                moq_net::Timestamp::from_millis(ms).unwrap(),
+                vec![byte],
+            ))
+            .unwrap();
+    }
+    let _video = video.finish().unwrap();
+    let mut replacement = media
+        .create_track("replacement", track_info().with_max_age(None))
+        .unwrap();
+    replacement
+        .write_frame(moq_net::frame::Frame::new(
+            moq_net::Timestamp::from_millis(1200).unwrap(),
+            vec![b'b'],
+        ))
+        .unwrap();
+    let _replacement = replacement.finish().unwrap();
+    robot.announce("recorded", 1);
+    let _catalog = robot.catalog.finish().unwrap();
+    let (_join, _session) = rig.join().await;
+    let schema = moq_ros_rattle::CompiledSchema::new(
+        "foxglove_msgs/msg/CompressedVideo",
+        "builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format",
+        "builtin_interfaces/msg/Time\nint32 sec\nuint32 nanosec",
+    )
+    .unwrap();
+    recorded_pair(&rig, reader, robot.lease, |cdr| {
+        let decoded: Value = serde_json::from_str(&schema.decode(cdr).unwrap()).unwrap();
+        serde_json::from_value(decoded["data"][0].clone()).unwrap()
+    })
+    .await;
 }

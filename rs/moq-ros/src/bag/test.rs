@@ -103,6 +103,57 @@ async fn shared_cache_reclaims_idle_history_and_rejects_oversize_edges() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_first_reader_gets_even_a_single_tick_opening_group() {
+    let ros = moq_net::broadcast::Info::new().produce();
+    let mut requests = ros.requests();
+    let track = ros.consume().track("t/events").unwrap();
+    let reader = || {
+        playback(
+            &ros,
+            vec!["t/events"],
+            vec![],
+            moq_tokio::origin::spawn().consume(),
+        )
+    };
+    let topic = reader();
+    let mut pending = std::pin::pin!(topic.subscription(&track, None));
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    let request = requests.requested_track().await.unwrap();
+    // Another reader starts the clock while this topic waits for TRACK_INFO.
+    topic
+        .0
+        .start
+        .set(Anchor {
+            epoch: 0,
+            before: None,
+            at: tokio::time::Instant::now(),
+        })
+        .unwrap();
+    tokio::time::advance(Duration::from_nanos(1)).await;
+    let info = Info::default()
+        .with_timescale(Timescale::NANO)
+        .with_max_age(None);
+    let mut events = request.accept(info);
+    for ns in [0, 1] {
+        let frame = Frame::new(Timestamp::from_nanos(ns).unwrap(), b"event".as_slice());
+        events.write_frame(frame).unwrap();
+    }
+    let _events = events.finish().unwrap();
+    let topic_request = pending.await.unwrap();
+    // Both camera consumers select the capture before opening the track.
+    let camera = reader();
+    let start = camera.position().await.unwrap();
+    assert_eq!(start, 0);
+    tokio::time::advance(Duration::from_nanos(1)).await;
+    let camera_request = camera.subscription(&track, Some(start)).await.unwrap();
+    for request in [topic_request, camera_request] {
+        let mut groups = track.subscribe(request).await.unwrap().ordered();
+        assert_eq!(groups.next_group().await.unwrap().unwrap().start, 0);
+        assert_eq!(groups.next_group().await.unwrap().unwrap().start, 1);
+    }
+}
+
 #[tokio::test]
 async fn late_reader_joins_the_shared_playhead_at_the_preceding_snapshot() {
     let b = moq_net::broadcast::Info::new().produce();
@@ -136,7 +187,7 @@ async fn late_reader_joins_the_shared_playhead_at_the_preceding_snapshot() {
         .unwrap();
     let state = b.consume().track("state").unwrap();
     let mut reader = state
-        .subscribe(late.subscription(&state).await.unwrap())
+        .subscribe(late.subscription(&state, None).await.unwrap())
         .await
         .unwrap()
         .ordered();
@@ -368,7 +419,7 @@ async fn a_reader_present_from_the_start_gets_the_samples_before_a_silence() {
         ("t/map", vec![2 * HOUR]),
     ] {
         let track = consumer.track(name).unwrap();
-        let subscription = clock.subscription(&track).await.unwrap();
+        let subscription = clock.subscription(&track, None).await.unwrap();
         let mut groups = track.subscribe(subscription).await.unwrap().ordered();
         let mut times = vec![];
         while let Some(mut group) = groups.next_group().await.unwrap() {
@@ -401,7 +452,7 @@ async fn a_reader_joining_shortly_after_the_start_does_not_rewind() {
         let at = tokio::time::Instant::now() - Duration::from_secs(1);
         let epoch = 100 * SECOND * 1000;
         clock.0.start.set(Anchor { epoch, before, at }).unwrap();
-        let subscription = clock.subscription(&track).await.unwrap();
+        let subscription = clock.subscription(&track, None).await.unwrap();
         let mut groups = track.subscribe(subscription).await.unwrap().ordered();
         let mut next = async || {
             let mut group = groups.next_group().await.unwrap().unwrap();

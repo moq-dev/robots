@@ -1,7 +1,7 @@
 /** An in-process robot for deterministic tests: the proven lease kernel behind real `@moq/net` origin tables. */
 
 import { Duration, Instant, now, sleep } from "@moq/clock";
-import { type Broadcast, Origin, Path, Time, type Track } from "@moq/net";
+import { type Broadcast, Identity, Origin, Path, Time, type Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { ros_bridge } from "#core";
 import type { Catalog } from "../src/catalog.js";
@@ -158,7 +158,9 @@ export class FakeRobot {
 		const prefix = options.prefix ?? "";
 		this.identity = options.identity ?? "robot-1";
 		this.kernel = new Kernel(options.ttl ?? 300n);
-		this.#route = origin.route(Path.from(core.broadcastPath(prefix)));
+		this.#route = origin.route(Path.from(core.broadcastPath(prefix)), {
+			identity: { id: Identity.parse(this.identity), epoch: 0n },
+		});
 		this.broadcast = this.#route.broadcast;
 		const track = (name: string) => {
 			const producer = this.broadcast.createTrack(name, MICRO);

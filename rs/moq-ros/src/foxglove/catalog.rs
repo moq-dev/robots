@@ -85,12 +85,14 @@ impl Schemas<'_> {
 impl Graph {
     /// Everything advertised, which decides where a recording starts playing.
     pub fn recording(&self, bridge: &Bridge) -> bag::Sources {
-        let mut volatile = Vec::new();
+        let mut volatile = std::collections::BTreeSet::new();
         let mut cameras = Vec::new();
         for source in self.channels.values() {
             match source {
                 Source::Topic(topic) if latched(topic) => {}
-                Source::Topic(topic) => volatile.push(crate::topic_track_name(&topic.name)),
+                Source::Topic(topic) => {
+                    volatile.insert(crate::topic_track_name(&topic.name));
+                }
                 Source::Video(camera, _) => cameras.push(camera.clone()),
             }
         }

@@ -2,6 +2,16 @@
 
 Both `moq-ros up <url>` and `moq-ros join <url>` accept `--rmw auto|dds|zenoh`. The default `auto` selects Zenoh when a router answers on TCP port 7447 on localhost at startup. Otherwise it selects DDS. Use `--rmw zenoh` to require a connection to the local router or peer. Source the ROS workspace on the bridge host so its installed message, service and action definitions are available through `AMENT_PREFIX_PATH`.
 
+## Publishing a robot to `join`
+
+On `moq-lite-07`, a live publisher must give the `ros` route and every `ros/lease` snapshot's `broadcast_identity` the same named identity. Use it for the robot's camera and audio routes too. Keep it through relay reconnects and choose a fresh one when the robot restarts.
+
+`join` compares the announcement with the first lease of each broadcast. Matching identities start live forwarding immediately. A different named identity means a recording, as produced by `moq-ros replay`, which preserves the original lease. In that case `join` reports the mismatch and waits for both `ros/lease` and `ros/catalog` to finish before forwarding topics and cameras from the shared playhead. A live publisher with mismatched identities will keep it waiting.
+
+Recordings omit separate audio broadcasts. During playback `join` ignores those entries in the recorded catalog so it cannot pick up a live microphone at the same path.
+
+When an older transport assigns an identity per path, `join` starts live and attempts playback after both tracks finish. Timed replay requires a transport that preserves media timestamps, such as `moq-lite-07`.
+
 ## Remote topics
 
 The `topic` and `graph` commands inspect and drive a robot running `moq-ros up` and need no ROS installation. Schemas come from the robot's catalog.

@@ -201,7 +201,7 @@ mod test;
 pub(super) struct Sources {
     pub(super) ros: moq_net::broadcast::Consumer,
     /// Topics that are not latched: their first sample is an event in time.
-    pub(super) volatile: Vec<String>,
+    pub(super) volatile: BTreeSet<String>,
     pub(super) origin: moq_net::origin::Consumer,
     pub(super) cameras: Vec<moq_ros_dds::CatalogCamera>,
     pub(super) rendition: Option<String>,
@@ -525,24 +525,39 @@ impl Playback {
 
     /// The recorded time playing now, in nanoseconds.
     pub(super) async fn position(&self) -> Result<u64, CliError> {
+        self.position_at(tokio::time::Instant::now()).await
+    }
+
+    async fn position_at(&self, now: tokio::time::Instant) -> Result<u64, CliError> {
+        // A reader that starts the clock is present at the exact epoch.
         let anchor = self.anchor().await?;
+        let elapsed = now.saturating_duration_since(anchor.at);
         anchor
             .epoch
-            .checked_add(u64::try_from(anchor.at.elapsed().as_nanos()).map_err(session_error)?)
+            .checked_add(u64::try_from(elapsed.as_nanos()).map_err(session_error)?)
             .ok_or_else(|| session_error("playback position overflow"))
     }
 
+    /// A camera uses the position that selected this capture, even if resolving
+    /// its track takes longer than the opening group.
     pub(super) async fn subscription(
         &self,
         track: &moq_net::track::Consumer,
+        camera_position: Option<u64>,
     ) -> Result<moq_net::track::Subscription, CliError> {
         use moq_net::track::{Order, Range, Start, Subscription};
+        // Another reader can start playback while this one waits for track info.
+        let requested = tokio::time::Instant::now();
         let scale = track
             .info()
             .await
             .map_err(session_error)?
             .timescale
             .ok_or_else(|| session_error("untimed playback track"))?;
+        let position = match camera_position {
+            Some(position) => position,
+            None => self.position_at(requested).await?,
+        };
         let ticks = |nanos| -> Result<u64, CliError> {
             Ok(moq_net::Timestamp::from_nanos(nanos)
                 .map_err(session_error)?
@@ -553,22 +568,26 @@ impl Playback {
         let from = |nanos| -> Result<Range, CliError> {
             Ok(Range::from(Start::Time(ticks(nanos)?)).with_order(Order::Ascending))
         };
-        let position = self.position().await?;
+        let anchor = self.anchor().await?;
+        let volatile = camera_position.is_none() && self.0.sources.volatile.contains(track.name());
+        // Readers here before the clock started need every group. Seeking
+        // even a few ticks into the first group can lose it. Latched state
+        // and recordings with a skipped silence still need a time seek.
+        if position == anchor.epoch
+            && anchor.before.is_none()
+            && (camera_position.is_some() || volatile)
+        {
+            return Ok(history());
+        }
         // Time includes the group covering the playhead: a complete latched
         // snapshot or a decodable GOP, followed by the rest in order.
         let mut ranges = vec![from(position)?];
         // The skipped silence can also lie between two events of a sparse topic,
         // so a reader there from the start gets the samples before it, at once.
         // Latched topics arrive as the state at the playhead instead.
-        let anchor = self.anchor().await?;
         if let Some((oldest, newest)) = anchor.before
             && position - anchor.epoch <= LEFTOVER
-            && self
-                .0
-                .sources
-                .volatile
-                .iter()
-                .any(|name| name == track.name())
+            && volatile
         {
             ranges.push(from(oldest)?.with_end(ticks(newest)?));
         }

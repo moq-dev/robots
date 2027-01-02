@@ -355,6 +355,9 @@ async fn round_trip() {
     let mut lease =
         moq_json::snapshot::Consumer::<Value>::new(ros.track("lease").unwrap(), Default::default());
     let first = lease.next().await.unwrap().unwrap();
+    let live_id = ros.info().identity.as_ref().unwrap();
+    assert!(!live_id.is_minted());
+    assert_eq!(first.value["broadcast_identity"], live_id.as_str());
     let mut catalog = moq_json::snapshot::Consumer::<Value>::new(
         ros.track("catalog").unwrap(),
         Default::default(),
@@ -467,6 +470,9 @@ async fn round_trip() {
     let replay_url = format!("{relay_url}/replay");
     let _replay = start(&["replay", store.as_str(), "--url", &replay_url]);
     let (_replay_conn, recorded) = connect(&replay_url, moq_tokio::origin::spawn()).await;
+    let replay_id = recorded.info().identity.as_ref().unwrap();
+    assert!(!replay_id.is_minted());
+    assert_ne!(replay_id, live_id);
     let mut reader = recorded
         .track("lease")
         .unwrap()

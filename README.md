@@ -84,6 +84,8 @@ Start with `graph_list`, then `topic_list` and `topic_info`. In fleet mode pass 
 
 Use the same relay URL for the robot, dump, and recorder. The URL path selects the robot. Replay to a separate path.
 
+If you publish your own live robot on `moq-lite-07`, [match the announced `ros` identity to the lease’s `broadcast_identity`](rs/moq-ros/README.md#publishing-a-robot-to-join). Otherwise `join` waits for a recording to finish.
+
 ```sh
 robot=https://relay.example.com/fleet/bot-42
 moq-ros up "$robot" --ring 60s --ring-bytes 256MiB

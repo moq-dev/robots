@@ -604,7 +604,7 @@ type Reader = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
 async fn open_video(
     broadcast: &broadcast::Consumer,
     selected: &crate::CameraTrack,
-    playback: Option<&Playback>,
+    playback: Option<(&Playback, u64)>,
 ) -> Result<Option<Reader>> {
     let wire = moq_mux::catalog::hang::Wire::try_from(&selected.config).map_err(session_error)?;
     let track = match broadcast.track(&selected.name) {
@@ -612,7 +612,7 @@ async fn open_video(
         track => track.map_err(session_error)?,
     };
     let request = match playback {
-        Some(playback) => Some(playback.subscription(&track).await?),
+        Some((playback, position)) => Some(playback.subscription(&track, Some(position)).await?),
         None => None,
     };
     match track.subscribe(request).await {
@@ -693,7 +693,7 @@ fn recorded_panel(
         match source {
             Source::Topic(topic) => {
                 let track = bridge.ros.track(&crate::topic_track_name(&topic.name)).map_err(session_error)?;
-                let subscription = playback.subscription(&track).await?;
+                let subscription = playback.subscription(&track, None).await?;
                 let subscriber = track.subscribe(subscription).await.map_err(session_error)?;
                 let mut samples = cli::topic_samples(subscriber, latched(&topic), None);
                 while let Some(frame) = samples.next().await {
@@ -708,11 +708,12 @@ fn recorded_panel(
                 for (index, (_, selected)) in tracks.iter().enumerate() {
                     // The track recorded after this one takes over when it starts.
                     let until = tracks.get(index + 1).map_or(u64::MAX, |(start, _)| *start);
-                    if until <= playback.position().await? {
+                    let position = playback.position().await?;
+                    if until <= position {
                         continue;
                     }
                     let video = Video::new(selected, &camera.name, clock)?;
-                    let Some(mut reader) = open_video(&broadcast, selected, Some(&playback)).await? else {continue};
+                    let Some(mut reader) = open_video(&broadcast, selected, Some((&playback, position))).await? else {continue};
                     while let Some(frame) = read_video(&mut reader).await? {
                         if bag::nanos(frame.timestamp)? >= until {
                             break;

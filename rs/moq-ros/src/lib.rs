@@ -2654,7 +2654,7 @@ async fn forward_remote_topic(
     ty: String,
     qos: rustdds::QosPolicies,
     track: moq_net::track::Consumer,
-    mut replay: tokio::sync::watch::Receiver<Option<bag::Playback>>,
+    mut replay: tokio::sync::watch::Receiver<JoinMode>,
     ended: EndedTopics,
 ) -> Result<(), CliError> {
     let mut reported = false;
@@ -2666,7 +2666,7 @@ async fn forward_remote_topic(
         if !graph::announce(&graph, &name, writer.guid()).await? {
             continue;
         }
-        let Some(clock) = replay.borrow_and_update().clone() else {
+        let Some(clock) = JoinMode::ready(&mut replay).await? else {
             let live = topic_forward::forward(
                 &name,
                 &track,
@@ -2702,7 +2702,11 @@ async fn forward_remote_topic(
         // A finite stream can drain before DDS discovery matches the writer.
         // Hold the first frame until the reader can actually receive it.
         writer.matched().await;
-        let subscription = clock.subscription(&track).await?;
+        // A queued match can predate the wait for recording EOF.
+        if !graph.has_reader(&name, &ty) {
+            continue;
+        }
+        let subscription = clock.subscription(&track, None).await?;
         let mut ordered = track
             .subscribe(subscription)
             .await
@@ -2993,7 +2997,6 @@ async fn forward_remote_camera(
     decode_image: bool,
     rendition: Option<&str>,
 ) -> Result<(), CliError> {
-    let replay = &media.playback;
     let local_topic = local_topic_name(prefix, &camera_topic_name(camera, decode_image))
         .ok_or_else(|| CliError::Session("invalid camera topic in remote catalog".into()))?;
     let broadcast = match media.request(&camera.track).await {
@@ -3012,34 +3015,44 @@ async fn forward_remote_camera(
     }
     // A live camera waits for its first track before anything is created. A
     // recorded one plays every track it ever had.
-    let playback = replay.borrow().clone();
+    let mut mode = media.playback.clone();
+    let live = matches!(*mode.borrow(), JoinMode::Live(_) | JoinMode::Legacy);
     // The catalog stays open so a topic source stays in demand until its track is
     // subscribed.
-    let (tracks, _catalogs) = match &playback {
-        Some(_) => (
-            bag::camera_tracks(&broadcast, camera, rendition).await?,
-            None,
-        ),
-        None => match open_camera_catalog(&broadcast, camera, rendition).await? {
+    let (tracks, _catalogs) = if live {
+        match open_camera_catalog(&broadcast, camera, rendition).await? {
             Some((selected, catalogs)) => (vec![(0, selected)], Some(catalogs)),
             None => return Ok(()),
-        },
+        }
+    } else {
+        (
+            bag::camera_tracks(&broadcast, camera, rendition).await?,
+            None,
+        )
     };
     let mut writer = graph.media(&local_topic, type_name, if decode_image { 1 } else { 64 })?;
     if !graph::announce(graph, &local_topic, writer.guid()).await? {
         return Ok(());
     }
-    if playback.is_none() && replay.borrow().is_some() {
-        // The robot finished meanwhile, so start over at the shared playhead.
+    let playback = JoinMode::ready(&mut mode).await?;
+    if live && playback.is_some() {
+        // A legacy route finished meanwhile. Reopen its full camera history.
+        return Ok(());
+    }
+    if playback.is_some() && !graph.has_reader(&local_topic, type_name) {
         return Ok(());
     }
     for (index, (_, selected)) in tracks.iter().enumerate() {
         let until = tracks.get(index + 1).map(|(start, _)| *start);
-        if let (Some(playback), Some(until)) = (&playback, until)
-            && until <= playback.position().await?
-        {
-            continue;
-        }
+        let capture = if let Some(clock) = &playback {
+            let position = clock.position().await?;
+            if until.is_some_and(|end| end <= position) {
+                continue;
+            }
+            Some((clock, position))
+        } else {
+            None
+        };
         let mut forward = CameraForward {
             graph,
             name: &local_topic,
@@ -3047,7 +3060,7 @@ async fn forward_remote_camera(
             camera,
             schema,
             writer: &mut writer,
-            playback: playback.as_ref(),
+            playback: capture,
             until,
         };
         if !forward.run(selected, decode_image).await? {
@@ -3067,7 +3080,7 @@ struct CameraForward<'a> {
     camera: &'a moq_ros_dds::CatalogCamera,
     schema: &'a moq_ros_rattle::CompiledSchema,
     writer: &'a mut graph::Media,
-    playback: Option<&'a bag::Playback>,
+    playback: Option<(&'a bag::Playback, u64)>,
     /// When the track recorded after this one takes over, in nanoseconds.
     until: Option<u64>,
 }
@@ -3107,7 +3120,7 @@ impl CameraForward<'_> {
                 Err(error) => return Err(session_error(error)),
             };
             let request = match playback {
-                Some(clock) => Some(clock.subscription(&track).await?),
+                Some((clock, position)) => Some(clock.subscription(&track, Some(position)).await?),
                 None => None,
             };
             let subscription = match track.subscribe(request).await {
@@ -3136,7 +3149,7 @@ impl CameraForward<'_> {
                 if self.replaced(frame.timestamp)? {
                     return Ok(true);
                 }
-                if let Some(playback) = playback {
+                if let Some((playback, _)) = playback {
                     playback.pace(frame.timestamp).await?;
                 }
                 let value = serde_json::json!({
@@ -3154,10 +3167,7 @@ impl CameraForward<'_> {
             }
             // Sample the playhead before opening the decoder, which takes long
             // enough for the first reader to miss the opening pictures.
-            let mut current = match playback {
-                Some(playback) => Some(bag::Current::new(playback.position().await?)),
-                None => None,
-            };
+            let mut current = playback.map(|(_, position)| bag::Current::new(position));
             let mut decoder = match moq_video::decode::Consumer::new(
                 broadcast, config, track_name, options,
             )
@@ -3203,7 +3213,7 @@ impl CameraForward<'_> {
                         None => return Ok(true),
                     },
                 };
-                if let Some(playback) = playback {
+                if let Some((playback, _)) = playback {
                     playback.pace(frame.timestamp).await?;
                 }
                 let rgba = frame
@@ -3216,7 +3226,7 @@ impl CameraForward<'_> {
                     selected.frame_id.as_deref().unwrap_or(&camera.name),
                 );
                 write_media(self.writer, schema, &value, rgba.data(), true)?;
-                if let (Some(playback), Some(current)) = (playback, &mut current) {
+                if let (Some((playback, _)), Some(current)) = (playback, &mut current) {
                     current.shown(playback.position().await?);
                 }
             }
@@ -4170,21 +4180,62 @@ fn join_snapshots(
     })
 }
 
-// Live up routes share the ROS identity on moq-lite-07. Older protocols
-// mint one per path, and recordings also use independent media routes.
+// A recording can announce its DDS writers while the control tracks are
+// still open. Only the final catalog determines the shared playhead.
+enum JoinMode {
+    Live(moq_net::Identity),
+    Legacy,
+    Waiting,
+    Replay(bag::Playback),
+}
+
+impl JoinMode {
+    fn initial(identity: &moq_net::Identity, lease: &rpc::LeaseSnapshot) -> Self {
+        if identity.is_minted() {
+            // Older protocols mint one identity per path. Keep playing live until EOF.
+            Self::Legacy
+        } else if identity.as_str() == lease.broadcast_identity {
+            Self::Live(identity.clone())
+        } else {
+            eprintln!(
+                "moq-ros join: announced ROS identity {:?} differs from lease broadcast_identity {:?}. \
+                 Waiting for the recording's lease and catalog to end. \
+                 Live moq-lite-07 publishers must use matching identities.",
+                identity.as_str(),
+                lease.broadcast_identity
+            );
+            Self::Waiting
+        }
+    }
+
+    async fn ready(
+        mode: &mut tokio::sync::watch::Receiver<Self>,
+    ) -> Result<Option<bag::Playback>, CliError> {
+        loop {
+            match &*mode.borrow_and_update() {
+                Self::Live(_) | Self::Legacy => return Ok(None),
+                Self::Waiting => {}
+                Self::Replay(clock) => return Ok(Some(clock.clone())),
+            }
+            mode.changed().await.map_err(session_error)?;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct JoinMedia {
     origin: moq_net::origin::Consumer,
-    identity: moq_net::Identity,
-    playback: tokio::sync::watch::Receiver<Option<bag::Playback>>,
+    playback: tokio::sync::watch::Receiver<JoinMode>,
 }
 
 impl JoinMedia {
     async fn request(&self, path: &str) -> moq_net::Result<moq_net::broadcast::Consumer> {
-        let pin = !self.identity.is_minted() && self.playback.borrow().is_none();
-        self.origin
-            .request(path, pin.then(|| self.identity.clone()))
-            .await
+        // Only a named live robot shares an identity across all its routes.
+        let pin = match &*self.playback.borrow() {
+            JoinMode::Live(identity) => Some(identity.clone()),
+            _ => None,
+        };
+        self.origin.request(path, pin).await
     }
 }
 
@@ -4248,7 +4299,7 @@ impl JoinSession {
         // abort handle. A cancelled task may still be disposing its writer.
         let mut tasks = tokio::task::JoinSet::new();
         // Keep the sender alive until all receivers have stopped.
-        let (replay, _) = tokio::sync::watch::channel(None);
+        let (replay, _) = tokio::sync::watch::channel(JoinMode::Waiting);
         let event = tokio::select! {
             biased;
             event = change => event,
@@ -4263,7 +4314,7 @@ impl JoinSession {
         broadcast: moq_net::broadcast::Consumer,
         proxies: &mut Proxies,
         tasks: &mut tokio::task::JoinSet<()>,
-        replay: &tokio::sync::watch::Sender<Option<bag::Playback>>,
+        replay: &tokio::sync::watch::Sender<JoinMode>,
     ) -> Result<(), JoinEvent> {
         use futures_util::TryStreamExt;
 
@@ -4279,16 +4330,18 @@ impl JoinSession {
             .try_next()
             .await?
             .ok_or_else(|| session_error("ros/lease ended before a snapshot"))?;
-        proxies.lease(parse_rpc_lease(initial)?)?;
+        let lease = parse_rpc_lease(initial)?;
+        let identity = broadcast
+            .info()
+            .identity
+            .as_ref()
+            .ok_or_else(|| session_error("missing ROS route identity"))?;
+        replay.send_replace(JoinMode::initial(identity, &lease));
+        proxies.lease(lease)?;
         let mut catalog_reader = join_snapshots(broadcast.track("catalog")?, MAX_CATALOG_BYTES);
         let mode = replay.subscribe();
         let media = JoinMedia {
             origin: consumer.clone(),
-            identity: broadcast
-                .info()
-                .identity
-                .clone()
-                .ok_or_else(|| session_error("missing ROS route identity"))?,
             playback: mode.clone(),
         };
         let mut volatile = BTreeSet::<String>::new();
@@ -4319,7 +4372,12 @@ impl JoinSession {
                         continue;
                     };
                     while tasks.try_join_next().is_some() {}
-                    let remote = decode_remote_catalog(snapshot)?;
+                    let mut remote = decode_remote_catalog(snapshot)?;
+                    // The recorder stores no separate audio routes. An unpinned
+                    // lookup here could play an unrelated live microphone.
+                    if matches!(*mode.borrow(), JoinMode::Waiting) {
+                        remote.audio.clear();
+                    }
                     proxies.update(&remote)?;
                     let active_media = remote
                         .cameras
@@ -4496,14 +4554,15 @@ impl JoinSession {
             }
         }
 
-        // Two clean EOFs on an announced route mean a finite recording.
-        replay.send_replace(Some(bag::Playback::new(bag::Sources {
-            ros: broadcast,
-            volatile: volatile.into_iter().collect(),
-            origin: consumer.clone(),
-            cameras: cameras.into_values().collect(),
-            rendition: rendition.clone(),
-        })));
+        if !matches!(*mode.borrow(), JoinMode::Live(_)) {
+            replay.send_replace(JoinMode::Replay(bag::Playback::new(bag::Sources {
+                ros: broadcast,
+                volatile,
+                origin: consumer.clone(),
+                cameras: cameras.into_values().collect(),
+                rendition: rendition.clone(),
+            })));
+        }
         std::future::pending().await
     }
 }
