@@ -45,4 +45,4 @@ Implementation guidance:
 ## Related
 
 - [Re-run x86_64 transport benchmark post-#56 and add browser fan-out](/quest/m3/livekit-benchmark.md) - can replace `examples/bench_operator.rs` once `join --allow-teleop` lands
-- [Unify join live/replay typestate and shared discovery, offload media/bag I/O, and bound archive RAM](/quest/m1/join-typestate-and-media-bag-offload.md) - introduces the shared `join` discovery watcher and typestate
+- [Unify join live/replay typestate and shared discovery, offload media work, and bound archive RAM](/quest/m1/join-typestate-and-media-bag-offload.md) - introduces the shared `join` discovery watcher and typestate

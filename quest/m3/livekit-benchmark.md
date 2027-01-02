@@ -27,6 +27,9 @@ Implementation guidance:
 
 ## Related
 
+- [Switch camera pixel conversion to kodecs and eliminate JPEG/RGB/JSON hot-path overhead](/quest/m1/camera-pipeline-kodecs-and-zero-copy.md) - attacks the 2× camera transcode CPU gap (`64.6%` vs `32.3%`) before refreshing `bench/RESULTS.md`
+- [Eliminate bridge payload copies, blocking Zenoh calls, and startup double-hashing](/quest/m1/bridge-zero-copy-and-blocking-zenoh.md) - cuts `/cmd_vel` jitter, cold-start join time, and 10 MiB `/map` copy overhead before refreshing `bench/RESULTS.md`
+- [Eliminate browser cockpit layout thrash and SDK main-thread buffer/hashing overhead](/quest/m2/cockpit-and-sdk-render-hotpath.md) - hardens the browser fan-out path exercised here
 - [Jetson Orin NX hardware-encode numbers for the transport benchmark](/quest/m3/jetson-hardware-benchmark.md) - runs the `aarch64` Jetson Orin NX hardware measurements into the same `bench/RESULTS.md`
 - [Bridge local-to-remote topic publications and leased /cmd_vel in moq-ros join](/quest/m3/join-bidirectional-publish.md) - lets `moq-ros` cross the same local DDS hop as LiveKit and Zenoh instead of `examples/bench_operator.rs`
 - [RFC 10069 multipath bonding across Wi-Fi, 5G, and Starlink](/quest/m3/multipath-bonding.md) - adds a link-cutover scenario to the same harness
