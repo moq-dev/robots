@@ -3502,13 +3502,13 @@ async fn consume_command_path(
 async fn run_up(
     rmw: Rmw,
     url: RelayUrl,
-    token: Option<String>,
-    token_file: Option<PathBuf>,
+    auth: token::Auth,
     config: Option<PathBuf>,
     msg_paths: Vec<PathBuf>,
     cameras: Vec<media::CameraSpec>,
     ring: Option<bag::Ring>,
 ) -> Result<(), CliError> {
+    let token::Auth { token, token_file } = auth;
     let credentials = token::resolve_credentials(token, token_file.as_deref())?;
     let shutdown = cli::shutdown_signal();
     tokio::pin!(shutdown);
@@ -4533,7 +4533,13 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             cameras,
         } => {
             run_up(
-                rmw, url, token, token_file, config, msg_paths, cameras, ring,
+                rmw,
+                url,
+                token::Auth { token, token_file },
+                config,
+                msg_paths,
+                cameras,
+                ring,
             )
             .await
         }

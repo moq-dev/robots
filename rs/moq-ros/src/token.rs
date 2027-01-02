@@ -15,6 +15,12 @@ pub(crate) const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 /// Polling cadence for token-file rotation in addition to `SIGHUP` on Unix.
 const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Optional CLI bearer-token configuration (`--token` or `--token-file`).
+pub(crate) struct Auth {
+    pub(crate) token: Option<String>,
+    pub(crate) token_file: Option<PathBuf>,
+}
+
 /// Default `moq-tokio` client config tagged with `moq-ros/<version>`.
 pub(crate) fn client_config() -> moq_tokio::connect::Config {
     let mut config = moq_tokio::connect::Config::default();
