@@ -239,6 +239,8 @@ mod allocation {
     struct Counter;
 
     thread_local! {
+        static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        static FAIL_AT: Cell<usize> = const { Cell::new(usize::MAX) };
         static BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -247,12 +249,43 @@ mod allocation {
 
     unsafe impl GlobalAlloc for Counter {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let attempt = ATTEMPTS.get();
+            ATTEMPTS.set(attempt.saturating_add(1));
+            if attempt == FAIL_AT.get() {
+                return std::ptr::null_mut();
+            }
             BYTES.set(BYTES.get().saturating_add(layout.size()));
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[test]
+    fn every_handle_allocation_is_fallible_and_cloning_is_free() {
+        let compile =
+            || CompiledSchema::new("example/Data", "Child child", "example/Child\nuint8[] data");
+        ATTEMPTS.set(0);
+        let handle = compile().unwrap();
+        let allocations = ATTEMPTS.get();
+        let shared = handle.clone();
+        drop(handle);
+        assert_eq!(ATTEMPTS.get(), allocations);
+        let json = r#"{"child":{"data":[3,255]}}"#;
+        let frame = shared.encode(json).unwrap();
+        assert_eq!(shared.decode(&frame).unwrap(), json);
+        for at in 0..allocations {
+            ATTEMPTS.set(0);
+            FAIL_AT.set(at);
+            let result = compile();
+            FAIL_AT.set(usize::MAX);
+            assert_eq!(
+                result.unwrap_err(),
+                CdrError::OutOfMemory,
+                "allocation {at}"
+            );
         }
     }
 

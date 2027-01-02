@@ -20,6 +20,7 @@ allowances = [
   ("decode::cdr_to_json", fallible_allocations),
   ("decode::cdr_to_json_base64", fallible_allocations),
   ("decode::cdr_to_json_metadata", fallible_allocations),
+  ("decode::byte_numbers", fallible_allocations),
   ("decode::decode", fallible_allocations),
   ("decode::decode_bytes", fallible_allocations),
   ("decode::decode_collection", fallible_allocations),

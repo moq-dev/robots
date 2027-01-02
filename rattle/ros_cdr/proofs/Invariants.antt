@@ -13,6 +13,11 @@ decode-decode_struct-size frame message offset out depth = 4 * (64 - depth) + 1
 abbrev pub decode-decode_collection-size {𝓁} : given.decode-decode_collection-size-type {𝓁}
 decode-decode_collection-size frame ty item offset out depth = 4 * (64 - depth) + 2
 
+abbrev pub decode-byte_numbers {𝓁} : given.decode-byte_numbers-given {𝓁, _}
+decode-byte_numbers = record {
+  bytes = λ now. (now.n ≤ 64) × (length now.digits ≡ 64);
+}
+
 abbrev pub encode-encode_message-size {𝓁} : given.encode-encode_message-size-type {𝓁}
 encode-encode_message-size source message start out depth = 4 * (64 - depth)
 abbrev pub encode-encode_item-size {𝓁} : given.encode-encode_item-size-type {𝓁}

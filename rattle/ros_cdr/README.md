@@ -17,6 +17,12 @@ The last two carry images and point clouds, whose bytes never become text. A fra
 
 Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSchema`, `UnsupportedEncoding`, `InvalidFrame`, `InvalidJson`, `UnknownField`, `DuplicateField`, `MissingField`, `PayloadTooLarge` or `OutOfMemory`. Schema parsing and descriptor processing report `PayloadTooLarge` for size limits, `OutOfMemory` for allocation failures, and `InvalidSchema` for malformed schemas.
 
+## Direct conversions
+
+`encode_twist_cdr` takes six finite velocities in linear then angular order. `encode_compressed_video` writes the timestamp, frame ID, payload and format. `media_header` returns offsets into the input for the payload and text alongside typed scalar fields for Image, CompressedImage, CompressedVideo, RawAudio and FFMPEGPacket. Use it with the matching standard message layout.
+
+`wrap_result` and `unwrap_result` borrow the standalone Result schema. Both validate the entire source and emit little-endian CDR1. The status prefix moves the first field by its alignment. Copying the body is valid only when that shift is a multiple of every following alignment, including nested fields. Other layouts, big-endian inputs and XCDR2 go through the field walker to realign each scalar.
+
 ## Frames
 
 - Reads CDR1 (`0x0000`, `0x0001`), plain XCDR2 (`0x0006`, `0x0007`) and delimited XCDR2 (`0x0008`, `0x0009`) of either byte order. Parameter lists and mutable types (`0x0002`-`0x0005`, `0x000a`, `0x000b`) are `UnsupportedEncoding`, since `ros_schema` doesn't carry the member IDs that they need. So is `wstring`.
@@ -39,6 +45,9 @@ Each returns a `Result` with a `CdrError` that says what was wrong: `InvalidSche
 | Claim | Evidence |
 | --- | --- |
 | Every export returns for all inputs, without a panic or undefined behavior. | **Proven** by the committed MIR of `ros_cdr`, on 32-bit and 64-bit targets. |
+| Successful descriptor reads return the requested number of bytes. Field lookups stay within the message and field tables, and key slices end at their recorded offsets within the pool. | **Proven** by the postconditions of `schema::take`, `fields` and `key`. Partition, permutation, rank and version checks at import are **tested** by descriptor mutations. |
+| Extracting a media header requires no allocation and a successful payload span fits in the input. | **Proven** by the default allocation rule and the `direct::payload` postcondition. Header values and truncated inputs are **tested** against schema-encoded messages. |
+| Direct Twist, CompressedVideo and action result conversions agree with the general codec. | **Tested** with Rust and WASM comparisons, including Result layouts whose first scalar has smaller alignment than a later scalar. |
 | A float's text fits in 24 bytes, and takes bounded loops and no allocation. | **Proven** by the `ensures` of `float.rt` and the crate's `no_more` default. |
 | The digits of a float are the shortest that read back as it. | **Proven** in Rattle's `core::str::print_float`, which finds them. The layout that `float.rt` gives them is **tested** at every exponent of `f32` and `f64`, for every power of two among subnormals, and in arrays of 307,200 and more random bit patterns, against the formatters and parsers of Rust and JavaScript. |
 | Only the functions that `specs/Allows.antt` names may allocate. | **Proven** by the `no_more` default with no unrestricted allowances. |

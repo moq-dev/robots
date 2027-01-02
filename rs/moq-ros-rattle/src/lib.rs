@@ -81,7 +81,7 @@ impl std::error::Error for CdrError {}
 /// (`uint8[N]`, `int8[N]`), including base64 strings and metadata or blob spans.
 #[derive(Clone, Debug)]
 pub struct CompiledSchema {
-    descriptor: std::sync::Arc<ros_cdr::CompiledSchema>,
+    descriptor: triomphe::Arc<ros_cdr::CompiledSchema>,
 }
 
 impl core::fmt::Debug for ros_cdr::CompiledSchema {
@@ -93,7 +93,8 @@ impl core::fmt::Debug for ros_cdr::CompiledSchema {
 impl CompiledSchema {
     fn open(bytes: &[u8]) -> Result<Self, CdrError> {
         Ok(Self {
-            descriptor: std::sync::Arc::new(ros_cdr::open_schema(bytes)?),
+            descriptor: triomphe::Arc::try_new(ros_cdr::open_schema(bytes)?)
+                .map_err(|_| CdrError::OutOfMemory)?,
         })
     }
 

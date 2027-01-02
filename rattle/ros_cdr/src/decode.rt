@@ -96,6 +96,33 @@ fn decode_bytes(frame: Frame<'_>, count: usize, offset: &mut usize, out: &mut Ve
     emit(out, b"}")
 }
 
+/// Stage decimal bytes in one cache line. Each needs at most five
+/// characters (separator, sign and three digits).
+fn byte_numbers(values: &[u8], signed: bool, out: &mut Vec<u8>) -> Result<(), CdrError> {
+    emit(out, b"[")?;
+    let mut digits = [0u8; 64];
+    let mut n = 0usize;
+    'bytes: for i in 0..values.len() {
+        if n > 59 {
+            emit(out, &digits[..n])?;
+            n = 0;
+        }
+        if i != 0 { digits[n] = b','; n += 1; }
+        let mut v = values[i];
+        if signed && v >= 128 {
+            digits[n] = b'-';
+            n += 1;
+            v = 0u8.wrapping_sub(v);
+        }
+        if v >= 100 { digits[n] = b'0' + v / 100; n += 1; }
+        if v >= 10 { digits[n] = b'0' + v / 10 % 10; n += 1; }
+        digits[n] = b'0' + v % 10;
+        n += 1;
+    }
+    emit(out, &digits[..n])?;
+    emit(out, b"]")
+}
+
 fn decode_collection(frame: Frame<'_>, ty: &Field, item: Item, offset: &mut usize, out: &mut Vec<u8>, depth: usize) -> Result<(), CdrError> {
     let (is_byte, is_plain) = match item {
         Item::Primitive(primitive) => (primitive.is_byte(), primitive != Primitive::Text),
@@ -107,11 +134,19 @@ fn decode_collection(frame: Frame<'_>, ty: &Field, item: Item, offset: &mut usiz
     if let Item::Primitive(primitive) = item {
         if primitive.is_byte() {
             let values = take(frame.bytes, offset, 1, count)?;
+            return byte_numbers(values, primitive == Primitive::Int8, out);
+        }
+        // CDR aligns the first element only. An empty sequence consumes
+        // no padding, including a float64 sequence following its u32 count.
+        if primitive == Primitive::Float64 && frame.wire.little && count != 0 {
+            let size = count.checked_mul(8).ok_or(CdrError::PayloadTooLarge)?;
+            let values = take(frame.bytes, offset, if frame.wire.xcdr2 { 4 } else { 8 }, size)?;
             emit(out, b"[")?;
-            for (index, byte) in values.iter().enumerate() {
-                if index != 0 { emit(out, b",")?; }
-                if primitive == Primitive::Uint8 { emit_u64(out, *byte as u64)?; }
-                else { emit_i64(out, (*byte).cast_signed() as i64)?; }
+            for i in 0..count {
+                if i != 0 { emit(out, b",")?; }
+                let bits = u64::from_le_bytes(core::slice::copy_chunk_at(values, i * 8));
+                let (text, length) = f64_text(f64::from_bits(bits));
+                emit(out, &text[..length])?;
             }
             return emit(out, b"]");
         }

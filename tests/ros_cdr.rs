@@ -2252,3 +2252,54 @@ fn graph_rank_certificate_agrees_with_transitive_closure() {
         assert_eq!(actual, expected, "graph {graph}");
     }
 }
+
+#[test]
+fn action_results_realign_real_xcdr2_and_big_endian_samples() {
+    for Capture {
+        type_name,
+        frame,
+        json,
+    } in captures("xcdr2").into_iter().chain(captures("official"))
+    {
+        let result = official(&type_name);
+        let mut refs = vec![(type_name.clone(), definition(&type_name))];
+        dependencies(&type_name, &mut refs);
+        let full = Schema::new(
+            "example/GetResult_Response",
+            &format!("int8 status\n{type_name} result"),
+            &join(&refs),
+        )
+        .unwrap();
+        let response = ros_cdr::wrap_result(&result.1, &frame, 4).unwrap();
+        assert_eq!(
+            full.decode(&response).unwrap(),
+            format!(r#"{{"status":4,"result":{json}}}"#),
+            "{type_name}"
+        );
+        let extracted = ros_cdr::unwrap_result(&result.1, &response).unwrap();
+        assert_eq!(extracted.status, 4);
+        assert_eq!(result.decode(&extracted.data).unwrap(), json, "{type_name}");
+    }
+}
+
+#[test]
+fn numeric_runs_preserve_all_bytes_and_empty_sequence_alignment() {
+    for (ty, min) in [("int8", -128), ("uint8", 0)] {
+        let schema = Schema::of(&format!("{ty}[] data"));
+        let digits = (min..min + 256)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"data":[{digits}]}}"#);
+        assert_eq!(schema.decode(&schema.encode(&json).unwrap()).unwrap(), json);
+    }
+    let schema = Schema::of("float64[] samples\nuint8 tail");
+    for numbers in ["", "1.25", "-2.5,3.75,null,0.125"] {
+        let json = format!(r#"{{"samples":[{numbers}],"tail":9}}"#);
+        let frame = schema.encode(&json).unwrap();
+        assert_eq!(schema.decode(&frame).unwrap(), json);
+        for end in 0..frame.len() {
+            assert_eq!(schema.decode(&frame[..end]), Err(InvalidFrame));
+        }
+    }
+}

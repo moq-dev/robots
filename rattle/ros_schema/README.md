@@ -12,12 +12,12 @@ The internal `RSC\x02` descriptor is bounded to 4 MiB including the root and up 
 | Claim | Evidence |
 | --- | --- |
 | Every pure `ros_schema` function is total and panic-free. | **Proven** by the Rattle MIR; generated Rust and WASM are exercised by the differential tests below. |
-| Graph validation uses no heap and accepts only acyclic graphs. | **Proven** by the `no_more` default in `specs/Allows.antt` for `descriptor::validate` and the graph helpers, and by the rank verifier and `Path` induction in `proofs/Lib.antt`. The ranks occupy 513 stack slots. |
+| Graph validation uses no heap and accepts only acyclic graphs. | **Proven** by the `no_more` default in `specs/Allows.antt` for `descriptor::validate` and the graph helpers, and by the rank verifier and `Path` induction in `proofs/Lib.antt`. Kahn’s algorithm uses fixed stack arrays for incoming counts, the queue and ranks. The verifier checks each node and each nested name against the same rank function. Each lookup takes at most ten probes for 512 sorted references. |
 | CDR schema compilation distinguishes invalid data, size limits and exhaustion. IDL parsing and hashing reject allocation failures. | **Tested** with invalid and over-budget inputs in Rust and WASM and by failing each allocation in Rust and checking the result and live bytes. |
 | Inputs are bounded before allocation. | **Tested** by `MAX_INPUT_BYTES`, `MAX_FIELDS`, `MAX_REFERENCES`, and fallible parser errors. |
 | Comments and defaults do not affect the canonical message hash. | **Tested** by parser normalization, default-value fixtures, and canonical JSON construction. |
 | RIHS01 uses the REP-2011 canonical JSON field order and SHA-256. | **Tested** by the pure-Rattle implementation, Rust/WASM parity, and committed official Jazzy/Humble generator fixtures. |
-| Nested references are resolved and emitted in canonical type-name order, with cycle rejection. | **Tested** by the Pose reference corpus, long chains, and cyclic inputs. |
+| Nested references are resolved and emitted in canonical type-name order, with cycle rejection. | **Tested** by the Pose reference corpus, long chains, cyclic inputs and comparison against transitive closure for every directed graph on three names. |
 | Draft 2020-12 object schemas are generated from the AST, with every field required except the omitted placeholder of empty messages. | **Tested** by the generated schema binding, bounded field mapping, and exact root and `$defs` schemas of empty messages in Rust and WASM. |
 | Bounds are canonical, positive decimal values and message fields are unique and text-bounded. | **Tested** by zero, leading-zero, duplicate-field, and oversized-text cases in Rust and WASM. |
 | IDL lowering preserves ROS distinctions: `char` (id 13, against 3 in `.msg`), wide strings, empty structs, sequence bounds, and stacked annotations. | **Tested** by comparing IDL hashes with their `.msg` equivalents in Rust and WASM. |
