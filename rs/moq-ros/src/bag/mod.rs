@@ -16,6 +16,7 @@ pub enum Command {
     Dump {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         from: Duration,
         to: Duration,
         out: PathBuf,
@@ -25,6 +26,7 @@ pub enum Command {
     Record {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         store: Url,
         retention: Option<Duration>,
     },
@@ -32,6 +34,7 @@ pub enum Command {
         store: Url,
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
     },
     Export {
         store: Url,
@@ -75,6 +78,7 @@ pub(super) fn parse(
     let mut store = None;
     let mut url = None;
     let mut token = None;
+    let mut token_file = None;
     let mut retention = None;
     let mut from = None;
     let mut to = Duration::ZERO;
@@ -83,6 +87,9 @@ pub(super) fn parse(
         let mut value = |name| args.next().ok_or(CliError::MissingValue(name));
         match (cmd, arg.as_str()) {
             ("record" | "dump" | "replay", "--token") => token = Some(value("--token")?),
+            ("record" | "dump" | "replay", "--token-file") => {
+                token_file = Some(PathBuf::from(value("--token-file")?))
+            }
             ("record", "--store") => store = Some(value("--store")?),
             ("record", "--retention") => retention = Some(duration(&value("--retention")?)?),
             ("replay", "--url") => url = Some(value("--url")?),
@@ -97,12 +104,13 @@ pub(super) fn parse(
         }
     }
     let parse_store = |s: &str| Url::parse(s).map_err(|_| CliError::InvalidUrl);
-    let token = token.or_else(|| std::env::var("MOQ_TOKEN").ok());
+    let token = token::default_env_token(token, token_file.as_deref())?;
     let output = || out.ok_or(CliError::MissingValue("--out"));
     Ok(match cmd {
         "record" => Command::Record {
             url: RelayUrl::parse(&first)?,
             token,
+            token_file,
             store: parse_store(&store.ok_or(CliError::MissingValue("--store"))?)?,
             retention,
         },
@@ -113,6 +121,7 @@ pub(super) fn parse(
                     .ok_or(CliError::MissingValue("--url"))?,
             )?,
             token,
+            token_file,
         },
         "export" => Command::Export {
             store: parse_store(&first)?,
@@ -128,6 +137,7 @@ pub(super) fn parse(
             Command::Dump {
                 url: RelayUrl::parse(&first)?,
                 token,
+                token_file,
                 from,
                 to,
                 out: output()?,
@@ -144,41 +154,74 @@ pub(super) async fn run(cmd: Command) -> anyhow::Result<()> {
         Command::Dump {
             url,
             token,
+            token_file,
             from,
             to,
             out,
             scratch_dir,
             zstd,
         } => {
-            let (_connection, origin) = cli::connect(&url, token).await?;
-            export::write(origin, Some((from, to)), out, scratch_dir, zstd).await
+            let (relay_session, origin) = cli::connect(&url, token, token_file).await?;
+            let result = export::write(origin, Some((from, to)), out, scratch_dir, zstd).await;
+            relay_session.close().await;
+            result
         }
         Command::Record {
             url,
             token,
+            token_file,
             store,
             retention,
         } => {
-            let (connection, origin) = cli::connect(&url, token).await?;
-            archive::record(origin, store, retention, connection).await
+            let (relay_session, origin) = cli::connect(&url, token, token_file).await?;
+            archive::record(origin, store, retention, relay_session).await
         }
-        Command::Replay { store, url, token } => {
+        Command::Replay {
+            store,
+            url,
+            token,
+            token_file,
+        } => {
+            let credentials = token::resolve_credentials(token, token_file.as_deref())?;
             let session = archive::open(store).await?;
-            let mut client = moq_tokio::connect::Config::default().init(Default::default())?;
-            if let Some(credentials) = token_credentials(token)? {
+            let mut client = token::client_config().init(Default::default())?;
+            let client_close = client.clone();
+            if let Some(credentials) = credentials.clone() {
                 client = client.with_credentials(credentials);
             }
-            let connection = client
+            let connection = match client
                 .with_publisher(session.origin.consume())
                 .connect(Url::parse(url.as_str())?)
-                .await?;
-            eprintln!("moq-ros replay connected {}", url.redacted());
-            session
-                .serve(async {
-                    connection.closed().await?;
-                    Ok(())
-                })
                 .await
+            {
+                Ok(connection) => connection,
+                Err(error) => {
+                    client_close.close().await;
+                    return Err(error.into());
+                }
+            };
+            let reloader = match (token_file, credentials) {
+                (Some(path), Some(initial)) => {
+                    token::TokenReloader::spawn(path, connection.tokens(), initial)
+                }
+                _ => token::TokenReloader::none(),
+            };
+            let relay_session = token::RelaySession::new(client_close, connection, reloader);
+            eprintln!("moq-ros replay connected {}", url.redacted());
+            let result = session
+                .serve(async {
+                    tokio::select! {
+                        biased;
+                        _ = cli::shutdown_signal() => Ok(()),
+                        res = relay_session.connection.closed() => {
+                            res?;
+                            Ok(())
+                        }
+                    }
+                })
+                .await;
+            relay_session.close().await;
+            result
         }
         Command::Export {
             store,

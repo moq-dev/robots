@@ -719,3 +719,220 @@ fn foxglove_advertises_idl_char_ros2msg_and_skips_tampered_hash() {
     assert_eq!(messages2[0]["channels"], json!([]));
     assert_eq!(messages2[1]["op"], "status");
 }
+
+#[tokio::test]
+async fn live_camera_panel_pins_follow_to_robot_identity() {
+    let origin = moq_tokio::origin::spawn();
+    let remote = origin.consume();
+    let robot_id: moq_net::Identity = "robot-alpha".parse().unwrap();
+    let impostor_id: moq_net::Identity = "impostor-beta".parse().unwrap();
+
+    let ros_route = origin
+        .route(
+            "ros",
+            moq_net::origin::RouteOptions::hidden().with_identity(robot_id.clone(), 0),
+        )
+        .unwrap();
+    ros_route.announce().unwrap();
+    let ros = remote.request("ros", Some(robot_id.clone())).await.unwrap();
+
+    let publish_camera = |identity: moq_net::Identity, frame_id: &str| {
+        let route = origin
+            .route(
+                "cam/front.hang",
+                moq_net::origin::RouteOptions::default().with_identity(identity, 0),
+            )
+            .unwrap();
+        let mut broadcast = route.broadcast().clone();
+        let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+            profile: 0x42,
+            constraints: 0,
+            level: 0x1e,
+            in_band: true,
+        });
+        video.container = hang::catalog::Container::Raw;
+        let mut producer = moq_mux::catalog::Producer::<crate::RosCatalogExt>::new(
+            &mut broadcast,
+            moq_mux::catalog::Config::default()
+                .with_catalog(hang::catalog::Catalog::<crate::RosCatalogExt>::default()),
+        )
+        .unwrap();
+        let mut track = broadcast
+            .create_track("video", producer.track_info(60))
+            .unwrap();
+        {
+            let mut guard = producer.modify(None).unwrap();
+            guard.video.renditions.insert("video".into(), video);
+            guard.ext.ros = Some(crate::RosMediaMetadata {
+                frame_id: frame_id.into(),
+            });
+        }
+        route.announce().unwrap();
+        track
+            .write_frame(moq_net::frame::Frame::new(
+                producer.clock().now(),
+                Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88]),
+            ))
+            .unwrap();
+        (route, producer, track)
+    };
+
+    // Publish an impostor camera route first; a pinned panel must never consume it.
+    let _impostor = publish_camera(impostor_id, "impostor-frame");
+    let bridge = Arc::new(Bridge {
+        remote,
+        ros,
+        access: None,
+        panels: Arc::new(Semaphore::new(4)),
+    });
+    let camera = moq_ros_dds::CatalogCamera {
+        name: "front".into(),
+        track: "cam/front.hang".into(),
+        source_kind: Some("device".into()),
+        source: Some("/dev/video0".into()),
+    };
+    let mut stream = panel(
+        bridge,
+        Source::Video(camera, "/cam/front/compressed_video".into()),
+        None,
+        1,
+        None,
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), stream.next())
+            .await
+            .is_err(),
+        "panel must ignore a camera broadcast with a different identity"
+    );
+
+    // Once the robot's own identity publishes the camera route, frames flow from it.
+    let _real = publish_camera(robot_id, "robot-frame");
+    let message = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("pinned camera frame should arrive")
+        .unwrap()
+        .unwrap();
+    let payload = message.into_data();
+    let schema = CompiledSchema::new(VIDEO_TYPE, VIDEO_MSG, VIDEO_REFS).unwrap();
+    let decoded: Value = serde_json::from_str(&schema.decode(&payload[13..]).unwrap()).unwrap();
+    assert_eq!(decoded["frame_id"], "robot-frame");
+}
+
+#[tokio::test]
+async fn live_camera_panel_allows_minted_identity_on_legacy_transport() {
+    // Negotiate moq-lite-06 over loopback TCP so moq-net mints a distinct identity per path,
+    // exercising the real pre-moq-lite-07 transport path.
+    let pub_origin = moq_tokio::origin::spawn();
+    let mut listen = moq_tokio::listen::Config::default();
+    listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+    let server = listen.init(Default::default()).unwrap();
+    let mut server = server.listen().await.unwrap();
+    let port = server.tcp_local_addr().unwrap().port();
+    let pub_consumer = pub_origin.consume().with_hidden(true);
+    let server_task = tokio::spawn(async move {
+        if let Ok(req) = server.accept().await
+            && let Ok(session) = req.with_publisher(pub_consumer).ok().await
+        {
+            let _ = session.closed().await;
+        }
+    });
+
+    let ros_route = pub_origin
+        .route("ros", moq_net::origin::RouteOptions::hidden())
+        .unwrap();
+    ros_route.announce().unwrap();
+
+    let cam_route = pub_origin
+        .route("cam/front.hang", moq_net::origin::RouteOptions::default())
+        .unwrap();
+    let mut broadcast = cam_route.broadcast().clone();
+    let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+        profile: 0x42,
+        constraints: 0,
+        level: 0x1e,
+        in_band: true,
+    });
+    video.container = hang::catalog::Container::Legacy;
+    let mut producer = moq_mux::catalog::Producer::<crate::RosCatalogExt>::new(
+        &mut broadcast,
+        moq_mux::catalog::Config::default()
+            .with_catalog(hang::catalog::Catalog::<crate::RosCatalogExt>::default()),
+    )
+    .unwrap();
+    let mut track = broadcast
+        .create_track("video", producer.track_info(60))
+        .unwrap();
+    {
+        let mut guard = producer.modify(None).unwrap();
+        guard.video.renditions.insert("video".into(), video);
+        guard.ext.ros = Some(crate::RosMediaMetadata {
+            frame_id: "legacy-frame".into(),
+        });
+    }
+    cam_route.announce().unwrap();
+    // Hang Legacy container prefixes each frame payload with a varint timestamp (0x00 = 0 us).
+    track
+        .write_frame(moq_net::frame::Frame::new(
+            moq_net::Timestamp::ZERO,
+            Bytes::from_static(&[0x00, 0, 0, 0, 1, 0x65, 0x88]),
+        ))
+        .unwrap();
+
+    let sub_origin = moq_tokio::origin::spawn();
+    let remote = sub_origin.consume();
+    let mut connect_cfg = crate::token::client_config();
+    connect_cfg.version = vec!["moq-lite-06".parse().unwrap()];
+    let client = connect_cfg.init(Default::default()).unwrap();
+    let client_close = client.clone();
+    let connection = client
+        .with_subscriber(sub_origin)
+        .connect(url::Url::parse(&format!("tcp://127.0.0.1:{port}")).unwrap())
+        .await
+        .unwrap();
+
+    let ros = tokio::time::timeout(Duration::from_secs(2), remote.request("ros", None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ros.info()
+            .identity
+            .as_ref()
+            .is_some_and(moq_net::Identity::is_minted),
+        "expected minted identity on moq-lite-06 session"
+    );
+
+    let bridge = Arc::new(Bridge {
+        remote,
+        ros,
+        access: None,
+        panels: Arc::new(Semaphore::new(4)),
+    });
+    let camera = moq_ros_dds::CatalogCamera {
+        name: "front".into(),
+        track: "cam/front.hang".into(),
+        source_kind: Some("device".into()),
+        source: Some("/dev/video0".into()),
+    };
+    let mut stream = panel(
+        bridge,
+        Source::Video(camera, "/cam/front/compressed_video".into()),
+        None,
+        1,
+        None,
+    );
+    let message = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("legacy minted-identity camera frame should arrive")
+        .unwrap()
+        .unwrap();
+    let payload = message.into_data();
+    let schema = CompiledSchema::new(VIDEO_TYPE, VIDEO_MSG, VIDEO_REFS).unwrap();
+    let decoded: Value = serde_json::from_str(&schema.decode(&payload[13..]).unwrap()).unwrap();
+    assert_eq!(decoded["frame_id"], "legacy-frame");
+
+    drop(stream);
+    let _ = connection.close().await;
+    client_close.close().await;
+    server_task.abort();
+}

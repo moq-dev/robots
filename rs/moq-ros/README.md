@@ -2,6 +2,12 @@
 
 Both `moq-ros up <url>` and `moq-ros join <url>` accept `--rmw auto|dds|zenoh`. The default `auto` selects Zenoh when a router answers on TCP port 7447 on localhost at startup. Otherwise it selects DDS. Use `--rmw zenoh` to require a connection to the local router or peer. Source the ROS workspace on the bridge host so its installed message, service and action definitions are available through `AMENT_PREFIX_PATH`.
 
+## Relay URLs, session lifecycle, and token rotation
+
+Relay commands accept every transport scheme supported by `moq-tokio`: `http`, `https`, `moql`, `moqt`, `ws`, `wss`, `tcp`, `tls`, and `unix` (for local `kixel` daemons). Every relay client tags its `SETUP` `implementation` parameter as `moq-ros/<version>` and explicitly closes its MoQ session and transport on exit so peers do not wait for an idle timeout.
+
+Pass `--token <jwt>`, or `--token-file <path>` (mutually exclusive with `--token`) to load one or more newline-separated tokens from disk; `topic`, `graph`, `mcp`, `foxglove`, `record`, `dump`, and `replay` also fall back to `MOQ_TOKEN` when neither flag is set, while `up`, `join`, `service`, and `action` take credentials explicitly. Reads are bounded (64 KiB) and fail closed on missing, empty, invalid, or oversized files without printing any token. Long-lived commands (`up`, `join`, `record`, `replay`, `foxglove`, `mcp`) watch `--token-file` and reload it on `SIGHUP` (Unix) or periodically, pushing updated tokens over the in-band MoQ auth stream without reconnecting or latching E-stop.
+
 ## Publishing a robot to `join`
 
 On `moq-lite-07`, a live publisher must give the `ros` route and every `ros/lease` snapshot's `broadcast_identity` the same named identity. Use it for the robot's camera and audio routes too. Keep it through relay reconnects and choose a fresh one when the robot restarts.

@@ -44,6 +44,7 @@ const MAX_INPUT: usize = rpc::MAX_RPC_FRAME_BYTES + 16;
 pub struct Options {
     pub url: RelayUrl,
     pub token: Option<String>,
+    pub token_file: Option<std::path::PathBuf>,
     pub listen: SocketAddr,
     pub origins: Vec<String>,
     pub write: bool,
@@ -179,15 +180,18 @@ struct Bridge {
 
 pub(super) async fn run(options: Options) -> Result<()> {
     options.validate()?;
+    let credentials =
+        crate::token::resolve_credentials(options.token, options.token_file.as_deref())?;
     let listener = TcpListener::bind(options.listen)
         .await
         .map_err(session_error)?;
     let inbound = cli::history_origin();
     let remote = inbound.consume();
-    let mut client = moq_tokio::connect::Config::default()
+    let mut client = crate::token::client_config()
         .init(Default::default())
         .map_err(session_error)?;
-    if let Some(credentials) = crate::token_credentials(options.token)? {
+    let client_close = client.clone();
+    if let Some(credentials) = credentials.clone() {
         client = client.with_credentials(credentials);
     }
     let publisher = if options.write {
@@ -197,11 +201,23 @@ pub(super) async fn run(options: Options) -> Result<()> {
     } else {
         None
     };
-    let connection = client
+    let connection = match client
         .with_subscriber(inbound)
         .connect(url::Url::parse(options.url.as_str()).map_err(session_error)?)
         .await
-        .map_err(session_error)?;
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            client_close.close().await;
+            return Err(session_error(error));
+        }
+    };
+    let token_reloader = match (options.token_file, credentials) {
+        (Some(path), Some(initial)) => {
+            crate::token::TokenReloader::spawn(path, connection.tokens(), initial)
+        }
+        _ => crate::token::TokenReloader::none(),
+    };
     let mut robots = crate::relay::Robots::new(remote.clone(), connection.monitor());
     let mut bridge: Option<Arc<Bridge>> = None;
     let origins = Arc::new(options.origins);
@@ -217,7 +233,11 @@ pub(super) async fn run(options: Options) -> Result<()> {
         tokio::select! {
             biased;
             _ = &mut shutdown => break,
-            result = connection.closed() => return result.map_err(session_error),
+            result = connection.closed() => {
+                drop(token_reloader);
+                client_close.close().await;
+                return result.map_err(session_error);
+            }
             robot = robots.available() => {
                 // One command broadcast per robot lifetime. In particular a new
                 // robot must never subscribe to the previous retained claim.
@@ -256,19 +276,39 @@ pub(super) async fn run(options: Options) -> Result<()> {
         }
     }
     clients.shutdown().await;
+    drop(token_reloader);
     drop(robots);
     if let Some(bridge) = bridge {
-        let Bridge { access, .. } =
-            Arc::try_unwrap(bridge).map_err(|_| session_error("Foxglove client still active"))?;
-        if let Some(access) = access {
-            // Keep the finished tracks routable until the last release drains.
-            let _finished = access.finish()?;
-            connection
-                .drain(Duration::from_secs(2))
-                .await
-                .map_err(session_error)?;
+        match Arc::try_unwrap(bridge) {
+            Ok(Bridge {
+                access: Some(access),
+                ..
+            }) => {
+                // Keep the finished tracks routable until the last release drains.
+                let finished = access.finish();
+                let result = match finished {
+                    Ok(_finished) => connection
+                        .drain(Duration::from_secs(2))
+                        .await
+                        .map_err(session_error),
+                    Err(error) => {
+                        let _ = connection.close().await;
+                        Err(error)
+                    }
+                };
+                client_close.close().await;
+                return result;
+            }
+            Ok(Bridge { access: None, .. }) => {}
+            Err(_) => {
+                let _ = connection.close().await;
+                client_close.close().await;
+                return Err(session_error("Foxglove client still active"));
+            }
         }
     }
+    let _ = connection.close().await;
+    client_close.close().await;
     Ok(())
 }
 
@@ -695,7 +735,18 @@ fn panel(
                 }
             }
             Source::Video(camera, _) => {
-                let mut cameras = bridge.remote.follow(camera.track.clone(),None).map_err(session_error)?;
+                // Pin named identities so sibling broadcasts cannot spoof a camera panel,
+                // while leaving legacy transports with per-path minted identities unpinned.
+                let identity = bridge
+                    .ros
+                    .info()
+                    .identity
+                    .clone()
+                    .filter(|id| !id.is_minted());
+                let mut cameras = bridge
+                    .remote
+                    .follow(camera.track.clone(), identity)
+                    .map_err(session_error)?;
                 loop {
                     let Some(broadcast) = cameras.available().await.map_err(session_error)? else {continue};
                     let mut selection = crate::open_camera_catalog(&broadcast,&camera,None).await?;

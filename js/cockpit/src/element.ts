@@ -5,6 +5,7 @@ import { button, message, node } from "./dom.js";
 import { drive } from "./drive.js";
 import { Cockpit, type View } from "./embed.js";
 import { scrubber } from "./scrubber.js";
+import { type LiveControl, liveControls } from "./session.js";
 import { style } from "./style.js";
 import { Timeline } from "./timeline.js";
 
@@ -12,8 +13,13 @@ export class MoqRos extends HTMLElement {
 	static observedAttributes = ["url", "prefix", "archive", "command-path", "paused", "hidden"];
 	readonly #root = this.attachShadow({ mode: "open" });
 	#connection?: Connection;
+	#tokens?: readonly string[] | Signal<readonly string[]>;
+	#tokensSignal?: Signal<readonly string[]>;
 	#mount?: Effect;
 	#cockpit?: Cockpit;
+	#driveScope?: Effect;
+	#driveControl?: LiveControl;
+	#replay = new Signal(false);
 	#visible = false;
 	#away = false;
 	#cursor?: bigint;
@@ -21,6 +27,8 @@ export class MoqRos extends HTMLElement {
 	#topic = new Signal<string | undefined>(undefined);
 	#status = node("span", "Idle");
 	#content = node("div");
+	#stage = node("div");
+	#bar = node("footer");
 	#drained = Promise.resolve();
 
 	constructor() {
@@ -39,6 +47,23 @@ export class MoqRos extends HTMLElement {
 	set connection(value: Connection | undefined) {
 		if (value === this.#connection) return;
 		this.#connection = value;
+		this.#reset();
+	}
+	/** Reactive or array bearer tokens for owned connections; never reflected to HTML attributes. */
+	get tokens() {
+		return this.#tokens;
+	}
+	set tokens(value: readonly string[] | Signal<readonly string[]> | undefined) {
+		if (value === this.#tokens) return;
+		if (Array.isArray(value) && this.#tokensSignal) {
+			this.#tokens = value;
+			this.#tokensSignal.set(value);
+			const live = this.#cockpit ? liveControls.get(this.#cockpit) : undefined;
+			if (live?.connection.error.peek() !== undefined) this.#reset();
+			return;
+		}
+		this.#tokens = value;
+		this.#tokensSignal = Array.isArray(value) ? new Signal<readonly string[]>(value) : undefined;
 		this.#reset();
 	}
 	get paused() {
@@ -105,9 +130,15 @@ export class MoqRos extends HTMLElement {
 	#stop() {
 		if (this.#timeline) this.#cursor = this.#timeline.now();
 		this.#timeline = undefined;
+		this.#driveScope?.close();
+		this.#driveScope = undefined;
+		this.#driveControl = undefined;
+		this.#replay.set(false);
 		if (this.#cockpit) this.#drained = Promise.all([this.#drained, this.#cockpit.close()]).then(() => {});
 		this.#cockpit = undefined;
 		this.#status.textContent = this.paused ? "Paused" : "Idle";
+		this.#stage.replaceChildren();
+		this.#bar.replaceChildren();
 		this.#content.replaceChildren();
 	}
 
@@ -117,14 +148,21 @@ export class MoqRos extends HTMLElement {
 			return;
 		}
 		if (this.#cockpit) return;
+		const tokens = this.#tokensSignal ?? this.#tokens;
 		const cockpit = new Cockpit({
 			connection: this.connection,
 			url: this.url,
+			tokens,
 			archive: this.archive || undefined,
 			prefix: this.getAttribute("prefix") ?? "",
 			commandPath: this.getAttribute("command-path") ?? undefined,
 		});
 		this.#cockpit = cockpit;
+		this.#driveScope?.close();
+		this.#driveScope = undefined;
+		this.#driveControl = undefined;
+		this.#bar.tabIndex = -1;
+		this.#content.replaceChildren(this.#stage, this.#bar);
 		this.#status.textContent = "Connecting…";
 		void this.#drained.then(() => {
 			if (cockpit === this.#cockpit) return this.#play(cockpit, this.#cursor);
@@ -134,11 +172,26 @@ export class MoqRos extends HTMLElement {
 	async #play(cockpit: Cockpit, fromTime?: bigint) {
 		this.#timeline = undefined;
 		this.#cursor = fromTime;
-		this.#content.replaceChildren();
+		// Enter replay hold synchronously so any held key or stick zeroes motion immediately.
+		this.#replay.set(fromTime !== undefined);
+		// Keep focus inside the shadow tree when replacing the stage so a scrubber or Live click
+		// does not look like an external focus loss that triggers E-stop.
+		if (this.#root.activeElement && this.#stage.contains(this.#root.activeElement)) {
+			this.#bar.focus({ preventScroll: true });
+		}
+		this.#stage.replaceChildren();
 		this.#status.textContent = fromTime === undefined ? "Connecting…" : "Seeking…";
 		try {
 			const view = await cockpit.play(fromTime);
 			if (!view || view.signal.aborted) return;
+			const live = liveControls.get(cockpit);
+			if (live && live !== this.#driveControl) {
+				this.#driveScope?.close();
+				const driveScope = new Effect();
+				this.#driveScope = driveScope;
+				this.#driveControl = live;
+				drive(driveScope, this.#bar, live, this.#replay);
+			}
 			const scope = new Effect();
 			view.signal.addEventListener("abort", () => scope.close(), { once: true });
 			const seek = (time?: bigint) => {
@@ -153,8 +206,7 @@ export class MoqRos extends HTMLElement {
 			main.append(grid, aside);
 			const drawer = node("details");
 			drawer.append(node("summary", "Services & actions"));
-			const bar = node("footer");
-			this.#content.replaceChildren(nav, main, drawer, bar);
+			this.#stage.replaceChildren(nav, main, drawer);
 			scope.run((effect) => {
 				const error = effect.get(view.connection.error) ?? effect.get(view.robot.error);
 				const mode = fromTime === undefined ? "● Live" : "◷ Replay · read only";
@@ -181,7 +233,6 @@ export class MoqRos extends HTMLElement {
 			explorer(scope, aside, view, timeline, this.#topic);
 			drawer.hidden = fromTime !== undefined;
 			if (fromTime === undefined) {
-				drive(scope, bar, view);
 				const body = node("div");
 				drawer.append(body);
 				let close: (() => void) | undefined;
@@ -203,10 +254,9 @@ export class MoqRos extends HTMLElement {
 		} catch (error) {
 			if (cockpit !== this.#cockpit) return;
 			this.#cursor = undefined;
+			this.#replay.set(false);
 			this.#status.textContent = message(error);
-			this.#content.replaceChildren(
-				button(fromTime === undefined ? "Retry" : "● Live", () => void this.#play(cockpit)),
-			);
+			this.#stage.replaceChildren(button(fromTime === undefined ? "Retry" : "● Live", () => void this.#play(cockpit)));
 		}
 	}
 }

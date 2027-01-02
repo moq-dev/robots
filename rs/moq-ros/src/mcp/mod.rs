@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Options {
     url: RelayUrl,
     token: Option<String>,
+    token_file: Option<std::path::PathBuf>,
     listen: Option<SocketAddr>,
     origins: Vec<String>,
     fleet: bool,
@@ -41,7 +42,8 @@ impl Options {
     ) -> Result<Self, CliError> {
         let mut options = Self {
             url,
-            token: std::env::var("MOQ_TOKEN").ok(),
+            token: None,
+            token_file: None,
             listen: None,
             origins: vec![],
             fleet: false,
@@ -59,6 +61,9 @@ impl Options {
                     teleop = true;
                 }
                 "--token" => options.token = Some(value("--token")?),
+                "--token-file" => {
+                    options.token_file = Some(std::path::PathBuf::from(value("--token-file")?))
+                }
                 "--command-path" => path = Some(value("--command-path")?),
                 "--command-suffix" => suffix = Some(value("--command-suffix")?),
                 "--listen" => {
@@ -81,6 +86,8 @@ impl Options {
                 _ => return Err(CliError::UnknownArgument(arg)),
             }
         }
+        options.token =
+            crate::token::default_env_token(options.token, options.token_file.as_deref())?;
         if (options.fleet && path.is_some())
             || (!options.fleet && suffix.is_some())
             || (!teleop && (path.is_some() || suffix.is_some()))
@@ -99,11 +106,19 @@ impl Options {
             } else {
                 let path = path.ok_or(CliError::MissingValue("--command-path"))?;
                 let url = url::Url::parse(options.url.as_str()).map_err(session_error)?;
-                let prefix = url.path().trim_matches('/');
+                let prefix = if url.scheme() == "unix" {
+                    url.query_pairs()
+                        .find_map(|(k, v)| (k == "path").then(|| v.trim_matches('/').to_owned()))
+                        .unwrap_or_default()
+                } else {
+                    url.path().trim_matches('/').to_owned()
+                };
                 if path.starts_with(".ros/cmd/") {
                     path
                 } else {
-                    path.strip_prefix(prefix)
+                    (!prefix.is_empty())
+                        .then(|| path.strip_prefix(prefix.as_str()))
+                        .flatten()
                         .and_then(|s| s.strip_prefix('/'))
                         .filter(|s| s.starts_with(".ros/cmd/"))
                         .ok_or_else(|| session_error("command path outside robot URL"))?
@@ -288,11 +303,14 @@ pub(super) async fn run(options: Options) -> Result<(), CliError> {
 }
 
 async fn serve(mut options: Options) -> Result<()> {
+    let credentials =
+        crate::token::resolve_credentials(options.token.take(), options.token_file.as_deref())?;
     let inbound = cli::history_origin();
     let remote = inbound.consume();
     let outbound = moq_tokio::origin::spawn();
-    let mut client = moq_tokio::connect::Config::default().init(Default::default())?;
-    if let Some(credentials) = crate::token_credentials(options.token.take())? {
+    let mut client = crate::token::client_config().init(Default::default())?;
+    let client_close = client.clone();
+    if let Some(credentials) = credentials.clone() {
         client = client.with_credentials(credentials);
     }
     let rpc = if options.write {
@@ -305,10 +323,23 @@ async fn serve(mut options: Options) -> Result<()> {
     } else {
         None
     };
-    let connection = client
+    let connection = match client
         .with_subscriber(inbound)
         .connect(url::Url::parse(options.url.as_str())?)
-        .await?;
+        .await
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            client_close.close().await;
+            return Err(error.into());
+        }
+    };
+    let token_reloader = match (options.token_file.take(), credentials) {
+        (Some(path), Some(initial)) => {
+            crate::token::TokenReloader::spawn(path, connection.tokens(), initial)
+        }
+        _ => crate::token::TokenReloader::none(),
+    };
     let listen = options.listen;
     let bridge = Arc::new(Bridge {
         monitor: connection.monitor(),
@@ -326,22 +357,43 @@ async fn serve(mut options: Options) -> Result<()> {
     let result = tokio::select! {
         result=connection.closed()=>{
             bridge.shutdown.cancel();
+            drop(token_reloader);
+            client_close.close().await;
             return result.map_err(Into::into)
         },
         _=cli::shutdown_signal()=>Ok(()),
         result=transport::serve(bridge.clone(),listen)=>result,
     };
     bridge.shutdown.cancel();
+    drop(token_reloader);
     if bridge.options.write {
         // Wait for every request guard (notably Motion::drop) before closing
         // the reliable stream carrying the release.
-        let _drained = bridge.operations.acquire_many(LIMIT as u32).await?;
-        let commands = std::mem::take(&mut *bridge.commands.lock());
-        let _finished = commands
-            .values()
-            .map(|c| c.finish())
-            .collect::<Result<Vec<_>>>()?;
-        connection.drain(crate::MAX_DDS_RPC_WAIT).await?;
+        let finish = async {
+            let _drained = bridge.operations.acquire_many(LIMIT as u32).await?;
+            let commands = std::mem::take(&mut *bridge.commands.lock());
+            let finished = commands
+                .values()
+                .map(|c| c.finish())
+                .collect::<Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((commands, finished))
+        }
+        .await;
+        let drain = match finish {
+            Ok((_commands, _finished)) => connection
+                .drain(crate::MAX_DDS_RPC_WAIT)
+                .await
+                .map_err(anyhow::Error::from),
+            Err(error) => {
+                let _ = connection.close().await;
+                Err(error)
+            }
+        };
+        client_close.close().await;
+        drain?;
+    } else {
+        let _ = connection.close().await;
+        client_close.close().await;
     }
     result
 }

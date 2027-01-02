@@ -1,10 +1,15 @@
 import { Duration } from "@moq/clock";
 import type { Teleop, Twist } from "@moq/ros";
-import { type Effect, Signal } from "@moq/signals";
+import { type Effect, type Getter, Signal } from "@moq/signals";
 import { button, message, node } from "./dom.js";
 import type { View } from "./embed.js";
 
 const keys = ["KeyW", "ArrowUp", "KeyS", "ArrowDown", "KeyA", "ArrowLeft", "KeyD", "ArrowRight"];
+const ZERO_TWIST: Twist = { linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } };
+
+type DriveTarget = Pick<View, "robot" | "connection" | "control" | "estop"> & {
+	readonly teleop?: Getter<Teleop | undefined>;
+};
 
 // The CLI's documented 0.2 m/s at 10 Hz. One radian/s at full steering lock.
 export function motion(held: ReadonlySet<string>, pad?: Pick<Gamepad, "axes" | "buttons">): Twist {
@@ -20,25 +25,34 @@ export function motion(held: ReadonlySet<string>, pad?: Pick<Gamepad, "axes" | "
 	return { linear: { x: forward * 0.2, y: 0, z: 0 }, angular: { x: 0, y: 0, z: turn } };
 }
 
-export function drive(scope: Effect, bar: HTMLElement, view: View) {
+export function drive(scope: Effect, bar: HTMLElement, view: DriveTarget, replay?: Getter<boolean>) {
 	const { robot, connection } = view;
 	const status = node("span");
 	const latency = node("small");
 	const note = node("span", undefined, "note");
 	note.setAttribute("role", "status");
-	const session = new Signal<Teleop | undefined>(undefined);
+	const session = new Signal<Teleop | undefined>(view.teleop?.peek());
 	const held = new Set<string>();
+	// Keys held across a live <-> replay switch must be released before driving resumes.
+	const staleKeys = new Set<string>();
 	let claim: AbortController | undefined;
 	let padIndex: number | undefined;
 	let padReady = false;
 	let gamepads = true;
 	let releasing = false;
 	let stopping = false;
+	const inReplay = () => replay?.peek() ?? false;
 	const reset = () => {
 		held.clear();
+		staleKeys.clear();
 		padIndex = undefined;
 		padReady = false;
 	};
+	if (view.teleop) {
+		scope.watch(view.teleop, (handle) => {
+			if (handle && handle !== session.peek()) session.set(handle);
+		});
+	}
 	function open() {
 		const handle = view.control();
 		session.set(handle);
@@ -65,7 +79,7 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 	const take = button(
 		"Take control",
 		async () => {
-			if (claim || releasing || stopping) return;
+			if (inReplay() || claim || releasing || stopping) return;
 			const lease = robot.lease.peek();
 			if (!lease) return;
 			note.textContent = "";
@@ -117,14 +131,22 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		const lease = robot.lease.peek();
 		const handle = session.peek();
 		const state = handle?.status.peek();
-		const active = state === "active";
-		if (!active) reset();
-		help.hidden = !active;
-		release.hidden = !active;
-		take.hidden = active;
+		const isActive = state === "active";
+		const replaying = inReplay();
+		if (!isActive) reset();
+		help.hidden = !isActive || replaying;
+		release.hidden = !isActive;
+		take.hidden = isActive || replaying;
 		take.textContent = lease?.estop ? "Clear E-stop" : "Take control";
-		take.disabled = !lease || !!claim || releasing || stopping || (!!state && state !== "idle" && state !== "closed");
-		const owner = active ? `You · ${handle?.operator}` : lease?.owner ? `Owner ${lease.owner}` : "Unclaimed";
+		take.disabled =
+			replaying || !lease || !!claim || releasing || stopping || (!!state && state !== "idle" && state !== "closed");
+		const owner = isActive
+			? replaying
+				? `You · ${handle?.operator} · replay hold`
+				: `You · ${handle?.operator}`
+			: lease?.owner
+				? `Owner ${lease.owner}`
+				: "Unclaimed";
 		status.textContent =
 			stopping || state === "stopping"
 				? "Stopping · awaiting echo"
@@ -133,6 +155,30 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 					: lease.estop
 						? `E-stop acknowledged · rank ${lease.estop_rank}`
 						: owner;
+	}
+	if (replay) {
+		scope.cleanup(
+			replay.subscribe((replaying) => {
+				if (replaying) {
+					for (const code of held) staleKeys.add(code);
+					held.clear();
+					padReady = false;
+					claim?.abort();
+					const handle = session.peek();
+					if (handle?.status.peek() === "active") {
+						try {
+							handle.send(ZERO_TWIST);
+						} catch (error) {
+							fail(error);
+							void stop();
+						}
+					}
+				} else {
+					padReady = false;
+				}
+				update();
+			}),
+		);
 	}
 	scope.run((effect) => {
 		const handle = effect.get(session);
@@ -171,7 +217,14 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 		const target = event.composedPath()[0];
 		const local = target instanceof Node && target.getRootNode() === bar.getRootNode();
 		if (event.metaKey || event.key === "Meta") clearKeys();
-		if (event.code === "Space" && (active() || claim || releasing || stopping)) {
+		const interactiveForSpace =
+			editing(target) ||
+			(target instanceof HTMLInputElement && target.type !== "range") ||
+			(target instanceof HTMLButtonElement && target !== emergency) ||
+			target instanceof HTMLAnchorElement ||
+			(target instanceof HTMLElement && (target.tagName === "SUMMARY" || target.tagName === "DETAILS"));
+		const freeForSpace = !interactiveForSpace && robot.lease.peek() !== undefined;
+		if (event.code === "Space" && (active() || claim || releasing || stopping || (local && freeForSpace))) {
 			event.preventDefault();
 			stop();
 			return;
@@ -187,14 +240,19 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 			editing(target)
 		)
 			return;
+		if (inReplay()) {
+			staleKeys.add(event.code);
+			return;
+		}
 		event.preventDefault();
-		if (!event.repeat && !held.has(event.code)) {
+		if (!event.repeat && !staleKeys.has(event.code) && !held.has(event.code)) {
 			held.add(event.code);
 			send();
 		}
 	});
 	scope.event(window, "keyup", (event) => {
 		if (event.metaKey || event.key === "Meta") clearKeys();
+		staleKeys.delete(event.code);
 		if (held.delete(event.code)) send();
 	});
 	// Focus moves within the shadow tree never reach window when both targets retarget to the host.
@@ -223,6 +281,11 @@ export function drive(scope: Effect, bar: HTMLElement, view: View) {
 			}
 			const pad = padIndex === undefined ? pads.find((p) => p?.connected && p.mapping === "standard") : pads[padIndex];
 			if (padIndex !== undefined && !pad?.connected) return stop();
+			if (inReplay()) {
+				padReady = false;
+				handle.send(ZERO_TWIST);
+				return;
+			}
 			if (pad) {
 				padIndex = pad.index;
 				// A held trigger on connect or claim can't start the robot.

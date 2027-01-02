@@ -126,67 +126,73 @@ pub(super) async fn record(
     origin: origin::Consumer,
     url: Url,
     retention: Option<Duration>,
-    connection: moq_tokio::Connection,
+    relay_session: crate::token::RelaySession,
 ) -> Result<()> {
     // Batch writes by media time. The wall-clock flush also runs when the
     // producer clock is stationary. Report receive-cache pressure separately.
-    let config = producer::Config::default();
-    let dvr = retention.map(|age| producer::Dvr::new(age, config.flush));
-    let mut session = Recording {
-        store: Session::new(url)?,
-        config: config.with_dvr(dvr),
-        writers: JoinSet::new(),
-        finishers: BTreeMap::new(),
-    };
-    let mut relay = crate::relay::Relay::new(connection.monitor());
-    let ros = origin.request("ros", None).await?;
-    let mut catalogs = catalog_snapshots(&ros)?;
-    let pool = ros.info().pool.clone();
-    let flush = session.config.flush;
-    session.add("ros".into(), ros).await?;
-    let result = tokio::select! {
-        biased;
-        lost = relay.lost() => match lost {
-            Ok(None) => Err(anyhow::anyhow!("record relay disconnected")),
-            Ok(Some(error)) | Err(error) => Err(anyhow::anyhow!("record relay disconnected: {error}")),
-        },
-        _ = cli::shutdown_signal() => Ok(()),
-        result = report_pressure(pool, flush) => result,
-        result = async {
-            loop {
-                tokio::select! {
-                    Some(result) = session.writers.join_next() => {
-                        ensure!(result?? != "ros", ENDED);
-                    }
-                    snapshot = catalogs.next() => {
-                        let Some(snapshot) = snapshot? else { bail!(ENDED) };
-                        let doc = decode_remote_catalog(snapshot.value)?;
-                        for path in camera_paths(&doc)? {
-                            if !session.finishers.contains_key(&path) {
-                                ensure!(session.finishers.len() <= MAX_LOCAL_TOPICS, "too many recorded cameras");
-                                let broadcast = match origin.request(path.clone(), None).await {
-                                    Err(error) if clean_media_route_error(&error) => {
-                                        eprintln!("moq-ros: camera {path} left before recording: {error}");
-                                        continue;
-                                    }
-                                    result => result?,
-                                };
-                                session.add(path, broadcast).await?;
-                            }
+    let result = Box::pin(async {
+        let config = producer::Config::default();
+        let dvr = retention.map(|age| producer::Dvr::new(age, config.flush));
+        let mut session = Recording {
+            store: Session::new(url)?,
+            config: config.with_dvr(dvr),
+            writers: JoinSet::new(),
+            finishers: BTreeMap::new(),
+        };
+        let mut relay = crate::relay::Relay::new(relay_session.connection.monitor());
+        let ros = origin.request("ros", None).await?;
+        let mut catalogs = catalog_snapshots(&ros)?;
+        let pool = ros.info().pool.clone();
+        let flush = session.config.flush;
+        session.add("ros".into(), ros).await?;
+        let result = tokio::select! {
+            biased;
+            lost = relay.lost() => match lost {
+                Ok(None) => Err(anyhow::anyhow!("record relay disconnected")),
+                Ok(Some(error)) | Err(error) => Err(anyhow::anyhow!("record relay disconnected: {error}")),
+            },
+            _ = cli::shutdown_signal() => Ok(()),
+            result = report_pressure(pool, flush) => result,
+            result = async {
+                loop {
+                    tokio::select! {
+                        Some(result) = session.writers.join_next() => {
+                            ensure!(result?? != "ros", ENDED);
                         }
-                        eprintln!("moq-ros recording {} broadcasts", session.finishers.len());
+                        snapshot = catalogs.next() => {
+                            let Some(snapshot) = snapshot? else { bail!(ENDED) };
+                            let doc = decode_remote_catalog(snapshot.value)?;
+                            for path in camera_paths(&doc)? {
+                                if !session.finishers.contains_key(&path) {
+                                    ensure!(session.finishers.len() <= MAX_LOCAL_TOPICS, "too many recorded cameras");
+                                    let broadcast = match origin.request(path.clone(), None).await {
+                                        Err(error) if clean_media_route_error(&error) => {
+                                            eprintln!("moq-ros: camera {path} left before recording: {error}");
+                                            continue;
+                                        }
+                                        result => result?,
+                                    };
+                                    session.add(path, broadcast).await?;
+                                }
+                            }
+                            eprintln!("moq-ros recording {} broadcasts", session.finishers.len());
+                        }
                     }
                 }
-            }
-        } => result,
-    };
-    // A source error can beat the monitor. Finish every remaining writer
-    // and give the same recovery instruction even if flushing failed.
-    session
-        .finish()
-        .await
-        .and(result)
-        .context("recording interrupted, restart with a fresh prefix")
+            } => result,
+        };
+        // A source error can beat the monitor. Finish every remaining writer
+        // and give the same recovery instruction even if flushing failed.
+        session
+            .finish()
+            .await
+            .and(result)
+            .context("recording interrupted, restart with a fresh prefix")
+    })
+    .await;
+    drop(origin);
+    relay_session.close().await;
+    result
 }
 
 // Charges include bytes already flushed and evicted. A burst above the

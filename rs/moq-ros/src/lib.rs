@@ -66,6 +66,7 @@ pub mod rpc;
 #[cfg(test)]
 #[path = "../tests/common/dds.rs"]
 pub(crate) mod test_dds;
+mod token;
 mod topic_forward;
 use media_writer::MediaWriter;
 use rpc::{cli::*, dispatch::Dispatch, proxy::Proxies};
@@ -75,24 +76,24 @@ pub const HELP: &str = "moq-ros — ROS 2 over Media over QUIC
 Usage: moq-ros [command]
 
 Usage:
-  moq-ros dump <url> --from -60s [--to now] --out <file.mcap> [--scratch-dir <dir>] [--zstd]
-  moq-ros record <url> --store <store-url> [--retention <duration>]
-  moq-ros replay <store-url> [--url <url>]
+  moq-ros dump <url> --from -60s [--to now] --out <file.mcap> [--scratch-dir <dir>] [--zstd] [--token <jwt> | --token-file <path>]
+  moq-ros record <url> --store <store-url> [--retention <duration>] [--token <jwt> | --token-file <path>]
+  moq-ros replay <store-url> [--url <url>] [--token <jwt> | --token-file <path>]
   moq-ros export mcap <store-url> --out <file.mcap> [--scratch-dir <dir>] [--zstd]
-  moq-ros up <url> [--rmw auto|dds|zenoh] [--ring <duration> [--ring-bytes 256MiB]] [--token <jwt>] [--camera <name>:<device>]... [--config <moq-ros.toml>] [--msg-path <dir>]...
-  moq-ros join <url> [--rmw auto|dds|zenoh] [--prefix <path>] [--decode-image] [--rendition <name>] [--config <moq-ros.toml>] [--msg-path <dir>]...
-  moq-ros topic list [<url>] [--types] [--qos] [--json]
-  moq-ros topic info [<url>] <topic> [--json]
-  moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt>]
-  moq-ros topic hz [<url>] <topic> [--window <count>] [--json]
-  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] [--command-path <path>] [--msg-path <dir>]... [--token <jwt>]
-  moq-ros mcp <url> [--fleet] [--listen 127.0.0.1:8766] [--allow-origin <origin>]... [--allow-write] [--allow-teleop (--command-path <path> | --command-suffix <rank-n/operator>)] [--token <jwt>]
-  moq-ros foxglove <url> [--listen 127.0.0.1:8765] [--allow-origin <origin>]... [--allow-write] [--allow-teleop --command-path <path>] [--allow-remote-write] [--max-delay <duration>] [--token <jwt>]
-  moq-ros graph [<url>] [--json] [--token <jwt>]
-  moq-ros service list <url>
-  moq-ros service call <url> <srv> [json] [--lease-epoch <u64>]
-  moq-ros action list <url>
-  moq-ros action send_goal <url> <act> <json> [--lease-epoch <u64>]
+  moq-ros up <url> [--rmw auto|dds|zenoh] [--ring <duration> [--ring-bytes 256MiB]] [--token <jwt> | --token-file <path>] [--camera <name>:<device>]... [--config <moq-ros.toml>] [--msg-path <dir>]...
+  moq-ros join <url> [--rmw auto|dds|zenoh] [--prefix <path>] [--decode-image] [--rendition <name>] [--token <jwt> | --token-file <path>] [--config <moq-ros.toml>] [--msg-path <dir>]...
+  moq-ros topic list [<url>] [--types] [--qos] [--json] [--token <jwt> | --token-file <path>]
+  moq-ros topic info [<url>] <topic> [--json] [--token <jwt> | --token-file <path>]
+  moq-ros topic echo [<url>] <topic> [--once] [--raw-cdr] [--pretty] [--json] [--max-delay <duration>] [--msg-path <dir>]... [--token <jwt> | --token-file <path>]
+  moq-ros topic hz [<url>] <topic> [--window <count>] [--json] [--token <jwt> | --token-file <path>]
+  moq-ros topic pub [<url>] <topic> <type> <json> [--once] [--rate <hz>] [--lease] [--command-path <path>] [--msg-path <dir>]... [--token <jwt> | --token-file <path>]
+  moq-ros mcp <url> [--fleet] [--listen 127.0.0.1:8766] [--allow-origin <origin>]... [--allow-write] [--allow-teleop (--command-path <path> | --command-suffix <rank-n/operator>)] [--token <jwt> | --token-file <path>]
+  moq-ros foxglove <url> [--listen 127.0.0.1:8765] [--allow-origin <origin>]... [--allow-write] [--allow-teleop --command-path <path>] [--allow-remote-write] [--max-delay <duration>] [--token <jwt> | --token-file <path>]
+  moq-ros graph [<url>] [--json] [--token <jwt> | --token-file <path>]
+  moq-ros service list <url> [--token <jwt> | --token-file <path>]
+  moq-ros service call <url> <srv> [json] [--lease-epoch <u64>] [--token <jwt> | --token-file <path>]
+  moq-ros action list <url> [--token <jwt> | --token-file <path>]
+  moq-ros action send_goal <url> <act> <json> [--lease-epoch <u64>] [--token <jwt> | --token-file <path>]
   moq-ros [--help | --version]
 
 Commands:
@@ -112,6 +113,7 @@ Commands:
 Options:
   --rmw       Local ROS middleware (auto uses Zenoh on localhost:7447, else DDS)
   --token     Bearer JWT used for the relay session. It is never logged.
+  --token-file  File containing one or more bearer JWTs (reloaded in band on SIGHUP or change).
   --prefix    Local ROS namespace for a joined graph (default: /)
   --decode-image  Decode camera tracks and republish raw sensor_msgs/Image.
   --rendition Smaller camera rendition to join, such as sd or hd (default: full
@@ -141,10 +143,18 @@ impl RelayUrl {
         let (scheme, rest) = value.split_once("://").ok_or(CliError::InvalidUrl)?;
         if !matches!(
             scheme,
-            "http" | "https" | "quic" | "moq" | "moqt" | "tcp" | "tls"
+            "http" | "https" | "moql" | "moqt" | "ws" | "wss" | "tcp" | "tls" | "unix"
         ) || rest.is_empty()
             || rest.bytes().any(|byte| byte.is_ascii_whitespace())
         {
+            return Err(CliError::InvalidUrl);
+        }
+        let parsed = Url::parse(value).map_err(|_| CliError::InvalidUrl)?;
+        if scheme == "unix" {
+            if parsed.host().is_some() || parsed.path().is_empty() || parsed.path() == "/" {
+                return Err(CliError::InvalidUrl);
+            }
+        } else if parsed.host().is_none() {
             return Err(CliError::InvalidUrl);
         }
         Ok(Self(value.to_owned()))
@@ -365,6 +375,7 @@ pub enum Command {
         ring: Option<bag::Ring>,
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
         config: Option<PathBuf>,
         msg_paths: Vec<PathBuf>,
         cameras: Vec<media::CameraSpec>,
@@ -372,6 +383,8 @@ pub enum Command {
     Join {
         rmw: Rmw,
         url: RelayUrl,
+        token: Option<String>,
+        token_file: Option<PathBuf>,
         prefix: String,
         decode_image: bool,
         /// A scaled camera rendition, or `None` for full resolution.
@@ -383,6 +396,7 @@ pub enum Command {
     ServiceList {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
     },
     ServiceCall {
         url: RelayUrl,
@@ -390,10 +404,12 @@ pub enum Command {
         json: Option<String>,
         lease_epoch: Option<u64>,
         token: Option<String>,
+        token_file: Option<PathBuf>,
     },
     ActionList {
         url: RelayUrl,
         token: Option<String>,
+        token_file: Option<PathBuf>,
     },
     ActionSendGoal {
         url: RelayUrl,
@@ -401,6 +417,7 @@ pub enum Command {
         json: String,
         lease_epoch: Option<u64>,
         token: Option<String>,
+        token_file: Option<PathBuf>,
     },
     Help,
     Version,
@@ -429,7 +446,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidUrl => {
-                f.write_str("URL must use http://, https://, quic://, moq://, tcp://, or tls://")
+                f.write_str("URL must use http://, https://, moql://, moqt://, ws://, wss://, tcp://, tls://, or unix://")
             }
             Self::MissingValue(option) => write!(f, "missing value for {option}"),
             Self::UnknownArgument(value) if value.contains("--token=") => {
@@ -511,6 +528,7 @@ where
             let mut ring_bytes = None;
             let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
             let mut token = None;
+            let mut token_file = None;
             let mut config = None;
             let mut msg_paths = Vec::new();
             let mut cameras = Vec::new();
@@ -530,6 +548,11 @@ where
                     "--token" => {
                         token = Some(args.next().ok_or(CliError::MissingValue("--token"))?)
                     }
+                    "--token-file" => {
+                        token_file = Some(PathBuf::from(
+                            args.next().ok_or(CliError::MissingValue("--token-file"))?,
+                        ))
+                    }
                     "--config" => {
                         config = Some(PathBuf::from(
                             args.next().ok_or(CliError::MissingValue("--config"))?,
@@ -546,11 +569,17 @@ where
                     _ => return Err(CliError::UnknownArgument(arg)),
                 }
             }
+            if token.is_some() && token_file.is_some() {
+                return Err(CliError::Session(
+                    "--token and --token-file cannot both be set".into(),
+                ));
+            }
             Ok(Command::Up {
                 rmw,
                 ring: bag::Ring::parse(ring, ring_bytes)?,
                 url,
                 token,
+                token_file,
                 config,
                 msg_paths,
                 cameras,
@@ -559,6 +588,8 @@ where
         "join" => {
             let mut rmw = Rmw::Auto;
             let url = RelayUrl::parse(&args.next().ok_or(CliError::MissingValue("<url>"))?)?;
+            let mut token = None;
+            let mut token_file = None;
             let mut prefix = "/".to_owned();
             let mut decode_image = false;
             let mut rendition = None;
@@ -571,6 +602,14 @@ where
                             .next()
                             .ok_or(CliError::MissingValue("--rmw"))?
                             .parse()?
+                    }
+                    "--token" => {
+                        token = Some(args.next().ok_or(CliError::MissingValue("--token"))?)
+                    }
+                    "--token-file" => {
+                        token_file = Some(PathBuf::from(
+                            args.next().ok_or(CliError::MissingValue("--token-file"))?,
+                        ))
                     }
                     "--prefix" => prefix = args.next().ok_or(CliError::MissingValue("--prefix"))?,
                     "--decode-image" => decode_image = true,
@@ -588,6 +627,11 @@ where
                     _ => return Err(CliError::UnknownArgument(arg)),
                 }
             }
+            if token.is_some() && token_file.is_some() {
+                return Err(CliError::Session(
+                    "--token and --token-file cannot both be set".into(),
+                ));
+            }
             if !prefix.starts_with('/') || prefix.contains("..") {
                 return Err(CliError::UnknownArgument("invalid --prefix".into()));
             }
@@ -601,6 +645,8 @@ where
             Ok(Command::Join {
                 rmw,
                 url,
+                token,
+                token_file,
                 prefix,
                 decode_image,
                 rendition,
@@ -615,32 +661,62 @@ where
             match (kind.as_str(), operation.as_str()) {
                 ("service", "list") => {
                     let mut token = None;
+                    let mut token_file = None;
                     while let Some(value) = args.next() {
                         if value.starts_with("--token=") {
                             return Err(CliError::UnknownArgument(
                                 "invalid service call option".into(),
                             ));
                         }
-                        if value != "--token" {
+                        if value == "--token" {
+                            token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                        } else if value == "--token-file" {
+                            token_file = Some(PathBuf::from(
+                                args.next().ok_or(CliError::MissingValue("--token-file"))?,
+                            ));
+                        } else {
                             return Err(CliError::UnknownArgument(
                                 "unexpected service list option".into(),
                             ));
                         }
-                        token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
                     }
-                    Ok(Command::ServiceList { url, token })
+                    if token.is_some() && token_file.is_some() {
+                        return Err(CliError::Session(
+                            "--token and --token-file cannot both be set".into(),
+                        ));
+                    }
+                    Ok(Command::ServiceList {
+                        url,
+                        token,
+                        token_file,
+                    })
                 }
                 ("action", "list") => {
                     let mut token = None;
+                    let mut token_file = None;
                     while let Some(value) = args.next() {
-                        if value != "--token" {
+                        if value == "--token" {
+                            token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                        } else if value == "--token-file" {
+                            token_file = Some(PathBuf::from(
+                                args.next().ok_or(CliError::MissingValue("--token-file"))?,
+                            ));
+                        } else {
                             return Err(CliError::UnknownArgument(
                                 "unexpected action list option".into(),
                             ));
                         }
-                        token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
                     }
-                    Ok(Command::ActionList { url, token })
+                    if token.is_some() && token_file.is_some() {
+                        return Err(CliError::Session(
+                            "--token and --token-file cannot both be set".into(),
+                        ));
+                    }
+                    Ok(Command::ActionList {
+                        url,
+                        token,
+                        token_file,
+                    })
                 }
                 ("service", "call") => {
                     let service = args.next().ok_or(CliError::MissingValue("<srv>"))?;
@@ -648,6 +724,7 @@ where
                     let mut json = None;
                     let mut lease_epoch = None;
                     let mut token = None;
+                    let mut token_file = None;
                     while let Some(value) = args.next() {
                         if value == "--lease-epoch" {
                             lease_epoch = Some(
@@ -660,11 +737,20 @@ where
                             );
                         } else if value == "--token" {
                             token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                        } else if value == "--token-file" {
+                            token_file = Some(PathBuf::from(
+                                args.next().ok_or(CliError::MissingValue("--token-file"))?,
+                            ));
                         } else if json.is_none() && !value.starts_with("--") {
                             json = Some(value);
                         } else {
                             return Err(CliError::UnknownArgument(value));
                         }
+                    }
+                    if token.is_some() && token_file.is_some() {
+                        return Err(CliError::Session(
+                            "--token and --token-file cannot both be set".into(),
+                        ));
                     }
                     Ok(Command::ServiceCall {
                         url,
@@ -672,6 +758,7 @@ where
                         json,
                         lease_epoch,
                         token,
+                        token_file,
                     })
                 }
                 ("action", "send_goal") => {
@@ -683,9 +770,16 @@ where
                     }
                     let mut lease_epoch = None;
                     let mut token = None;
+                    let mut token_file = None;
                     while let Some(value) = args.next() {
                         if value == "--token" {
                             token = Some(args.next().ok_or(CliError::MissingValue("--token"))?);
+                            continue;
+                        }
+                        if value == "--token-file" {
+                            token_file = Some(PathBuf::from(
+                                args.next().ok_or(CliError::MissingValue("--token-file"))?,
+                            ));
                             continue;
                         }
                         if value != "--lease-epoch" {
@@ -700,12 +794,18 @@ where
                                 })?,
                         );
                     }
+                    if token.is_some() && token_file.is_some() {
+                        return Err(CliError::Session(
+                            "--token and --token-file cannot both be set".into(),
+                        ));
+                    }
                     Ok(Command::ActionSendGoal {
                         url,
                         action,
                         json,
                         lease_epoch,
                         token,
+                        token_file,
                     })
                 }
                 _ => Err(CliError::UnknownArgument(format!(
@@ -729,11 +829,13 @@ pub fn execute(command: Command) -> Result<String, CliError> {
             rmw: _,
             ring: _,
             url,
-            token: _,
+            token,
+            token_file,
             config,
             msg_paths,
             cameras,
         } => {
+            let _ = token::resolve_credentials(token, token_file.as_deref())?;
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
             let schemas = load_schemas(&msg_paths)?;
@@ -749,12 +851,15 @@ pub fn execute(command: Command) -> Result<String, CliError> {
         Command::Join {
             rmw: _,
             url,
+            token,
+            token_file,
             prefix,
             decode_image: _,
             rendition: _,
             config,
             msg_paths,
         } => {
+            let _ = token::resolve_credentials(token, token_file.as_deref())?;
             let config_file = config.map(BridgeConfigFile::read).transpose()?;
             let dds = DdsConfig::from_env()?;
             let schemas = load_schemas(&msg_paths)?;
@@ -3397,12 +3502,14 @@ async fn consume_command_path(
 async fn run_up(
     rmw: Rmw,
     url: RelayUrl,
-    token: Option<String>,
+    auth: token::Auth,
     config: Option<PathBuf>,
     msg_paths: Vec<PathBuf>,
     cameras: Vec<media::CameraSpec>,
     ring: Option<bag::Ring>,
 ) -> Result<(), CliError> {
+    let token::Auth { token, token_file } = auth;
+    let credentials = token::resolve_credentials(token, token_file.as_deref())?;
     let shutdown = cli::shutdown_signal();
     tokio::pin!(shutdown);
     let open = async {
@@ -3430,20 +3537,37 @@ async fn run_up(
     }
     let subscriber_origin = moq_tokio::origin::spawn();
     let remote_consumer = subscriber_origin.consume();
-    let mut client = moq_tokio::connect::Config::default()
+    let mut client = token::client_config()
         .init(Default::default())
         .map_err(session_error)?;
-    if let Some(credentials) = token_credentials(token)? {
+    let client_close = client.clone();
+    if let Some(credentials) = credentials.clone() {
         client = client.with_credentials(credentials);
     }
     let connect = client
         .with_publisher(origin.consume().with_hidden(true))
         .with_subscriber(subscriber_origin)
         .connect(Url::parse(url.as_str()).map_err(session_error)?);
-    let connection = tokio::select! {
+    let Some(connected) = (tokio::select! {
         biased;
-        _ = &mut shutdown => return Ok(()),
-        connected = connect => connected.map_err(session_error)?,
+        _ = &mut shutdown => None,
+        connected = connect => Some(connected),
+    }) else {
+        client_close.close().await;
+        return Ok(());
+    };
+    let connection = match connected {
+        Ok(connection) => connection,
+        Err(error) => {
+            client_close.close().await;
+            return Err(session_error(error));
+        }
+    };
+    let token_reloader = match (token_file, credentials) {
+        (Some(path), Some(initial)) => {
+            token::TokenReloader::spawn(path, connection.tokens(), initial)
+        }
+        _ => token::TokenReloader::none(),
     };
     // One named incarnation ties the lease to this run and its camera clocks.
     // Replay opens new routes while preserving the recorded lease verbatim.
@@ -3963,6 +4087,10 @@ async fn run_up(
     // Revoke the fence before closing sockets. Keep Tokio alive for the
     // detached ROS cancellation exchanges, even with no /cmd_vel reader.
     tokio::join!(biased; motion.shutdown(), rpc_server.shutdown());
+    drop(token_reloader);
+    drop(route);
+    let _ = connection.close().await;
+    client_close.close().await;
     result
 }
 
@@ -4399,19 +4527,34 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             ring,
             url,
             token,
+            token_file,
             config,
             msg_paths,
             cameras,
-        } => run_up(rmw, url, token, config, msg_paths, cameras, ring).await,
+        } => {
+            run_up(
+                rmw,
+                url,
+                token::Auth { token, token_file },
+                config,
+                msg_paths,
+                cameras,
+                ring,
+            )
+            .await
+        }
         Command::Join {
             rmw,
             url,
+            token,
+            token_file,
             prefix,
             decode_image,
             rendition,
             config,
             msg_paths,
         } => {
+            let credentials = token::resolve_credentials(token, token_file.as_deref())?;
             let (dds, mut schemas, config_file) = load_runtime(config, &msg_paths)?;
             ensure_join_media_schemas(&mut schemas)?;
             // Arm shutdown before the DDS marker or the relay connection can
@@ -4426,17 +4569,37 @@ pub async fn run(command: Command) -> Result<(), CliError> {
             let origin = moq_tokio::origin::spawn();
             let subscriber_origin = cli::history_origin();
             let consumer = subscriber_origin.consume();
-            let client = moq_tokio::connect::Config::default()
+            let mut client = token::client_config()
                 .init(Default::default())
                 .map_err(session_error)?;
+            let client_close = client.clone();
+            if let Some(credentials) = credentials.clone() {
+                client = client.with_credentials(credentials);
+            }
             let connect = client
                 .with_publisher(origin.consume().with_hidden(true))
                 .with_subscriber(subscriber_origin)
                 .connect(Url::parse(url.as_str()).map_err(session_error)?);
-            let connection = tokio::select! {
+            let Some(connected) = (tokio::select! {
                 biased;
-                _ = &mut shutdown => return Ok(()),
-                connected = connect => connected.map_err(session_error)?,
+                _ = &mut shutdown => None,
+                connected = connect => Some(connected),
+            }) else {
+                client_close.close().await;
+                return Ok(());
+            };
+            let connection = match connected {
+                Ok(connection) => connection,
+                Err(error) => {
+                    client_close.close().await;
+                    return Err(session_error(error));
+                }
+            };
+            let token_reloader = match (token_file, credentials) {
+                (Some(path), Some(initial)) => {
+                    token::TokenReloader::spawn(path, connection.tokens(), initial)
+                }
+                _ => token::TokenReloader::none(),
             };
             let mut following = relay::Robots::new(consumer.clone(), connection.monitor());
             let transport = rpc_transport(origin.clone(), consumer.clone())?;
@@ -4459,7 +4622,7 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 transport,
             };
             let mut robot = None;
-            loop {
+            let result = loop {
                 // The same wait interrupts initial lease acquisition, live forwarding
                 // and playback. A replacement returned here is already consumed.
                 let change = async {
@@ -4484,27 +4647,43 @@ pub async fn run(command: Command) -> Result<(), CliError> {
                 };
                 match event {
                     JoinEvent::Robot(next) => robot = next,
-                    JoinEvent::Stop(result) => return result,
+                    JoinEvent::Stop(result) => break result,
                 }
-            }
+            };
+            drop(token_reloader);
+            drop(following);
+            drop(session);
+            let _ = connection.close().await;
+            client_close.close().await;
+            result
         }
         Command::Remote(command) => cli::run(command).await,
-        Command::ServiceList { url, token } => run_service_list(url, token).await,
+        Command::ServiceList {
+            url,
+            token,
+            token_file,
+        } => run_service_list(url, token, token_file).await,
         Command::ServiceCall {
             url,
             service,
             json,
             lease_epoch,
             token,
-        } => run_service_call(url, service, json, lease_epoch, token).await,
-        Command::ActionList { url, token } => run_action_list(url, token).await,
+            token_file,
+        } => run_service_call(url, service, json, lease_epoch, token, token_file).await,
+        Command::ActionList {
+            url,
+            token,
+            token_file,
+        } => run_action_list(url, token, token_file).await,
         Command::ActionSendGoal {
             url,
             action,
             json,
             lease_epoch,
             token,
-        } => run_action_send_goal(url, action, json, lease_epoch, token).await,
+            token_file,
+        } => run_action_send_goal(url, action, json, lease_epoch, token, token_file).await,
     }
 }
 

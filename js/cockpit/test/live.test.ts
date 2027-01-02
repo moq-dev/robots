@@ -190,7 +190,8 @@ test("the packaged cockpit against moq-relay, moq-ros up and a ROS node", async 
 		await host.getByText(/Replay · read only/).waitFor();
 		await host.locator('moq-watch[mode="dvr"]').waitFor();
 		await host.locator("figure small").filter({ hasText: "vp8" }).waitFor();
-		expect(await host.locator("footer button").count()).toBe(0);
+		expect(await host.locator("footer button.primary:visible").count()).toBe(0);
+		expect(await host.locator("footer button.stop:visible").count()).toBe(1);
 		await host.locator("aside pre").filter({ hasText: "hello" }).waitFor();
 		const time = host.locator("nav input[type=range]");
 		const cursor = Number(await time.inputValue());
@@ -228,10 +229,35 @@ test("the packaged cockpit against moq-relay, moq-ros up and a ROS node", async 
 		await button("Release").waitFor();
 		await page.keyboard.down("w");
 		await rig.velocity(0.2);
+		// Scrub to replay while holding W: motion drops to 0, lease stays open, E-stop stays live.
+		await host.locator("nav input[type=range]").fill("0");
+		await host.getByText(/Replay · read only/).waitFor();
+		await rig.velocity(0);
+		expect(witness.lease.peek()?.owner).not.toBe(0n);
+		expect(witness.lease.peek()?.estop).toBe(false);
+		expect(await host.locator("footer button.primary:visible").count()).toBe(0);
+		expect(await host.locator("footer button.stop:visible").count()).toBe(1);
+		// Return to live while W is still held: motion stays 0 until W is released and freshly pressed.
+		await button("● Live").click();
+		await host.getByText("● Live").first().waitFor();
+		await rig.velocity(0);
+		await page.keyboard.up("w");
+		await page.keyboard.down("w");
+		await rig.velocity(0.2);
 		await page.keyboard.down("Meta");
 		await rig.velocity(0);
 		await page.keyboard.up("w");
 		await page.keyboard.up("Meta");
+		// Scrub to replay and trigger E-stop via Space: live robot latches E-stop.
+		await host.locator("nav input[type=range]").fill("0");
+		await host.getByText(/Replay · read only/).waitFor();
+		await page.keyboard.press("Space");
+		await host.getByText(/E-stop acknowledged/).waitFor();
+		await until(witness.lease, (lease) => !!lease?.estop);
+		await button("● Live").click();
+		await button("Clear E-stop").click();
+		await button("Take control").click();
+		await button("Release").waitFor();
 		await time.focus();
 		await page.keyboard.press("Space");
 		await host.getByText(/E-stop acknowledged/).waitFor();
