@@ -2031,6 +2031,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.3.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "788ca6fc4011e5807409aa60950a718845b4e834e6d6aa65163a23a576bc6a41"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "io-extras"
 version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3096,6 +3105,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "swole",
 ]
 
 [[package]]
@@ -5600,6 +5610,27 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "swole"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01bda9c488ea1f8f0d121c84c7d68ae397db072aa1f7f6bc0bacd70cab1063ec"
+dependencies = [
+ "inventory",
+ "swole-macros",
+]
+
+[[package]]
+name = "swole-macros"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ca3882af335d2659f359916307bf3b0ea68a1aaa7c62d3e573e52a0a5e95741"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.14",
+]
 
 [[package]]
 name = "symphonia-codec-aac"

@@ -16,3 +16,10 @@ all = "warn"
 [dependencies]
 serde = "1"
 serde_json = { version = "1", features = ["raw_value"] }
+
+[dev-dependencies]
+swole = "=0.6.1"
+
+[[bench]]
+name = "cdr"
+harness = false
