@@ -90,6 +90,25 @@ pub fn message(key: Key, size: u64) -> Result<Vec<u8>, Error>
     Ok(out)
 }
 
+/// Stack-allocated Message header prefix, avoiding per-message heap allocation.
+pub fn message_header(key: Key, size: u64) -> Result<[u8; 31], Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Framed it 5 0 0 size }
+{
+    if size > MAX_MESSAGE { return Err(Error::TooLarge); }
+    let len = (22 + size).to_le_bytes();
+    let ch = key.channel_id.to_le_bytes();
+    let seq = key.sequence.to_le_bytes();
+    let ts = key.log_time.to_le_bytes();
+    Ok([
+        5,
+        len[0], len[1], len[2], len[3], len[4], len[5], len[6], len[7],
+        ch[0], ch[1],
+        seq[0], seq[1], seq[2], seq[3],
+        ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7],
+        ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7],
+    ])
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Chunk {
     pub first: u64, pub last: u64,
@@ -127,6 +146,16 @@ pub fn location(time: u64, offset: u64) -> Result<Vec<u8>, Error>
     put(&mut out, &time.to_le_bytes())?;
     put(&mut out, &offset.to_le_bytes())?;
     Ok(out)
+}
+
+/// Stack-allocated MessageIndex entry, avoiding per-message heap allocation.
+pub fn location_bytes(time: u64, offset: u64) -> [u8; 16] {
+    let t = time.to_le_bytes();
+    let o = offset.to_le_bytes();
+    [
+        t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
+        o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7],
+    ]
 }
 
 /// Channel/offset in ChunkIndex or channel/count in Statistics.

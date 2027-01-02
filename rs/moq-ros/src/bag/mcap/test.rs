@@ -244,3 +244,45 @@ fn replay_pre_cutover_incidents_through_both_codecs() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn parallel_writer_matches_serial_writer_byte_for_byte() -> Result<()> {
+    for zstd in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut outputs = Vec::new();
+        for workers in [1usize, 4usize] {
+            let file = NamedTempFile::new_in(dir.path())?;
+            let mut w =
+                writer::Writer::new_with_workers(file.reopen()?, dir.path(), zstd, workers)?;
+            let schema = w.schema("std_msgs/msg/UInt32", "uint32 data\n")?;
+            let ch1 = w.channel("/a", schema)?;
+            let ch2 = w.channel("/b", schema)?;
+            let mut counts = BTreeMap::new();
+            // Mix normal 1 MiB chunks, an oversized >4 MiB chunk, and trailing chunks.
+            for i in 0..8_000u32 {
+                let ch = if i % 2 == 0 { ch1 } else { ch2 };
+                let seq = counts.entry(ch).or_insert(0);
+                *seq += 1;
+                let mut payload = [0u8; 512];
+                payload[..4].copy_from_slice(&i.to_le_bytes());
+                w.message((1_000 + u64::from(i), ch, *seq), &payload)?;
+                if i == 4_000 {
+                    let big_seq = counts.entry(ch1).or_insert(0);
+                    *big_seq += 1;
+                    let big = vec![0x5au8; 5 * 1024 * 1024];
+                    w.message((1_000 + u64::from(i), ch1, *big_seq), &big)?;
+                }
+            }
+            w.finish(&counts)?;
+            outputs.push(fs::read(file.path())?);
+        }
+        assert_eq!(
+            outputs[0], outputs[1],
+            "zstd={zstd} parallel MCAP output differed from serial output"
+        );
+        let expected = mcap::MessageStream::new(&outputs[0])?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(expected.len(), 8_001);
+        check_recording(&outputs[0], &expected)?;
+    }
+    Ok(())
+}

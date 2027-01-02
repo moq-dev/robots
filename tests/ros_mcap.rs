@@ -229,11 +229,41 @@ fn crc_agrees_with_bitwise_ieee_including_all_table_entries() {
         }
     }
     for split in (0..CAPTURE.len()).step_by(151) {
+        let prefix_crc = crc32(0, &CAPTURE[..split]);
+        let suffix = &CAPTURE[split..];
+        let full = crc32(0, CAPTURE);
+        assert_eq!(crc32(prefix_crc, suffix), full);
         assert_eq!(
-            crc32(crc32(0, &CAPTURE[..split]), &CAPTURE[split..]),
-            crc32(0, CAPTURE)
+            combine(prefix_crc, crc32(0, suffix), suffix.len() as u64),
+            full,
+            "combine split={split}"
         );
     }
+    assert_eq!(combine(0x1234_5678, 0, 0), 0x1234_5678);
+    assert_eq!(
+        combine(0, crc32(0, CAPTURE), CAPTURE.len() as u64),
+        crc32(0, CAPTURE)
+    );
+    // Verify stack-allocated message_header and location_bytes match Vec encoders.
+    let key = Key {
+        log_time: 0x0102_0304_0506_0708,
+        channel_id: 7,
+        sequence: 42,
+    };
+    assert_eq!(
+        message_header(key, 384).unwrap().as_slice(),
+        message(key, 384).unwrap().as_slice()
+    );
+    assert_eq!(
+        message_header(key, 64 * 1024 * 1024 + 1),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(
+        location_bytes(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00).as_slice(),
+        location(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00)
+            .unwrap()
+            .as_slice()
+    );
 }
 
 #[test]
@@ -365,8 +395,25 @@ static ALLOC: Fail = Fail;
 fn no_heap_reader_and_fallible_output() {
     BUDGET.set(Some(0));
     let result = validate(CAPTURE);
+    let combined = combine(
+        crc32(0, &CAPTURE[..100]),
+        crc32(0, &CAPTURE[100..]),
+        (CAPTURE.len() - 100) as u64,
+    );
+    let hdr = message_header(
+        Key {
+            log_time: 1,
+            channel_id: 2,
+            sequence: 3,
+        },
+        10,
+    );
+    let loc = location_bytes(1, 2);
     BUDGET.set(None);
     assert_eq!(result, Ok(()));
+    assert_eq!(combined, crc32(0, CAPTURE));
+    assert!(hdr.is_ok());
+    assert_eq!(loc.len(), 16);
     let name = "std_msgs/msg/UInt32";
     let mut budget = 0;
     loop {

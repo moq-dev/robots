@@ -585,3 +585,56 @@ pub fn matches_crc(expected: u32, actual: u32) -> bool
 {
     expected == 0 || expected == actual
 }
+
+// GF(2) operator advancing an IEEE CRC32 state by one zero byte (8 bit steps).
+const MAT_1BYTE: [u32; 32] = [
+    0x77073096, 0xee0e612c, 0x076dc419, 0x0edb8832,
+    0x1db71064, 0x3b6e20c8, 0x76dc4190, 0xedb88320,
+    0x00000001, 0x00000002, 0x00000004, 0x00000008,
+    0x00000010, 0x00000020, 0x00000040, 0x00000080,
+    0x00000100, 0x00000200, 0x00000400, 0x00000800,
+    0x00001000, 0x00002000, 0x00004000, 0x00008000,
+    0x00010000, 0x00020000, 0x00040000, 0x00080000,
+    0x00100000, 0x00200000, 0x00400000, 0x00800000,
+];
+
+fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    'mul: while i < 32 {
+        if (vec & 1) != 0 {
+            sum ^= mat[i];
+        }
+        vec >>= 1;
+        i += 1;
+    }
+    sum
+}
+
+fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
+    let mut out = [0u32; 32];
+    let mut n = 0usize;
+    'sq: while n < 32 {
+        out[n] = gf2_matrix_times(mat, mat[n]);
+        n += 1;
+    }
+    out
+}
+
+/// Combine `crc1` (prefix checksum) with `crc2 = crc32(0, suffix)` of `len2` bytes.
+pub fn combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut mat = MAT_1BYTE;
+    'combine: while len2 > 0 {
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&mat, crc1);
+        }
+        len2 >>= 1;
+        if len2 > 0 {
+            mat = gf2_matrix_square(&mat);
+        }
+    }
+    crc1 ^ crc2
+}

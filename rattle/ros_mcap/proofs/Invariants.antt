@@ -11,6 +11,24 @@ crc-crc32 = record {
   tail-measure = λ now. length now.rest
 }
 
+abbrev pub crc-gf2_matrix_times {𝓁} : given.crc-gf2_matrix_times-given {𝓁, _}
+crc-gf2_matrix_times = record {
+  mul = λ now. ⊤;
+  mul-measure = λ now. 32 - now.i
+}
+
+abbrev pub crc-gf2_matrix_square {𝓁} : given.crc-gf2_matrix_square-given {𝓁, _}
+crc-gf2_matrix_square = record {
+  sq = λ now. ⊤;
+  sq-measure = λ now. 32 - now.n
+}
+
+abbrev pub crc-combine {𝓁} : given.crc-combine-given {𝓁, _}
+crc-combine = record {
+  combine = λ now. ⊤;
+  combine-measure = λ now. now.len2
+}
+
 abbrev pub read-check_chunk {𝓁} : given.read-check_chunk-given {𝓁, _}
 read-check_chunk = record {
   records = λ now. ⊤;

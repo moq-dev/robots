@@ -74,6 +74,14 @@ assert.deepEqual(read("dump"), expected);
 assert.deepEqual(read("export"), expected);
 api.arena(() => {
 	assert.equal(m.crc32(0, utf8("123456789")), 0xcbf43926);
+	assert.equal(m.combine(m.crc32(0, utf8("1234")), m.crc32(0, utf8("56789")), 5n), 0xcbf43926);
+	const makeKey = () => m.Key.make({ log_time: 123456789n, channel_id: 7, sequence: 42 });
+	const hdrVec = api.copyBytes(ok("Vec_u8", m.message(makeKey(), 384n)));
+	const hdrArr = new Uint8Array(ok("Array_u8_31", m.message_header(makeKey(), 384n)));
+	assert.deepEqual(hdrArr, hdrVec);
+	const locVec = api.copyBytes(ok("Vec_u8", m.location(123n, 456n)));
+	const locArr = new Uint8Array(m.location_bytes(123n, 456n));
+	assert.deepEqual(locArr, locVec);
 	const fixture = readFileSync(new URL("fixtures/ros_mcap/dump.mcap", import.meta.url));
 	const bad = m.check_chunk(2588n, 0x7760f115, api.copy(fixture.subarray(90, 2678)));
 	const rejected = api.types.Result_unit_ros_mcap_Error.split(bad);

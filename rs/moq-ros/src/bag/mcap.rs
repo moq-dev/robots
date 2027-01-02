@@ -7,7 +7,7 @@ use moq_ros_rattle::ros_mcap as wire;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufReader, BufWriter, Read, Seek, Write},
+    io::{BufReader, Read, Seek, Write},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -149,6 +149,10 @@ impl PartialOrd for Head {
 // Neither a stream of tiny messages nor a single point cloud grows the arenas.
 const ARENA: usize = crate::media::MAX_MEDIA_BYTES / 4;
 const SAMPLES: usize = ARENA / size_of::<Sample>();
+const SCRATCH_WRITE_BUF: usize = 512 * 1024;
+const SCRATCH_READ_BUDGET: usize = 1024 * 1024;
+const SCRATCH_READ_MAX: usize = 512 * 1024;
+const SCRATCH_HEADER_BYTES: usize = 18;
 
 struct Sort {
     data: Vec<u8>,
@@ -224,7 +228,7 @@ impl Sort {
         Self::sorted(&mut self.data, &mut self.index, |key, payload| {
             write_sample(&mut run, key, payload)
         })?;
-        Ok(run.flush()?)
+        run.flush()
     }
 
     fn finish(mut self, emit: impl FnMut(Key, &[u8]) -> Result<()>) -> Result<()> {
@@ -268,12 +272,41 @@ impl Sort {
     }
 }
 
+struct ScratchWriter<'a> {
+    file: &'a mut File,
+    buf: &'a mut Vec<u8>,
+}
+
+impl ScratchWriter<'_> {
+    fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() >= SCRATCH_WRITE_BUF {
+            self.flush()?;
+            self.file.write_all(data)?;
+            return Ok(());
+        }
+        if self.buf.len() + data.len() > SCRATCH_WRITE_BUF {
+            self.flush()?;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_all(self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
 // Distribute runs round-robin across anonymous files. The OS releases the
 // scratch space even on SIGKILL. Each pass reads one run per file at a time,
 // so neither descriptors nor run metadata grow with recording length.
 struct Runs {
     files: Vec<File>,
     count: usize,
+    write_buf: Vec<u8>,
 }
 
 impl Runs {
@@ -281,26 +314,37 @@ impl Runs {
         Ok(Self {
             files: vec![tempfile_in(directory)?],
             count: 0,
+            write_buf: Vec::new(),
         })
     }
 
-    fn append(&mut self, directory: &Path, messages: u64) -> Result<BufWriter<&mut File>> {
+    fn append(&mut self, directory: &Path, messages: u64) -> Result<ScratchWriter<'_>> {
         let slot = wire::file_slot(self.count);
         if slot == self.files.len() {
             self.files.push(tempfile_in(directory)?);
         }
         self.count += 1;
-        let mut out = BufWriter::new(&mut self.files[slot]);
-        out.write_all(&messages.to_le_bytes())?;
+        if self.write_buf.capacity() < SCRATCH_WRITE_BUF {
+            self.write_buf
+                .try_reserve_exact(SCRATCH_WRITE_BUF - self.write_buf.capacity())?;
+        }
+        self.write_buf.clear();
+        let mut out = ScratchWriter {
+            file: &mut self.files[slot],
+            buf: &mut self.write_buf,
+        };
+        out.write_bytes(&messages.to_le_bytes())?;
         Ok(out)
     }
 
     fn readers(self) -> Result<Vec<BufReader<File>>> {
+        let active = self.files.len().max(1);
+        let cap = (SCRATCH_READ_BUDGET / active).min(SCRATCH_READ_MAX);
         self.files
             .into_iter()
             .map(|mut file| {
                 file.rewind()?;
-                Ok(BufReader::with_capacity(1024 * 1024 / wire::fan_in(), file))
+                Ok(BufReader::with_capacity(cap, file))
             })
             .collect()
     }
@@ -349,24 +393,27 @@ fn merge(
     Ok(())
 }
 
-fn write_sample(out: &mut impl Write, (ns, channel, seq): Key, payload: &[u8]) -> Result<()> {
-    out.write_all(&ns.to_le_bytes())?;
-    out.write_all(&channel.to_le_bytes())?;
-    out.write_all(&seq.to_le_bytes())?;
-    out.write_all(&u32::try_from(payload.len())?.to_le_bytes())?;
-    Ok(out.write_all(payload)?)
+fn write_sample(
+    out: &mut ScratchWriter<'_>,
+    (ns, channel, seq): Key,
+    payload: &[u8],
+) -> Result<()> {
+    let mut hdr = [0u8; SCRATCH_HEADER_BYTES];
+    hdr[0..8].copy_from_slice(&ns.to_le_bytes());
+    hdr[8..10].copy_from_slice(&channel.to_le_bytes());
+    hdr[10..14].copy_from_slice(&seq.to_le_bytes());
+    hdr[14..18].copy_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
+    out.write_bytes(&hdr)?;
+    out.write_bytes(payload)
 }
 
 fn header(input: &mut impl Read, remaining: u64) -> Result<wire::RunHead> {
-    fn read<const N: usize>(input: &mut impl Read) -> std::io::Result<[u8; N]> {
-        let mut bytes = [0; N];
-        input.read_exact(&mut bytes)?;
-        Ok(bytes)
-    }
-    let ns = u64::from_le_bytes(read(input)?);
-    let channel = u16::from_le_bytes(read(input)?);
-    let seq = u32::from_le_bytes(read(input)?);
-    let size = u32::from_le_bytes(read(input)?);
+    let mut hdr = [0u8; SCRATCH_HEADER_BYTES];
+    input.read_exact(&mut hdr)?;
+    let ns = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+    let channel = u16::from_le_bytes(hdr[8..10].try_into().unwrap());
+    let seq = u32::from_le_bytes(hdr[10..14].try_into().unwrap());
+    let size = u32::from_le_bytes(hdr[14..18].try_into().unwrap());
     Ok(wire::RunHead {
         key: sort_key((ns, channel, seq)),
         size,
