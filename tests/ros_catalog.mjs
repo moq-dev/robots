@@ -48,10 +48,7 @@ api.arena(() => {
 		bytes(r.encode_motion(0x0102030405060708n, 0x090a0b0c0d0e0f10n, input(r.zero_twist_payload()))),
 		new Uint8Array(stop),
 	);
-	assert.equal(
-		option("Vec_u8", r.encode_motion(0x0102030405060708n, 0n, input(r.zero_twist_payload()))),
-		undefined,
-	);
+	assert.equal(option("Vec_u8", r.encode_motion(0x0102030405060708n, 0n, input(r.zero_twist_payload()))), undefined);
 	const frame = r.CmdVelFrame.split(option("ros_catalog_motion_CmdVelFrame", r.decode_motion(input(stop)))).fields;
 	assert.equal(frame.lease_epoch, 0x0102030405060708n);
 	assert.equal(frame.grant_id, 0x090a0b0c0d0e0f10n);

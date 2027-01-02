@@ -481,8 +481,14 @@ fn randomized_lease_sequences_never_admit_estop_motion() {
             state = result.state;
         }
         assert!(
-            !admit_cmd_at(state, operator, rank, state.lease_epoch, state.grant_id, now)
-                || (!state.estop && state.owner == operator && state.grant_id != 0)
+            !admit_cmd_at(
+                state,
+                operator,
+                rank,
+                state.lease_epoch,
+                state.grant_id,
+                now
+            ) || (!state.estop && state.owner == operator && state.grant_id != 0)
         );
         assert!(!admit_cmd_at(
             state,

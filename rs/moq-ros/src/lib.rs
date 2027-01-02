@@ -3273,8 +3273,9 @@ async fn consume_cmd_vel_track(
                         continue;
                     }
                     last_timestamp = Some(datagram.timestamp.value());
-                    let command = CommandMessage::from_cmd_vel_frame(trusted_path, &datagram.payload)
-                        .map_err(|error| CliError::Session(error.to_string()));
+                    let command =
+                        CommandMessage::from_cmd_vel_frame(trusted_path, &datagram.payload)
+                            .map_err(|error| CliError::Session(error.to_string()));
                     if sender.send(command).await.is_err() {
                         return;
                     }

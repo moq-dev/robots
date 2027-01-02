@@ -576,9 +576,12 @@ mod tests {
 
     #[test]
     fn cmd_vel_frame_is_epoch_prefixed_and_bounded() {
-        let frame =
-            CmdVelFrame::new(0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10, [0, 1, 0, 0, 9])
-                .unwrap();
+        let frame = CmdVelFrame::new(
+            0x0102_0304_0506_0708,
+            0x090a_0b0c_0d0e_0f10,
+            [0, 1, 0, 0, 9],
+        )
+        .unwrap();
         assert_eq!(
             frame.encode().unwrap(),
             [

@@ -756,10 +756,9 @@ mod tests {
                 .authorize_operator("alice", 3)
                 .authorize_operator("admin", 7),
         );
-        let escalated =
-            CommandMessage::new("fleet/.ros/cmd/rank-7/alice", CommandKind::Claim, [])
-                .unwrap()
-                .with_grant_id(1);
+        let escalated = CommandMessage::new("fleet/.ros/cmd/rank-7/alice", CommandKind::Claim, [])
+            .unwrap()
+            .with_grant_id(1);
         assert!(matches!(
             bridge.apply(escalated, 1),
             Err(BridgeError::Unauthorized)
