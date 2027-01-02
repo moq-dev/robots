@@ -496,6 +496,49 @@ async fn slow_large_frame_keeps_quiet_tracks_alive_past_baseline_wait() -> Resul
     Ok(())
 }
 
+// A queued topic must not take the slot of one whose first frame is arriving:
+// the partial transfer would be dropped and restarted on every turn.
+#[tokio::test(start_paused = true)]
+async fn a_topic_keeps_its_slot_while_its_first_frame_arrives() -> Result<()> {
+    let b = broadcast::Info::new().produce();
+    let info = track::Info::default().with_timescale(Timescale::NANO);
+    let track = b.create_track("t/map", info).unwrap();
+    let budget = AssemblyBudget::new(ASSEMBLY_BUDGET_BYTES);
+    let window = Window {
+        budget: &budget,
+        edge_wait: cli::BASELINE_WAIT,
+        backlog: Some(&AtomicBool::new(true)),
+        origin: 0,
+        range: Some((0, 30)),
+    };
+    let reader = track.subscribe(history()).ordered();
+    let producer = async move {
+        let mut frame = track.append_frame(moq_net::frame::Info {
+            size: 8,
+            timestamp: Timestamp::from_nanos(10)?,
+        })?;
+        for byte in 0..8u8 {
+            frame.write(Bytes::from(vec![byte]))?;
+            tokio::time::sleep(cli::BASELINE_WAIT / 2).await;
+        }
+        frame.finish()?.finish()?;
+        let _ = track.finish()?;
+        anyhow::Ok(())
+    };
+    let mut received = Vec::new();
+    let receive = sync_receive(|_, frame| {
+        received.push(frame.payload);
+        Ok(())
+    });
+    let (read, ()) = tokio::try_join!(
+        window.collect(reader, std::future::pending(), 8, receive),
+        producer
+    )?;
+    assert_eq!(read, Read::Complete);
+    assert_eq!(received, [Bytes::from_static(&[0, 1, 2, 3, 4, 5, 6, 7])]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn concurrent_tracks_and_large_frames_respect_assembly_budget() -> Result<()> {
     // Part A: prove concurrent tracks genuinely overlap frame reads instead of

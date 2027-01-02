@@ -115,9 +115,11 @@ impl Pipeline {
             let done_tx = done_tx.clone();
             let recycle_raw_tx = recycle_raw_tx.clone();
             let recycle_stored_rx = Arc::clone(&recycle_stored_rx);
+            let guard = AbortOnPanic(Arc::clone(&slots));
             let handle = thread::Builder::new()
                 .name("mcap-chunk".into())
                 .spawn(move || {
+                    let _guard = guard;
                     let mut compressor =
                         match zstd.then(|| zstd::bulk::Compressor::new(0)).transpose() {
                             Ok(compressor) => compressor,
@@ -168,6 +170,7 @@ impl Pipeline {
         let writer = thread::Builder::new()
             .name("mcap-writer".into())
             .spawn(move || -> Result<WriterOutput> {
+                let _guard = AbortOnPanic(Arc::clone(&writer_slots));
                 let mut pending = BTreeMap::<u32, CompletedChunk>::new();
                 let mut expected_seq = 0u32;
                 let mut status: Result<()> = Ok(());
@@ -285,6 +288,18 @@ impl Drop for Pipeline {
         }
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
+        }
+    }
+}
+
+// A panicking thread never releases its slot, so wake `submit` instead of
+// leaving it waiting for one.
+struct AbortOnPanic(Arc<(Mutex<Slots>, Condvar)>);
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            abort_slots(&self.0);
         }
     }
 }
@@ -741,3 +756,6 @@ impl Writer {
         Ok(section.out.flush()?)
     }
 }
+
+#[cfg(test)]
+mod test;

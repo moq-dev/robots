@@ -477,12 +477,17 @@ impl<'a> Window<'a> {
         }
     }
 
-    async fn quiet(&self) -> Read {
+    // `started` is set once this track's own first frame begins to arrive. From
+    // then on yielding would throw away the partial transfer.
+    async fn quiet(&self, started: &AtomicBool) -> Read {
         loop {
             let before = self.budget.progress();
             tokio::time::sleep(self.edge_wait).await;
             let after = self.budget.progress();
             let busy = self.budget.is_busy();
+            if started.load(Ordering::Relaxed) {
+                continue;
+            }
             if before == after && !busy {
                 return Read::Silent;
             }
@@ -553,7 +558,8 @@ impl<'a> Window<'a> {
         limit: usize,
         mut receive: impl Receive,
     ) -> Result<Read> {
-        let progress = self.frames(reader, limit);
+        let started = AtomicBool::new(false);
+        let progress = self.frames(reader, limit, &started);
         tokio::pin!(progress, edge);
         let mut waiting = self.range.is_some();
         let mut end = None;
@@ -572,7 +578,7 @@ impl<'a> Window<'a> {
                     Some(delivered) => Some(delivered),
                     None => return Ok(Read::Complete),
                 },
-                state = self.quiet(), if waiting && last.is_none() => return Ok(state),
+                state = self.quiet(&started), if waiting && last.is_none() => return Ok(state),
             };
             if let Some((position, first, frame, permit)) = delivered {
                 last = Some(position);
@@ -590,6 +596,7 @@ impl<'a> Window<'a> {
         &self,
         mut reader: track::Ordered,
         limit: usize,
+        started: &AtomicBool,
     ) -> impl futures_util::Stream<Item = Result<((u64, u64), bool, moq_net::frame::Frame, FramePermit)>>
     {
         let budget = Arc::clone(self.budget);
@@ -624,6 +631,7 @@ impl<'a> Window<'a> {
                         }
                         Err(error) => Err(error)?,
                     };
+                    started.store(true, Ordering::Relaxed);
                     if frame.size > limit as u64 {
                         Err(anyhow::anyhow!("{name} frame exceeds {limit} bytes"))?;
                     }
