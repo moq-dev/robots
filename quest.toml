@@ -20,6 +20,7 @@ paths = [
   "js/**",
   "schemas/**",
   "tests/**/*.mjs",
+  "tests/**/*.json",
   "*.json",
   "*.jsonc",
 ]
@@ -55,6 +56,7 @@ phase = "fast"
 tags = ["check"]
 paths = [
   "rattle/**",
+  "snek.toml",
   "Cargo.toml",
   "**/Cargo.toml",
   "Cargo.lock",
@@ -104,7 +106,10 @@ inputs = [
   "tsconfig.json",
   "schemas/**",
   "snek.toml",
-  "rattle/**",
+  "rattle/ros_schema/**",
+  "rattle/ros_cdr/**",
+  "rattle/ros_bridge/**",
+  "rattle/ros_catalog/**",
 ]
 run = "just build-js-sdk"
 
@@ -119,7 +124,10 @@ paths = [
   "schemas/**",
   "tests/fixtures/**",
   "tests/ros_cdr.rs",
-  "rattle/**",
+  "rattle/ros_schema/**",
+  "rattle/ros_cdr/**",
+  "rattle/ros_bridge/**",
+  "rattle/ros_catalog/**",
   "snek.toml",
   "rs/**",
   "Cargo.toml",
@@ -313,7 +321,10 @@ paths = [
   "js/ros/**",
   "schemas/**",
   "tests/fixtures/**",
-  "rattle/**",
+  "rattle/ros_schema/**",
+  "rattle/ros_cdr/**",
+  "rattle/ros_bridge/**",
+  "rattle/ros_catalog/**",
   "snek.toml",
   "rs/**",
   "Cargo.toml",

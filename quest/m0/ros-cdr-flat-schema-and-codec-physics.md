@@ -36,10 +36,6 @@ Implementation guidance:
 
 - linux - required for `snek prove --write`, `just upload`, and Linux `swole` profiling
 
-## Required
-
-- [Compile REP-2011 TypeDescription and IDL directly in Rattle, retiring Rust/TS .msg reconstructors](/quest/m0/rattle-type-description-and-idl.md) - adds the second compiler that must emit `RSC\x02`
-
 ## Related
 
 - [First release registry, environment, and post-tag verification](/quest/m2/first-release-setup.md) - clean pre-`v0.1.0` `RSC\x01` -> `RSC\x02` cutover

@@ -1,7 +1,7 @@
 //! Run with MOQ_RELAY_BIN pointing at moq-relay 0.22.6. The ROS peer is
 //! RustDDS so this exercises the actual CLI without a ROS installation.
 use futures_util::{SinkExt, StreamExt};
-use moq_ros_dds::{DdsConfig, RawCdrAdapter, SchemaCatalog, open_rtps_participant, rpc::RpcCdr};
+use moq_ros_dds::{RawCdrAdapter, SchemaCatalog, open_rtps_participant, rpc::RpcCdr};
 use moq_ros_rattle::CompiledSchema;
 use rustdds::dds::statusevents::{DataWriterStatus, StatusEvented};
 use serde_json::{Value, json};
@@ -16,6 +16,8 @@ const SCHEMAS: &str = "../../tests/fixtures/ros_schema/jazzy/official";
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type Publisher = rustdds::no_key::DataWriter<Vec<u8>, RawCdrAdapter>;
 
+#[path = "common/dds.rs"]
+mod dds;
 #[path = "common/process.rs"]
 mod process;
 use process::{Process, start};
@@ -258,14 +260,13 @@ async fn read_only(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires moq-relay 0.22.6 on PATH or MOQ_RELAY_BIN"]
 async fn live_foxglove_contract() {
     tokio::time::timeout(Duration::from_secs(60), contract())
         .await
         .expect("live ROS bridge stalled");
 }
 
-async fn robot(url: &str) -> Process {
+async fn robot(url: &str, domain: u32) -> Process {
     let config = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
         config.path(),
@@ -277,7 +278,7 @@ async fn robot(url: &str) -> Process {
         Command::new(BIN)
             .args(["up", url, "--rmw", "dds", "--msg-path", SCHEMAS, "--config"])
             .arg(config.path())
-            .env("ROS_DOMAIN_ID", "94")
+            .env("ROS_DOMAIN_ID", domain.to_string())
             .env("ROS_LOCALHOST_ONLY", "1"),
         "up connected",
     )
@@ -286,14 +287,10 @@ async fn robot(url: &str) -> Process {
 }
 
 async fn contract() {
+    let domain = dds::claim_dds_domain();
     let (_relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}");
-    let node = open_rtps_participant(&DdsConfig {
-        domain_id: 94,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
     let qos = rustdds::QosPolicyBuilder::new()
         .reliable(Duration::from_millis(100).into())
         .history(rustdds::dds::qos::policy::History::KeepLast { depth: 8 })
@@ -365,7 +362,7 @@ async fn contract() {
             Some(qos.clone()),
         )
         .unwrap();
-    let up = robot(&url).await;
+    let up = robot(&url, domain.id()).await;
     let (_read, url_read) = bridge(&url, &[]).await;
     let (_write, url_write) = bridge(
         &url,
@@ -628,7 +625,7 @@ async fn contract() {
     // never writes a retained command that another incarnation can repeat.
     // Overlap the two robot lifetimes, as when a crashed QUIC connection
     // remains announced until the idle timeout.
-    let _restarted = robot(&url).await;
+    let _restarted = robot(&url, domain.id()).await;
     drop(up);
     ros.closed().await;
     let mut ws = connect(&url_write, "foxglove.sdk.v1", "https://example.org")
@@ -661,14 +658,10 @@ async fn relay_restart_retires_the_panel_and_serves_topics_and_video_again() {
 }
 
 async fn restart() {
+    let domain = dds::claim_dds_domain();
     let (relay, addr) = process::relay().await;
     let url = format!("tcp://{addr}");
-    let node = open_rtps_participant(&DdsConfig {
-        domain_id: 222,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let node = open_rtps_participant(&domain.dds_config()).unwrap();
     let qos = rustdds::QosPolicyBuilder::new()
         .reliable(Duration::from_millis(100).into())
         .build();
@@ -691,7 +684,7 @@ async fn restart() {
     let (_up, _) = start(
         Command::new(BIN)
             .args(["up", &url, "--rmw", "dds", "--msg-path", SCHEMAS])
-            .env("ROS_DOMAIN_ID", "222")
+            .env("ROS_DOMAIN_ID", domain.id().to_string())
             .env("ROS_LOCALHOST_ONLY", "1"),
         "up connected",
     )

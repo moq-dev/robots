@@ -220,35 +220,31 @@ async fn relay_service_and_action_round_trip() {
 #[tokio::test]
 async fn relay_action_cancel_disconnect_estop_and_takeover() {
     use crate::rpc::{dispatch::Dispatch, proxy::test::accept_and_check_cancellation};
-    use moq_ros_dds::{CatalogAction, CatalogType, DdsConfig, open_rtps_participant};
+    use moq_ros_dds::{CatalogAction, CatalogType, open_rtps_participant};
     let (robot, client, _server) = peers().await;
-    let config = DdsConfig {
-        domain_id: 96,
-        localhost_only: true,
-        ..Default::default()
-    };
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
     let dds = open_rtps_participant(&config).unwrap();
     let node = open_rtps_participant(&config).unwrap();
+    let result_canonical = moq_ros_dds::ros_schema::canonical_json_with_references_text(
+        "demo/action/Rotate_Result",
+        "uint8 value\n",
+        "",
+    );
+    let result_hash = moq_ros_rattle::ros_cdr::hash_type_description(&result_canonical).unwrap();
     let action = CatalogAction {
         name: format!("/rotate_{}", std::process::id()),
         goal_type: "demo/action/Rotate_Goal".into(),
         result_type: "demo/action/Rotate_Result".into(),
         feedback_type: "demo/action/Rotate_Feedback".into(),
         goal_hash: HASH.into(),
-        result_hash: HASH.into(),
+        result_hash: result_hash.clone(),
         feedback_hash: HASH.into(),
     };
     let result = CatalogType {
         type_name: action.result_type.clone(),
-        type_hash: HASH.into(),
-        definition: serde_json::from_str(
-            &moq_ros_dds::ros_schema::canonical_json_with_references_text(
-                &action.result_type,
-                "uint8 value\n",
-                "",
-            ),
-        )
-        .unwrap(),
+        type_hash: result_hash,
+        definition: serde_json::from_str(&result_canonical).unwrap(),
     };
     let act = action_track_path("", &action.name).unwrap();
     let gate = FenceGate::new(lease());
@@ -531,15 +527,10 @@ async fn relay_all_endpoints_enforce_the_verified_operator_and_fresh_fence() {
 #[tokio::test]
 async fn relay_to_rustdds_publish_policy_and_service_errors() {
     use crate::rpc::dispatch::Dispatch;
-    use moq_ros_dds::{
-        CatalogService, CatalogTopic, DdsConfig, open_rtps_participant, rpc::RpcCdr,
-    };
+    use moq_ros_dds::{CatalogService, CatalogTopic, open_rtps_participant, rpc::RpcCdr};
     let (robot, client, _relay) = peers().await;
-    let config = DdsConfig {
-        domain_id: 97,
-        localhost_only: true,
-        ..Default::default()
-    };
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
     let dds = open_rtps_participant(&config).unwrap();
     let listener = open_rtps_participant(&config).unwrap();
     let qos = crate::remote_topic_qos(Some("transient_local"), Some("reliable"), Some(8));
@@ -723,34 +714,29 @@ fn pending_queue_reclaims_resolved_callbacks_then_evicts_oldest() {
 #[tokio::test]
 async fn unsupported_action_result_fails_only_its_own_calls() {
     use crate::rpc::dispatch::Dispatch;
-    use moq_ros_dds::{CatalogAction, CatalogType, DdsConfig, open_rtps_participant};
+    use moq_ros_dds::{CatalogAction, CatalogType, open_rtps_participant};
     let (robot, client, _server) = peers().await;
-    let dds = open_rtps_participant(&DdsConfig {
-        domain_id: 98,
-        localhost_only: true,
-        ..Default::default()
-    })
-    .unwrap();
+    let domain = crate::test_dds::claim_dds_domain();
+    let dds = open_rtps_participant(&domain.dds_config()).unwrap();
+    let wide_canonical = moq_ros_dds::ros_schema::canonical_json_with_references_text(
+        "demo/action/Wide_Result",
+        "wstring label\n",
+        "",
+    );
+    let wide_hash = moq_ros_rattle::ros_cdr::hash_type_description(&wide_canonical).unwrap();
     let action = CatalogAction {
         name: "/wide".into(),
         goal_type: "demo/action/Wide_Goal".into(),
         result_type: "demo/action/Wide_Result".into(),
         feedback_type: "demo/action/Wide_Feedback".into(),
         goal_hash: HASH.into(),
-        result_hash: HASH.into(),
+        result_hash: wide_hash.clone(),
         feedback_hash: HASH.into(),
     };
     let result = CatalogType {
         type_name: action.result_type.clone(),
-        type_hash: HASH.into(),
-        definition: serde_json::from_str(
-            &moq_ros_dds::ros_schema::canonical_json_with_references_text(
-                &action.result_type,
-                "wstring label\n",
-                "",
-            ),
-        )
-        .unwrap(),
+        type_hash: wide_hash,
+        definition: serde_json::from_str(&wide_canonical).unwrap(),
     };
     let gate = FenceGate::new(lease());
     let dispatch = Dispatch::new(dds);
@@ -780,16 +766,26 @@ async fn unsupported_action_result_fails_only_its_own_calls() {
 
 /// Keep the same Dispatch and feedback reader while replacing the ROS server.
 /// The second goal outlives its catalog entry.
-async fn feedback_after_restart(graph: crate::graph::RpcGraph, router: Option<&zenoh::Session>) {
+async fn feedback_after_restart(
+    graph: crate::graph::RpcGraph,
+    dds_config: Option<&moq_ros_dds::DdsConfig>,
+    router: Option<&zenoh::Session>,
+) {
     use crate::rpc::{
         dispatch::Dispatch,
         proxy::test::{action, immediate_feedback, move_schemas},
     };
     let (robot, client, _relay) = peers().await;
-    let action = action();
+    let mut action = action();
     let types = move_schemas()
         .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
         .unwrap();
+    action.result_hash = types
+        .iter()
+        .find(|entry| entry.type_name == action.result_type)
+        .unwrap()
+        .type_hash
+        .clone();
     let path = action_track_path("", &action.name).unwrap();
     let gate = FenceGate::new(lease());
     let dispatch = Dispatch::new(graph.clone());
@@ -844,7 +840,7 @@ async fn feedback_after_restart(graph: crate::graph::RpcGraph, router: Option<&z
         };
         match &graph {
             crate::graph::RpcGraph::Dds(..) => {
-                let node = moq_ros_dds::open_rtps_participant(&feedback_dds()).unwrap();
+                let node = moq_ros_dds::open_rtps_participant(dds_config.unwrap()).unwrap();
                 tokio::join!(
                     immediate_feedback(&node, burst, restart.then_some(wait)),
                     client
@@ -918,20 +914,17 @@ async fn feedback_after_restart(graph: crate::graph::RpcGraph, router: Option<&z
     }
 }
 
-fn feedback_dds() -> moq_ros_dds::DdsConfig {
-    moq_ros_dds::DdsConfig {
-        domain_id: 102,
-        localhost_only: true,
-        ..Default::default()
-    }
-}
-
 #[tokio::test]
 async fn relay_dds_feedback_after_restart() {
-    let dds = moq_ros_dds::open_rtps_participant(&feedback_dds()).unwrap();
-    timeout(HANDSHAKE, feedback_after_restart(dds.into(), None))
-        .await
-        .unwrap();
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
+    let dds = moq_ros_dds::open_rtps_participant(&config).unwrap();
+    timeout(
+        HANDSHAKE,
+        feedback_after_restart(dds.into(), Some(&config), None),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -951,7 +944,7 @@ async fn relay_zenoh_feedback_after_restart() {
             .unwrap();
     timeout(
         HANDSHAKE,
-        feedback_after_restart(crate::graph::RpcGraph::Zenoh(graph), Some(&router)),
+        feedback_after_restart(crate::graph::RpcGraph::Zenoh(graph), None, Some(&router)),
     )
     .await
     .unwrap();
@@ -990,11 +983,8 @@ async fn abrupt_connection_loss_cancels_accepted_goal_before_releasing_permit() 
         proxy::test::{action, move_schemas, observe_disconnect_cancel},
     };
     let (robot, client, _relay) = peers().await;
-    let config = moq_ros_dds::DdsConfig {
-        domain_id: 105,
-        localhost_only: true,
-        ..Default::default()
-    };
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
     let node = moq_ros_dds::open_rtps_participant(&config).unwrap();
     let dispatch = Dispatch::new(moq_ros_dds::open_rtps_participant(&config).unwrap());
     let gate = FenceGate::new(lease());
@@ -1005,10 +995,16 @@ async fn abrupt_connection_loss_cancels_accepted_goal_before_releasing_permit() 
         dispatch.handler(gate),
     )
     .unwrap();
-    let action = action();
+    let mut action = action();
     let types = move_schemas()
         .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
         .unwrap();
+    action.result_hash = types
+        .iter()
+        .find(|entry| entry.type_name == action.result_type)
+        .unwrap()
+        .type_hash
+        .clone();
     let path = action_track_path("", &action.name).unwrap();
     let service = moq_ros_dds::CatalogService {
         name: "/during_goal".into(),
@@ -1070,11 +1066,8 @@ async fn shutdown_waits_for_cancellation_even_before_acceptance() {
         proxy::test::{accept_during_shutdown, action, move_schemas},
     };
     let (robot, client, _relay) = peers().await;
-    let config = moq_ros_dds::DdsConfig {
-        domain_id: 106,
-        localhost_only: true,
-        ..Default::default()
-    };
+    let domain = crate::test_dds::claim_dds_domain();
+    let config = domain.dds_config();
     let node = moq_ros_dds::open_rtps_participant(&config).unwrap();
     let dispatch = Dispatch::new(moq_ros_dds::open_rtps_participant(&config).unwrap());
     let gate = FenceGate::new(lease());
@@ -1085,10 +1078,16 @@ async fn shutdown_waits_for_cancellation_even_before_acceptance() {
         dispatch.handler(gate),
     )
     .unwrap();
-    let action = action();
+    let mut action = action();
     let types = move_schemas()
         .catalog_rpc_types_for(std::slice::from_ref(&action.result_type))
         .unwrap();
+    action.result_hash = types
+        .iter()
+        .find(|entry| entry.type_name == action.result_type)
+        .unwrap()
+        .type_hash
+        .clone();
     let path = action_track_path("", &action.name).unwrap();
     server
         .update(dispatch.replace(&[], &[action], &[], &types).unwrap())

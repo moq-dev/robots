@@ -203,15 +203,14 @@ fn empty_action_results_have_a_default() {
         ),
     ] {
         let name = "demo/action/Test_Result";
+        let canonical = moq_ros_dds::ros_schema::canonical_json_with_references_text(
+            name, definition, references,
+        );
+        let type_hash = moq_ros_rattle::ros_cdr::hash_type_description(&canonical).unwrap();
         let types = [moq_ros_dds::CatalogType {
             type_name: name.into(),
-            type_hash: String::new(),
-            definition: serde_json::from_str(
-                &moq_ros_dds::ros_schema::canonical_json_with_references_text(
-                    name, definition, references,
-                ),
-            )
-            .unwrap(),
+            type_hash: type_hash.clone(),
+            definition: serde_json::from_str(&canonical).unwrap(),
         }];
         let action = moq_ros_dds::CatalogAction {
             name: "/test".into(),
@@ -219,15 +218,53 @@ fn empty_action_results_have_a_default() {
             result_type: name.into(),
             feedback_type: "demo/action/Test_Feedback".into(),
             goal_hash: String::new(),
-            result_hash: String::new(),
+            result_hash: type_hash,
             feedback_hash: String::new(),
         };
-        let codec = action_result_codec(&types, &action).unwrap();
+        let codec = ActionResultCodec::compile(&types, &action).unwrap();
         let payload = action_result_default_payload(&types, &action, &codec).unwrap();
         assert_eq!(payload, frame);
         let response = action_result_response(&payload, &codec, 6).unwrap();
         assert_eq!(codec.full.decode(&response).unwrap(), json);
     }
+
+    // IDL char (type_id = 13) action results verify, compile, and build default payloads,
+    // while tampered result_hash values fail closed.
+    let idl = "module demo { struct Char_Result { char status_char; char tag[2]; }; };";
+    let name = "demo/action/Char_Result";
+    let canonical = moq_ros_dds::ros_schema::idl_canonical_json_text(name, idl, "").unwrap();
+    let hash = moq_ros_dds::ros_schema::hash_idl_text(name, idl, "").unwrap();
+    let types = [moq_ros_dds::CatalogType {
+        type_name: name.into(),
+        type_hash: hash.clone(),
+        definition: serde_json::from_str(&canonical).unwrap(),
+    }];
+    let action = moq_ros_dds::CatalogAction {
+        name: "/char".into(),
+        goal_type: "demo/action/Char_Goal".into(),
+        result_type: name.into(),
+        feedback_type: "demo/action/Char_Feedback".into(),
+        goal_hash: String::new(),
+        result_hash: hash,
+        feedback_hash: String::new(),
+    };
+    let codec = ActionResultCodec::compile(&types, &action).unwrap();
+    let payload = action_result_default_payload(&types, &action, &codec).unwrap();
+    assert_eq!(
+        codec.result.decode(&payload).unwrap(),
+        r#"{"status_char":0,"tag":[0,0]}"#
+    );
+    let response = action_result_response(&payload, &codec, 4).unwrap();
+    assert_eq!(
+        codec.full.decode(&response).unwrap(),
+        r#"{"status":4,"result":{"status_char":0,"tag":[0,0]}}"#
+    );
+    let mut tampered = types.clone();
+    tampered[0].type_hash = format!("RIHS01_{}", "0".repeat(64));
+    assert!(ActionResultCodec::compile(&tampered, &action).is_err());
+    let mut tampered_action = action;
+    tampered_action.result_hash = format!("RIHS01_{}", "0".repeat(64));
+    assert!(ActionResultCodec::compile(&tampered, &tampered_action).is_err());
 }
 
 // Exercise the actual RustDDS server loops. Control the remote completion at
@@ -633,7 +670,12 @@ impl ActionClient {
 
 #[tokio::test]
 async fn sequential_join_mid_goal_stays_passive_then_promotes() {
-    let (node, first, second) = (participant(91), participant(91), participant(91));
+    let domain = crate::test_dds::claim_dds_domain();
+    let (node, first, second) = (
+        participant(domain.id()),
+        participant(domain.id()),
+        participant(domain.id()),
+    );
     let robot = Robot::default();
     let mut client = ActionClient::new(&node);
     let owner = join(&first, &robot);
@@ -665,8 +707,9 @@ async fn sequential_join_mid_goal_stays_passive_then_promotes() {
 
 #[tokio::test]
 async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
-    let node = participant(92);
-    let mut joins = [participant(92), participant(92)];
+    let domain = crate::test_dds::claim_dds_domain();
+    let node = participant(domain.id());
+    let mut joins = [participant(domain.id()), participant(domain.id())];
     joins.sort_by_key(|p| p.guid());
     let [low, high] = joins;
     let robot = Robot::default();
@@ -743,8 +786,9 @@ async fn collision_preserves_draining_goal_and_only_winner_admits_new_goals() {
 
 #[tokio::test]
 async fn draining_proxy_flushes_terminal_reply_without_waiting_for_retention() {
-    let node = participant(95);
-    let mut pair = [participant(95), participant(95)];
+    let domain = crate::test_dds::claim_dds_domain();
+    let node = participant(domain.id());
+    let mut pair = [participant(domain.id()), participant(domain.id())];
     pair.sort_by_key(|p| p.guid());
     let [peer, bridge] = pair;
     let action = action();
@@ -808,8 +852,9 @@ async fn draining_proxy_flushes_terminal_reply_without_waiting_for_retention() {
 
 #[tokio::test]
 async fn native_action_preempts_then_leaves_during_drain() {
-    let node = participant(93);
-    let mut pair = [participant(93), participant(93)];
+    let domain = crate::test_dds::claim_dds_domain();
+    let node = participant(domain.id());
+    let mut pair = [participant(domain.id()), participant(domain.id())];
     pair.sort_by_key(|p| p.guid());
     let [bridge, native] = pair;
     let action = action();
@@ -872,8 +917,9 @@ async fn native_action_preempts_then_leaves_during_drain() {
 
 #[tokio::test]
 async fn service_holds_for_marker_and_flushes_accepted_call_before_withdrawal() {
-    let node = participant(94);
-    let mut pair = [participant(94), participant(94)];
+    let domain = crate::test_dds::claim_dds_domain();
+    let node = participant(domain.id());
+    let mut pair = [participant(domain.id()), participant(domain.id())];
     pair.sort_by_key(|p| p.guid());
     let [bridge, peer] = pair;
     let name = format!("/set_{}", std::process::id());
@@ -955,7 +1001,8 @@ async fn cached_unsupported_encoding_does_not_block_promotion() {
             Ok(Bytes::copy_from_slice(&value.to_be_bytes()))
         }
     }
-    let (node, bridge) = (participant(90), participant(90));
+    let domain = crate::test_dds::claim_dds_domain();
+    let (node, bridge) = (participant(domain.id()), participant(domain.id()));
     let name = format!("rq/set_{}Request", std::process::id());
     let ty = "demo::srv::dds_::Set_Request_";
     let qos = rpc_qos();
@@ -1188,8 +1235,9 @@ pub(in crate::rpc) async fn immediate_feedback(
 
 #[tokio::test]
 async fn joined_services_share_discovery_until_generation_shutdown() {
-    let bridge = participant(104);
-    let node = participant(104);
+    let domain = crate::test_dds::claim_dds_domain();
+    let bridge = participant(domain.id());
+    let node = participant(domain.id());
     let origin = moq_tokio::origin::spawn();
     let transport =
         rpc::MoqSocketTransport::new(origin.clone(), origin.consume(), "operator").unwrap();

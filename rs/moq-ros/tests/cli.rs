@@ -3,6 +3,9 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[path = "common/dds.rs"]
+mod dds;
+
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_moq-ros"))
         .args(args)
@@ -41,11 +44,12 @@ fn rejects_unknown_and_extra_arguments() {
 #[test]
 fn up_exits_cleanly_when_it_is_stopped() {
     for signal in ["INT", "TERM"] {
+        let domain = dds::claim_dds_domain();
         let relay = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("tcp://{}/", relay.local_addr().unwrap());
         let up = Command::new(env!("CARGO_BIN_EXE_moq-ros"))
             .args(["up", &url])
-            .env("ROS_DOMAIN_ID", "95")
+            .env("ROS_DOMAIN_ID", domain.id().to_string())
             .env("ROS_LOCALHOST_ONLY", "1")
             .env_remove("AMENT_PREFIX_PATH")
             .stderr(Stdio::piped())

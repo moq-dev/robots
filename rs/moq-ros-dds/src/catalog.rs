@@ -289,4 +289,24 @@ mod tests {
             Err(CatalogError::TooLarge)
         ));
     }
+
+    #[test]
+    fn capacity_bounds_match_safe_integer_maximum() {
+        let bytes = include_bytes!("../../../tests/fixtures/ros_catalog/valid.json");
+        for field in ["capacity", "string_capacity"] {
+            let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            document["types"][0]["definition"]["type_description"]["fields"][0]["type"][field] =
+                MAX_SAFE_INTEGER.into();
+            assert!(
+                CatalogDocument::from_json_bytes(&serde_json::to_vec(&document).unwrap()).is_ok(),
+                "{field} at MAX_SAFE_INTEGER"
+            );
+            document["types"][0]["definition"]["type_description"]["fields"][0]["type"][field] =
+                (MAX_SAFE_INTEGER + 1).into();
+            assert!(
+                CatalogDocument::from_json_bytes(&serde_json::to_vec(&document).unwrap()).is_err(),
+                "{field} above MAX_SAFE_INTEGER"
+            );
+        }
+    }
 }

@@ -63,7 +63,7 @@ fn canonical_decimal(text: &str, value: usize) -> bool {
     text.parse::<usize>().ok() == Some(value)
 }
 
-fn normalized_type_name(value: &str) -> bool {
+pub fn normalized_type_name(value: &str) -> bool {
     if value.len() > crate::ast::MAX_TEXT_BYTES { return false; }
     let mut parts = value.split('/');
     let (package, kind, name) = match (parts.next(), parts.next(), parts.next()) {
@@ -98,7 +98,7 @@ fn local_type_valid(ty: &FieldType) -> bool {
         Shape::Sequence => (144, 0),
     };
     let sized = matches!(&ty.shape, Shape::Array(_) | Shape::BoundedSequence(_));
-    if ty.capacity != capacity || sized != (capacity > 0) { return false; }
+    if ty.capacity != capacity || sized != (capacity > 0) || capacity > u32::MAX as usize || ty.string_capacity > u32::MAX as usize { return false; }
     if !canonical_decimal(&ty.capacity_text, capacity) || !canonical_decimal(&ty.string_capacity_text, ty.string_capacity) { return false; }
     let scalar_id = match ty.type_id.checked_sub(shape_offset) { Some(id) => id, None => return false };
     let bounded = ty.string_capacity > 0;
@@ -109,7 +109,7 @@ fn local_type_valid(ty: &FieldType) -> bool {
 
 /// Check every invariant visible without the reference graph, in O(bytes).
 fn local_message_valid(message: &Message) -> bool {
-    if message.fields.len() > crate::ast::MAX_FIELDS || !normalized_type_name(&message.type_name) { return false; }
+    if message.fields.is_empty() || message.fields.len() > crate::ast::MAX_FIELDS || !normalized_type_name(&message.type_name) { return false; }
     for field in message.fields.iter() {
         if field.name.len() > crate::ast::MAX_TEXT_BYTES || field.default_value.len() > crate::ast::MAX_TEXT_BYTES { return false; }
         if !valid_identifier(&field.name) || !local_type_valid(&field.ty) { return false; }

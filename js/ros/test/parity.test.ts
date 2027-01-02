@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { parseCatalog } from "../src/catalog.js";
 import { type ByteMode, CdrError, Core } from "../src/core.js";
-import { MessageType } from "../src/message.js";
+import { MessageType, MessageTypeError, MessageTypes } from "../src/message.js";
 
 /**
  * Every codec call of `tests/ros_cdr.rs`, which runs the `mir2rs` build over the golden ROS 2 frames and seeded byte
@@ -30,6 +31,12 @@ function run(operation: string, inputs: Uint8Array[]): string | Uint8Array {
 	const [first, second, third] = inputs;
 	if (operation === "compile_schema_text")
 		return core.compile(text.decode(first), text.decode(second), text.decode(third));
+	if (operation === "compile_idl_text")
+		return core.compileIdl(text.decode(first), text.decode(second), text.decode(third));
+	if (operation === "compile_type_description") return core.compileTypeDescription(text.decode(first));
+	if (operation === "hash_type_description") return core.hashTypeDescription(text.decode(first));
+	if (operation === "ros2msg_from_type_description") return core.ros2msgFromTypeDescription(text.decode(first));
+	if (operation === "json_schema_from_type_description") return core.jsonSchemaFromTypeDescription(text.decode(first));
 	if (operation in MODES) return core.decode(first, second, MODES[operation]);
 	if (operation === "json_to_cdr") return core.encode(first, text.decode(second));
 	if (operation === "json_to_cdr_base64") return core.encode(first, text.decode(second), "base64");
@@ -43,7 +50,16 @@ test("the packaged WASM gives the same CDR and JSON as mir2rs for every golden a
 	for (const { operation, inputs, tag, output } of calls) {
 		// This package hands the codec JavaScript strings, which can't be malformed UTF-8.
 		const strings =
-			operation === "compile_schema_text" ? inputs : operation.startsWith("json") ? inputs.slice(1, 2) : [];
+			operation === "compile_schema_text" ||
+			operation === "compile_idl_text" ||
+			operation === "compile_type_description" ||
+			operation === "hash_type_description" ||
+			operation === "ros2msg_from_type_description" ||
+			operation === "json_schema_from_type_description"
+				? inputs
+				: operation.startsWith("json")
+					? inputs.slice(1, 2)
+					: [];
 		if (strings.some((input) => Buffer.compare(new TextEncoder().encode(text.decode(input)), input) !== 0)) {
 			skipped++;
 			continue;
@@ -59,7 +75,17 @@ test("the packaged WASM gives the same CDR and JSON as mir2rs for every golden a
 		}
 		seen.set(`${operation} ${tag}`, (seen.get(`${operation} ${tag}`) ?? 0) + 1);
 	}
-	for (const operation of [...Object.keys(MODES), "json_to_cdr", "json_to_cdr_base64", "json_to_cdr_with_blobs"]) {
+	for (const operation of [
+		...Object.keys(MODES),
+		"compile_idl_text",
+		"compile_type_description",
+		"hash_type_description",
+		"ros2msg_from_type_description",
+		"json_schema_from_type_description",
+		"json_to_cdr",
+		"json_to_cdr_base64",
+		"json_to_cdr_with_blobs",
+	]) {
 		expect(seen.get(`${operation} Ok`), operation).toBeGreaterThan(0);
 	}
 	expect(seen.get("cdr_to_json InvalidFrame")).toBeGreaterThan(100);
@@ -233,7 +259,85 @@ test("a definition has to hash to what the catalog says", () => {
 	expect(() => new MessageType(core, renamed)).toThrow("hashes to");
 	const unknown = structuredClone(type);
 	unknown.definition.type_description.fields[0].type.type_id = 250;
-	expect(() => new MessageType(core, unknown)).toThrow("unsupported type ID");
+	expect(() => new MessageType(core, unknown)).toThrow(MessageTypeError);
+	const mismatched = structuredClone(type);
+	mismatched.definition.type_description.type_name = "example/msg/Other";
+	expect(() => new MessageType(core, mismatched)).toThrow(MessageTypeError);
+});
+
+test("IDL char (type_id = 13) preserves its IDL RIHS01 hash and encodes/decodes end-to-end", () => {
+	const definition = {
+		type_description: {
+			type_name: "example/msg/IdlChar",
+			fields: [
+				field("single", 13),
+				field("fixed", 13 + 48, { capacity: 3 }),
+				field("bounded", 13 + 96, { capacity: 4 }),
+				field("stream", 13 + 144),
+			],
+		},
+		referenced_type_descriptions: [],
+	};
+	const json = JSON.stringify(definition);
+	const idlHash = core.hashTypeDescription(json);
+	const msgHash = core.hash(
+		"example/msg/IdlChar",
+		"char single\nchar[3] fixed\nchar[<=4] bounded\nchar[] stream\n",
+		"",
+	);
+	expect(idlHash).toMatch(/^RIHS01_[0-9a-f]{64}$/);
+	expect(idlHash).not.toBe(msgHash);
+	expect(core.ros2msgFromTypeDescription(json)).toBe("char single\nchar[3] fixed\nchar[<=4] bounded\nchar[] stream\n");
+
+	const catalogBytes = new TextEncoder().encode(
+		JSON.stringify({
+			version: 1,
+			types: [{ type_name: "example/msg/IdlChar", type_hash: idlHash, definition }],
+			topics: [
+				{
+					name: "/idl_char",
+					type_name: "example/msg/IdlChar",
+					type_hash: idlHash,
+					qos_profile: "reliable",
+				},
+			],
+			services: [],
+			actions: [],
+			cameras: [],
+			qos_profiles: ["reliable"],
+		}),
+	);
+	const remoteCatalog = parseCatalog(catalogBytes);
+	const type = new MessageTypes(core, remoteCatalog).get("example/msg/IdlChar", idlHash);
+	const encoded = type.encode({
+		single: 65,
+		fixed: Uint8Array.of(66, 67, 68),
+		bounded: [69, 70],
+		stream: Uint8Array.of(71, 72, 73),
+	});
+	const decoded = type.decode(encoded) as {
+		single: number;
+		fixed: Uint8Array;
+		bounded: Uint8Array;
+		stream: Uint8Array;
+	};
+	expect(decoded.single).toBe(65);
+	expect(decoded.fixed).toEqual(Uint8Array.of(66, 67, 68));
+	expect(decoded.bounded).toEqual(Uint8Array.of(69, 70));
+	expect(decoded.stream).toEqual(Uint8Array.of(71, 72, 73));
+	expect(decoded.stream.buffer).toBe(encoded.buffer);
+	expect((type.jsonSchema() as { properties: Record<string, { type: string }> }).properties.single.type).toBe(
+		"integer",
+	);
+	// Tampered hash (e.g. .msg type_id = 3 hash) must be refused.
+	expect(
+		() =>
+			new MessageType(core, {
+				type_name: "example/msg/IdlChar",
+				type_hash: msgHash,
+				definition,
+			}),
+	).toThrow(MessageTypeError);
 });
 
 test("values that JSON would change are refused", () => {

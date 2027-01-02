@@ -42,10 +42,10 @@ The listener is read-only and loopback-only by default. For self-hosted clients,
   - Reliable Foxglove commands include `expected_broadcast_identity` so a restarted robot can reject retained commands. Upgrade `moq-ros up` alongside the bridge before enabling writes. Older robots ignore that field. Commands use `--command-path .ros/cmd/alice`, or the path for `MOQ_OPERATOR_ID` (random when unset). Grant this operator the command path and service callbacks on the relay. E-stop blocks writes.
   - A relay disconnect during an active lease stops motion and latches E-stop at the owner's rank. Check the robot and use MCP or the cockpit with sufficient rank to clear E-stop. Both send the current lease epoch in `expected_lease_epoch`, which the robot requires for `clear_estop`. Reconnect the panel and claim a new lease. Recordings remain read-only.
 
-Run the [live WebSocket contract](tests/foxglove.rs) with `moq-relay` 0.22.6 on PATH or set `MOQ_RELAY_BIN` to its executable. It uses localhost DDS domain 94.
+Run the [live WebSocket contract](tests/foxglove.rs) with `moq-relay` 0.22.6 on PATH or set `MOQ_RELAY_BIN` to its executable. It claims a free DDS domain on localhost.
 
 ```sh
-nix develop --command cargo test -p moq-ros --test foxglove -- --ignored
+nix develop --command cargo test -p moq-ros --test foxglove
 ```
 
 ## Cameras and audio

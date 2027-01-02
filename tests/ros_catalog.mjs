@@ -108,7 +108,45 @@ api.arena(() => {
 		string(r.references_for(index, input("other/msg/Root"), input("p/A x\np/C y"))),
 		"p/msg/C\nbool value\n===\np/msg/B\nC child\n===\np/msg/A\nB[] sub",
 	);
+	assert.equal(
+		string(r.references_for_deps(index, input("other/msg/Root"), input("p/msg/A\np/msg/C\n"))),
+		"p/msg/C\nbool value\n===\np/msg/B\nC child\n===\np/msg/A\nB[] sub",
+	);
 	assert.equal(option("String", r.references_for(index, input("p/msg/C"), input("A parent"))), undefined);
+	const headerIndex = r.schema_index();
+	const headerRes = r.index_source(
+		headerIndex,
+		input("share/std_msgs/msg/Header.msg"),
+		input("std_msgs/msg/Header"),
+		input("string frame_id\n"),
+	);
+	assert.equal(api.types.Result_unit_ros_catalog_schema_SourceError.split(headerRes).tag, "Ok");
+	assert.equal(
+		string(
+			r.references_for(
+				headerIndex,
+				input("sensor_msgs/msg/Image"),
+				input('string COLOR="#ff0000" # comment\nstd_msgs/Header header\n'),
+			),
+		),
+		"std_msgs/msg/Header\nstring frame_id\n",
+	);
+	const humble = r.schema_index();
+	for (const [path, name, body] of [
+		["", "pkg/action/Go_Goal", "pkg/Item item\n"],
+		["share/pkg/msg/Item.msg", "pkg/msg/Item", "uint32 id\n"],
+		["share/pkg/srv/Foo.srv", "pkg/srv/Foo", "pkg/Item item\n---\nbool ok\n"],
+		["share/pkg/srv/Foo_Request.msg", "pkg/srv/Foo_Request", "pkg/Item item\n"],
+		["share/pkg/srv/Foo_Response.msg", "pkg/srv/Foo_Response", "bool ok\n"],
+	]) {
+		const res = r.index_source(humble, input(path), input(name), input(body));
+		assert.equal(api.types.Result_unit_ros_catalog_schema_SourceError.split(res).tag, "Ok", name);
+	}
+	assert.equal(
+		string(r.file_references(humble, input("share/pkg/srv/Foo_Request.msg"), input("pkg/srv/Foo_Request"))),
+		"pkg/msg/Item\nuint32 id\n",
+	);
+	assert.equal(string(r.file_references(humble, input(""), input("pkg/action/Go_Goal"))), "pkg/msg/Item\nuint32 id\n");
 	assert.equal(string(r.dds_type_name(input("std_msgs/msg/String"))), "std_msgs::msg::dds_::String_");
 	assert.equal(string(r.ros_topic_name(input("rt/cmd_vel"))), "/cmd_vel");
 	const guid = Uint8Array.from({ length: 16 }, (_, i) => i);

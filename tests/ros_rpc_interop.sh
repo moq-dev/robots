@@ -4,8 +4,9 @@
 set -Eeuo pipefail
 engine=${CONTAINER_ENGINE:-podman}
 distro=${ROS_DISTRO:-jazzy}
-domain=${ROS_DOMAIN_ID:-82}
-joined=${JOIN_DOMAIN_ID:-83}
+# Domains 10 to 99 belong to the tests that claim one at random.
+domain=${ROS_DOMAIN_ID:-6}
+joined=${JOIN_DOMAIN_ID:-7}
 [[ "$domain" != "$joined" ]] || {
     echo "Use two distinct ROS domains" >&2; exit 2
 }
