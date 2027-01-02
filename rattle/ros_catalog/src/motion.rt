@@ -3,6 +3,7 @@ use core::slice::copy_chunk_at;
 use crate::envelope::CommandKind;
 use ros_bridge::lease::{self, Lease, LeaseEvent, LeaseResult};
 use ros_bridge::paths::{parse_command_path, unescape_topic};
+ghost { from Rattle.ros_catalog.types use Heartbeat, Release };
 
 #[derive(Clone, Copy)]
 pub struct BridgeConfig { pub lease_ttl_ms: u64, pub max_latched_bytes: usize }
@@ -77,7 +78,10 @@ pub fn expires_at(state: Lease) -> Option<u64> {
 pub enum AdmissionError { Unauthorized, InvalidCommand, InvalidFrame }
 
 pub fn apply(state: Lease, kind: CommandKind, name: &str, rank: u8, configured: Option<u8>, authorized: bool,
-             epoch: Option<u64>, grant: Option<u64>, cdr: &[u8], now: u64) -> Result<LeaseResult, AdmissionError> {
+             epoch: Option<u64>, grant: Option<u64>, cdr: &[u8], now: u64) -> Result<LeaseResult, AdmissionError>
+    ensures { (res : _) → result ≡ Ok res → (kind ≡ Heartbeat) × ¬ (state.owner_rank ≡ rank) → (res.accepted ≡ false) × (res.state ≡ state) × (res.emit_zero_twist ≡ false) × (res.state_changed ≡ false) }
+    ensures { (res : _) → result ≡ Ok res → (kind ≡ Release) × ¬ (state.owner_rank ≡ rank) → (res.accepted ≡ false) × (res.state ≡ state) × (res.emit_zero_twist ≡ false) × (res.state_changed ≡ false) }
+{
     let verified = match configured {
         Some(value) => value, None if authorized => rank, None => return Err(AdmissionError::Unauthorized),
     };
@@ -85,8 +89,14 @@ pub fn apply(state: Lease, kind: CommandKind, name: &str, rank: u8, configured: 
     let operator = lease::operator_key(name);
     Ok(match kind {
         CommandKind::Claim | CommandKind::Takeover => lease::claim(state, operator, verified, rank, epoch, grant, now),
-        CommandKind::Heartbeat => lease::heartbeat(state, operator, epoch, grant, now),
-        CommandKind::Release => lease::release(state, operator, epoch, grant, now),
+        CommandKind::Heartbeat => {
+            if state.owner_rank != rank { lease::rejected(state) }
+            else { lease::heartbeat(state, operator, epoch, grant, now) }
+        }
+        CommandKind::Release => {
+            if state.owner_rank != rank { lease::rejected(state) }
+            else { lease::release(state, operator, epoch, grant, now) }
+        }
         CommandKind::Estop => lease::estop(state, operator, verified, now),
         CommandKind::ClearEstop => {
             if let Some(0) = grant { return Ok(lease::rejected(state)); }

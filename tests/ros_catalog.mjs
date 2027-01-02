@@ -274,4 +274,73 @@ api.arena(() => {
 	assert.equal(cleared.accepted, true);
 	assert.equal(cleared.state_changed, true);
 	assert.equal(api.ros_bridge.Lease.split(cleared.state).fields.estop, false);
+
+	const held = unwrapApply(
+		r.apply(
+			r.initial(5000n),
+			r.CommandKind.make("Claim", {}),
+			input("driver"),
+			5,
+			someU8(7),
+			true,
+			someU64(0n),
+			someU64(11n),
+			input(new Uint8Array()),
+			10n,
+		),
+	);
+	assert.equal(held.accepted, true);
+	const heldEpoch = api.ros_bridge.Lease.split(api.duplicate(held.state)).fields.lease_epoch;
+	for (const otherRank of [3, 7]) {
+		for (const kind of ["Heartbeat", "Release"]) {
+			const refused = unwrapApply(
+				r.apply(
+					api.duplicate(held.state),
+					r.CommandKind.make(kind, {}),
+					input("driver"),
+					otherRank,
+					someU8(7),
+					true,
+					someU64(heldEpoch),
+					someU64(11n),
+					input(new Uint8Array()),
+					20n,
+				),
+			);
+			assert.equal(refused.accepted, false);
+			assert.equal(refused.state_changed, false);
+			assert.equal(refused.emit_zero_twist, false);
+		}
+	}
+	const renewed = unwrapApply(
+		r.apply(
+			api.duplicate(held.state),
+			r.CommandKind.make("Heartbeat", {}),
+			input("driver"),
+			5,
+			someU8(7),
+			true,
+			someU64(heldEpoch),
+			someU64(11n),
+			input(new Uint8Array()),
+			20n,
+		),
+	);
+	assert.equal(renewed.accepted, true);
+	const released = unwrapApply(
+		r.apply(
+			renewed.state,
+			r.CommandKind.make("Release", {}),
+			input("driver"),
+			5,
+			someU8(7),
+			true,
+			someU64(heldEpoch),
+			someU64(11n),
+			input(new Uint8Array()),
+			25n,
+		),
+	);
+	assert.equal(released.accepted, true);
+	assert.equal(released.emit_zero_twist, true);
 });

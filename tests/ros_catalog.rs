@@ -443,3 +443,68 @@ fn clear_estop_requires_current_epoch() {
     .unwrap();
     assert!(cleared.accepted && cleared.state_changed && !cleared.state.estop);
 }
+
+#[test]
+fn heartbeat_and_release_require_owning_rank_even_with_winning_grant() {
+    let held = apply(
+        initial(5000),
+        CommandKind::Claim,
+        "driver",
+        5,
+        Some(7),
+        true,
+        Some(0),
+        Some(11),
+        &[],
+        10,
+    )
+    .unwrap();
+    assert!(held.accepted && held.state.owner_rank == 5 && held.state.grant_id == 11);
+    for other_rank in [3u8, 7u8] {
+        for kind in [CommandKind::Heartbeat, CommandKind::Release] {
+            let refused = apply(
+                held.state,
+                kind,
+                "driver",
+                other_rank,
+                Some(7),
+                true,
+                Some(held.state.lease_epoch),
+                Some(11),
+                &[],
+                20,
+            )
+            .unwrap();
+            assert!(!refused.accepted && !refused.state_changed && !refused.emit_zero_twist);
+            assert!(refused.state == held.state);
+        }
+    }
+    let renewed = apply(
+        held.state,
+        CommandKind::Heartbeat,
+        "driver",
+        5,
+        Some(7),
+        true,
+        Some(held.state.lease_epoch),
+        Some(11),
+        &[],
+        20,
+    )
+    .unwrap();
+    assert!(renewed.accepted && renewed.state.last_heartbeat == 20);
+    let released = apply(
+        renewed.state,
+        CommandKind::Release,
+        "driver",
+        5,
+        Some(7),
+        true,
+        Some(renewed.state.lease_epoch),
+        Some(11),
+        &[],
+        25,
+    )
+    .unwrap();
+    assert!(released.accepted && released.emit_zero_twist && released.state.owner == 0);
+}

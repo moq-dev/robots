@@ -55,6 +55,7 @@ export class Kernel {
 
 	/** Returns whether anything a lease snapshot shows changed. */
 	apply(command: Command, operator: string, rank: number, now: bigint): boolean {
+		if ((command.kind === "heartbeat" || command.kind === "release") && this.state.owner_rank !== rank) return false;
 		const { ros_bridge: bridge, types } = api;
 		const owner = operatorKey(operator);
 		const option = (value?: bigint | null) =>

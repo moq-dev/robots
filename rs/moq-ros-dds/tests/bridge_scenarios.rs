@@ -424,6 +424,16 @@ fn competing_claims_of_one_operator_only_release_their_own_grant() {
                 assert!(!denied.accepted && !denied.emitted_zero_twist);
                 assert_eq!(denied.state, winner.state);
             }
+            // Even when another rank reads the winning grant_id from ros/lease,
+            // it must not renew or release the owning rank's lease.
+            if losing_rank != 5 {
+                let cmd = command(losing_rank, kind)
+                    .with_expected_epoch(epoch)
+                    .with_grant_id(11);
+                let denied = apply(cmd).unwrap();
+                assert!(!denied.accepted && !denied.emitted_zero_twist);
+                assert_eq!(denied.state, winner.state);
+            }
         }
         assert!(
             apply(
@@ -433,6 +443,16 @@ fn competing_claims_of_one_operator_only_release_their_own_grant() {
             )
             .is_err()
         );
+        if losing_rank != 5 {
+            assert!(
+                apply(
+                    command(losing_rank, CommandKind::Twist)
+                        .with_expected_epoch(epoch)
+                        .with_grant_id(11)
+                )
+                .is_err()
+            );
+        }
         assert!(
             apply(
                 command(5, CommandKind::Twist)

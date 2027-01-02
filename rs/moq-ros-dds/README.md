@@ -19,11 +19,15 @@ and `clear_estop`. To clear a stop, supply the current lease epoch in
 The robot drops legacy `publish` frames. Non-motion
 writes use the allowlisted `.ros/pub` RPC. Each `claim` or `takeover` must supply
 a fresh non-zero 64-bit `grant_id`. Its `heartbeat`, `release`, and `cmd_vel`
-frames must repeat that non-zero ID. A supplied `expected_lease_epoch` must also
-match. Before the echo, release by `grant_id` alone. The robot echoes the active
-`grant_id` (or `0` when unowned, released, or stopped) on `ros/lease` snapshots,
-so even two publishers sharing the exact same operator and rank can tell who won
-a claim race and cannot inject velocity under another grant. `estop` and
+frames must repeat that non-zero ID and come from the owning path rank. A supplied
+`expected_lease_epoch` must also match. Before the echo, release by `grant_id`
+alone. The robot echoes the active `grant_id` (or `0` when unowned, released, or
+stopped) on `ros/lease` snapshots so compliant clients sharing the same operator
+and rank can tell who won a claim race and avoid accidental motion or release
+under a lost claim. Because `ros/lease` is readable by subscribers, `grant_id` is
+not a secret capability: publishers authorized for the exact same operator and
+rank remain mutually trusted, while publishers at other ranks cannot renew,
+release, or drive the lease even with the echoed `grant_id`. `estop` and
 `clear_estop` never require a `grant_id`. A `twist` JSON object is invalid on
 this track and cannot bypass the motion gate.
 
