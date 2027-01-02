@@ -248,6 +248,22 @@ test("an E-stop sent during a release outlasts the connection, until the session
 	expect(await stopped).toBe("CLOSED");
 });
 
+test("closing the robot again ends the wait for an E-stop that an offline robot can't echo", async () => {
+	const { origin, robot } = await setup();
+	const teleop = robot.teleop({ commandPath: ALICE });
+	await clock.drive(teleop.claim());
+	const closing = robot.close();
+	origin.set(undefined);
+	const stop = teleop.estop().catch((error) => error.code);
+	await clock.advance(Duration.secs(10));
+	expect(teleop.status.peek()).toBe("stopping");
+	expect(robot.close()).toBe(closing);
+	await clock.advance(Duration.secs(3));
+	expect(teleop.status.peek()).toBe("closed");
+	await clock.drive(closing);
+	expect(await stop).toBe("CLOSED");
+});
+
 test("closing a lower-rank claim does not stall for ttl_ms when the same operator wins at a higher rank", async () => {
 	const LOW = ".ros/cmd/rank-3/bob";
 	const { fake, robot, settle } = await setup({ commands: [BOB, LOW], ttl: 10_000n });
