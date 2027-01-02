@@ -282,7 +282,15 @@ fn encode(schema: &CompiledSchema, text: &str, bytes: ByteInput<'_>) -> Result<V
     let root = fields(schema, 0)?;
     let source = Source { text, types: schema, bytes };
     let json = text.as_bytes();
-    let mut out = Output { frame: Vec::new(), limit, key: Vec::new(), spans: Vec::new() };
+    // A one-byte struct in an array needs at least eight JSON bytes per
+    // element. Leave growth to actual writes for this high-compression case.
+    let mut hint = json.len();
+    for field in root.iter() {
+        if matches!(field.item, Item::Struct(_)) && field.shape != Shape::Scalar { hint = json.len() / 8; }
+    }
+    let mut frame = Vec::new();
+    frame.try_reserve(hint.min(limit)).map_err(|_| CdrError::OutOfMemory)?;
+    let mut out = Output { frame, limit, key: Vec::new(), spans: Vec::new() };
     append(&mut out.frame, &[0, 1, 0, 0], limit)?;
     let end = encode_message(source, root, skip_space(json, 0), &mut out, 0)?;
     if skip_space(json, end) != json.len() { return Err(CdrError::InvalidJson); }

@@ -2023,3 +2023,173 @@ fn compile_type_description_and_idl_support_idl_char_and_reject_bad_inputs() {
         InvalidSchema
     );
 }
+
+#[test]
+fn direct_twist_matches_jazzy_and_rejects_non_finite() {
+    let capture = captures("official")
+        .into_iter()
+        .find(|c| c.type_name == "geometry_msgs/msg/Twist")
+        .unwrap();
+    let encode = |x| ros_cdr::encode_twist_cdr(x, -2.5, 0.0, 0.0, 0.0, 3.75);
+    assert_eq!(encode(1.25).unwrap(), capture.frame);
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(encode(invalid), Err(InvalidJson));
+    }
+    sweep("encode_twist_cdr", || encode(1.25));
+}
+
+#[test]
+fn result_repacking_matches_the_schema_in_both_directions() {
+    for (definition, refs, value) in [
+        ("uint16 x\nstring name", "", r#"{"x":512,"name":"ros"}"#),
+        ("int32 x\nfloat64 y", "", r#"{"x":-77,"y":1.125}"#),
+        (
+            "int32 x\nChild y",
+            "example/Child\nfloat64 value",
+            r#"{"x":-77,"y":{"value":1.125}}"#,
+        ),
+        ("float64 x\nuint16 y", "", r#"{"x":2.0,"y":42}"#),
+        ("uint8[] data", "", r#"{"data":[1,2,3]}"#),
+        ("", "", "{}"),
+    ] {
+        let result = Schema::new("example/Result", definition, refs).unwrap();
+        let mut all = format!("example/Result\n{definition}");
+        if !refs.is_empty() {
+            all.push_str("\n===\n");
+            all.push_str(refs);
+        }
+        let full = Schema::new(
+            "example/GetResult_Response",
+            "int8 status\nResult result",
+            &all,
+        )
+        .unwrap();
+        let payload = result.encode(value).unwrap();
+        let response = full
+            .encode(&format!(r#"{{"status":-6,"result":{value}}}"#))
+            .unwrap();
+        let wrap = || ros_cdr::wrap_result(&result.1, &payload, -6);
+        assert_eq!(wrap().unwrap(), response);
+        let unwrap = || ros_cdr::unwrap_result(&result.1, &response).map(|r| (r.status, r.data));
+        assert_eq!(unwrap().unwrap(), (-6, payload.clone()));
+        for i in 0..response.len() {
+            assert!(ros_cdr::unwrap_result(&result.1, &response[..i]).is_err());
+        }
+        sweep("wrap_result", wrap);
+        sweep("unwrap_result", unwrap);
+    }
+}
+
+#[test]
+fn media_spans_match_schema_encoded_fields_without_allocating() {
+    let time = "builtin_interfaces/Time\nint32 sec\nuint32 nanosec";
+    let header =
+        format!("{time}\n===\nstd_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id");
+    for (kind, definition, tail) in [
+        (
+            "sensor_msgs/msg/Image",
+            "uint32 height\nuint32 width\nstring encoding\nuint8 is_bigendian\nuint32 step\nuint8[] data",
+            r#""height":1,"width":2,"encoding":"y8","is_bigendian":0,"step":2"#,
+        ),
+        (
+            "sensor_msgs/msg/CompressedImage",
+            "string format\nuint8[] data",
+            r#""format":"jpeg""#,
+        ),
+        (
+            "ffmpeg_image_transport_msgs/msg/FFMPEGPacket",
+            "int32 width\nint32 height\nstring encoding\nuint64 pts\nuint8 flags\nbool is_bigendian\nuint8[] data",
+            r#""width":2,"height":1,"encoding":"h264","pts":"9999","flags":1,"is_bigendian":false"#,
+        ),
+        (
+            "foxglove_msgs/msg/CompressedVideo",
+            "string frame_id\nuint8[] data\nstring format",
+            r#""frame_id":"cam","format":"h264""#,
+        ),
+        (
+            "foxglove_msgs/msg/RawAudio",
+            "uint8[] data\nstring format\nuint32 sample_rate\nuint32 number_of_channels",
+            r#""format":"pcm","sample_rate":48000,"number_of_channels":2"#,
+        ),
+    ] {
+        let fox = kind.starts_with("foxglove");
+        let prefix = if fox {
+            "builtin_interfaces/Time timestamp"
+        } else {
+            "std_msgs/Header header"
+        };
+        let schema = Schema::new(
+            kind,
+            &format!("{prefix}\n{definition}"),
+            if fox { time } else { &header },
+        )
+        .unwrap();
+        let stamp = if fox {
+            r#""timestamp":{"sec":-1,"nanosec":43}"#
+        } else {
+            r#""header":{"stamp":{"sec":-1,"nanosec":43},"frame_id":"cam"}"#
+        };
+        let frame = schema
+            .encode(&format!(r#"{{{stamp},{tail},"data":[3,255]}}"#))
+            .unwrap();
+        ATTEMPTS.set(0);
+        let info = ros_cdr::media_header(kind, &frame).unwrap();
+        assert_eq!(ATTEMPTS.get(), 0);
+        assert_eq!((info.sec, info.nanosec), (-1, 43));
+        assert_eq!(
+            &frame[info.payload.offset..][..info.payload.length],
+            &[3, 255]
+        );
+        let id = &frame[info.frame_id.offset..][..info.frame_id.length];
+        assert_eq!(
+            id,
+            if kind.ends_with("RawAudio") {
+                &b""[..]
+            } else {
+                &b"cam"[..]
+            }
+        );
+        let format =
+            std::str::from_utf8(&frame[info.format.offset..][..info.format.length]).unwrap();
+        match kind {
+            "sensor_msgs/msg/Image" => assert_eq!(
+                (format, info.width, info.height, info.step),
+                ("y8", 2, 1, 2)
+            ),
+            "sensor_msgs/msg/CompressedImage" => assert_eq!(format, "jpeg"),
+            "foxglove_msgs/msg/RawAudio" => {
+                assert_eq!((format, info.sample_rate, info.channels), ("pcm", 48000, 2))
+            }
+            "ffmpeg_image_transport_msgs/msg/FFMPEGPacket" => {
+                assert_eq!((format, info.pts, info.flags), ("h264", 9999, 1))
+            }
+            _ => {
+                let encode = || ros_cdr::encode_compressed_video(-1, 43, "cam", "h264", &[3, 255]);
+                assert_eq!(encode().unwrap(), frame);
+                sweep("compressed video", encode);
+            }
+        }
+        for i in 0..frame.len() {
+            assert_eq!(
+                ros_cdr::media_header(kind, &frame[..i]).map(|_| ()),
+                Err(InvalidFrame)
+            );
+        }
+    }
+}
+
+#[test]
+fn bulk_base64_preserves_escaped_and_invalid_quartets_at_block_edges() {
+    let bytes = Schema::of("uint8[] data");
+    let json = |s: &str| format!(r#"{{"data":"{s}"}}"#);
+    let clear = "AQID".repeat(49);
+    let frame = bytes.encode_base64(&json(&clear)).unwrap();
+    for i in 0..clear.len() {
+        let mut text = clear.clone();
+        text.replace_range(i..=i, &format!("\\u{:04x}", clear.as_bytes()[i]));
+        assert_eq!(bytes.encode_base64(&json(&text)).unwrap(), frame);
+        let mut bad = clear.clone();
+        bad.replace_range(i..=i, "~");
+        assert_eq!(bytes.encode_base64(&json(&bad)), Err(InvalidJson));
+    }
+}

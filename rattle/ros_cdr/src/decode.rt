@@ -5,7 +5,7 @@ use crate::error::CdrError;
 use crate::float::{f32_text, f64_text};
 use crate::json::{emit, emit_i64, emit_string, emit_u64};
 use crate::schema::{Item, Primitive, CompiledSchema, Field, fields, key};
-use crate::wire::{HEADER_BYTES, MAX_BULK_PAYLOAD_BYTES, MAX_NESTING, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, Wire, header, padding, read_end, read_u8, read_u16, read_u32, read_u64, take};
+use crate::wire::{HEADER_BYTES, MAX_BULK_PAYLOAD_BYTES, MAX_NESTING, MAX_JSON_BYTES, MAX_PAYLOAD_BYTES, MAX_SEQUENCE, Wire, header, padding, read_end, read_u8, read_u16, read_u32, read_u64, take};
 use ros_schema::ast::Shape;
 
 /// How a sequence or an array of bytes appears in JSON.
@@ -26,13 +26,7 @@ fn byte_limit(format: ByteFormat) -> usize {
 struct Frame<'a> { bytes: &'a [u8], wire: Wire, types: &'a CompiledSchema, format: ByteFormat }
 
 fn decode_text(frame: Frame<'_>, capacity: usize, offset: &mut usize, out: &mut Vec<u8>) -> Result<(), CdrError> {
-    let length = read_u32(frame.bytes, offset, frame.wire)? as usize;
-    if length == 0 { return Err(CdrError::InvalidFrame); }
-    let value = take(frame.bytes, offset, 1, length)?;
-    let text = &value[..length - 1];
-    if value[length - 1] != 0 || (capacity != 0 && text.len() > capacity) { return Err(CdrError::InvalidFrame); }
-    for byte in text { if *byte == 0 { return Err(CdrError::InvalidFrame); } }
-    if core::str::from_utf8(text).is_err() { return Err(CdrError::InvalidFrame); }
+    let text = crate::wire::read_text(frame.bytes, offset, frame.wire, capacity)?;
     emit_string(out, text)
 }
 
@@ -110,6 +104,18 @@ fn decode_collection(frame: Frame<'_>, ty: &Field, item: Item, offset: &mut usiz
     let end = if frame.wire.xcdr2 && !is_plain { Some(read_end(frame.bytes, offset, frame.wire)?) } else { None };
     let count = count_of(frame, &ty.shape, if is_byte { byte_limit(frame.format) } else { MAX_SEQUENCE }, offset)?;
     if is_byte && frame.format != ByteFormat::Numbers { return decode_bytes(frame, count, offset, out); }
+    if let Item::Primitive(primitive) = item {
+        if primitive.is_byte() {
+            let values = take(frame.bytes, offset, 1, count)?;
+            emit(out, b"[")?;
+            for (index, byte) in values.iter().enumerate() {
+                if index != 0 { emit(out, b",")?; }
+                if primitive == Primitive::Uint8 { emit_u64(out, *byte as u64)?; }
+                else { emit_i64(out, (*byte).cast_signed() as i64)?; }
+            }
+            return emit(out, b"]");
+        }
+    }
     emit(out, b"[")?;
     'elements: for index in 0..count {
         if index != 0 { emit(out, b",")?; }
@@ -149,7 +155,7 @@ fn decode_message(frame: Frame<'_>, message: &[Field], offset: &mut usize, out: 
 
 /// Whether what is behind the body is nothing, or padding up to a multiple of four. The header's options say
 /// how much padding there should be, but Fast DDS sets them on payloads that it doesn't pad.
-fn is_padding(length: usize, end: usize) -> bool {
+pub(crate) fn is_padding(length: usize, end: usize) -> bool {
     if end > length { return false; }
     let rest = length - end;
     rest == 0 || rest == padding(end, 4)
@@ -161,7 +167,14 @@ fn decode(schema: &CompiledSchema, bytes: &[u8], format: ByteFormat) -> Result<S
     let root = fields(schema, 0)?;
     let frame = Frame { bytes, wire, types: schema, format };
     let mut offset = HEADER_BYTES;
+    // Metadata can describe 64 MiB of untouched blobs in a few dozen bytes.
+    let hint = match format {
+        ByteFormat::Metadata => schema.key_bytes(),
+        ByteFormat::Base64 => bytes.len().saturating_add(bytes.len() / 3).saturating_add(schema.key_bytes()),
+        ByteFormat::Numbers => bytes.len().saturating_mul(2),
+    };
     let mut out = Vec::new();
+    out.try_reserve(hint.min(MAX_JSON_BYTES)).map_err(|_| CdrError::OutOfMemory)?;
     decode_struct(frame, root, &mut offset, &mut out, 0)?;
     if !is_padding(bytes.len(), offset) { return Err(CdrError::InvalidFrame); }
     match String::from_utf8(out) { Ok(text) => Ok(text), Err(_) => Err(CdrError::InvalidFrame) }

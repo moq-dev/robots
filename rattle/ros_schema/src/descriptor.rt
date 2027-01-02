@@ -130,14 +130,14 @@ pub fn validate(root: &Message, references: &[Message]) -> bool {
 // quoted JSON key. One u16 per field gives the permutation by name.
 pub const FIELD_BYTES: usize = 18;
 
-fn push_message(out: &mut Vec<u8>, lookup: &mut Vec<u8>, keys: &mut Vec<u8>, message: &Message, references: &[Message]) -> Result<(), DescriptorError> {
+fn push_message(out: &mut Vec<u8>, lookup: &mut Vec<u8>, keys: &mut Vec<u8>, message: &Message, root: &Message, references: &[Message]) -> Result<(), DescriptorError> {
     if crate::ast::is_empty(message) { return Ok(()); }
     let mut names = Vec::new();
     for (i, field) in message.fields.iter().enumerate() {
         let ty = &field.ty;
         let index = if ty.nested_type_name.is_empty() { 0 } else {
-            let at = references.binary_search_by(|other| other.type_name.as_str().cmp(ty.nested_type_name.as_str())).map_err(|_| DescriptorError::Invalid)?;
-            u16::try_from(at.saturating_add(1)).map_err(|_| DescriptorError::TooLarge)?
+            let at = crate::rihs01::target_index(root, references, &ty.nested_type_name).ok_or(DescriptorError::Invalid)?;
+            u16::try_from(at).map_err(|_| DescriptorError::TooLarge)?
         };
         push_u16(out, ty.type_id)?;
         push_u16(out, index)?;
@@ -191,8 +191,8 @@ pub fn encode(root: &Message, references: &[Message]) -> Result<Vec<u8>, Descrip
         push_u16(&mut out, u16::try_from(rank).map_err(|_| DescriptorError::Invalid)?)?;
         first = first.saturating_add(n);
     }
-    push_message(&mut out, &mut lookup, &mut keys, root, references)?;
-    for message in references.iter() { push_message(&mut out, &mut lookup, &mut keys, message, references)?; }
+    push_message(&mut out, &mut lookup, &mut keys, root, root, references)?;
+    for message in references.iter() { push_message(&mut out, &mut lookup, &mut keys, message, root, references)?; }
     append_bytes(&mut out, &lookup)?;
     append_bytes(&mut out, &keys)?;
     Ok(out)

@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget, length, ◌-◌, ◌+◌, ◌*◌, 
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.ros_cdr.crate.given as given
 
+abbrev pub action-repack-size {𝓁} : given.action-repack-size-type {𝓁}
+action-repack-size input index at out depth = 64 - depth
+
 -- A struct inside a struct takes a level, of which there are 64. Within one, each caller is above its callees.
 abbrev pub decode-decode_message-size {𝓁} : given.decode-decode_message-size-type {𝓁}
 decode-decode_message-size frame message offset out depth = 4 * (64 - depth)
@@ -73,6 +76,8 @@ json-integer = record {
 
 abbrev pub base64-emit_base64 {𝓁} : given.base64-emit_base64-given {𝓁, _}
 base64-emit_base64 = record {
+  blocks = λ now. now.at ≤ length now.value.now;
+  blocks-measure = λ now. length now.value - now.at;
   groups = λ now. now.at ≤ length now.value.now;
   groups-measure = λ now. length now.value - now.at;
 }

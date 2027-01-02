@@ -117,6 +117,17 @@ impl CompiledSchema {
         Self::open(&descriptor)
     }
 
+    /// Wrap this Result payload in a GetResult_Response, realigning nested fields.
+    pub fn wrap_result(&self, frame: &[u8], status: i8) -> Result<Vec<u8>, CdrError> {
+        ros_cdr::wrap_result(&self.descriptor, frame, status)
+    }
+
+    /// Return the status and standalone Result CDR1 payload of a GetResult_Response.
+    pub fn unwrap_result(&self, frame: &[u8]) -> Result<(i8, Vec<u8>), CdrError> {
+        let result = ros_cdr::unwrap_result(&self.descriptor, frame)?;
+        Ok((result.status, result.data))
+    }
+
     /// Decode a frame to JSON, with each byte sequence or fixed array as an array of numbers.
     pub fn decode(&self, frame: &[u8]) -> Result<String, CdrError> {
         ros_cdr::cdr_to_json(&self.descriptor, frame)

@@ -9,6 +9,12 @@ from std.List use List, [], ◌∷◌
 abbrev pub allowances : List (String × Allowance)
 allowances = [
   ("", no_more),
+  ("action::ActionResult::impl-Drop", fallible_allocations),
+  ("action::convert", fallible_allocations),
+  ("action::repack", fallible_allocations),
+  ("action::scalar", fallible_allocations),
+  ("action::unwrap_result", fallible_allocations),
+  ("action::wrap_result", fallible_allocations),
   ("base64::emit_base64", fallible_allocations),
   ("base64::parse_base64", fallible_allocations),
   ("decode::cdr_to_json", fallible_allocations),
@@ -21,6 +27,9 @@ allowances = [
   ("decode::decode_primitive", fallible_allocations),
   ("decode::decode_struct", fallible_allocations),
   ("decode::decode_text", fallible_allocations),
+  ("direct::encode_twist_cdr", fallible_allocations),
+  ("direct::encode_compressed_video", fallible_allocations),
+  ("direct::write_text", fallible_allocations),
   ("encode::encode", fallible_allocations),
   ("encode::encode_elements", fallible_allocations),
   ("encode::encode_field", fallible_allocations),

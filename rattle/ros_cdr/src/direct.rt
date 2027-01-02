@@ -1,0 +1,124 @@
+//! Fixed ROS layouts. Text and payload spans borrow the input by byte offset.
+use crate::error::CdrError;
+use crate::wire::{self, Wire, MAX_BULK_PAYLOAD_BYTES, append, read_u8, read_u32, read_u64, write};
+
+pub fn encode_twist_cdr(x: f64, y: f64, z: f64, roll: f64, pitch: f64, yaw: f64) -> Result<Vec<u8>, CdrError> {
+    let mut out = Vec::new();
+    out.try_reserve(52).map_err(|_| CdrError::OutOfMemory)?;
+    append(&mut out, &[0, 1, 0, 0], 52)?;
+    for value in [x, y, z, roll, pitch, yaw] {
+        let bits = value.to_bits();
+        if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 { return Err(CdrError::InvalidJson); }
+        append(&mut out, &bits.to_le_bytes(), 52)?;
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy)]
+pub struct Span { pub offset: usize, pub length: usize }
+
+#[derive(Clone, Copy)]
+pub struct MediaHeader {
+    pub sec: i32, pub nanosec: u32, pub frame_id: Span, pub format: Span, pub payload: Span,
+    pub width: u32, pub height: u32, pub step: u32, pub big_endian: u8,
+    pub pts: u64, pub flags: u8, pub sample_rate: u32, pub channels: u32,
+}
+
+fn text(bytes: &[u8], at: &mut usize, wire: Wire) -> Result<Span, CdrError> {
+    let value = wire::read_text(bytes, at, wire, 0)?;
+    Ok(Span { offset: (*at).saturating_sub(1).saturating_sub(value.len()), length: value.len() })
+}
+
+fn payload(bytes: &[u8], at: &mut usize, wire: Wire) -> Result<Span, CdrError>
+    ensures { (span : _) → result ≡ Ok span → span.offset + span.length ≤ length bytes.now }
+{
+    let length = read_u32(bytes, at, wire)? as usize;
+    let offset = *at;
+    if offset > bytes.len() || length > bytes.len() - offset { return Err(CdrError::InvalidFrame); }
+    *at = offset + length;
+    Ok(Span { offset, length })
+}
+
+/// Read a standard media message, including the DHEADERs of appendable structs.
+pub fn media_header(kind: &str, bytes: &[u8]) -> Result<MediaHeader, CdrError> {
+    if bytes.len() > MAX_BULK_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    let wire = wire::header(bytes)?;
+    let mut at = wire::HEADER_BYTES;
+    let root = wire::begin_struct(bytes, &mut at, wire)?;
+    let audio = kind == "foxglove_msgs/msg/RawAudio";
+    let video = kind == "foxglove_msgs/msg/CompressedVideo";
+    let header = if audio || video { None } else { wire::begin_struct(bytes, &mut at, wire)? };
+    let stamp = wire::begin_struct(bytes, &mut at, wire)?;
+    let sec = read_u32(bytes, &mut at, wire)?.cast_signed();
+    let nanosec = read_u32(bytes, &mut at, wire)?;
+    wire::finish_struct(stamp, at)?;
+    let empty = Span { offset: 0, length: 0 };
+    let frame_id = if audio { empty } else { text(bytes, &mut at, wire)? };
+    wire::finish_struct(header, at)?;
+    let mut result = MediaHeader {
+        sec, nanosec, frame_id, format: empty, payload: empty, width: 0, height: 0, step: 0, big_endian: 0,
+        pts: 0, flags: 0, sample_rate: 0, channels: 0,
+    };
+    match kind {
+        "sensor_msgs/msg/Image" => {
+            result.height = read_u32(bytes, &mut at, wire)?;
+            result.width = read_u32(bytes, &mut at, wire)?;
+            result.format = text(bytes, &mut at, wire)?;
+            result.big_endian = read_u8(bytes, &mut at)?;
+            result.step = read_u32(bytes, &mut at, wire)?;
+            result.payload = payload(bytes, &mut at, wire)?;
+        }
+        "sensor_msgs/msg/CompressedImage" => {
+            result.format = text(bytes, &mut at, wire)?;
+            result.payload = payload(bytes, &mut at, wire)?;
+        }
+        "ffmpeg_image_transport_msgs/msg/FFMPEGPacket" => {
+            result.width = read_u32(bytes, &mut at, wire)?;
+            result.height = read_u32(bytes, &mut at, wire)?;
+            if result.width > 0x7fff_ffff || result.height > 0x7fff_ffff { return Err(CdrError::InvalidFrame); }
+            result.format = text(bytes, &mut at, wire)?;
+            result.pts = read_u64(bytes, &mut at, wire)?;
+            result.flags = read_u8(bytes, &mut at)?;
+            result.big_endian = read_u8(bytes, &mut at)?;
+            if result.big_endian > 1 { return Err(CdrError::InvalidFrame); }
+            result.payload = payload(bytes, &mut at, wire)?;
+        }
+        "foxglove_msgs/msg/CompressedVideo" | "foxglove_msgs/msg/RawAudio" => {
+            result.payload = payload(bytes, &mut at, wire)?;
+            result.format = text(bytes, &mut at, wire)?;
+            if audio {
+                result.sample_rate = read_u32(bytes, &mut at, wire)?;
+                result.channels = read_u32(bytes, &mut at, wire)?;
+            }
+        }
+        _ => return Err(CdrError::InvalidSchema),
+    }
+    wire::finish_struct(root, at)?;
+    if !crate::decode::is_padding(bytes.len(), at) { return Err(CdrError::InvalidFrame); }
+    Ok(result)
+}
+
+fn write_text(out: &mut Vec<u8>, value: &str) -> Result<(), CdrError> {
+    if value.len() >= MAX_BULK_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    for byte in value.as_bytes() { if *byte == 0 { return Err(CdrError::InvalidJson); } }
+    write(out, &((value.len() + 1) as u32).to_le_bytes(), MAX_BULK_PAYLOAD_BYTES)?;
+    append(out, value.as_bytes(), MAX_BULK_PAYLOAD_BYTES)?;
+    append(out, &[0], MAX_BULK_PAYLOAD_BYTES)
+}
+
+pub fn encode_compressed_video(sec: i32, nanosec: u32, frame_id: &str, format: &str, data: &[u8]) -> Result<Vec<u8>, CdrError> {
+    // Encapsulation, timestamp, three lengths, two terminators and up to six pad bytes.
+    let size = data.len().saturating_add(format.len()).saturating_add(frame_id.len()).saturating_add(26);
+    if size > MAX_BULK_PAYLOAD_BYTES { return Err(CdrError::PayloadTooLarge); }
+    let mut out = Vec::new();
+    out.try_reserve((size + 6).min(MAX_BULK_PAYLOAD_BYTES)).map_err(|_| CdrError::OutOfMemory)?;
+    append(&mut out, &[0, 1, 0, 0], MAX_BULK_PAYLOAD_BYTES)?;
+    append(&mut out, &sec.to_le_bytes(), MAX_BULK_PAYLOAD_BYTES)?;
+    append(&mut out, &nanosec.to_le_bytes(), MAX_BULK_PAYLOAD_BYTES)?;
+    write_text(&mut out, frame_id)?;
+    let length = u32::try_from(data.len()).map_err(|_| CdrError::PayloadTooLarge)?;
+    write(&mut out, &length.to_le_bytes(), MAX_BULK_PAYLOAD_BYTES)?;
+    append(&mut out, data, MAX_BULK_PAYLOAD_BYTES)?;
+    write_text(&mut out, format)?;
+    Ok(out)
+}

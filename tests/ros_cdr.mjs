@@ -148,4 +148,93 @@ const blobs = new Uint8Array(LIMIT + 1);
 assert.equal(call("json_to_cdr_with_blobs", video, bulk(LIMIT - 12), blobs), "PayloadTooLarge");
 assert.equal(call("json_to_cdr_with_blobs", video, bulk(LIMIT + 1), blobs), "InvalidJson");
 assert.equal(call("cdr_to_json_metadata", video, blobs), "PayloadTooLarge");
+
+// Use the schema codec as the oracle for layouts whose padding changes
+// when a status byte is inserted. The direct paths never see the JSON.
+const region = (s) => api.copy(typeof s === "string" ? utf8.encode(s) : s);
+function success(split) {
+	assert.equal(split.tag, "Ok");
+	return split.fields._0;
+}
+const vec = (result) => api.copyBytes(success(api.types.Result_Vec_u8_ros_cdr_error_CdrError.split(result)));
+const open = (bytes) =>
+	success(
+		api.types.Result_ros_cdr_schema_CompiledSchema_ros_cdr_error_CdrError.split(codec.open_schema(region(bytes))),
+	);
+for (const [definition, value] of [
+	["uint16 x\nstring name", { x: 512, name: "ros" }],
+	["int32 x\nfloat64 y", { x: -77, y: 1.125 }],
+	["float64 x\nuint16 y", { x: 2, y: 42 }],
+]) {
+	const result = ok("compile_schema_text", "example/Result", definition, "");
+	const full = ok(
+		"compile_schema_text",
+		"example/GetResult_Response",
+		"int8 status\nResult result",
+		`example/Result\n${definition}`,
+	);
+	const payload = ok("json_to_cdr", result, JSON.stringify(value));
+	const response = ok("json_to_cdr", full, JSON.stringify({ status: -6, result: value }));
+	api.arena(() => {
+		const schema = open(result);
+		assert.deepEqual(vec(codec.wrap_result(schema, region(payload), -6)), response);
+		const decoded = success(
+			api.types.Result_ros_cdr_action_ActionResult_ros_cdr_error_CdrError.split(
+				codec.unwrap_result(schema, region(response)),
+			),
+		);
+		const { status, data } = codec.ActionResult.split(decoded).fields;
+		assert.equal(status, -6);
+		assert.deepEqual(api.copyBytes(data), payload);
+	});
+}
+const dynamicVideo = ok(
+	"compile_schema_text",
+	"foxglove_msgs/CompressedVideo",
+	"builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format",
+	"builtin_interfaces/Time\nint32 sec\nuint32 nanosec",
+);
+const encodedVideo = ok(
+	"json_to_cdr",
+	dynamicVideo,
+	JSON.stringify({
+		timestamp: { sec: -1, nanosec: 43 },
+		frame_id: "cam",
+		data: [3, 255],
+		format: "h264",
+	}),
+);
+api.arena(() => {
+	const frame = vec(
+		codec.encode_compressed_video(-1, 43, region("cam"), region("h264"), region(Uint8Array.of(3, 255))),
+	);
+	assert.deepEqual(frame, encodedVideo);
+	const header = success(
+		api.types.Result_ros_cdr_direct_MediaHeader_ros_cdr_error_CdrError.split(
+			codec.media_header(region("foxglove_msgs/msg/CompressedVideo"), region(frame)),
+		),
+	);
+	const info = codec.MediaHeader.split(header).fields;
+	assert.equal(info.sec, -1);
+	assert.equal(info.nanosec, 43);
+	const span = (s) => {
+		const { offset, length } = codec.Span.split(s).fields;
+		return frame.subarray(Number(offset), Number(offset + length));
+	};
+	assert.deepEqual(span(info.payload), Uint8Array.of(3, 255));
+	assert.equal(text(span(info.frame_id)), "cam");
+	assert.equal(text(span(info.format)), "h264");
+});
+const twist = ok(
+	"compile_schema_text",
+	"geometry_msgs/Twist",
+	"Vector3 linear\nVector3 angular",
+	"geometry_msgs/Vector3\nfloat64 x\nfloat64 y\nfloat64 z",
+);
+const twistFrame = ok(
+	"json_to_cdr",
+	twist,
+	JSON.stringify({ linear: { x: 1.25, y: -2.5, z: 0 }, angular: { x: 0, y: 0, z: 3.75 } }),
+);
+api.arena(() => assert.deepEqual(vec(codec.encode_twist_cdr(1.25, -2.5, 0, 0, 0, 3.75)), twistFrame));
 console.log(`ros_cdr wasm32 parity passed (${lines.length} calls)`);

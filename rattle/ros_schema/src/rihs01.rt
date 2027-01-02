@@ -89,11 +89,6 @@ fn append_type_checked(ty: &FieldType, out: &mut String) -> Result<(), Descripto
     append_capped_checked(out, "}")
 }
 
-fn has_reference_name(name: &str, references: &[Message]) -> bool {
-    for reference in references.iter() { if reference.type_name == name { return true; } }
-    false
-}
-
 fn has_nested(fields: &[Field], target: &String) -> bool
     ensures {
         result ≡ true → specs.HasNested fields.now target.now
@@ -132,29 +127,63 @@ fn node_has_edge(index: usize, target: usize, root: &Message, references: &[Mess
     has_nested(&reference.fields, target_name)
 }
 
-/// Build a certifying rank assignment by bounded relaxation. A cycle keeps
-/// increasing some rank on every pass, so the bounded pass limit rejects it.
+fn node_at<'a>(root: &'a Message, references: &'a [Message], index: usize) -> Option<&'a Message> {
+    if index == 0 { return Some(root); }
+    references.get(index.checked_sub(1)?)
+}
+
+pub(crate) fn target_index(root: &Message, references: &[Message], name: &str) -> Option<usize> {
+    if root.type_name == name { return Some(0); }
+    references.binary_search_by(|other| other.type_name.as_str().cmp(name)).ok()?.checked_add(1)
+}
+
+/// Kahn's algorithm. Each vertex enters the queue exactly when its incoming
+/// count reaches zero. Unused definitions can point to the root (index 0).
 pub(crate) fn compute_topo_ranks(root: &Message, references: &[Message]) -> Option<[usize; 513]> {
     if references.len() > MAX_REFERENCES { return None; }
-    let node_count = references.len().checked_add(1)?;
-    // One slot for the root plus MAX_REFERENCES.
+    let count = references.len() + 1;
+    let mut previous = "";
+    for reference in references.iter() {
+        if previous >= reference.type_name.as_str() || root.type_name == reference.type_name { return None; }
+        previous = &reference.type_name;
+    }
+    let mut incoming = [0usize; 513];
+    for u in 0..count {
+        for field in node_at(root, references, u)?.fields.iter() {
+            let name = &field.ty.nested_type_name;
+            if !name.is_empty() {
+                let slot = incoming.get_mut(target_index(root, references, name)?)?;
+                *slot = (*slot).checked_add(1)?;
+            }
+        }
+    }
+    let mut queue = [0usize; 513];
+    let mut tail = 0usize;
+    for u in 0..count {
+        if *incoming.get(u)? == 0 {
+            *queue.get_mut(tail)? = u;
+            tail = tail.checked_add(1)?;
+        }
+    }
     let mut ranks = [0usize; 513];
-    for _ in 0..node_count {
-        let mut changed = false;
-        for u in 0..node_count {
-            let next_rank = match ranks.get(u) { Some(rank) => (*rank).checked_add(1)?, None => return None };
-            for v in 0..node_count {
-                let current_rank = match ranks.get(v) { Some(rank) => *rank, None => return None };
-                if node_has_edge(u, v, root, references) && current_rank < next_rank {
-                    let rank = match ranks.get_mut(v) { Some(rank) => rank, None => return None };
-                    *rank = next_rank;
-                    changed = true;
+    for rank in 0..count {
+        if rank >= tail { return None; }
+        let u = *queue.get(rank)?;
+        *ranks.get_mut(u)? = rank;
+        for field in node_at(root, references, u)?.fields.iter() {
+            let name = &field.ty.nested_type_name;
+            if !name.is_empty() {
+                let v = target_index(root, references, name)?;
+                let slot = incoming.get_mut(v)?;
+                *slot = (*slot).checked_sub(1)?;
+                if *slot == 0 {
+                    *queue.get_mut(tail)? = v;
+                    tail = tail.checked_add(1)?;
                 }
             }
         }
-        if !changed { return Some(ranks); }
     }
-    None
+    Some(ranks)
 }
 
 /// Verify a rank assignment without allocating. Every graph edge must point
@@ -186,45 +215,28 @@ pub fn no_cycle_relation(message: &Message, references: &[Message]) -> bool
     check_topo_ranks(message, references, &ranks)
 }
 
-fn references_are_acyclic(message: &Message, references: &[Message]) -> bool
+pub fn references_are_resolved(message: &Message, references: &[Message]) -> bool
     ensures { result ≡ true → specs.NoCycle message.now references.now }
 {
     no_cycle_relation(message, references)
 }
 
-pub fn references_are_resolved(message: &Message, references: &[Message]) -> bool
-    ensures { result ≡ true → specs.NoCycle message.now references.now }
-{
-    if references.len() > MAX_REFERENCES { return false; }
-    for reference in references.iter() {
-        let mut matches = 0usize;
-        for prior in references.iter() {
-            if prior.type_name == reference.type_name { matches = match matches.checked_add(1) { Some(value) => value, None => return false }; }
-        }
-        if matches > 1 { return false; }
-        if reference.type_name == message.type_name { return false; }
-    }
-    for field in message.fields.iter() {
-        if !field.ty.nested_type_name.is_empty() && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
-    }
-    for reference in references.iter() {
-        for field in reference.fields.iter() {
-            if !field.ty.nested_type_name.is_empty() && field.ty.nested_type_name != message.type_name && !has_reference_name(&field.ty.nested_type_name, references) { return false; }
-        }
-    }
-    references_are_acyclic(message, references)
-}
-
 /// In an acyclic finite graph, every non-root node having an incoming edge
 /// guarantees every reference is reachable from the root.
 pub fn references_are_reachable(message: &Message, references: &[Message]) -> bool {
-    for target in 1..=references.len() {
-        let mut incoming = false;
-        for source in 0..=references.len() {
-            if node_has_edge(source, target, message, references) { incoming = true; break; }
+    if references.len() > MAX_REFERENCES { return false; }
+    let mut seen = [false; 513];
+    for u in 0..=references.len() {
+        let node = match node_at(message, references, u) { Some(node) => node, None => return false };
+        for field in node.fields.iter() {
+            let name = &field.ty.nested_type_name;
+            if !name.is_empty() {
+                let v = match target_index(message, references, name) { Some(v) => v, None => return false };
+                match seen.get_mut(v) { Some(slot) => *slot = true, None => return false }
+            }
         }
-        if !incoming { return false; }
     }
+    for target in 1..=references.len() { if seen.get(target) != Some(&true) { return false; } }
     true
 }
 

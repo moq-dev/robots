@@ -31,7 +31,12 @@ struct Record { start: usize, count: usize, rank: u16 }
 
 /// Immutable after construction. All indices are relative to these three arrays.
 #[derive(Drop)]
-pub struct CompiledSchema { messages: Vec<Record>, fields: Vec<Field>, keys: Vec<u8> }
+pub struct CompiledSchema { messages: Vec<Record>, fields: Vec<Field>, keys: Vec<u8>, shift: usize }
+
+impl CompiledSchema {
+    pub(crate) fn body_shift(&self) -> usize { self.shift }
+    pub(crate) fn key_bytes(&self) -> usize { self.keys.len() }
+}
 
 pub(crate) fn fields(schema: &CompiledSchema, index: u16) -> Result<&[Field], CdrError> {
     let record = schema.messages.get(index as usize).ok_or(CdrError::InvalidSchema)?;
@@ -122,7 +127,7 @@ fn word(bytes: &[u8], at: &mut usize) -> Result<usize, CdrError> {
 fn item(id: u16, nested: u16, capacity: usize, rank: u16, records: &[Record]) -> Result<Item, CdrError> {
     if id == 1 {
         let target = records.get(nested as usize).ok_or(CdrError::InvalidSchema)?;
-        if nested == 0 || target.rank <= rank || capacity != 0 { return Err(CdrError::InvalidSchema); }
+        if target.rank <= rank || capacity != 0 { return Err(CdrError::InvalidSchema); }
         return Ok(Item::Struct(nested));
     }
     if nested != 0 || (capacity != 0) != (id == 21) { return Err(CdrError::InvalidSchema); }
@@ -159,7 +164,7 @@ pub fn open_schema(bytes: &[u8]) -> Result<CompiledSchema, CdrError> {
     let total = word(bytes, &mut at)?;
     if count == 0 { return Err(CdrError::InvalidSchema); }
     if count > descriptor::MAX_DESCRIPTOR_MESSAGES || total > descriptor::MAX_DESCRIPTOR_BYTES / descriptor::FIELD_BYTES { return Err(CdrError::PayloadTooLarge); }
-    let mut schema = CompiledSchema { messages: Vec::new(), fields: Vec::new(), keys: Vec::new() };
+    let mut schema = CompiledSchema { messages: Vec::new(), fields: Vec::new(), keys: Vec::new(), shift: 0 };
     let mut next = 0usize;
     for _ in 0..count {
         let start = word(bytes, &mut at)?;
@@ -203,5 +208,39 @@ pub fn open_schema(bytes: &[u8]) -> Result<CompiledSchema, CdrError> {
     if pool != keys.len() { return Err(CdrError::InvalidSchema); }
     schema.keys.try_extend_from_copies(keys).map_err(|_| CdrError::OutOfMemory)?;
     for i in 0..count { check_lookup(&schema, u16::try_from(i).map_err(|_| CdrError::InvalidSchema)?)?; }
+    schema.shift = body_shift(&schema)?;
     Ok(schema)
+}
+
+/// Alignment of the first scalar, or zero when shifting by that much
+/// could change any later padding. Unused definitions can only disable
+/// the optimization. The rank check bounds the first-field walk.
+fn body_shift(schema: &CompiledSchema) -> Result<usize, CdrError> {
+    let mut maximum = 1usize;
+    for field in schema.fields.iter() {
+        if matches!(field.shape, Shape::Sequence | Shape::BoundedSequence(_)) { maximum = maximum.max(4); }
+        maximum = maximum.max(alignment(field.item));
+    }
+    let mut index = 0u16;
+    for _ in 0..schema.messages.len() {
+        let first = match fields(schema, index)?.first() {
+            None => 1,
+            Some(field) => {
+                if matches!(field.shape, Shape::Sequence | Shape::BoundedSequence(_)) { 4 }
+                else if let Item::Struct(child) = field.item { index = child; continue; }
+                else { alignment(field.item) }
+            }
+        };
+        return Ok(if first == maximum { first } else { 0 });
+    }
+    Err(CdrError::InvalidSchema)
+}
+
+fn alignment(item: Item) -> usize {
+    match item {
+        Item::Struct(_) | Item::Primitive(Primitive::Bool | Primitive::Int8 | Primitive::Uint8) => 1,
+        Item::Primitive(Primitive::Int16 | Primitive::Uint16) => 2,
+        Item::Primitive(Primitive::Int64 | Primitive::Uint64 | Primitive::Float64) => 8,
+        _ => 4,
+    }
 }
