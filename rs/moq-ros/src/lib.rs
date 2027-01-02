@@ -5,13 +5,13 @@ use base64::Engine;
 use bytes::Bytes;
 pub mod media;
 use moq_mux::catalog::Stream as _;
-#[cfg(test)]
-use moq_ros_dds::{CmdVelFrame, LocatorKind};
 use moq_ros_dds::{
     BridgeConfig, CatalogClock, CatalogDocument, CatalogTopic, CommandKind, CommandMessage,
     DdsConfig, LiveCommandBridge, MAX_CATALOG_BYTES, RawCdrAdapter, SchemaCatalog, dds_topic_name,
     dds_type_name, ros_action_type_name, ros_service_type_name, ros_topic_name, ros_type_name,
 };
+#[cfg(test)]
+use moq_ros_dds::{CmdVelFrame, LocatorKind};
 use moq_ros_dds::{DiscoveryMonitor, DiscoveryObservation, EndpointLocator};
 use moq_ros_dds::{action_endpoint, service_endpoint};
 
